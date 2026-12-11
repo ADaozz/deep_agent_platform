@@ -1,0 +1,18 @@
+-- Bootstrap roles & extensions for Deep Agent Platform PostgreSQL 17.
+-- IMPORTANT: dap_app MUST NOT have SUPERUSER or BYPASSRLS so PostgreSQL RLS is strictly enforced.
+
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dap_app') THEN
+        CREATE ROLE dap_app LOGIN PASSWORD 'dap_app_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+GRANT CONNECT ON DATABASE deep_agent_platform TO dap_app;
+GRANT USAGE ON SCHEMA public TO dap_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dap_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO dap_app;

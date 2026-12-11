@@ -1,0 +1,12 @@
+[Unit]
+Description=Deep Agent Platform — OpenBao Credential Vault
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/neo/.local/bin/bao server -config=/home/neo/project/deep_agent_platform/infrastructure/openbao/config.hcl
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target deep-agent-platform-infra.target

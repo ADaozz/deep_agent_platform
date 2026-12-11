@@ -1,0 +1,12 @@
+[Unit]
+Description=Deep Agent Platform — Temporal Server (Persistent SQLite)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/neo/.local/bin/temporal server start-dev --ip 127.0.0.1 --port 27233 --ui-port 28233 --db-filename /home/neo/project/deep_agent_platform/.platform/data/temporal/temporal.db --log-level warn
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target deep-agent-platform-infra.target

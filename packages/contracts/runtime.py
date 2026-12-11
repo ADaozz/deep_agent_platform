@@ -1,0 +1,196 @@
+"""Platform runtime contracts bridging Platform Domain and deep_agent_cli."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+
+class PlatformRunStatus(StrEnum):
+    """Canonical platform-level run lifecycle states (Master Prompt Section 6.4)."""
+
+    QUEUED = "QUEUED"
+    PREPARING = "PREPARING"
+    RUNNING = "RUNNING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    WAITING_INPUT = "WAITING_INPUT"
+    PAUSED = "PAUSED"
+    RECOVERING = "RECOVERING"
+    CANCELLING = "CANCELLING"
+    CLEANUP_PENDING = "CLEANUP_PENDING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class PresentationEventType(StrEnum):
+    """Level 0/1 user-facing presentation events streamed over SSE."""
+
+    MESSAGE_DELTA = "MessageDelta"
+    ACTIVITY_SUMMARY_UPDATED = "ActivitySummaryUpdated"
+    ARTIFACT_AVAILABLE = "ArtifactAvailable"
+    APPROVAL_REQUIRED = "ApprovalRequired"
+    HUMAN_INPUT_REQUIRED = "HumanInputRequired"
+    BRANCH_UPDATED = "BranchUpdated"
+    WORKFLOW_NODE_UPDATED = "WorkflowNodeUpdated"
+    RUN_STATE_CHANGED = "RunStateChanged"
+    RUN_COMPLETED = "RunCompleted"
+
+
+@dataclass(frozen=True)
+class SkillPin:
+    """An authorized, version-pinned skill materialized read-only for a run."""
+
+    skill_id: str
+    version: str
+    source_dir: Path
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    """Per-conversation memory read/write isolation policy."""
+
+    global_read: bool = True
+    global_write: bool = True
+    archive_recall: bool = True
+    project_memory: bool = True
+    base_library_search: bool = True
+
+
+@dataclass(frozen=True)
+class RuntimeScope:
+    """Immutable execution identity and isolation scope for a single branch run."""
+
+    tenant_id: str
+    principal_id: str
+    workspace_id: str
+    conversation_id: str
+    branch_id: str
+    runtime_thread_id: str
+    run_id: str
+    workspace_root: Path
+    sandbox_mode: str = "restricted"
+    permission_mode: str = "ask"
+    skill_pins: tuple[SkillPin, ...] = ()
+    memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
+    allow_host_full_access: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.tenant_id or not self.principal_id:
+            raise ValueError("RuntimeScope requires non-empty tenant_id and principal_id")
+        if not self.runtime_thread_id or not self.branch_id:
+            raise ValueError("RuntimeScope requires non-empty branch_id and runtime_thread_id")
+        if self.sandbox_mode == "full-access" and not self.allow_host_full_access:
+            raise PermissionError("Host full-access sandbox mode is prohibited for tenant scopes")
+
+
+@dataclass(frozen=True)
+class ContextArchiveRecord:
+    """Structured record emitted when ContextArchive offloads compacted history."""
+
+    archive_id: str
+    tenant_id: str
+    principal_id: str
+    conversation_id: str
+    branch_id: str
+    runtime_thread_id: str
+    source_node_ids: tuple[str, ...]
+    checkpoint_ref: str | None
+    offload_path: str | None
+    summary: str
+    constraints: tuple[str, ...] = ()
+    decisions: tuple[str, ...] = ()
+    artifact_refs: tuple[str, ...] = ()
+    parent_archive_ids: tuple[str, ...] = ()
+    visibility_scope: str = "private"
+    raw_message_count: int = 0
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True)
+class PresentationEvent:
+    """Versioned, tenant-scoped presentation event for Web UI consumption."""
+
+    event_id: str
+    sequence: int
+    schema_version: str
+    tenant_id: str
+    conversation_id: str
+    branch_id: str
+    run_id: str
+    event_type: PresentationEventType
+    payload: Mapping[str, Any]
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@runtime_checkable
+class ExecutionLease(Protocol):
+    """Distributed or local exclusive execution lease with fencing token."""
+
+    @property
+    def thread_id(self) -> str: ...
+
+    @property
+    def fencing_token(self) -> int: ...
+
+    @property
+    def released(self) -> bool: ...
+
+    def heartbeat(self) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+@runtime_checkable
+class ExecutionLeaseProvider(Protocol):
+    """Acquires exclusive branch/thread execution leases across workers."""
+
+    def try_acquire(self, thread_id: str, *, owner_id: str) -> ExecutionLease | None: ...
+
+    def release(self, lease: ExecutionLease) -> None: ...
+
+
+@runtime_checkable
+class ContextArchiveSink(Protocol):
+    """Durable sink receiving structured compaction archives for Base / Context Archive."""
+
+    def write_archive(self, record: ContextArchiveRecord) -> None: ...
+
+
+@runtime_checkable
+class RunEventSink(Protocol):
+    """Sink for projected PresentationEvents (e.g., SSE / Redis PubSub / DB projection)."""
+
+    def emit(self, event: PresentationEvent) -> None: ...
+
+
+@runtime_checkable
+class SecretProvider(Protocol):
+    """Resolves authorized credential references without leaking plaintext to prompts."""
+
+    def resolve_for_run(self, scope: RuntimeScope, secret_refs: Sequence[str]) -> dict[str, str]: ...
+
+
+@runtime_checkable
+class CapabilityResolver(Protocol):
+    """Resolves authorized pinned skills, connectors, and model profiles for a scope."""
+
+    def resolve_skills(self, scope: RuntimeScope) -> tuple[SkillPin, ...]: ...
+
+
+@runtime_checkable
+class PolicyProvider(Protocol):
+    """Evaluates tenant and workspace execution policies."""
+
+    def validate_scope(self, scope: RuntimeScope) -> None: ...
+
+
+@runtime_checkable
+class WorkspaceSnapshotProvider(Protocol):
+    """Creates and resolves branch workspace snapshots (Git worktree or CoW manifest)."""
+
+    def ensure_workspace(self, scope: RuntimeScope) -> Path: ...

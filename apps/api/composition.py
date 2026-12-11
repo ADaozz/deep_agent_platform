@@ -1,0 +1,201 @@
+"""Composition Root: the single place where concrete adapters are wired into application services."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from agent.execution.policy import BindMount
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg_pool import ConnectionPool
+
+from apps.api.settings import PlatformSettings
+from packages.contracts.runtime import SkillPin
+from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
+from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
+from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
+from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
+from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
+from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
+from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
+from packages.platform_core.adapters.postgres.phase2_repositories import (
+    PostgresArtifactRepository,
+    PostgresConversationRepository,
+    PostgresFileRepository,
+    PostgresRunRepository,
+)
+from packages.platform_core.adapters.postgres.repositories import (
+    PostgresAuditRepository,
+    PostgresCredentialRepository,
+    PostgresPrincipalRepository,
+    PostgresProjectRepository,
+    PostgresRuntimeThreadRegistry,
+    PostgresTenantRepository,
+    PostgresWorkspaceRepository,
+)
+from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
+from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
+from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
+from packages.platform_core.application.agent_run_service import AgentRunService
+from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.cache_service import TenantCacheService
+from packages.platform_core.application.file_service import LibraryFileService
+from packages.platform_core.application.identity_service import IdentityService
+from packages.platform_core.application.storage_service import TenantStorageService
+from packages.platform_core.application.tenancy_service import TenancyService
+from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.domain.ports import ModelFactoryPort
+from packages.platform_core.domain.tenancy import TenantContext
+
+
+def discover_builtin_skills(skills_root: Path) -> tuple[SkillPin, ...]:
+    if not skills_root.is_dir():
+        return ()
+    pins: list[SkillPin] = []
+    for child in sorted(skills_root.iterdir()):
+        if child.is_dir() and not child.is_symlink() and (child / "SKILL.md").is_file():
+            pins.append(SkillPin(skill_id=child.name, version="builtin", source_dir=child))
+    return tuple(pins)
+
+
+@dataclass
+class PlatformContainer:
+    settings: PlatformSettings
+    db: PostgresDatabase
+    checkpoint_pool: ConnectionPool
+    redis: RedisCacheAdapter
+    event_bus: RedisRunEventBus
+    storage: S3ObjectStorageAdapter
+    vault: OpenBaoVaultAdapter
+    thread_registry: PostgresRuntimeThreadRegistry
+    identity_service: IdentityService
+    tenancy_service: TenancyService
+    storage_service: TenantStorageService
+    vault_service: CredentialVaultService
+    cache_service: TenantCacheService
+    file_service: LibraryFileService
+    artifact_service: ArtifactService
+    agent_run_service: AgentRunService
+
+    def close(self) -> None:
+        self.agent_run_service.close()
+        self.event_bus.close()
+        self.vault.close()
+        self.redis.close()
+        self.checkpoint_pool.close()
+        self.db.dispose()
+
+
+def build_container(
+    settings: PlatformSettings | None = None,
+    *,
+    model_factory: ModelFactoryPort | None = None,
+) -> PlatformContainer:
+    cfg = settings or PlatformSettings()
+    db = PostgresDatabase(cfg.pg_app_url)
+    checkpoint_pool = ConnectionPool(
+        conninfo=cfg.pg_checkpoint_url,
+        min_size=1,
+        max_size=10,
+        open=True,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+    )
+    raw_saver = PostgresSaver(checkpoint_pool)
+    raw_saver.setup()
+
+    redis_adapter = RedisCacheAdapter(cfg.redis_url)
+    event_bus = RedisRunEventBus(cfg.redis_url)
+    s3_adapter = S3ObjectStorageAdapter(
+        endpoint_url=cfg.s3_endpoint_url,
+        access_key=cfg.s3_access_key,
+        secret_key=cfg.s3_secret_key,
+        bucket=cfg.s3_bucket,
+        region_name=cfg.s3_region,
+    )
+    vault_adapter = OpenBaoVaultAdapter(
+        addr=cfg.openbao_addr,
+        token=cfg.resolved_openbao_token(),
+    )
+    algos = tuple(a.strip() for a in cfg.oidc_algorithms.split(",") if a.strip())
+    verifier = OIDCTokenVerifier(
+        issuer=cfg.oidc_issuer,
+        audience=cfg.oidc_audience,
+        jwks_url=cfg.oidc_jwks_url,
+        hmac_secret=cfg.oidc_hmac_secret if not cfg.oidc_jwks_url else None,
+        algorithms=algos,
+    )
+
+    principals = PostgresPrincipalRepository(db)
+    tenants = PostgresTenantRepository(db)
+    workspaces = PostgresWorkspaceRepository(db)
+    projects = PostgresProjectRepository(db)
+    credentials = PostgresCredentialRepository(db)
+    audits = PostgresAuditRepository(db)
+    thread_registry = PostgresRuntimeThreadRegistry(db)
+    conversations = PostgresConversationRepository(db)
+    runs = PostgresRunRepository(db)
+    files = PostgresFileRepository(db)
+    artifacts = PostgresArtifactRepository(db)
+
+    file_service = LibraryFileService(files=files, storage=s3_adapter, workspaces=workspaces, audits=audits)
+    artifact_service = ArtifactService(
+        artifacts=artifacts,
+        file_service=file_service,
+        storage=s3_adapter,
+        workspaces=workspaces,
+        previewer=LibreOfficePreviewAdapter(),
+    )
+
+    def _make_checkpointer(ctx: TenantContext) -> Any:
+        scoped = TenantScopedCheckpointer(inner=raw_saver, registry=thread_registry, ctx=ctx)
+        scoped._auto_approval_journal = PostgresApprovalJournal(db, ctx)  # type: ignore[attr-defined]
+        return scoped
+
+    def _make_lease_provider(ctx: TenantContext) -> PostgresExecutionLeaseProvider:
+        return PostgresExecutionLeaseProvider(db, ctx, ttl_seconds=60)
+
+    toolchain_mounts: tuple[BindMount, ...] = ()
+    sandbox_env: dict[str, str] = {}
+    venv_path = Path(sys.prefix).resolve()
+    if (venv_path / "pyvenv.cfg").is_file():
+        toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
+        sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
+
+    agent_run_service = AgentRunService(
+        conversations=conversations,
+        runs=runs,
+        workspaces=workspaces,
+        audits=audits,
+        file_service=file_service,
+        artifact_service=artifact_service,
+        event_bus=event_bus,
+        model_factory=model_factory or DeepAgentModelFactory(),
+        runtime_data_dir=Path(cfg.runtime_data_dir),
+        builtin_skills=discover_builtin_skills(Path(cfg.builtin_skills_dir)),
+        sandbox_toolchain_mounts=toolchain_mounts,
+        sandbox_env_set=sandbox_env,
+        checkpointer_factory=_make_checkpointer,
+        lease_provider_factory=_make_lease_provider,
+    )
+
+    return PlatformContainer(
+        settings=cfg,
+        db=db,
+        checkpoint_pool=checkpoint_pool,
+        redis=redis_adapter,
+        event_bus=event_bus,
+        storage=s3_adapter,
+        vault=vault_adapter,
+        thread_registry=thread_registry,
+        identity_service=IdentityService(token_verifier=verifier, principals=principals, tenants=tenants),
+        tenancy_service=TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits),
+        storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
+        vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
+        cache_service=TenantCacheService(cache=redis_adapter),
+        file_service=file_service,
+        artifact_service=artifact_service,
+        agent_run_service=agent_run_service,
+    )

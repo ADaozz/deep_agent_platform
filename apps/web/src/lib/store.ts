@@ -1,0 +1,141 @@
+"use client";
+
+import { create } from "zustand";
+
+import type { ArtifactItem, AuthSession, PendingInteraction } from "@/lib/api";
+
+export interface ComposerAttachment {
+  localId: string;
+  fileId?: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  previewUrl?: string;
+  status: "uploading" | "ready" | "error";
+  error?: string;
+  rawFile?: File;
+}
+
+interface WorkspaceState {
+  session: AuthSession | null;
+  activeView: "chat" | "library";
+  activeConversationId: string | null;
+  activeBranchId: string | null;
+  selectedModelId: string;
+  permissionMode: "ask" | "allow";
+
+  // Active run Level 0/1 state
+  activeRunId: string | null;
+  activeRunStatus: string | null;
+  streamingText: string;
+  activitySummary: string;
+  activityPhase: string;
+  pendingInteraction: PendingInteraction | null;
+
+  // ChatGPT-style composer attachment tray
+  attachments: ComposerAttachment[];
+
+  // Optional Right Inspector (closed by default per Attention Management spec)
+  inspectedArtifact: ArtifactItem | null;
+
+  setSession: (session: AuthSession) => void;
+  setActiveView: (view: "chat" | "library") => void;
+  setActiveConversation: (conversationId: string | null, branchId: string | null) => void;
+  setSelectedModelId: (modelId: string) => void;
+  setPermissionMode: (mode: "ask" | "allow") => void;
+
+  beginRun: (runId: string) => void;
+  appendStreamDelta: (text: string) => void;
+  setActivitySummary: (summary: string, phase: string) => void;
+  setRunStatus: (status: string, pending?: PendingInteraction | null) => void;
+  clearActiveRun: () => void;
+
+  addAttachment: (att: ComposerAttachment) => void;
+  updateAttachment: (localId: string, patch: Partial<ComposerAttachment>) => void;
+  removeAttachment: (localId: string) => void;
+  clearAttachments: () => void;
+
+  setInspectedArtifact: (artifact: ArtifactItem | null) => void;
+}
+
+export const useWorkspaceStore = create<WorkspaceState>((set) => ({
+  session: null,
+  activeView: "chat",
+  activeConversationId: null,
+  activeBranchId: null,
+  selectedModelId: "default",
+  permissionMode: "ask",
+
+  activeRunId: null,
+  activeRunStatus: null,
+  streamingText: "",
+  activitySummary: "",
+  activityPhase: "thinking",
+  pendingInteraction: null,
+
+  attachments: [],
+  inspectedArtifact: null,
+
+  setSession: (session) => set({ session }),
+  setActiveView: (activeView) => set({ activeView, inspectedArtifact: null }),
+  setActiveConversation: (activeConversationId, activeBranchId) =>
+    set({
+      activeView: "chat",
+      activeConversationId,
+      activeBranchId,
+      activeRunId: null,
+      activeRunStatus: null,
+      streamingText: "",
+      activitySummary: "",
+      pendingInteraction: null,
+      inspectedArtifact: null,
+    }),
+  setSelectedModelId: (selectedModelId) => set({ selectedModelId }),
+  setPermissionMode: (permissionMode) => set({ permissionMode }),
+
+  beginRun: (runId) =>
+    set({
+      activeRunId: runId,
+      activeRunStatus: "RUNNING",
+      streamingText: "",
+      activitySummary: "正在准备执行环境",
+      activityPhase: "thinking",
+      pendingInteraction: null,
+    }),
+  appendStreamDelta: (text) => set((s) => ({ streamingText: s.streamingText + text })),
+  setActivitySummary: (activitySummary, activityPhase) => set({ activitySummary, activityPhase }),
+  setRunStatus: (activeRunStatus, pendingInteraction = null) =>
+    set((s) => ({
+      activeRunStatus,
+      pendingInteraction: pendingInteraction === undefined ? s.pendingInteraction : pendingInteraction,
+    })),
+  clearActiveRun: () =>
+    set({
+      activeRunId: null,
+      activeRunStatus: null,
+      streamingText: "",
+      activitySummary: "",
+      pendingInteraction: null,
+    }),
+
+  addAttachment: (att) => set((s) => ({ attachments: [...s.attachments, att] })),
+  updateAttachment: (localId, patch) =>
+    set((s) => ({
+      attachments: s.attachments.map((a) => (a.localId === localId ? { ...a, ...patch } : a)),
+    })),
+  removeAttachment: (localId) =>
+    set((s) => {
+      const target = s.attachments.find((a) => a.localId === localId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return { attachments: s.attachments.filter((a) => a.localId !== localId) };
+    }),
+  clearAttachments: () =>
+    set((s) => {
+      s.attachments.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+      return { attachments: [] };
+    }),
+
+  setInspectedArtifact: (inspectedArtifact) => set({ inspectedArtifact }),
+}));

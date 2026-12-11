@@ -1,0 +1,344 @@
+"""Control Plane HTTP API v1 (`/api/v1`)."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+from apps.api.dependencies import ContainerDep, PrincipalDep, TenantCtxDep
+from packages.platform_core.domain.credentials import CredentialPermission, CredentialScope, CredentialType
+from packages.platform_core.domain.tenancy import ProjectRole, TenantRole
+
+router = APIRouter(prefix="/api/v1", tags=["v1"])
+
+
+class CreateTenantRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    slug: str = Field(min_length=2, max_length=64)
+
+
+class AddMemberRequest(BaseModel):
+    principal_id: str = Field(min_length=1)
+    role: TenantRole = TenantRole.MEMBER
+
+
+class CreateWorkspaceRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class CreateProjectRequest(BaseModel):
+    workspace_id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = ""
+
+
+class AddProjectMemberRequest(BaseModel):
+    principal_id: str = Field(min_length=1)
+    role: ProjectRole = ProjectRole.VIEWER
+
+
+class CreateCredentialRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    credential_type: CredentialType
+    scope: CredentialScope
+    secret_payload: dict[str, str]
+    project_id: str | None = None
+
+
+class GrantCredentialRequest(BaseModel):
+    grantee_principal_id: str = Field(min_length=1)
+    permissions: list[CredentialPermission]
+
+
+@router.get("/health")
+def health(container: ContainerDep) -> dict[str, object]:
+    with container.db.unscoped_transaction() as conn:
+        pg_ok = conn.execute(text("SELECT 1")).scalar() == 1
+    return {
+        "status": "ok" if pg_ok else "degraded",
+        "postgres": pg_ok,
+        "redis": container.redis.ping(),
+        "openbao": container.vault.health(),
+    }
+
+
+@router.get("/me")
+def me(principal: PrincipalDep, container: ContainerDep) -> dict[str, object]:
+    memberships = container.identity_service.list_memberships(principal)
+    return {
+        "principal_id": principal.principal_id,
+        "email": principal.email,
+        "display_name": principal.display_name,
+        "memberships": [{"tenant_id": m.tenant_id, "role": m.role.value} for m in memberships],
+    }
+
+
+@router.post("/tenants", status_code=201)
+def create_tenant(
+    body: CreateTenantRequest,
+    principal: PrincipalDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    tenant, _ctx, personal_ws = container.tenancy_service.create_tenant(
+        principal, name=body.name, slug=body.slug
+    )
+    return {
+        "tenant_id": tenant.tenant_id,
+        "slug": tenant.slug,
+        "name": tenant.name,
+        "personal_workspace_id": personal_ws.workspace_id,
+    }
+
+
+@router.post("/tenants/members", status_code=201)
+def add_member(
+    body: AddMemberRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    membership, personal_ws = container.tenancy_service.add_member(
+        ctx, target_principal_id=body.principal_id, role=body.role
+    )
+    return {
+        "tenant_id": membership.tenant_id,
+        "principal_id": membership.principal_id,
+        "role": membership.role.value,
+        "personal_workspace_id": personal_ws.workspace_id,
+    }
+
+
+@router.get("/tenants/members")
+def list_members(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, str]]:
+    return [
+        {"tenant_id": m.tenant_id, "principal_id": m.principal_id, "role": m.role.value}
+        for m in container.tenancy_service.list_members(ctx)
+    ]
+
+
+@router.get("/workspaces")
+def list_workspaces(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, str]]:
+    return [
+        {
+            "workspace_id": w.workspace_id,
+            "tenant_id": w.tenant_id,
+            "name": w.name,
+            "kind": w.kind.value,
+            "owner_principal_id": w.owner_principal_id,
+        }
+        for w in container.tenancy_service.list_workspaces(ctx)
+    ]
+
+
+@router.post("/workspaces", status_code=201)
+def create_team_workspace(
+    body: CreateWorkspaceRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, str]:
+    ws = container.tenancy_service.create_team_workspace(ctx, name=body.name)
+    return {
+        "workspace_id": ws.workspace_id,
+        "tenant_id": ws.tenant_id,
+        "name": ws.name,
+        "kind": ws.kind.value,
+        "owner_principal_id": ws.owner_principal_id,
+    }
+
+
+@router.post("/projects", status_code=201)
+def create_project(
+    body: CreateProjectRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, str]:
+    prj = container.tenancy_service.create_project(
+        ctx, workspace_id=body.workspace_id, name=body.name, description=body.description
+    )
+    return {
+        "project_id": prj.project_id,
+        "tenant_id": prj.tenant_id,
+        "workspace_id": prj.workspace_id,
+        "name": prj.name,
+    }
+
+
+@router.get("/projects")
+def list_projects(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    workspace_id: str | None = None,
+) -> list[dict[str, str]]:
+    return [
+        {
+            "project_id": p.project_id,
+            "tenant_id": p.tenant_id,
+            "workspace_id": p.workspace_id,
+            "name": p.name,
+        }
+        for p in container.tenancy_service.list_projects(ctx, workspace_id=workspace_id)
+    ]
+
+
+@router.get("/projects/{project_id}")
+def get_project(
+    project_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, str]:
+    p = container.tenancy_service.get_project(ctx, project_id)
+    return {
+        "project_id": p.project_id,
+        "tenant_id": p.tenant_id,
+        "workspace_id": p.workspace_id,
+        "name": p.name,
+    }
+
+
+@router.post("/projects/{project_id}/members", status_code=201)
+def add_project_member(
+    project_id: str,
+    body: AddProjectMemberRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, str]:
+    member = container.tenancy_service.add_project_member(
+        ctx, project_id=project_id, target_principal_id=body.principal_id, role=body.role
+    )
+    return {
+        "project_id": member.project_id,
+        "principal_id": member.principal_id,
+        "role": member.role.value,
+    }
+
+
+@router.put("/workspaces/{workspace_id}/files/{relative_path:path}", status_code=201)
+async def upload_workspace_file(
+    workspace_id: str,
+    relative_path: str,
+    request: Request,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file payload")
+    content_type = request.headers.get("content-type", "application/octet-stream")
+    key = container.storage_service.upload_file(
+        ctx,
+        workspace_id=workspace_id,
+        relative_path=relative_path,
+        data=data,
+        content_type=content_type,
+    )
+    return {"object_key": key, "size": len(data)}
+
+
+@router.get("/workspaces/{workspace_id}/files/{relative_path:path}")
+def download_workspace_file(
+    workspace_id: str,
+    relative_path: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> Response:
+    data = container.storage_service.download_file(ctx, workspace_id=workspace_id, relative_path=relative_path)
+    return Response(content=data, media_type="application/octet-stream")
+
+
+@router.post("/credentials", status_code=201)
+def create_credential(
+    body: CreateCredentialRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    meta = container.vault_service.create_credential(
+        ctx,
+        name=body.name,
+        credential_type=body.credential_type,
+        scope=body.scope,
+        secret_payload=body.secret_payload,
+        project_id=body.project_id,
+    )
+    return {
+        "credential_id": meta.credential_id,
+        "name": meta.name,
+        "credential_type": meta.credential_type.value,
+        "scope": meta.scope.value,
+        "project_id": meta.project_id,
+    }
+
+
+@router.get("/credentials")
+def list_credentials(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, object]]:
+    return [
+        {
+            "credential_id": c.credential_id,
+            "name": c.name,
+            "credential_type": c.credential_type.value,
+            "scope": c.scope.value,
+            "revoked": c.is_revoked,
+        }
+        for c in container.vault_service.list_credentials(ctx)
+    ]
+
+
+@router.post("/credentials/{credential_id}/grants", status_code=201)
+def grant_credential(
+    credential_id: str,
+    body: GrantCredentialRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    grant = container.vault_service.grant_permission(
+        ctx,
+        credential_id=credential_id,
+        grantee_principal_id=body.grantee_principal_id,
+        permissions=frozenset(body.permissions),
+    )
+    return {
+        "grant_id": grant.grant_id,
+        "credential_id": grant.credential_id,
+        "grantee_principal_id": grant.grantee_principal_id,
+        "permissions": sorted(p.value for p in grant.permissions),
+    }
+
+
+@router.get("/credentials/{credential_id}/reveal")
+def reveal_credential(
+    credential_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, str]:
+    return container.vault_service.reveal_secret(ctx, credential_id)
+
+
+@router.post("/credentials/{credential_id}/revoke")
+def revoke_credential(
+    credential_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    revoked = container.vault_service.revoke_credential(ctx, credential_id)
+    return {"credential_id": revoked.credential_id, "revoked": revoked.is_revoked}
+
+
+@router.get("/audit/events")
+def list_audit_events(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    limit: int = 100,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "audit_id": e.audit_id,
+            "tenant_id": e.tenant_id,
+            "principal_id": e.principal_id,
+            "action": e.action,
+            "resource_type": e.resource_type,
+            "resource_id": e.resource_id,
+            "outcome": e.outcome.value,
+            "metadata": dict(e.metadata),
+            "created_at": e.created_at.isoformat(),
+        }
+        for e in container.tenancy_service.list_audit_events(ctx, limit=limit)
+    ]

@@ -1,0 +1,546 @@
+"""Phase 2 Web Agent, SSE Presentation Stream, Control Commands, Library Files & Artifacts API (`/api/v1`)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
+
+import jwt
+from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from apps.api.dependencies import ContainerDep, TenantCtxDep
+from packages.contracts.runtime import PlatformRunStatus
+from packages.platform_core.application.agent_run_service import serialize_presentation_event
+from packages.platform_core.domain.conversations import RunCommandType
+
+router = APIRouter(prefix="/api/v1", tags=["v1-agent"])
+
+_SSE_TERMINAL_STATES = frozenset(
+    {
+        PlatformRunStatus.COMPLETED,
+        PlatformRunStatus.FAILED,
+        PlatformRunStatus.CANCELLED,
+        PlatformRunStatus.WAITING_APPROVAL,
+        PlatformRunStatus.WAITING_INPUT,
+        PlatformRunStatus.PAUSED,
+    }
+)
+
+
+class DevTokenRequest(BaseModel):
+    email: str = Field(default="dev@deep-agent.local", min_length=3)
+    display_name: str = Field(default="Developer", min_length=1)
+
+
+class CreateConversationRequest(BaseModel):
+    workspace_id: str = Field(min_length=1)
+    title: str = "New Conversation"
+    model_id: str = "default"
+    permission_mode: str = "ask"
+    project_id: str | None = None
+
+
+class StartRunRequest(BaseModel):
+    prompt: str = ""
+    attachment_ids: list[str] = Field(default_factory=list)
+    model_id: str | None = None
+    permission_mode: str | None = None
+    reasoning_effort: str | None = None
+
+
+class RunCommandRequest(BaseModel):
+    command_type: RunCommandType
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApprovalDecisionsRequest(BaseModel):
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    decisions: list[dict[str, Any]] = Field(min_length=1)
+
+
+class HumanInputSubmissionRequest(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+    secrets: dict[str, str] | None = None
+
+
+def _serialize_run(run: Any) -> dict[str, Any]:
+    return {
+        "run_id": run.run_id,
+        "tenant_id": run.tenant_id,
+        "conversation_id": run.conversation_id,
+        "branch_id": run.branch_id,
+        "status": run.status.value,
+        "model_id": run.model_id,
+        "permission_mode": run.permission_mode,
+        "reasoning_effort": run.reasoning_effort,
+        "prompt_text": run.prompt_text,
+        "output_text": run.output_text,
+        "error_message": run.error_message,
+        "pending_interaction": dict(run.pending_interaction) if run.pending_interaction else None,
+        "created_at": run.created_at.isoformat(),
+        "started_at": run.started_at.isoformat() if run.started_at else None,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "updated_at": run.updated_at.isoformat(),
+    }
+
+
+@router.post("/auth/dev-token")
+def issue_dev_token(body: DevTokenRequest, container: ContainerDep) -> dict[str, str]:
+    """Dev-only OIDC-compatible JWT issuer (disabled whenever external OIDC JWKS is configured)."""
+    cfg = container.settings
+    if not cfg.enable_dev_auth or cfg.oidc_jwks_url or not cfg.oidc_hmac_secret:
+        raise HTTPException(status_code=403, detail="Dev token endpoint is disabled in OIDC JWKS mode")
+    now = datetime.now(UTC)
+    sub = f"dev:{body.email.strip().lower()}"
+    token = jwt.encode(
+        {
+            "sub": sub,
+            "email": body.email.strip().lower(),
+            "name": body.display_name.strip(),
+            "iss": cfg.oidc_issuer,
+            "aud": cfg.oidc_audience,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(hours=24)).timestamp()),
+        },
+        cfg.oidc_hmac_secret,
+        algorithm="HS256",
+    )
+    return {"access_token": token, "token_type": "bearer"}
+
+
+@router.get("/models")
+def list_models(container: ContainerDep) -> list[dict[str, Any]]:
+    return [
+        {
+            "model_id": m.model_id,
+            "label": m.label,
+            "provider": m.provider,
+            "description": m.description,
+            "supports_vision": m.supports_vision,
+        }
+        for m in container.agent_run_service.list_models()
+    ]
+
+
+# -----------------------------------------------------------------------------
+# Base Library & ChatGPT-Style File Uploads
+# -----------------------------------------------------------------------------
+@router.post("/files/uploads", status_code=201)
+async def upload_library_file(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    workspace_id: Annotated[str, Form()],
+    file: Annotated[UploadFile, File()],
+) -> dict[str, Any]:
+    data = await file.read()
+    stored = container.file_service.upload_file(
+        ctx,
+        workspace_id=workspace_id,
+        filename=file.filename or "upload.bin",
+        data=data,
+        content_type=file.content_type,
+    )
+    # Never expose internal object_key or storage paths to composer/UI.
+    return {
+        "file_id": stored.file_id,
+        "workspace_id": stored.workspace_id,
+        "filename": stored.filename,
+        "content_type": stored.content_type,
+        "size_bytes": stored.size_bytes,
+        "source": stored.source,
+        "status": stored.status,
+        "created_at": stored.created_at.isoformat(),
+    }
+
+
+@router.get("/files")
+def list_library_files(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    workspace_id: str | None = None,
+    q: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    items = container.file_service.list_files(ctx, workspace_id=workspace_id, query=q, limit=limit)
+    return [
+        {
+            "file_id": f.file_id,
+            "workspace_id": f.workspace_id,
+            "filename": f.filename,
+            "content_type": f.content_type,
+            "size_bytes": f.size_bytes,
+            "source": f.source,
+            "created_at": f.created_at.isoformat(),
+        }
+        for f in items
+    ]
+
+
+@router.get("/files/{file_id}/content")
+def download_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    meta, data = container.file_service.download_file(ctx, file_id)
+    return Response(
+        content=data,
+        media_type=meta.content_type,
+        headers={"Content-Disposition": f'inline; filename="{meta.filename}"'},
+    )
+
+
+@router.delete("/files/{file_id}", status_code=204)
+def delete_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    container.file_service.delete_file(ctx, file_id)
+    return Response(status_code=204)
+
+
+# -----------------------------------------------------------------------------
+# Conversations, Branches & Messages
+# -----------------------------------------------------------------------------
+@router.post("/conversations", status_code=201)
+def create_conversation(
+    body: CreateConversationRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    conv, branch = container.agent_run_service.create_conversation(
+        ctx,
+        workspace_id=body.workspace_id,
+        title=body.title,
+        model_id=body.model_id,
+        permission_mode=body.permission_mode,
+        project_id=body.project_id,
+    )
+    return {
+        "conversation_id": conv.conversation_id,
+        "workspace_id": conv.workspace_id,
+        "title": conv.title,
+        "default_branch_id": conv.default_branch_id,
+        "model_id": conv.model_id,
+        "permission_mode": conv.permission_mode,
+        "branch": {
+            "branch_id": branch.branch_id,
+            "name": branch.name,
+            "is_default": branch.is_default,
+        },
+        "created_at": conv.created_at.isoformat(),
+    }
+
+
+@router.get("/conversations")
+def list_conversations(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    workspace_id: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    convs = container.agent_run_service.list_conversations(ctx, workspace_id=workspace_id, limit=limit)
+    return [
+        {
+            "conversation_id": c.conversation_id,
+            "workspace_id": c.workspace_id,
+            "title": c.title,
+            "default_branch_id": c.default_branch_id,
+            "model_id": c.model_id,
+            "permission_mode": c.permission_mode,
+            "updated_at": c.updated_at.isoformat(),
+        }
+        for c in convs
+    ]
+
+
+@router.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    conv, branches = container.agent_run_service.get_conversation(ctx, conversation_id)
+    return {
+        "conversation_id": conv.conversation_id,
+        "workspace_id": conv.workspace_id,
+        "title": conv.title,
+        "default_branch_id": conv.default_branch_id,
+        "model_id": conv.model_id,
+        "permission_mode": conv.permission_mode,
+        "branches": [
+            {
+                "branch_id": b.branch_id,
+                "name": b.name,
+                "head_node_id": b.head_node_id,
+                "is_default": b.is_default,
+            }
+            for b in branches
+        ],
+    }
+
+
+@router.get("/branches/{branch_id}/messages")
+def list_branch_messages(branch_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    msgs = container.agent_run_service.list_messages(ctx, branch_id)
+    return [
+        {
+            "node_id": m.node_id,
+            "branch_id": m.branch_id,
+            "role": m.role,
+            "content": m.content,
+            "run_id": m.run_id,
+            "attachments": [
+                {
+                    "file_id": a.file_id,
+                    "filename": a.filename,
+                    "content_type": a.content_type,
+                    "size_bytes": a.size_bytes,
+                }
+                for a in m.attachments
+            ],
+            "created_at": m.created_at.isoformat(),
+        }
+        for m in msgs
+    ]
+
+
+# -----------------------------------------------------------------------------
+# Background Runs, SSE Event Stream (Reconnect + Dedup) & Control Commands
+# -----------------------------------------------------------------------------
+@router.post("/branches/{branch_id}/runs", status_code=202)
+def start_branch_run(
+    branch_id: str,
+    body: StartRunRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    run = container.agent_run_service.start_run(
+        ctx,
+        branch_id=branch_id,
+        prompt=body.prompt,
+        attachment_ids=body.attachment_ids,
+        model_id=body.model_id,
+        permission_mode=body.permission_mode,
+        reasoning_effort=body.reasoning_effort,
+    )
+    return _serialize_run(run)
+
+
+@router.get("/branches/{branch_id}/runs")
+def list_branch_runs(branch_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_serialize_run(r) for r in container.agent_run_service.list_runs_for_branch(ctx, branch_id)]
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    return _serialize_run(container.agent_run_service.get_run(ctx, run_id))
+
+
+@router.get("/runs/{run_id}/events")
+def stream_run_events(
+    run_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    after_sequence: int = 0,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+) -> StreamingResponse:
+    """SSE stream of Level 0/1 PresentationEvents supporting Last-Event-ID replay & dedup."""
+    run = container.agent_run_service.get_run(ctx, run_id)
+    start_seq = after_sequence
+    if last_event_id and last_event_id.isdigit():
+        start_seq = max(start_seq, int(last_event_id))
+
+    def _event_generator() -> Iterator[str]:
+        seen_seq = start_seq
+
+        def _format_sse(seq: int, etype: str, data_json: str) -> str:
+            return f"id: {seq}\nevent: {etype}\ndata: {data_json}\n\n"
+
+        # 1. Subscribe before replaying so no live event is missed between replay and subscribe.
+        sub = container.event_bus.subscribe_run(ctx.tenant_id, run.run_id, poll_timeout=0.5)
+        try:
+            # 2. Replay persisted events from PostgreSQL.
+            history = container.agent_run_service.list_run_events(ctx, run.run_id, after_sequence=seen_seq)
+            for evt in history:
+                if evt.sequence <= seen_seq:
+                    continue
+                seen_seq = evt.sequence
+                yield _format_sse(evt.sequence, evt.event_type.value, serialize_presentation_event(evt))
+
+            current = container.agent_run_service.get_run(ctx, run.run_id)
+            if current.status in _SSE_TERMINAL_STATES:
+                return
+
+            # 3. Stream live events from Redis PubSub with sequence deduplication.
+            idle_ticks = 0
+            for raw_msg in sub:
+                if raw_msg is not None:
+                    idle_ticks = 0
+                    parsed = json.loads(raw_msg)
+                    seq = int(parsed.get("sequence", 0))
+                    if seq <= seen_seq:
+                        continue
+                    seen_seq = seq
+                    etype = str(parsed.get("event_type", "MessageDelta"))
+                    yield _format_sse(seq, etype, raw_msg)
+                    if etype in {"RunCompleted", "ApprovalRequired", "HumanInputRequired"}:
+                        return
+                else:
+                    idle_ticks += 1
+                    # Catch up from DB in case a terminal event occurred right before subscribe.
+                    latest_events = container.agent_run_service.list_run_events(
+                        ctx, run.run_id, after_sequence=seen_seq
+                    )
+                    for evt in latest_events:
+                        if evt.sequence <= seen_seq:
+                            continue
+                        seen_seq = evt.sequence
+                        yield _format_sse(evt.sequence, evt.event_type.value, serialize_presentation_event(evt))
+                    current = container.agent_run_service.get_run(ctx, run.run_id)
+                    if current.status in _SSE_TERMINAL_STATES:
+                        return
+                    if idle_ticks % 20 == 0:
+                        yield ": keepalive\n\n"
+        finally:
+            sub.close()  # type: ignore[attr-defined]
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/runs/{run_id}/commands", status_code=202)
+def post_run_command(
+    run_id: str,
+    body: RunCommandRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    cmd = container.agent_run_service.submit_command(
+        ctx,
+        run_id=run_id,
+        command_type=body.command_type,
+        idempotency_key=body.idempotency_key,
+        payload=body.payload,
+    )
+    return {
+        "command_id": cmd.command_id,
+        "run_id": cmd.run_id,
+        "command_type": cmd.command_type.value,
+        "status": cmd.status,
+    }
+
+
+@router.post("/runs/{run_id}/human-input", status_code=202)
+def submit_human_input(
+    run_id: str,
+    body: HumanInputSubmissionRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    response: Response,
+) -> dict[str, Any]:
+    """Dedicated, non-persisted channel for structured human input and isolated secrets."""
+    container.agent_run_service.submit_human_input_secure(
+        ctx,
+        run_id=run_id,
+        values=body.values,
+        secrets=body.secrets,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"run_id": run_id, "status": "accepted"}
+
+
+@router.post("/approvals/{run_id}/decisions", status_code=202)
+def post_approval_decisions(
+    run_id: str,
+    body: ApprovalDecisionsRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    cmd = container.agent_run_service.submit_command(
+        ctx,
+        run_id=run_id,
+        command_type=RunCommandType.DECIDE_TOOLS,
+        idempotency_key=body.idempotency_key,
+        payload={"decisions": body.decisions},
+    )
+    return {
+        "command_id": cmd.command_id,
+        "run_id": cmd.run_id,
+        "command_type": cmd.command_type.value,
+        "status": cmd.status,
+    }
+
+
+# -----------------------------------------------------------------------------
+# Artifacts (List, Versions, Preview, Download)
+# -----------------------------------------------------------------------------
+@router.get("/artifacts")
+def list_artifacts(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    conversation_id: str | None = None,
+    branch_id: str | None = None,
+) -> list[dict[str, Any]]:
+    items = container.artifact_service.list_artifacts(
+        ctx, conversation_id=conversation_id, branch_id=branch_id
+    )
+    return [
+        {
+            "artifact_id": a.artifact_id,
+            "conversation_id": a.conversation_id,
+            "branch_id": a.branch_id,
+            "run_id": a.run_id,
+            "filename": a.filename,
+            "content_type": a.content_type,
+            "latest_version": a.latest_version,
+            "updated_at": a.updated_at.isoformat(),
+        }
+        for a in items
+    ]
+
+
+@router.get("/artifacts/{artifact_id}")
+def get_artifact(artifact_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    art, versions = container.artifact_service.get_artifact(ctx, artifact_id)
+    return {
+        "artifact_id": art.artifact_id,
+        "conversation_id": art.conversation_id,
+        "branch_id": art.branch_id,
+        "run_id": art.run_id,
+        "filename": art.filename,
+        "content_type": art.content_type,
+        "latest_version": art.latest_version,
+        "versions": [
+            {
+                "version_id": v.version_id,
+                "version_number": v.version_number,
+                "size_bytes": v.size_bytes,
+                "has_preview": bool(v.preview_object_key),
+                "preview_content_type": v.preview_content_type,
+                "created_at": v.created_at.isoformat(),
+            }
+            for v in versions
+        ],
+    }
+
+
+@router.get("/artifacts/{artifact_id}/preview")
+def preview_artifact(artifact_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    data, ct, fname = container.artifact_service.preview_artifact(ctx, artifact_id)
+    return Response(
+        content=data,
+        media_type=ct,
+        headers={"Content-Disposition": f'inline; filename="{fname}"'},
+    )
+
+
+@router.get("/artifacts/{artifact_id}/download")
+def download_artifact(artifact_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    art, data = container.artifact_service.download_artifact(ctx, artifact_id)
+    return Response(
+        content=data,
+        media_type=art.content_type,
+        headers={"Content-Disposition": f'attachment; filename="{art.filename}"'},
+    )

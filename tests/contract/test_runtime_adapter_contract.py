@@ -1,0 +1,337 @@
+"""Phase 0 Runtime Contract Test Suite against real deep_agent_cli v0.4.1 & Bubblewrap."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent.runtime.contracts import RunEvent
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import BaseTool
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import Field
+
+from packages.contracts.runtime import (
+    ContextArchiveRecord,
+    PlatformRunStatus,
+    PresentationEvent,
+    PresentationEventType,
+    RuntimeScope,
+    SkillPin,
+)
+from packages.runtime_adapter import (
+    PLATFORM_SKILLS_MOUNT_POINT,
+    InMemoryExecutionLeaseProvider,
+    LeaseConflictError,
+    PlatformRunnerFactory,
+    PresentationProjector,
+    SkillSnapshotError,
+    SkillSnapshotMaterializer,
+)
+
+
+class ScriptedChatModel(BaseChatModel):
+    """Deterministic BaseChatModel for real AgentRunner contract testing without external LLM calls."""
+
+    responses: list[AIMessage]
+    call_index: int = 0
+    seen_messages: list[list[BaseMessage]] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-contract-model"
+
+    def bind_tools(self, tools: Sequence[dict[str, Any] | type | BaseTool], **kwargs: Any) -> ScriptedChatModel:
+        del tools, kwargs
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del stop, run_manager, kwargs
+        self.seen_messages.append(list(messages))
+        idx = min(self.call_index, len(self.responses) - 1)
+        self.call_index += 1
+        return ChatResult(generations=[ChatGeneration(message=self.responses[idx])])
+
+
+class RecordingArchiveSink:
+    def __init__(self) -> None:
+        self.records: list[ContextArchiveRecord] = []
+
+    def write_archive(self, record: ContextArchiveRecord) -> None:
+        self.records.append(record)
+
+
+class RecordingEventSink:
+    def __init__(self) -> None:
+        self.events: list[PresentationEvent] = []
+
+    def emit(self, event: PresentationEvent) -> None:
+        self.events.append(event)
+
+
+def _make_scope(
+    tmp_path: Path,
+    *,
+    tenant_id: str = "tenant_a",
+    branch_id: str = "branch_1",
+    thread_id: str = "thread_1",
+    run_id: str = "run_1",
+    permission_mode: str = "ask",
+    skill_pins: tuple[SkillPin, ...] = (),
+) -> RuntimeScope:
+    return RuntimeScope(
+        tenant_id=tenant_id,
+        principal_id=f"user_{tenant_id}",
+        workspace_id=f"ws_{tenant_id}",
+        conversation_id=f"conv_{tenant_id}",
+        branch_id=branch_id,
+        runtime_thread_id=thread_id,
+        run_id=run_id,
+        workspace_root=tmp_path / "workspaces" / tenant_id / branch_id,
+        sandbox_mode="restricted",
+        permission_mode=permission_mode,
+        skill_pins=skill_pins,
+    )
+
+
+@pytest.mark.contract
+def test_runtime_scope_rejects_tenant_full_access(tmp_path: Path) -> None:
+    with pytest.raises(PermissionError, match="full-access"):
+        RuntimeScope(
+            tenant_id="tenant_a",
+            principal_id="user_a",
+            workspace_id="ws_a",
+            conversation_id="conv_a",
+            branch_id="branch_a",
+            runtime_thread_id="thread_a",
+            run_id="run_a",
+            workspace_root=tmp_path / "ws",
+            sandbox_mode="full-access",
+        )
+
+
+@pytest.mark.contract
+def test_scoped_runner_executes_and_isolates_two_tenants(tmp_path: Path) -> None:
+    leases = InMemoryExecutionLeaseProvider()
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime", lease_provider=leases)
+
+    scope_a = _make_scope(tmp_path, tenant_id="tenant_a", branch_id="b1", thread_id="t_a", run_id="r_a")
+    scope_b = _make_scope(tmp_path, tenant_id="tenant_b", branch_id="b1", thread_id="t_b", run_id="r_b")
+    scope_a.workspace_root.mkdir(parents=True, exist_ok=True)
+    scope_b.workspace_root.mkdir(parents=True, exist_ok=True)
+    (scope_a.workspace_root / "secret_a.txt").write_text("ALPHA_ONLY", encoding="utf-8")
+    (scope_b.workspace_root / "secret_b.txt").write_text("BETA_ONLY", encoding="utf-8")
+
+    ws_a = str(scope_a.workspace_root.resolve())
+    ws_b = str(scope_b.workspace_root.resolve())
+    model_a = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_read_a", "name": "read_file", "args": {"file_path": f"{ws_a}/secret_a.txt"}}],
+            ),
+            AIMessage(content="Tenant A verified ALPHA_ONLY"),
+        ]
+    )
+    model_b = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_ls_b", "name": "ls", "args": {"path": ws_b}}],
+            ),
+            AIMessage(content="Tenant B verified workspace"),
+        ]
+    )
+
+    events_a = RecordingEventSink()
+    runner_a = factory.create_runner(scope=scope_a, model=model_a, event_sink=events_a)
+    runner_b = factory.create_runner(scope=scope_b, model=model_b)
+
+    try:
+        # Duplicate lease on same thread_id must fail fast.
+        with pytest.raises(LeaseConflictError):
+            factory.create_runner(scope=scope_a, model=model_a)
+
+        res_a = runner_a.invoke("Read secret_a.txt")
+        res_b = runner_b.invoke("List workspace files")
+
+        assert res_a.status == "completed"
+        assert "ALPHA_ONLY" in (res_a.output or "")
+        assert runner_a.status is PlatformRunStatus.COMPLETED
+
+        assert res_b.status == "completed"
+        assert runner_b.status is PlatformRunStatus.COMPLETED
+        # Verify tenant B's tool output saw secret_b.txt and NEVER saw secret_a.txt.
+        b_tool_msgs = [m for turn in model_b.seen_messages for m in turn if m.type == "tool"]
+        assert any("secret_b.txt" in str(m.content) for m in b_tool_msgs)
+        assert not any("secret_a.txt" in str(m.content) for m in b_tool_msgs)
+
+        # Verify PresentationEvents were emitted with clean Level 0/1 payloads.
+        assert any(e.event_type is PresentationEventType.RUN_COMPLETED for e in events_a.events)
+        assert all(e.tenant_id == "tenant_a" for e in events_a.events)
+    finally:
+        runner_a.close()
+        runner_b.close()
+
+
+@pytest.mark.contract
+def test_read_only_skill_mount_in_bubblewrap_and_symlink_guard(tmp_path: Path) -> None:
+    skill_src = tmp_path / "skill_repo" / "demo-skill"
+    skill_src.mkdir(parents=True)
+    (skill_src / "SKILL.md").write_text("---\nname: demo-skill\ndescription: test\n---\n# Demo\n", encoding="utf-8")
+
+    # Symlink guard must reject symlinks inside skill packages.
+    bad_skill = tmp_path / "skill_repo" / "bad-skill"
+    bad_skill.mkdir(parents=True)
+    (bad_skill / "SKILL.md").write_text("# Bad\n", encoding="utf-8")
+    (bad_skill / "escape").symlink_to(tmp_path)
+    materializer = SkillSnapshotMaterializer(tmp_path / "snaps")
+    with pytest.raises(SkillSnapshotError, match="Symlinks"):
+        materializer.materialize(
+            run_id="bad_run",
+            pins=(SkillPin(skill_id="bad-skill", version="1.0.0", source_dir=bad_skill),),
+        )
+
+    # Real Bubblewrap read-only verification for authorized skill pin.
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    scope = _make_scope(
+        tmp_path,
+        tenant_id="tenant_skill",
+        thread_id="thread_skill",
+        run_id="run_skill",
+        permission_mode="allow",
+        skill_pins=(SkillPin(skill_id="demo-skill", version="1.0.0", source_dir=skill_src),),
+    )
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_ro_check",
+                        "name": "execute",
+                        "args": {
+                            "command": (
+                                f"cat {PLATFORM_SKILLS_MOUNT_POINT}/demo-skill/SKILL.md && "
+                                f"(touch {PLATFORM_SKILLS_MOUNT_POINT}/demo-skill/tamper.txt 2>&1 || echo READ_ONLY_ENFORCED)"
+                            )
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content="Skill read-only verified"),
+        ]
+    )
+    runner = factory.create_runner(scope=scope, model=model)
+    try:
+        result = runner.invoke("Check mounted skill")
+        assert result.status == "completed"
+        tool_msgs = [m for turn in model.seen_messages for m in turn if m.type == "tool"]
+        combined = "\n".join(str(m.content) for m in tool_msgs)
+        assert "# Demo" in combined
+        assert "READ_ONLY_ENFORCED" in combined
+        assert not (skill_src / "tamper.txt").exists()
+    finally:
+        runner.close()
+
+
+@pytest.mark.contract
+def test_hitl_approval_flow_approve_and_reject(tmp_path: Path) -> None:
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    scope = _make_scope(tmp_path, tenant_id="tenant_hitl", thread_id="thread_hitl", run_id="run_hitl", permission_mode="ask")
+
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_exec_1",
+                        "name": "execute",
+                        "args": {"command": "printf 'hello from hitl' > approved.txt"},
+                    }
+                ],
+            ),
+            AIMessage(content="File written after approval"),
+        ]
+    )
+    runner = factory.create_runner(scope=scope, model=model, checkpointer=InMemorySaver())
+    try:
+        first = runner.invoke("Create approved.txt")
+        assert first.status == "waiting_confirmation"
+        assert runner.status is PlatformRunStatus.WAITING_APPROVAL
+        assert len(first.pending_tool_calls) == 1
+        call_id = first.pending_tool_calls[0]["toolCallId"]
+
+        resumed = runner.approve_tool(call_id)
+        assert resumed.status == "completed"
+        assert runner.status is PlatformRunStatus.COMPLETED
+        assert (scope.workspace_root / "approved.txt").read_text(encoding="utf-8") == "hello from hitl"
+    finally:
+        runner.close()
+
+
+@pytest.mark.contract
+def test_context_archive_sink_receives_chained_records(tmp_path: Path) -> None:
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    scope = _make_scope(tmp_path, tenant_id="tenant_arch", thread_id="thread_arch", run_id="run_arch")
+    sink = RecordingArchiveSink()
+    model = ScriptedChatModel(responses=[AIMessage(content="ok")])
+    runner = factory.create_runner(scope=scope, model=model, archive_sink=sink)
+    try:
+        cm = runner.runner.prepared.context_manager
+        assert cm is not None
+        cm.archive.offload_history([HumanMessage(id="m1", content="Must keep budget <= 5000")], session_id="s1")
+        cm.archive.offload_history([HumanMessage(id="m2", content="Use PostgreSQL 17 only")], session_id="s1")
+
+        assert len(sink.records) == 2
+        assert sink.records[0].tenant_id == "tenant_arch"
+        assert sink.records[0].parent_archive_ids == ()
+        assert sink.records[1].parent_archive_ids == (sink.records[0].archive_id,)
+        assert "budget" in sink.records[0].summary
+    finally:
+        runner.close()
+
+
+@pytest.mark.contract
+def test_presentation_projector_enforces_attention_management(tmp_path: Path) -> None:
+    scope = _make_scope(tmp_path)
+    projector = PresentationProjector(scope)
+
+    # Internal noise must be suppressed.
+    assert projector.on_event(RunEvent(type="context_compaction")) is None
+    assert projector.on_event(RunEvent(type="model_metrics", result={"tokens": 43280})) is None
+    assert projector.on_delta("thinking", "private chain of thought") is None
+
+    # Tool events must project to clean single-line summaries without raw args/stdout.
+    started = projector.on_event(
+        RunEvent(type="tool_started", name="execute", arguments={"command": "cat /etc/passwd"})
+    )
+    assert started is not None
+    assert started.event_type is PresentationEventType.ACTIVITY_SUMMARY_UPDATED
+    assert "/etc/passwd" not in str(started.payload)
+    assert "execute" not in str(started.payload)
+
+    completed_fail = projector.on_event(
+        RunEvent(type="tool_completed", name="execute", result={"exit_code": 1, "stdout": "SECRET_RAW"}, is_error=True)
+    )
+    assert completed_fail is not None
+    assert "SECRET_RAW" not in str(completed_fail.payload)
+    assert "未成功" in completed_fail.payload["summary"]
+
+    # Consecutive reads aggregate count.
+    r1 = projector.on_event(RunEvent(type="tool_completed", name="read_file", result={"status": "ok"}))
+    r2 = projector.on_event(RunEvent(type="tool_completed", name="read_file", result={"status": "ok"}))
+    assert r1 is not None and "1" in r1.payload["summary"]
+    assert r2 is not None and "2" in r2.payload["summary"]

@@ -1,0 +1,465 @@
+/** Typed API client & SSE PresentationEvent stream consumer with Last-Event-ID reconnect. */
+
+export interface AuthSession {
+  token: string;
+  principalId: string;
+  email: string;
+  displayName: string;
+  tenantId: string;
+  workspaceId: string;
+}
+
+export interface ModelItem {
+  model_id: string;
+  label: string;
+  provider: string;
+  description: string;
+  supports_vision: boolean;
+}
+
+export interface LibraryFile {
+  file_id: string;
+  workspace_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  source: string;
+  created_at: string;
+}
+
+export interface ConversationItem {
+  conversation_id: string;
+  workspace_id: string;
+  title: string;
+  default_branch_id: string;
+  model_id: string;
+  permission_mode: string;
+  updated_at?: string;
+}
+
+export interface MessageAttachment {
+  file_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+}
+
+export interface MessageItem {
+  node_id: string;
+  branch_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  run_id: string | null;
+  attachments: MessageAttachment[];
+  created_at: string;
+}
+
+export interface PendingToolCall {
+  tool_call_id: string;
+  name: string;
+  description: string;
+}
+
+export interface HumanInputOption {
+  value: string;
+  label: string;
+  description?: string;
+  allowsCustomText?: boolean;
+}
+
+export interface HumanInputField {
+  id: string;
+  type: "text" | "textarea" | "single_select" | "multi_select" | "boolean" | "secret";
+  label: string;
+  required?: boolean;
+  placeholder?: string;
+  options?: HumanInputOption[];
+  secret_name?: string;
+  secret_scope?: "host" | "sandbox";
+}
+
+export interface HumanInputPrompt {
+  type?: string;
+  title?: string;
+  reason?: string;
+  question?: string;
+  interactionType?: string;
+  fields?: HumanInputField[];
+  impact?: string[];
+  recommendation?: { value: string; reason?: string };
+  interactionId?: string;
+  [key: string]: unknown;
+}
+
+export interface PendingInteraction {
+  kind: "approval" | "human_input";
+  pending_tool_calls?: PendingToolCall[];
+  prompt?: HumanInputPrompt;
+}
+
+export interface RunItem {
+  run_id: string;
+  conversation_id: string;
+  branch_id: string;
+  status: string;
+  model_id: string;
+  permission_mode: string;
+  reasoning_effort?: string;
+  prompt_text: string;
+  output_text: string;
+  error_message: string | null;
+  pending_interaction: PendingInteraction | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactItem {
+  artifact_id: string;
+  conversation_id: string;
+  branch_id: string;
+  run_id: string;
+  filename: string;
+  content_type: string;
+  latest_version: number;
+  updated_at?: string;
+}
+
+export interface ArtifactDetail extends ArtifactItem {
+  versions: Array<{
+    version_id: string;
+    version_number: number;
+    size_bytes: number;
+    has_preview: boolean;
+    preview_content_type: string | null;
+    created_at: string;
+  }>;
+}
+
+export interface PresentationEventEnvelope {
+  event_id: string;
+  sequence: number;
+  schema_version: string;
+  tenant_id: string;
+  conversation_id: string;
+  branch_id: string;
+  run_id: string;
+  event_type:
+    | "MessageDelta"
+    | "ActivitySummaryUpdated"
+    | "ArtifactAvailable"
+    | "ApprovalRequired"
+    | "HumanInputRequired"
+    | "RunStateChanged"
+    | "RunCompleted";
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+const API_BASE = "/api/v1";
+
+function authHeaders(session: Pick<AuthSession, "token" | "tenantId">): HeadersInit {
+  return {
+    Authorization: `Bearer ${session.token}`,
+    "X-Tenant-Id": session.tenantId,
+  };
+}
+
+async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => "");
+    throw new Error(body || `Request failed (${resp.status})`);
+  }
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  return (await resp.json()) as T;
+}
+
+export async function bootstrapDevSession(email = "dev@deep-agent.local", displayName = "Workspace User"): Promise<AuthSession> {
+  const tokRes = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/dev-token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, display_name: displayName }),
+  });
+  const token = tokRes.access_token;
+  const me = await jsonRequest<{
+    principal_id: string;
+    email: string;
+    display_name: string;
+    memberships: Array<{ tenant_id: string; role: string }>;
+  }>(`${API_BASE}/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  let tenantId = me.memberships[0]?.tenant_id;
+  let workspaceId = "";
+
+  if (!tenantId) {
+    const slug = `ws-${me.principal_id.slice(-8).toLowerCase()}`;
+    const created = await jsonRequest<{ tenant_id: string; personal_workspace_id: string }>(`${API_BASE}/tenants`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: `${me.display_name} Workspace`, slug }),
+    });
+    tenantId = created.tenant_id;
+    workspaceId = created.personal_workspace_id;
+  } else {
+    const workspaces = await jsonRequest<Array<{ workspace_id: string; kind: string }>>(`${API_BASE}/workspaces`, {
+      headers: { Authorization: `Bearer ${token}`, "X-Tenant-Id": tenantId },
+    });
+    workspaceId = workspaces.find((w) => w.kind === "personal")?.workspace_id ?? workspaces[0]?.workspace_id ?? "";
+  }
+
+  return {
+    token,
+    principalId: me.principal_id,
+    email: me.email,
+    displayName: me.display_name,
+    tenantId,
+    workspaceId,
+  };
+}
+
+export function fetchModels(session: AuthSession): Promise<ModelItem[]> {
+  return jsonRequest<ModelItem[]>(`${API_BASE}/models`, { headers: authHeaders(session) });
+}
+
+export function fetchConversations(session: AuthSession): Promise<ConversationItem[]> {
+  const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+  return jsonRequest<ConversationItem[]>(`${API_BASE}/conversations?${qs}`, { headers: authHeaders(session) });
+}
+
+export function createConversation(
+  session: AuthSession,
+  params: { title?: string; model_id?: string; permission_mode?: string },
+): Promise<ConversationItem> {
+  return jsonRequest<ConversationItem>(`${API_BASE}/conversations`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      workspace_id: session.workspaceId,
+      title: params.title ?? "New Conversation",
+      model_id: params.model_id ?? "default",
+      permission_mode: params.permission_mode ?? "ask",
+    }),
+  });
+}
+
+export function fetchMessages(session: AuthSession, branchId: string): Promise<MessageItem[]> {
+  return jsonRequest<MessageItem[]>(`${API_BASE}/branches/${branchId}/messages`, { headers: authHeaders(session) });
+}
+
+export function fetchBranchRuns(session: AuthSession, branchId: string): Promise<RunItem[]> {
+  return jsonRequest<RunItem[]>(`${API_BASE}/branches/${branchId}/runs`, { headers: authHeaders(session) });
+}
+
+export function startRun(
+  session: AuthSession,
+  branchId: string,
+  body: {
+    prompt: string;
+    attachment_ids: string[];
+    model_id?: string;
+    permission_mode?: string;
+    reasoning_effort?: string;
+  },
+): Promise<RunItem> {
+  return jsonRequest<RunItem>(`${API_BASE}/branches/${branchId}/runs`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function sendRunCommand(
+  session: AuthSession,
+  runId: string,
+  command_type: string,
+  payload: Record<string, unknown> = {},
+): Promise<{ command_id: string; status: string }> {
+  const idempotency_key = `${command_type}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return jsonRequest(`${API_BASE}/runs/${runId}/commands`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ command_type, idempotency_key, payload }),
+  });
+}
+
+export function submitApprovalDecisions(
+  session: AuthSession,
+  runId: string,
+  decisions: Array<{ tool_call_id: string; decision: "approve" | "reject"; message?: string }>,
+): Promise<{ command_id: string; status: string }> {
+  const idempotency_key = `approval-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return jsonRequest(`${API_BASE}/approvals/${runId}/decisions`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ idempotency_key, decisions }),
+  });
+}
+
+/** Submit structured input; secret fields travel separately and are never written to run commands. */
+export function submitHumanInput(
+  session: AuthSession,
+  runId: string,
+  values: Record<string, unknown>,
+  secrets?: Record<string, string>,
+): Promise<{ run_id: string; status: string }> {
+  return jsonRequest(`${API_BASE}/runs/${runId}/human-input`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ values, ...(secrets && Object.keys(secrets).length ? { secrets } : {}) }),
+  });
+}
+
+export async function uploadLibraryFile(session: AuthSession, file: File): Promise<LibraryFile> {
+  const form = new FormData();
+  form.append("workspace_id", session.workspaceId);
+  form.append("file", file);
+  return jsonRequest<LibraryFile>(`${API_BASE}/files/uploads`, {
+    method: "POST",
+    headers: authHeaders(session),
+    body: form,
+  });
+}
+
+export function fetchLibraryFiles(session: AuthSession, query = ""): Promise<LibraryFile[]> {
+  const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+  if (query.trim()) qs.set("q", query.trim());
+  return jsonRequest<LibraryFile[]>(`${API_BASE}/files?${qs}`, { headers: authHeaders(session) });
+}
+
+export function deleteLibraryFile(session: AuthSession, fileId: string): Promise<void> {
+  return jsonRequest<void>(`${API_BASE}/files/${fileId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+}
+
+export function fetchArtifacts(session: AuthSession, conversationId: string): Promise<ArtifactItem[]> {
+  const qs = new URLSearchParams({ conversation_id: conversationId });
+  return jsonRequest<ArtifactItem[]>(`${API_BASE}/artifacts?${qs}`, { headers: authHeaders(session) });
+}
+
+export function fetchArtifactDetail(session: AuthSession, artifactId: string): Promise<ArtifactDetail> {
+  return jsonRequest<ArtifactDetail>(`${API_BASE}/artifacts/${artifactId}`, { headers: authHeaders(session) });
+}
+
+export function fetchAuthorizedBlob(session: AuthSession, url: string): Promise<{ blob: Blob; contentType: string }> {
+  return fetch(url, { headers: authHeaders(session) }).then(async (resp) => {
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch content (${resp.status})`);
+    }
+    const contentType = resp.headers.get("content-type") || "application/octet-stream";
+    return { blob: await resp.blob(), contentType };
+  });
+}
+
+export interface RunTraceStep {
+  sequence: number;
+  summary: string;
+  phase: string;
+}
+
+/** Fetch only Level 1 ActivitySummary events for the on-demand Trace disclosure. */
+export async function fetchRunTrace(session: AuthSession, runId: string): Promise<RunTraceStep[]> {
+  const resp = await fetch(`${API_BASE}/runs/${runId}/events?after_sequence=0`, {
+    headers: { ...authHeaders(session), Accept: "text/event-stream" },
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to load trace (${resp.status})`);
+  }
+  const raw = await resp.text();
+  const steps: RunTraceStep[] = [];
+  for (const block of raw.split("\n\n")) {
+    const data = block
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .join("\n");
+    if (!data) continue;
+    try {
+      const event = JSON.parse(data) as PresentationEventEnvelope;
+      if (event.event_type === "ActivitySummaryUpdated") {
+        const summary = String(event.payload.summary ?? "").trim();
+        if (summary) {
+          steps.push({ sequence: event.sequence, summary, phase: String(event.payload.phase ?? "") });
+        }
+      }
+    } catch {
+      // Ignore keepalives and non-JSON comment frames.
+    }
+  }
+  return steps;
+}
+
+/** Stream SSE PresentationEvents using fetch with automatic Last-Event-ID reconnect & sequence dedup. */
+export async function streamRunPresentationEvents(
+  session: AuthSession,
+  runId: string,
+  onEvent: (event: PresentationEventEnvelope) => void,
+  signal: AbortSignal,
+  initialAfterSequence = 0,
+): Promise<void> {
+  let lastSequence = initialAfterSequence;
+  const maxRetries = 4;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (signal.aborted) return;
+    try {
+      const resp = await fetch(`${API_BASE}/runs/${runId}/events?after_sequence=${lastSequence}`, {
+        headers: {
+          ...authHeaders(session),
+          Accept: "text/event-stream",
+          ...(lastSequence > 0 ? { "Last-Event-ID": String(lastSequence) } : {}),
+        },
+        signal,
+      });
+      if (!resp.ok || !resp.body) {
+        throw new Error(`SSE HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let reachedTerminal = false;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          if (!block.trim() || block.startsWith(":")) continue;
+          const dataLines = block
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).trim());
+          if (!dataLines.length) continue;
+          const evt = JSON.parse(dataLines.join("\n")) as PresentationEventEnvelope;
+          if (evt.sequence <= lastSequence) continue;
+          lastSequence = evt.sequence;
+          onEvent(evt);
+          if (
+            evt.event_type === "RunCompleted" ||
+            evt.event_type === "ApprovalRequired" ||
+            evt.event_type === "HumanInputRequired"
+          ) {
+            reachedTerminal = true;
+          }
+        }
+      }
+      if (reachedTerminal) return;
+      // The server closes cleanly when the run is waiting for HITL or paused. If we reconnected
+      // immediately after submitting a decision, the worker may not have left WAITING_APPROVAL
+      // yet; retry from the last seen sequence instead of leaving the UI stuck.
+      if (attempt === maxRetries) return;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    } catch (err) {
+      if (signal.aborted) return;
+      if (attempt === maxRetries) throw err;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+}

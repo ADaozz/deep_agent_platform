@@ -1,0 +1,41 @@
+services:
+  postgres:
+    build:
+      context: ./postgres
+      dockerfile: Dockerfile
+    image: deep-agent-platform/postgres:17-pgvector
+    container_name: dap-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DAP_PG_SUPERUSER:-dap_admin}
+      POSTGRES_PASSWORD: ${DAP_PG_SUPERPASS:-dap_admin_dev_pass}
+      POSTGRES_DB: ${DAP_PG_DB:-deep_agent_platform}
+    ports:
+      - "127.0.0.1:${DAP_PG_PORT:-25432}:5432"
+    volumes:
+      - ${DAP_DATA_DIR:-/home/neo/project/deep_agent_platform/.platform/data}/postgres:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DAP_PG_SUPERUSER:-dap_admin} -d ${DAP_PG_DB:-deep_agent_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  minio:
+    image: minio/minio:RELEASE.2024-09-22T00-33-43Z
+    container_name: dap-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${DAP_MINIO_USER:-dap_minio}
+      MINIO_ROOT_PASSWORD: ${DAP_MINIO_PASS:-dap_minio_dev_pass}
+    ports:
+      - "127.0.0.1:${DAP_MINIO_API_PORT:-29000}:9000"
+      - "127.0.0.1:${DAP_MINIO_CONSOLE_PORT:-29001}:9001"
+    volumes:
+      - ${DAP_DATA_DIR:-/home/neo/project/deep_agent_platform/.platform/data}/minio:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 15

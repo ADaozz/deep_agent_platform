@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deep-agent-platform"
+version = "0.1.0"
+description = "Multi-tenant Agent-native Workspace Platform built on deep_agent_cli"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "deep-agent-cli",
+  "fastapi>=0.115,<1.0",
+  "uvicorn[standard]>=0.32,<1.0",
+  "pydantic>=2.9,<3.0",
+  "pydantic-settings>=2.6,<3.0",
+  "sqlalchemy>=2.0,<3.0",
+  "psycopg[binary,pool]>=3.2,<4.0",
+  "alembic>=1.14,<2.0",
+  "langgraph-checkpoint-postgres>=2.0,<4.0",
+  "temporalio>=1.8,<2.0",
+  "redis>=5.2,<6.0",
+  "boto3>=1.35,<2.0",
+  "openpyxl>=3.1,<4.0",
+  "python-docx>=1.1,<2.0",
+  "python-pptx>=1.0,<2.0",
+  "pypdf>=5.0,<7.0",
+  "structlog>=24.4,<26.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3,<9.0",
+  "pytest-asyncio>=0.24,<1.0",
+  "httpx>=0.27,<1.0",
+  "ruff>=0.8,<1.0",
+]
+
+[tool.uv.sources]
+deep-agent-cli = { git = "https://github.com/ADaozz/deep_agent_cli.git", rev = "1a1822480cdda08eaaef1714a9acabdd546ef7c8" }
+
+[tool.hatch.build.targets.wheel]
+packages = [
+  "packages/contracts",
+  "packages/runtime_adapter",
+  "packages/platform_core",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+  "integration: requires external infrastructure (PostgreSQL, Docker, Temporal)",
+  "contract: runtime adapter contract tests against deep_agent_cli",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120

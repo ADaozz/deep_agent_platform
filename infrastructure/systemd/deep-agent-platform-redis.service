@@ -1,0 +1,12 @@
+[Unit]
+Description=Deep Agent Platform — Redis 7 (Dedicated Native Instance)
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/redis-server /home/neo/project/deep_agent_platform/infrastructure/redis/redis.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target deep-agent-platform-infra.target

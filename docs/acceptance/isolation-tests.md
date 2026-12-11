@@ -1,0 +1,12 @@
+# Multi-Tenant Isolation Acceptance Plan (Gate 1)
+
+Gate 1 requires establishing at least **two independent tenants** (`Tenant Alpha` and `Tenant Beta`) and **multiple users** (`Alice` org_admin of Alpha, `Bob` member of Alpha, `Carol` org_admin of Beta) and verifying zero unauthorized cross-tenant or cross-principal access across ALL six boundaries:
+
+| # | Isolation Boundary | Verification Scenario | Expected Result |
+|---|---|---|---|
+| 1 | **Database (PostgreSQL 17 RLS)** | Connect as `dap_app` (`NOBYPASSRLS`): query `workspaces`, `projects`, `audit_events` with `app.tenant_id = Beta` vs. unset `app.tenant_id`. Verify `Bob` (Alpha member) cannot read `Alice`'s Personal Workspace even inside Alpha. | Zero Alpha rows visible to Beta; zero rows visible without tenant context; `Alice`'s personal workspace invisible to `Bob` at the SQL layer. |
+| 2 | **API / OIDC Auth + RBAC** | `Carol` (Beta JWT) attempts `GET/POST` with header `X-Tenant-Id: <Alpha>` or targets Alpha's workspace/project IDs; `Bob` (Alpha member) attempts org-admin actions. | `403 Forbidden` (server never trusts client-supplied tenant ID without verified membership). |
+| 3 | **Object Storage (MinIO / S3)** | `Alice` uploads a file to Alpha workspace; `Carol` attempts to read/download or traverse (`../`) into Alpha's object key via `StorageService`. | `PermissionError` / `403 Forbidden`; physical keys strictly prefixed under `tenants/{tenant_id}/workspaces/{workspace_id}/`. |
+| 4 | **Checkpoints (`PostgresSaver`)** | `Alice` runs a turn and commits checkpoint on `runtime_thread_id`; `Carol` attempts to inspect or resume `Alice`'s `runtime_thread_id` through `TenantScopedCheckpointer`. | `PermissionError` / checkpoint invisible to Beta (`has_checkpoint == False`). |
+| 5 | **Cache (Redis 7)** | `Alice` writes cache key `session:summary`; `Carol` reads `session:summary` under Beta context. | `None` (strict `dap:t:{tenant_id}:...` key isolation). |
+| 6 | **Background Leases & Credentials (OpenBao)** | `Alice` holds a distributed lease (`fencing_token=1`) and stores an OpenBao secret (`USE` grant, no `REVEAL`). Verify: (a) duplicate lease rejected; (b) expired lease takeover increments `fencing_token=2` and invalidates stale owner heartbeat; (c) `Carol` cannot access Alpha's secret; (d) `Bob` with `USE` cannot `REVEAL` plaintext via API. | Lease exclusivity + fencing enforced; Beta denied OpenBao access; `REVEAL` denied by default; every operation recorded in `audit.audit_events`. |

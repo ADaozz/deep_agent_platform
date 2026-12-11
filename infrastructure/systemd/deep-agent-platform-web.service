@@ -1,0 +1,16 @@
+[Unit]
+Description=Deep Agent Platform — Next.js Web Workspace
+After=network-online.target deep-agent-platform-api.service
+Wants=deep-agent-platform-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/neo/project/deep_agent_platform/apps/web
+Environment=NODE_ENV=production
+Environment=DAP_API_ORIGIN=http://127.0.0.1:28000
+ExecStart=/usr/bin/env npm run start
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
