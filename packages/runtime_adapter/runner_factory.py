@@ -1,21 +1,22 @@
-"""Platform Runner Factory & ScopedAgentRunner wrapping deep_agent_cli without rewriting the loop."""
+"""Platform Runner Factory & ScopedAgentRunner wrapping deep-agent-core without rewriting the loop."""
 
 from __future__ import annotations
 
 import shutil
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from agent import AgentRunner, create_agent
-from agent.bootstrap.config import Settings
-from agent.execution.backend import BackendSelection, BubblewrapBackend, WorkspaceCompositeBackend, select_backend
-from agent.execution.layout import sandbox_environment
+from agent.bootstrap.runtime_settings import Settings
+from agent.execution.backend import BackendSelection, BubblewrapBackend, select_backend
 from agent.execution.policy import BindMount, SandboxConfig
-from agent.execution.types import ExecutionMode, SandboxUnavailableError
+from agent.execution.types import SandboxUnavailableError
 from agent.runtime.contracts import RunResult
 from agent.secrets.store import SecretStore
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -27,17 +28,11 @@ from packages.contracts.runtime import (
     RunEventSink,
     RuntimeScope,
 )
-from packages.runtime_adapter.context_archive_hook import attach_context_archive_sink
+from packages.runtime_adapter.context_archive_hook import sync_archives
 from packages.runtime_adapter.event_projector import PresentationProjector, map_run_result_status
 from packages.runtime_adapter.leases import InMemoryExecutionLeaseProvider, LeaseConflictError
 from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
 from packages.runtime_adapter.skills_mount import PLATFORM_SKILLS_MOUNT_POINT, SkillSnapshotMaterializer
-
-
-class _TenantBackend(WorkspaceCompositeBackend):
-    def apply_sandbox_mode(self, mode: str) -> None:
-        # Upstream mode changes reattach the CLI user's writable skills directory.
-        raise PermissionError("Sandbox mode is fixed for the lifetime of a tenant run")
 
 
 def _tenant_backend(config: SandboxConfig) -> BackendSelection:
@@ -46,7 +41,6 @@ def _tenant_backend(config: SandboxConfig) -> BackendSelection:
     executor = getattr(selected.backend, "executor", None)
     if not isinstance(executor, BubblewrapBackend):
         raise SandboxUnavailableError("Tenant execution requires Bubblewrap")
-    executor.reconfigure(executor.config, None, sandbox_environment(executor.config))
     try:
         probe = executor.execute("test ! -e /skills", timeout=5)
         if probe.exit_code != 0:
@@ -54,11 +48,11 @@ def _tenant_backend(config: SandboxConfig) -> BackendSelection:
     finally:
         if not executor.pool.shutdown("tenant preflight finished"):
             raise SandboxUnavailableError("Sandbox preflight did not terminate")
-    return BackendSelection(_TenantBackend(executor, skills_dir=None), ExecutionMode.SANDBOXED)
+    return selected
 
 
 class ScopedAgentRunner:
-    """Platform-scoped handle around a single deep_agent_cli AgentRunner instance.
+    """Platform-scoped handle around a single deep-agent-core AgentRunner instance.
 
     Enforces:
     - Exclusive branch/thread lease (one active main runner per runtime_thread_id).
@@ -76,8 +70,10 @@ class ScopedAgentRunner:
         lease: ExecutionLease,
         projector: PresentationProjector,
         skill_snapshot_dir: Path | None = None,
+        archive_sink: ContextArchiveSink | None = None,
     ) -> None:
         self.scope = scope
+        self.archive_sink = archive_sink
         self.runner = runner
         self.session_store = session_store
         self.lease = lease
@@ -99,9 +95,34 @@ class ScopedAgentRunner:
             on_event=self.projector.on_event,
             **kwargs,
         )
+        self.sync_archives()
         self._status = map_run_result_status(result.status)
         self.projector.on_run_result(result)
         return result
+
+    def sync_archives(self) -> None:
+        if self.archive_sink is not None:
+            sync_archives(self.runner.prepared.graph, self.session_store.checkpointer, self.scope, self.archive_sink)
+
+    def compact_context(self, *, force: bool = False) -> Any:
+        outcome = self.runner.compact_context(reason="manual", force=force)
+        self.sync_archives()
+        return outcome
+
+    def has_checkpoint(self) -> bool:
+        config = {"configurable": {"thread_id": self.scope.runtime_thread_id, "checkpoint_ns": ""}}
+        return self.session_store.checkpointer.get_tuple(config) is not None
+
+    def seed_history(self, history: Sequence[tuple[str, str, str]]) -> None:
+        """Initialize an empty thread with visible text only, without resuming any source task."""
+        graph = self.runner.prepared.graph
+        config = {"configurable": {"thread_id": self.scope.runtime_thread_id}}
+        if self.has_checkpoint():
+            raise RuntimeError("Cannot seed an existing runtime thread")
+        types = {"user": HumanMessage, "assistant": AIMessage}
+        messages = [types[role](id=node_id, content=text) for node_id, role, text in history if role in types]
+        if messages:
+            graph.update_state(config, {"messages": messages}, as_node="__start__")
 
     def invoke(self, text: str) -> RunResult:
         return self._run_and_project(self.runner.invoke, text)
@@ -167,7 +188,7 @@ class ScopedAgentRunner:
 
 
 class PlatformRunnerFactory:
-    """Creates isolated ScopedAgentRunner instances backed by deep_agent_cli."""
+    """Creates isolated ScopedAgentRunner instances backed by deep-agent-core."""
 
     def __init__(
         self,
@@ -225,10 +246,11 @@ class PlatformRunnerFactory:
                 extra_read_only_mounts=(*skill_ro_mounts, *extra_read_only_mounts),
                 env_set=dict(sandbox_env_set or {}),
                 protected_config_dir=isolated_config_dir,
+                fixed_mode=True,
             )
 
             backend_selection = _tenant_backend(sandbox_cfg)
-            effective_settings = settings or Settings(config_dir=isolated_config_dir)
+            effective_settings = replace(settings or Settings(), config_dir=isolated_config_dir, sandbox=sandbox_cfg)
             effective_saver = checkpointer if checkpointer is not None else InMemorySaver()
             session_store = PlatformSessionStoreAdapter(
                 checkpointer=effective_saver,
@@ -254,9 +276,6 @@ class PlatformRunnerFactory:
                 thread_id=scope.runtime_thread_id,
             )
 
-            if archive_sink is not None and prepared.context_manager is not None:
-                attach_context_archive_sink(prepared.context_manager, scope=scope, sink=archive_sink)
-
             projector = PresentationProjector(scope=scope, sink=event_sink)
             effective_secrets = secret_store or SecretStore(isolated_config_dir, environ=dict(env_overrides or {}))
 
@@ -280,6 +299,7 @@ class PlatformRunnerFactory:
                 session_store=session_store,
                 lease=lease,
                 projector=projector,
+                archive_sink=archive_sink,
                 skill_snapshot_dir=skill_snapshot_dir,
             )
         except BaseException:

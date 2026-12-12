@@ -1,4 +1,4 @@
-"""Platform SessionStore adapter bridging deep_agent_cli AgentRunner to arbitrary checkpointers."""
+"""Platform SessionStore adapter bridging Core AgentRunner to arbitrary checkpointers."""
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from packages.runtime_adapter.leases import InMemoryExecutionLeaseProvider
 
 
 class PlatformSessionStoreAdapter:
-    """Adapter implementing deep_agent_cli's SessionRepository & AgentRunner store contract.
+    """Adapter implementing Core's SessionRepository & AgentRunner store contract.
 
     Allows injecting any LangGraph checkpointer (e.g., PostgresSaver or InMemorySaver)
     and any ExecutionLeaseProvider (e.g., distributed PostgreSQL/Redis lease) without
-    modifying deep_agent_cli's SQLite SessionStore.
+    depending on the CLI SQLite adapter.
     """
 
     def __init__(

@@ -18,6 +18,7 @@ from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
 from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
 from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
+from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
@@ -39,6 +40,7 @@ from packages.platform_core.adapters.postgres.repositories import (
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
 from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
+from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.cache_service import TenantCacheService
@@ -49,6 +51,7 @@ from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
 from packages.platform_core.domain.ports import ModelFactoryPort
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.runtime_adapter.skills_mount import skill_version
 
 
 def discover_builtin_skills(skills_root: Path) -> tuple[SkillPin, ...]:
@@ -57,7 +60,7 @@ def discover_builtin_skills(skills_root: Path) -> tuple[SkillPin, ...]:
     pins: list[SkillPin] = []
     for child in sorted(skills_root.iterdir()):
         if child.is_dir() and not child.is_symlink() and (child / "SKILL.md").is_file():
-            pins.append(SkillPin(skill_id=child.name, version="builtin", source_dir=child))
+            pins.append(SkillPin(skill_id=child.name, version=skill_version(child), source_dir=child))
     return tuple(pins)
 
 
@@ -81,7 +84,6 @@ class PlatformContainer:
     agent_run_service: AgentRunService
 
     def close(self) -> None:
-        self.agent_run_service.close()
         self.event_bus.close()
         self.vault.close()
         self.redis.close()
@@ -178,7 +180,11 @@ def build_container(
             toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
             sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
 
+    tenancy = TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits)
     agent_run_service = AgentRunService(
+        dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
+        vault=vault_adapter,
+        tenancy=tenancy,
         conversations=conversations,
         runs=runs,
         workspaces=workspaces,
@@ -186,12 +192,13 @@ def build_container(
         file_service=file_service,
         artifact_service=artifact_service,
         event_bus=event_bus,
-        model_factory=model_factory or DeepAgentModelFactory(),
-        runtime_data_dir=Path(cfg.runtime_data_dir),
-        builtin_skills=discover_builtin_skills(Path(cfg.builtin_skills_dir)),
+        model_factory=model_factory or DeepAgentModelFactory(cfg.models, vault_adapter),
+        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
+        builtin_skills=discover_builtin_skills(Path(cfg.builtin_skills_dir).resolve()),
         sandbox_toolchain_mounts=toolchain_mounts,
         sandbox_env_set=sandbox_env,
         checkpointer_factory=_make_checkpointer,
+        archive_sink_factory=lambda ctx: PostgresArchiveSink(db, ctx),
         lease_provider_factory=_make_lease_provider,
     )
 
@@ -205,7 +212,7 @@ def build_container(
         vault=vault_adapter,
         thread_registry=thread_registry,
         identity_service=IdentityService(token_verifier=verifier, principals=principals, tenants=tenants),
-        tenancy_service=TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits),
+        tenancy_service=tenancy,
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
         vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
         cache_service=TenantCacheService(cache=redis_adapter),

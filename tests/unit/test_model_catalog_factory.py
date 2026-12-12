@@ -2,55 +2,56 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from agent.bootstrap.config import Settings
+import pytest
 
 from packages.platform_core.adapters.models.catalog_factory import (
     DeepAgentModelFactory,
+    PlatformModel,
     _resolve_reasoning_effort,
 )
+from packages.platform_core.domain.tenancy import TenantContext, TenantRole
+
+CTX = TenantContext("org", "user", TenantRole.MEMBER)
 
 
-def _settings() -> Settings:
-    return Settings.from_mapping(
-        {
-            "llm": {
-                "default": "deepseek/deepseek-chat",
-                "models": {
-                    "deepseek": {
-                        "api_key": "sk-test",
-                        "reasoning_efforts": ["minimal", "low", "medium", "high"],
-                        "models": {
-                            "deepseek-chat": {
-                                "model": "deepseek-chat",
-                                "context_window": 128000,
-                            },
-                            "deepseek-vl": {
-                                "model": "deepseek-vl",
-                                "input": ["text", "image"],
-                            },
-                        }
-                    },
-                    "openai": {
-                        "models": {
-                            "gpt-4o": {
-                                "model": "gpt-4o",
-                                "context_window": 128000,
-                                "input": ["text", "image"],
-                                "api_key": "sk-test",
-                            }
-                        }
-                    },
-                },
-            }
-        }
+def _models():
+    return tuple(
+        PlatformModel(
+            id=f"{provider}/{name}", source=provider, model=name, context_window=128000,
+            input=("text", "image") if vision else ("text",),
+            base_url="https://provider.invalid/v1", credential=provider,
+            reasoning_efforts=("minimal", "low", "medium", "high") if provider == "deepseek" else (),
+        )
+        for provider, name, vision in (
+            ("deepseek", "deepseek-chat", False), ("deepseek", "deepseek-vl", True), ("openai", "gpt-4o", True)
+        )
     )
 
 
+def _factory():
+    vault = Mock()
+    vault.get_secret.return_value = {"api_key": "test-key"}
+    return DeepAgentModelFactory(_models(), vault)
+
+
+def test_catalog_never_reads_credentials_and_revocation_fails_closed():
+    vault = Mock()
+    factory = DeepAgentModelFactory(_models(), vault)
+    factory.list_models(CTX)
+    vault.get_secret.assert_not_called()
+    vault.get_secret.return_value = None
+    with pytest.raises(ValueError, match="unavailable"):
+        factory.build_model("default", ctx=CTX)
+    vault.get_secret.assert_called_once_with("platform/models/deepseek")
+    with pytest.raises(ValueError, match="not configured"):
+        factory.build_model("deepseek", ctx=CTX)
+    vault.get_secret.assert_called_once()
+
+
 def test_lists_real_provider_labels_and_capabilities() -> None:
-    options = DeepAgentModelFactory(_settings()).list_models()
+    options = _factory().list_models(CTX)
 
     assert [option.model_id for option in options] == [
         "deepseek/deepseek-chat",
@@ -66,29 +67,28 @@ def test_lists_real_provider_labels_and_capabilities() -> None:
 
 
 def test_never_exposes_internal_adapter_name_as_provider() -> None:
-    options = DeepAgentModelFactory(_settings()).list_models()
+    options = _factory().list_models(CTX)
 
     assert all(option.provider != "deep-agent-cli" for option in options)
     assert all("localhost" not in option.description for option in options)
 
 
 def test_configured_default_is_listed_first() -> None:
-    settings = replace(_settings(), llm_default="openai/gpt-4o")
-    options = DeepAgentModelFactory(settings).list_models()
+    settings = tuple(reversed(_models()))
+    options = DeepAgentModelFactory(settings, Mock()).list_models(CTX)
 
     assert options[0].model_id == "openai/gpt-4o"
     assert options[0].provider == "OpenAI"
 
 
 def test_promptbox_effort_maps_to_profile_reasoning_levels() -> None:
-    settings = _settings()
-    profile = settings.get_profile("deepseek/deepseek-chat")
+    profile = _models()[0].profile()
 
     assert _resolve_reasoning_effort(profile, "quick") == "minimal"
     assert _resolve_reasoning_effort(profile, "think") == "medium"
     assert _resolve_reasoning_effort(profile, "deep") == "high"
     assert _resolve_reasoning_effort(profile, "default") is None
-    assert _resolve_reasoning_effort(settings.get_profile("openai/gpt-4o"), "deep") is None
+    assert _resolve_reasoning_effort(_models()[2].profile(), "deep") is None
 
 
 def test_build_model_passes_mapped_effort_to_the_provider() -> None:
@@ -96,6 +96,24 @@ def test_build_model_passes_mapped_effort_to_the_provider() -> None:
         "packages.platform_core.adapters.models.catalog_factory.build_chat_model",
         return_value=object(),
     ) as build:
-        DeepAgentModelFactory(_settings()).build_model("deepseek/deepseek-chat", reasoning_effort="deep")
+        binding = _factory().build_model("deepseek/deepseek-chat", ctx=CTX, reasoning_effort="deep")
+    assert binding.settings.active_profile is build.call_args.args[0]
+    assert "test-key" not in repr(binding)
 
     assert build.call_args.kwargs["reasoning_effort"] == "high"
+
+def test_scoped_defaults_and_unauthorized_selection():
+    vault = Mock()
+    base = _models()[0]
+    personal = base.model_copy(update={"id": "mine", "tenant_id": "org", "principal_id": "user"})
+    project = base.model_copy(update={"id": "project", "tenant_id": "org", "project_id": "p"})
+    factory = DeepAgentModelFactory((base, personal, project), vault)
+    assert factory.list_models(CTX)[0].model_id == "mine"
+    assert factory.list_models(CTX, "p")[0].model_id == "project"
+    for other in (TenantContext("other", "user", TenantRole.MEMBER), TenantContext("org", "bob", TenantRole.ORG_ADMIN)):
+        assert [m.model_id for m in factory.list_models(other)] == [base.id]
+        with pytest.raises(ValueError):
+            factory.build_model("mine", ctx=other)
+    with pytest.raises(ValueError):
+        factory.build_model("project", ctx=CTX)
+    vault.get_secret.assert_not_called()

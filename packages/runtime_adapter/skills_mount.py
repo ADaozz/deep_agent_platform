@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import tempfile
@@ -40,6 +41,24 @@ def _validate_skill_tree(source_dir: Path) -> Path:
     return resolved_root
 
 
+def skill_version(source_dir: Path) -> str:
+    """Fingerprint a trusted package independently of its host location and timestamps."""
+    root = _validate_skill_tree(source_dir)
+    digest = hashlib.sha256()
+    for entry in sorted(root.rglob("*")):
+        name = entry.relative_to(root).as_posix().encode()
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
+        digest.update((entry.stat().st_mode & 0o777).to_bytes(2, "big"))
+        if entry.is_dir():
+            digest.update(b"D")
+        else:
+            digest.update(b"F")
+            with entry.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return "sha256:" + digest.hexdigest()
+
+
 class SkillSnapshotMaterializer:
     """Materializes only authorized, version-pinned skills into a per-run read-only mount."""
 
@@ -67,7 +86,11 @@ class SkillSnapshotMaterializer:
                     raise SkillSnapshotError("Snapshot directory overlaps skill source")
                 dest = run_dir / pin.skill_id
                 shutil.copytree(source, dest, symlinks=True)
-                _validate_skill_tree(dest)
+                if pin.version.startswith("sha256:"):
+                    if skill_version(dest) != pin.version:
+                        raise SkillSnapshotError("Skill snapshot version mismatch")
+                else:
+                    _validate_skill_tree(dest)
             mount = BindMount(source=run_dir, destination=PLATFORM_SKILLS_MOUNT_POINT)
             return run_dir, (mount,)
         except BaseException:

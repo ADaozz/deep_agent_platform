@@ -1,10 +1,7 @@
 # 压缩归档与恢复
 
-锁定版 CLI 的 ContextManager 负责预算与压缩。平台在实例级包装 archive.offload_history 和 aoffload_history。当前 sink 记录作用域、位置和链，进程内父链与 session_id 占位引用不能提供持久的 checkpoint 对应关系。当前 summary 为消息片段，只允许在受控测试使用。生产接入前须完成脱敏与下述提交协议。
+Core 的同步和异步压缩均由 LangGraph 保存摘要事件。平台以已提交的根线程 Checkpoint 为事实来源。写临时历史文件不会触发归档。同步入口为 ScopedAgentRunner.sync_archives，正常回合及手动压缩结束后调用。读取当前 Checkpoint 后沿 parent_config 回溯，按摘要通道版本找到首次保存该事件的 Checkpoint，使用 graph.get_state 还原消息增量。记录的摘要取自 summary_message，原始引用是 Core 消息 ID，尚未建立完整的 Web MessageNode 映射。
 
-1. 用授权后的源节点 ID、租户、主体、分支、原始文件版本和压缩代次确定幂等键。无持久 ID 时保留原始消息并暂停归档提交。
-2. 以 prepared 状态记录源引用、上次已提交父链、可见范围、约束、决策和成果，验证对象摘要可读后才准许 checkpoint 推进。
-3. 同一提交边界内写 checkpoint 引用与 outbox，异库时先写可恢复意图，再按 checkpoint 元数据对账。索引器可重放但不得重复生成记录。
-4. 回收器只清理已确认无引用的对象。禁止只留下压缩摘要。删除或撤权时先拒绝检索，再沿来源传播到派生记录。
+PostgreSQL 的 runtime.context_archives 按租户、主体、分支和 Checkpoint 建立私有索引。父记录先提交，重复写入由唯一键去重。摘要、原文及工具证据留在原始 Checkpoint 中，索引不另存明文或 Worker 本地文件路径。归档可见性依赖会话所有者及分支关联。删除 Checkpoint 前必须先处理其归档引用。
 
-故障注入点为对象写入、checkpoint 前后、索引重试和 Worker 重启。验收要求原始证据在保留期内可追溯且跨轮召回达到[基准](../acceptance/memory-recall-benchmark.md)。
+索引写入晚于 Checkpoint 提交。缺失父快照或证据时同步失败，可重新调用 sync_archives 补写，禁止为补索引重放模型或工具。当前没有独立后台补偿作业。跨会话召回、撤权传播、文件版本、长期记忆提炼与评测仍待 Phase 4。

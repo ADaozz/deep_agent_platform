@@ -1,4 +1,4 @@
-"""Phase 0 Runtime Contract Test Suite against real deep_agent_cli v0.4.1 & Bubblewrap."""
+"""Phase 0 Runtime Contract Test Suite against real deep-agent-core & Bubblewrap."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 from agent.runtime.contracts import RunEvent
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -69,6 +69,9 @@ class ScriptedChatModel(BaseChatModel):
 class RecordingArchiveSink:
     def __init__(self) -> None:
         self.records: list[ContextArchiveRecord] = []
+
+    def has_archive(self, scope: RuntimeScope, archive_id: str) -> bool:
+        return any(r.archive_id == archive_id and r.tenant_id == scope.tenant_id for r in self.records)
 
     def write_archive(self, record: ContextArchiveRecord) -> None:
         self.records.append(record)
@@ -296,21 +299,53 @@ def test_context_archive_sink_receives_chained_records(tmp_path: Path) -> None:
     factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
     scope = _make_scope(tmp_path, tenant_id="tenant_arch", thread_id="thread_arch", run_id="run_arch")
     sink = RecordingArchiveSink()
-    model = ScriptedChatModel(responses=[AIMessage(content="ok")])
-    runner = factory.create_runner(scope=scope, model=model, archive_sink=sink)
-    try:
-        cm = runner.runner.prepared.context_manager
-        assert cm is not None
-        cm.archive.offload_history([HumanMessage(id="m1", content="Must keep budget <= 5000")], session_id="s1")
-        cm.archive.offload_history([HumanMessage(id="m2", content="Use PostgreSQL 17 only")], session_id="s1")
+    saver = InMemorySaver()
+    for index in range(2):
+        model = ScriptedChatModel(responses=[AIMessage(content="answer"), AIMessage(content=f"summary #{index}")])
+        runner = factory.create_runner(scope=scope, model=model, archive_sink=sink, checkpointer=saver)
+        try:
+            assert runner.invoke(f"task {index}").status == "completed"
+            result = runner.compact_context(force=True)
+            assert result.status == "compacted"
+            runner.sync_archives()
+            assert len(sink.records) == index + 1
+            record = sink.records[-1]
+            assert record.tenant_id == "tenant_arch"
+            assert f"summary #{index}" in record.summary
+            assert record.source_message_ids
+            checkpoint = saver.get({"configurable": {"thread_id": scope.runtime_thread_id,
+                                                     "checkpoint_ns": "", "checkpoint_id": record.checkpoint_ref}})
+            assert checkpoint is not None
+            assert checkpoint["id"] == record.checkpoint_ref
+            state = runner.runner.prepared.graph.get_state({"configurable": {"thread_id": scope.runtime_thread_id,
+                                                                             "checkpoint_id": record.checkpoint_ref}})
+            assert record.source_message_ids == tuple(m.id for m in state.values["messages"])
+        finally:
+            runner.close()
+    assert sink.records[0].parent_archive_ids == ()
+    assert sink.records[1].parent_archive_ids == (sink.records[0].archive_id,)
 
-        assert len(sink.records) == 2
-        assert sink.records[0].tenant_id == "tenant_arch"
-        assert sink.records[0].parent_archive_ids == ()
-        assert sink.records[1].parent_archive_ids == (sink.records[0].archive_id,)
-        assert "budget" in sink.records[0].summary
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_runner_ignores_cli_home(tmp_path, monkeypatch, conflicting):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    cli = home / ".deep-agent"
+    if conflicting:
+        cli.mkdir()
+        (cli / "skills").write_text("invalid directory")
+        (cli / "config.yaml").write_text("[invalid")
+        (cli / "mcp.json").write_text("[invalid")
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    runner = factory.create_runner(scope=_make_scope(tmp_path), model=ScriptedChatModel(responses=[AIMessage(content="ok")]))
+    try:
+        assert runner.invoke("hello").status == "completed"
+        with pytest.raises(PermissionError):
+            runner.runner.prepared.backend.apply_sandbox_mode("full-access")
     finally:
         runner.close()
+    assert cli.exists() == conflicting
 
 
 @pytest.mark.contract
@@ -444,3 +479,46 @@ def test_presentation_never_echoes_failure_details_or_guesses_subagent_success(t
     assert "private" not in str(projector.on_event(RunEvent(
         type="subagent_finished", result={"status": "private"}
     )).payload)
+
+
+@pytest.mark.contract
+async def test_async_compaction_projects_only_committed_state_and_retries_without_replay(tmp_path):
+    from agent.context.manager import SUMMARIZATION_EVENT_KEY
+
+    class InterruptedSink(RecordingArchiveSink):
+        attempts = 0
+
+        def write_archive(self, record):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("index unavailable")
+            super().write_archive(record)
+
+    sink = InterruptedSink()
+    scope = _make_scope(tmp_path)
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    model = ScriptedChatModel(responses=[AIMessage(content="answer"), AIMessage(content="async summary")])
+    runner = factory.create_runner(scope=scope, model=model, archive_sink=sink)
+    try:
+        assert runner.invoke("first constraint").status == "completed"
+        graph = runner.runner.prepared.graph
+        config = {"configurable": {"thread_id": scope.runtime_thread_id}}
+        state = await graph.aget_state(config)
+        outcome = await runner.runner.prepared.context_manager.acompact(
+            raw_messages=state.values["messages"], force=True,
+        )
+        assert outcome.status == "compacted"
+        runner.sync_archives()
+        assert sink.attempts == 0
+        saved = await graph.aupdate_state(config, {SUMMARIZATION_EVENT_KEY: outcome.event})
+        with pytest.raises(OSError, match="index unavailable"):
+            runner.sync_archives()
+        calls = model.call_index
+        runner.sync_archives()
+        runner.sync_archives()
+        assert model.call_index == calls
+        assert len(sink.records) == 1
+        assert sink.records[0].checkpoint_ref == saved["configurable"]["checkpoint_id"]
+        assert "async summary" in sink.records[0].summary
+    finally:
+        runner.close()

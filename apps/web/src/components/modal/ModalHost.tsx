@@ -26,6 +26,7 @@ interface Confirmation {
 }
 
 interface ActiveModalEntry {
+  wide?: boolean;
   confirmation?: Confirmation;
   id: string;
   render?: (resolve: (val: unknown) => void, dismiss: () => void) => React.ReactNode;
@@ -36,6 +37,7 @@ export interface ModalHostApi {
   open: <TProps extends object, TResult>(
     Component: React.ComponentType<TProps & ModalComponentProps<TResult>>,
     props: TProps,
+    options?: { wide?: boolean },
   ) => Promise<TResult | null>;
   confirm: (options: Confirmation, signal?: AbortSignal) => Promise<boolean>;
   closeAll: () => void;
@@ -65,10 +67,11 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const open = useCallback<ModalHostApi["open"]>(
-    (Component, props) => {
+    (Component, props, options) => {
       return new Promise((resolvePromise) => {
         const id = `modal_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const entry: ActiveModalEntry = {
+          wide: options?.wide,
           id,
           resolvePromise: resolvePromise as (v: unknown) => void,
           render: (res, dis) => <Component {...props} resolve={res} dismiss={dis} />,
@@ -125,7 +128,7 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
         </AlertDialog>
       ) : (
         <Dialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, null); }}>
-          <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl p-5 sm:max-w-lg">
+          <DialogContent className={`max-h-[90dvh] overflow-y-auto rounded-2xl p-5 ${entry.wide ? "sm:max-w-5xl" : "sm:max-w-lg"}`}>
             <DialogTitle className="sr-only">工作空间</DialogTitle>
             {entry.render?.(
               (val) => closeById(entry.id, val),

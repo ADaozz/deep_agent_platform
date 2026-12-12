@@ -45,6 +45,7 @@ export interface MessageAttachment {
 }
 
 export interface MessageItem {
+  references?: Record<string, string>;
   node_id: string;
   branch_id: string;
   role: "user" | "assistant" | "system";
@@ -463,4 +464,80 @@ export async function streamRunPresentationEvents(
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
     }
   }
+}
+
+export interface BranchItem {
+  archived: boolean;
+  branch_id: string;
+  name: string;
+  parent_branch_id: string | null;
+  fork_from_node_id: string | null;
+  head_node_id: string | null;
+  is_default: boolean;
+}
+
+export async function fetchBranches(session: AuthSession, conversationId: string) {
+  const detail = await jsonRequest<{ branches: BranchItem[] }>(
+    `${API_BASE}/conversations/${conversationId}`, { headers: authHeaders(session) },
+  );
+  return detail.branches;
+}
+
+export function forkBranch(session: AuthSession, branchId: string, nodeId: string, name: string) {
+  return jsonRequest<{ branch_id: string; name: string }>(`${API_BASE}/branches/${branchId}/forks`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ node_id: nodeId, name }),
+  });
+}
+
+export function updateBranch(session: AuthSession, branchId: string, changes: { name?: string; archived?: boolean }) {
+  return jsonRequest<Pick<BranchItem, "branch_id" | "name" | "archived">>(`${API_BASE}/branches/${branchId}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+}
+
+interface BranchHead {
+  branch_id: string;
+  name: string;
+  content: string;
+  files: string[];
+}
+
+export interface BranchComparison {
+  target: BranchHead;
+  sources: BranchHead[];
+  conflicts: string[];
+  revision: { target_head: string; sources: Record<string, string> };
+}
+
+export function prepareReferences(session: AuthSession, target: string, branches: string[]) {
+  return jsonRequest<BranchComparison>(`${API_BASE}/branches/${target}/references/prepare`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ branches }),
+  });
+}
+
+export function commitReferences(session: AuthSession, target: string, revision: BranchComparison["revision"]) {
+  return jsonRequest<{ node_id: string }>(`${API_BASE}/branches/${target}/references/commit`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(revision),
+  });
+}
+
+export interface GraphMessage {
+  node_id: string;
+  parent_node_id: string | null;
+  branch_id: string;
+  role: MessageItem["role"];
+  references: Record<string, string>;
+  preview: string;
+}
+
+export function fetchGraph(session: AuthSession, conversation: string) {
+  return jsonRequest<GraphMessage[]>(`${API_BASE}/conversations/${conversation}/graph`, { headers: authHeaders(session) });
 }

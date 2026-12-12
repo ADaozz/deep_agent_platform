@@ -17,14 +17,7 @@ export interface ComposerAttachment {
   upload?: AbortController;
 }
 
-interface WorkspaceState {
-  session: AuthSession | null;
-  activeView: "chat" | "library";
-  activeConversationId: string | null;
-  activeBranchId: string | null;
-  selectedModelId: string;
-  permissionMode: "ask" | "allow";
-
+interface BranchRun {
   // Active run Level 0/1 state
   activeRunId: string | null;
   activeRunStatus: string | null;
@@ -33,7 +26,28 @@ interface WorkspaceState {
   activityPhase: string;
   pendingInteraction: PendingInteraction | null;
 
-  // ChatGPT-style composer attachment tray
+  liveTrace: Array<{ sequence: number; summary: string; phase: string }>;
+}
+
+export const emptyRun: BranchRun = {
+  activeRunId: null,
+  activeRunStatus: null,
+  streamingText: "",
+  activitySummary: "",
+  activityPhase: "thinking",
+  pendingInteraction: null,
+  liveTrace: [],
+};
+
+interface WorkspaceState {
+  session: AuthSession | null;
+  activeView: "chat" | "library";
+  activeConversationId: string | null;
+  activeBranchId: string | null;
+  selectedModelId: string;
+  permissionMode: "ask" | "allow";
+
+  runs: Record<string, BranchRun>;
   attachments: ComposerAttachment[];
 
   // Optional Right Inspector (closed by default per Attention Management spec)
@@ -45,11 +59,8 @@ interface WorkspaceState {
   setSelectedModelId: (modelId: string) => void;
   setPermissionMode: (mode: "ask" | "allow") => void;
 
-  beginRun: (runId: string) => void;
-  appendStreamDelta: (text: string) => void;
-  setActivitySummary: (summary: string, phase: string) => void;
-  setRunStatus: (status: string, pending?: PendingInteraction | null) => void;
-  clearActiveRun: () => void;
+  beginRun: (branch: string, run: string) => void;
+  patchRun: (branch: string, run: string, update: (current: BranchRun) => Partial<BranchRun>) => void;
 
   addAttachment: (att: ComposerAttachment) => void;
   updateAttachment: (localId: string, patch: Partial<ComposerAttachment>) => void;
@@ -72,17 +83,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   selectedModelId: "default",
   permissionMode: "ask",
 
-  activeRunId: null,
-  activeRunStatus: null,
-  streamingText: "",
-  activitySummary: "",
-  activityPhase: "thinking",
-  pendingInteraction: null,
-
+  runs: {},
   attachments: [],
   inspectedArtifact: null,
 
-  setSession: (session) => set({ session }),
+  setSession: (session) => set({ session, runs: {} }),
   setActiveView: (activeView) => set({ activeView, inspectedArtifact: null }),
   setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>
     set((state) => {
@@ -92,41 +97,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
         activeView: "chat",
         activeConversationId,
         activeBranchId,
-        activeRunId: null,
-        activeRunStatus: null,
-        streamingText: "",
-        activitySummary: "",
-        pendingInteraction: null,
         inspectedArtifact: null,
       };
     }),
   setSelectedModelId: (selectedModelId) => set({ selectedModelId }),
   setPermissionMode: (permissionMode) => set({ permissionMode }),
 
-  beginRun: (runId) =>
-    set({
-      activeRunId: runId,
-      activeRunStatus: "RUNNING",
-      streamingText: "",
-      activitySummary: "正在准备执行环境",
-      activityPhase: "thinking",
-      pendingInteraction: null,
-    }),
-  appendStreamDelta: (text) => set((s) => ({ streamingText: s.streamingText + text })),
-  setActivitySummary: (activitySummary, activityPhase) => set({ activitySummary, activityPhase }),
-  setRunStatus: (activeRunStatus, pendingInteraction = null) =>
-    set((s) => ({
-      activeRunStatus,
-      pendingInteraction: pendingInteraction === undefined ? s.pendingInteraction : pendingInteraction,
-    })),
-  clearActiveRun: () =>
-    set({
-      activeRunId: null,
-      activeRunStatus: null,
-      streamingText: "",
-      activitySummary: "",
-      pendingInteraction: null,
-    }),
+  beginRun: (branch, run) => set(({ runs }) => {
+    if (runs[branch]?.activeRunId === run) return {};
+    return { runs: { ...runs, [branch]: {
+      ...emptyRun, activeRunId: run, activeRunStatus: "RUNNING", activitySummary: "正在准备执行环境",
+    } } };
+  }),
+  patchRun: (branch, run, update) => set(({ runs }) => {
+    const current = runs[branch];
+    if (current?.activeRunId !== run) return {};
+    return { runs: { ...runs, [branch]: { ...current, ...update(current) } } };
+  }),
 
   addAttachment: (att) => set((s) => ({ attachments: [...s.attachments, att] })),
   updateAttachment: (localId, patch) =>

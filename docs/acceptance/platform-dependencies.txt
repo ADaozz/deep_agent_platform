@@ -1,0 +1,317 @@
+deep-agent-platform v0.1.0
+├── alembic v1.20.1
+│   ├── mako v1.4.3
+│   │   └── markupsafe v3.0.4
+│   ├── sqlalchemy v2.1.10
+│   │   └── typing-extensions v4.16.0
+│   └── typing-extensions v4.16.0
+├── boto3 v1.44.22
+│   ├── botocore v1.44.22
+│   │   ├── jmespath v1.1.0
+│   │   ├── python-dateutil v2.9.0.post0
+│   │   │   └── six v1.17.0
+│   │   └── urllib3 v2.8.0
+│   ├── jmespath v1.1.0
+│   └── s3transfer v0.19.3
+│       └── botocore v1.44.22 (*)
+├── deep-agent-core v0.4.1
+│   ├── cryptography v50.0.2
+│   │   └── cffi v2.1.1
+│   │       └── pycparser v3.12
+│   ├── deepagents v0.7.35
+│   │   ├── langchain v1.5.3
+│   │   │   ├── langchain-core v1.9.3
+│   │   │   │   ├── certifi v2026.11.20
+│   │   │   │   ├── httpx v0.29.0
+│   │   │   │   │   ├── anyio v4.16.0
+│   │   │   │   │   │   ├── idna v3.21
+│   │   │   │   │   │   └── typing-extensions v4.16.0
+│   │   │   │   │   ├── certifi v2026.11.20
+│   │   │   │   │   ├── httpcore v1.0.9
+│   │   │   │   │   │   ├── certifi v2026.11.20
+│   │   │   │   │   │   └── h11 v0.16.0
+│   │   │   │   │   └── idna v3.21
+│   │   │   │   ├── jsonpatch v1.48
+│   │   │   │   │   └── jsonpointer v3.12
+│   │   │   │   ├── jsonpointer v3.12
+│   │   │   │   ├── langchain-protocol v0.0.22
+│   │   │   │   │   └── typing-extensions v4.16.0
+│   │   │   │   ├── langsmith v0.16.10
+│   │   │   │   │   ├── anyio v4.16.0 (*)
+│   │   │   │   │   ├── distro v1.9.0
+│   │   │   │   │   ├── httpx2 v2.18.1
+│   │   │   │   │   │   ├── anyio v4.16.0 (*)
+│   │   │   │   │   │   ├── httpcore2 v2.18.1
+│   │   │   │   │   │   │   ├── h11 v0.16.0
+│   │   │   │   │   │   │   └── truststore v0.10.5
+│   │   │   │   │   │   ├── idna v3.21
+│   │   │   │   │   │   ├── truststore v0.10.5
+│   │   │   │   │   │   └── typing-extensions v4.16.0
+│   │   │   │   │   ├── orjson v3.13.0
+│   │   │   │   │   ├── packaging v26.4
+│   │   │   │   │   ├── pydantic v2.14.4
+│   │   │   │   │   │   ├── annotated-types v0.8.0
+│   │   │   │   │   │   ├── pydantic-core v2.50.5
+│   │   │   │   │   │   │   └── typing-extensions v4.16.0
+│   │   │   │   │   │   ├── typing-extensions v4.16.0
+│   │   │   │   │   │   └── typing-inspection v0.4.5
+│   │   │   │   │   │       └── typing-extensions v4.16.0
+│   │   │   │   │   ├── requests v2.34.2
+│   │   │   │   │   │   ├── certifi v2026.11.20
+│   │   │   │   │   │   ├── charset-normalizer v3.5.3
+│   │   │   │   │   │   ├── idna v3.21
+│   │   │   │   │   │   └── urllib3 v2.8.0
+│   │   │   │   │   ├── requests-toolbelt v1.0.0
+│   │   │   │   │   │   └── requests v2.34.2 (*)
+│   │   │   │   │   ├── sniffio v1.3.1
+│   │   │   │   │   ├── typing-extensions v4.16.0
+│   │   │   │   │   ├── uuid-utils v0.20.0
+│   │   │   │   │   ├── websockets v17.4
+│   │   │   │   │   ├── xxhash v4.1.0
+│   │   │   │   │   └── zstandard v0.26.0
+│   │   │   │   ├── packaging v26.4
+│   │   │   │   ├── pydantic v2.14.4 (*)
+│   │   │   │   ├── pyyaml v6.0.4
+│   │   │   │   ├── tenacity v9.1.4
+│   │   │   │   ├── typing-extensions v4.16.0
+│   │   │   │   └── uuid-utils v0.20.0
+│   │   │   ├── langgraph v1.3.1
+│   │   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   │   ├── langgraph-checkpoint v4.3.2
+│   │   │   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   │   │   └── ormsgpack v1.13.1
+│   │   │   │   ├── langgraph-prebuilt v1.1.3
+│   │   │   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   │   │   └── langgraph-checkpoint v4.3.2 (*)
+│   │   │   │   ├── langgraph-sdk v0.4.15
+│   │   │   │   │   ├── httpx v0.29.0 (*)
+│   │   │   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   │   │   ├── langchain-protocol v0.0.22 (*)
+│   │   │   │   │   ├── orjson v3.13.0
+│   │   │   │   │   └── websockets v17.4
+│   │   │   │   ├── pydantic v2.14.4 (*)
+│   │   │   │   └── xxhash v4.1.0
+│   │   │   └── pydantic v2.14.4 (*)
+│   │   ├── langchain-anthropic v1.9.0
+│   │   │   ├── anthropic v2.19.0
+│   │   │   │   ├── anyio v4.16.0 (*)
+│   │   │   │   ├── docstring-parser v0.18.0
+│   │   │   │   ├── httpx2 v2.18.1 (*)
+│   │   │   │   ├── jiter v0.19.0
+│   │   │   │   ├── opentelemetry-api v1.46.1
+│   │   │   │   │   └── typing-extensions v4.16.0
+│   │   │   │   ├── pydantic v2.14.4 (*)
+│   │   │   │   ├── sniffio v1.3.1
+│   │   │   │   └── typing-extensions v4.16.0
+│   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   └── pydantic v2.14.4 (*)
+│   │   ├── langchain-core v1.9.3 (*)
+│   │   ├── langchain-google-genai v4.6.0
+│   │   │   ├── filetype v1.2.0
+│   │   │   ├── google-genai v3.9.0
+│   │   │   │   ├── anyio v4.16.0 (*)
+│   │   │   │   ├── distro v1.9.0
+│   │   │   │   ├── google-auth[requests] v2.63.4
+│   │   │   │   │   ├── cryptography v50.0.2 (*)
+│   │   │   │   │   ├── pyasn1-modules v0.4.2
+│   │   │   │   │   │   └── pyasn1 v0.6.5
+│   │   │   │   │   └── requests v2.34.2 (extra: requests) (*)
+│   │   │   │   ├── httpx2 v2.18.1 (*)
+│   │   │   │   ├── pydantic v2.14.4 (*)
+│   │   │   │   ├── requests v2.34.2 (*)
+│   │   │   │   ├── sniffio v1.3.1
+│   │   │   │   ├── tenacity v9.1.4
+│   │   │   │   ├── typing-extensions v4.16.0
+│   │   │   │   └── websockets v17.4
+│   │   │   ├── langchain-core v1.9.3 (*)
+│   │   │   └── pydantic v2.14.4 (*)
+│   │   ├── langsmith v0.16.10 (*)
+│   │   ├── packaging v26.4
+│   │   └── wcmatch v13.0
+│   │       └── bracex v3.2.4
+│   ├── httpx[socks] v0.29.0
+│   │   ├── anyio v4.16.0 (*)
+│   │   ├── certifi v2026.11.20
+│   │   ├── httpcore v1.0.9 (*)
+│   │   ├── idna v3.21
+│   │   └── socksio v1.0.0 (extra: socks)
+│   ├── langchain[mcp] v1.5.3
+│   │   ├── langchain-core v1.9.3 (*)
+│   │   ├── langgraph v1.3.1 (*)
+│   │   ├── pydantic v2.14.4 (*)
+│   │   └── fastmcp v4.2.8 (extra: mcp)
+│   │       └── fastmcp-slim[client, server] v4.2.8
+│   │           ├── mcp-types v2.3.0
+│   │           │   ├── pydantic v2.14.4 (*)
+│   │           │   └── typing-extensions v4.16.0
+│   │           ├── platformdirs v4.14.10
+│   │           ├── pydantic[email] v2.14.4
+│   │           │   ├── annotated-types v0.8.0
+│   │           │   ├── pydantic-core v2.50.5 (*)
+│   │           │   ├── typing-extensions v4.16.0
+│   │           │   ├── typing-inspection v0.4.5 (*)
+│   │           │   └── email-validator v2.4.0 (extra: email)
+│   │           │       ├── dnspython v2.9.2
+│   │           │       └── idna v3.21
+│   │           ├── pydantic-settings v2.16.4
+│   │           │   ├── pydantic v2.14.4 (*)
+│   │           │   ├── python-dotenv v1.2.4
+│   │           │   ├── typing-extensions v4.16.0
+│   │           │   └── typing-inspection v0.4.5 (*)
+│   │           ├── python-dotenv v1.2.4
+│   │           ├── rich v14.3.4
+│   │           │   ├── markdown-it-py v4.3.0
+│   │           │   │   └── mdurl v0.1.2
+│   │           │   └── pygments v2.21.0
+│   │           ├── typing-extensions v4.16.0
+│   │           ├── exceptiongroup v1.3.2 (extra: client)
+│   │           │   └── typing-extensions v4.16.0
+│   │           ├── httpx2 v2.18.1 (extra: client) (*)
+│   │           ├── mcp v2.3.0 (extra: client)
+│   │           │   ├── anyio v4.16.0 (*)
+│   │           │   ├── httpx2 v2.18.1 (*)
+│   │           │   ├── jsonschema v4.26.0
+│   │           │   │   ├── attrs v26.1.0
+│   │           │   │   ├── jsonschema-specifications v2025.9.1
+│   │           │   │   │   └── referencing v0.37.0
+│   │           │   │   │       ├── attrs v26.1.0
+│   │           │   │   │       ├── rpds-py v2026.9.1
+│   │           │   │   │       └── typing-extensions v4.16.0
+│   │           │   │   ├── referencing v0.37.0 (*)
+│   │           │   │   └── rpds-py v2026.9.1
+│   │           │   ├── mcp-types v2.3.0 (*)
+│   │           │   ├── opentelemetry-api v1.46.1 (*)
+│   │           │   ├── pydantic v2.14.4 (*)
+│   │           │   ├── pyjwt[crypto] v2.15.1
+│   │           │   │   └── cryptography v50.0.2 (extra: crypto) (*)
+│   │           │   ├── python-multipart v0.0.34
+│   │           │   ├── sse-starlette v3.7.1
+│   │           │   │   ├── anyio v4.16.0 (*)
+│   │           │   │   └── starlette v1.10.0
+│   │           │   │       ├── anyio v4.16.0 (*)
+│   │           │   │       └── typing-extensions v4.16.0
+│   │           │   ├── starlette v1.10.0 (*)
+│   │           │   ├── typing-extensions v4.16.0
+│   │           │   ├── typing-inspection v0.4.5 (*)
+│   │           │   └── uvicorn v0.56.0
+│   │           │       ├── click v8.5.1
+│   │           │       └── h11 v0.16.0
+│   │           ├── opentelemetry-api v1.46.1 (extra: client) (*)
+│   │           ├── py-key-value-aio[filetree, memory] v0.4.6 (extra: client)
+│   │           │   ├── beartype v0.23.1
+│   │           │   ├── typing-extensions v4.16.0
+│   │           │   ├── aiofile v3.12.3 (extra: filetree)
+│   │           │   │   └── caio v0.12.10
+│   │           │   ├── anyio v4.16.0 (extra: filetree) (*)
+│   │           │   └── cachetools v8.0.5 (extra: memory)
+│   │           ├── starlette v1.10.0 (extra: client) (*)
+│   │           ├── certifi v2026.11.20 (extra: server)
+│   │           ├── cyclopts v5.7.3 (extra: server)
+│   │           │   ├── attrs v26.1.0
+│   │           │   ├── docstring-parser v0.18.0
+│   │           │   ├── rich v14.3.4 (*)
+│   │           │   └── rich-rst v2.2.0
+│   │           │       ├── pygments v2.21.0
+│   │           │       └── rich v14.3.4 (*)
+│   │           ├── exceptiongroup v1.3.2 (extra: server) (*)
+│   │           ├── griffelib v2.4.1 (extra: server)
+│   │           ├── httpx2 v2.18.1 (extra: server) (*)
+│   │           ├── joserfc v1.8.0 (extra: server)
+│   │           │   └── cryptography v50.0.2 (*)
+│   │           ├── jsonref v1.1.0 (extra: server)
+│   │           ├── jsonschema v4.26.0 (extra: server) (*)
+│   │           ├── jsonschema-path v0.5.0 (extra: server)
+│   │           │   ├── attrs v26.1.0
+│   │           │   ├── pathable v0.6.0
+│   │           │   ├── pyyaml v6.0.4
+│   │           │   └── referencing v0.37.0 (*)
+│   │           ├── mcp v2.3.0 (extra: server) (*)
+│   │           ├── openapi-pydantic v0.6.0 (extra: server)
+│   │           │   └── pydantic v2.14.4 (*)
+│   │           ├── opentelemetry-api v1.46.1 (extra: server) (*)
+│   │           ├── packaging v26.4 (extra: server)
+│   │           ├── py-key-value-aio[filetree, memory] v0.4.6 (extra: server) (*)
+│   │           ├── pyperclip v1.11.0 (extra: server)
+│   │           ├── python-multipart v0.0.34 (extra: server)
+│   │           ├── pyyaml v6.0.4 (extra: server)
+│   │           ├── starlette v1.10.0 (extra: server) (*)
+│   │           ├── uncalled-for v0.6.4 (extra: server)
+│   │           ├── uvicorn v0.56.0 (extra: server) (*)
+│   │           ├── watchfiles v1.3.0 (extra: server)
+│   │           │   └── anyio v4.16.0 (*)
+│   │           └── websockets v17.4 (extra: server)
+│   ├── langchain-core v1.9.3 (*)
+│   ├── langchain-openai v1.7.4
+│   │   ├── certifi v2026.11.20
+│   │   ├── langchain-core v1.9.3 (*)
+│   │   ├── openai v3.66.0
+│   │   │   ├── anyio v4.16.0 (*)
+│   │   │   ├── httpx2 v2.18.1 (*)
+│   │   │   ├── jiter v0.19.0
+│   │   │   ├── pydantic v2.14.4 (*)
+│   │   │   ├── sniffio v1.3.1
+│   │   │   └── typing-extensions v4.16.0
+│   │   └── tiktoken v0.14.0
+│   │       ├── regex v2026.12.8
+│   │       └── requests v2.34.2 (*)
+│   ├── langgraph v1.3.1 (*)
+│   ├── langgraph-prebuilt v1.1.3 (*)
+│   ├── py-key-value-aio[filetree] v0.4.6
+│   │   ├── beartype v0.23.1
+│   │   ├── typing-extensions v4.16.0
+│   │   ├── aiofile v3.12.3 (extra: filetree) (*)
+│   │   └── anyio v4.16.0 (extra: filetree) (*)
+│   ├── pyyaml v6.0.4
+│   └── ripgrep-bin v15.2.0
+├── fastapi v0.166.0
+│   ├── annotated-doc v0.0.7
+│   ├── anyio v4.16.0 (*)
+│   ├── opentelemetry-api v1.46.1 (*)
+│   ├── pydantic v2.14.4 (*)
+│   ├── starlette v1.10.0 (*)
+│   ├── typing-extensions v4.16.0
+│   └── typing-inspection v0.4.5 (*)
+├── langgraph-checkpoint-postgres v3.2.1
+│   ├── langgraph-checkpoint v4.3.2 (*)
+│   ├── orjson v3.13.0
+│   ├── psycopg v3.3.10
+│   │   └── typing-extensions v4.16.0
+│   └── psycopg-pool v3.3.4
+│       └── typing-extensions v4.16.0
+├── openpyxl v3.1.5
+│   └── et-xmlfile v2.0.0
+├── psycopg[binary, pool] v3.3.10
+│   ├── typing-extensions v4.16.0
+│   ├── psycopg-binary v3.3.10 (extra: binary)
+│   └── psycopg-pool v3.3.4 (extra: pool) (*)
+├── pydantic v2.14.4 (*)
+├── pydantic-settings v2.16.4 (*)
+├── pypdf v6.21.4
+├── python-docx v1.2.0
+│   ├── lxml v6.2.1
+│   └── typing-extensions v4.16.0
+├── python-pptx v1.0.2
+│   ├── lxml v6.2.1
+│   ├── pillow v13.0.0
+│   ├── typing-extensions v4.16.0
+│   └── xlsxwriter v3.3.5
+├── redis v5.3.1
+│   └── pyjwt v2.15.1
+├── sqlalchemy v2.1.10 (*)
+├── structlog v25.5.0
+├── temporalio v1.38.0
+│   ├── nexus-rpc v1.6.0
+│   │   └── typing-extensions v4.16.0
+│   ├── protobuf v7.37.0
+│   ├── types-protobuf v7.35.1.20261122
+│   └── typing-extensions v4.16.0
+└── uvicorn[standard] v0.56.0
+    ├── click v8.5.1
+    ├── h11 v0.16.0
+    ├── httptools v0.9.0 (extra: standard)
+    ├── python-dotenv v1.2.4 (extra: standard)
+    ├── pyyaml v6.0.4 (extra: standard)
+    ├── uvloop v0.24.0 (extra: standard)
+    ├── watchfiles v1.3.0 (extra: standard) (*)
+    └── websockets v17.4 (extra: standard)
+(*) Package tree already displayed

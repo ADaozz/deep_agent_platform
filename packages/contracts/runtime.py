@@ -1,4 +1,4 @@
-"""Platform runtime contracts bridging Platform Domain and deep_agent_cli."""
+"""Platform runtime contracts bridging Platform Domain and Core."""
 
 from __future__ import annotations
 
@@ -7,7 +7,20 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from agent.bootstrap.runtime_settings import Settings
+    from langchain_core.language_models import BaseChatModel
+
+
+@dataclass(frozen=True, repr=False)
+class RuntimeModel:
+    """In-process binding only. Never serialize client or credential-bearing settings."""
+
+    client: BaseChatModel
+    settings: Settings | None = None
+
 
 RUN_FAILURE_MESSAGE = "任务未完成。请核对已执行的操作后再试。"
 
@@ -95,7 +108,7 @@ class RuntimeScope:
 
 @dataclass(frozen=True)
 class ContextArchiveRecord:
-    """Structured record emitted when ContextArchive offloads compacted history."""
+    """Structured record emitted from a committed checkpoint with Core message IDs."""
 
     archive_id: str
     tenant_id: str
@@ -103,9 +116,8 @@ class ContextArchiveRecord:
     conversation_id: str
     branch_id: str
     runtime_thread_id: str
-    source_node_ids: tuple[str, ...]
-    checkpoint_ref: str | None
-    offload_path: str | None
+    source_message_ids: tuple[str, ...]
+    checkpoint_ref: str
     summary: str
     constraints: tuple[str, ...] = ()
     decisions: tuple[str, ...] = ()
@@ -162,6 +174,8 @@ class ExecutionLeaseProvider(Protocol):
 @runtime_checkable
 class ContextArchiveSink(Protocol):
     """Durable sink receiving structured compaction archives for Base / Context Archive."""
+
+    def has_archive(self, scope: RuntimeScope, archive_id: str) -> bool: ...
 
     def write_archive(self, record: ContextArchiveRecord) -> None: ...
 

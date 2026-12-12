@@ -131,7 +131,8 @@ class PostgresExecutionLeaseProvider:
             conn.execute(
                 text(
                     """
-                    DELETE FROM runtime.run_leases
+                    UPDATE runtime.run_leases
+                    SET expires_at = NOW(), updated_at = NOW()
                     WHERE thread_id = :tid_thread
                       AND owner_id = :owner_id
                       AND fencing_token = :token

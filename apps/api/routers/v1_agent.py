@@ -15,9 +15,11 @@ from pydantic import BaseModel, Field
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from packages.contracts.runtime import PlatformRunStatus
 from packages.platform_core.application.agent_run_service import serialize_presentation_event
-from packages.platform_core.domain.conversations import RunCommandType
+from packages.platform_core.domain.conversations import GraphNode, RunCommandType
 
 router = APIRouter(prefix="/api/v1", tags=["v1-agent"])
+
+dev_router = APIRouter(prefix="/api/v1", tags=["development"])
 
 _SSE_TERMINAL_STATES = frozenset(
     {
@@ -27,6 +29,7 @@ _SSE_TERMINAL_STATES = frozenset(
         PlatformRunStatus.WAITING_APPROVAL,
         PlatformRunStatus.WAITING_INPUT,
         PlatformRunStatus.PAUSED,
+        PlatformRunStatus.CLEANUP_PENDING,
     }
 )
 
@@ -42,6 +45,25 @@ class CreateConversationRequest(BaseModel):
     model_id: str = "default"
     permission_mode: str = "ask"
     project_id: str | None = None
+
+
+class CompareRequest(BaseModel):
+    branches: list[str] = Field(min_length=1, max_length=16)
+
+
+class ReferenceRequest(BaseModel):
+    target_head: str = Field(min_length=1, max_length=128)
+    sources: dict[str, str] = Field(min_length=1, max_length=16)
+
+
+class UpdateBranchRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    archived: bool | None = None
+
+
+class ForkRequest(BaseModel):
+    node_id: str = Field(min_length=1, max_length=128)
+    name: str = Field(default="", max_length=80)
 
 
 class StartRunRequest(BaseModel):
@@ -89,11 +111,11 @@ def _serialize_run(run: Any) -> dict[str, Any]:
     }
 
 
-@router.post("/auth/dev-token")
+@dev_router.post("/auth/dev-token")
 def issue_dev_token(body: DevTokenRequest, container: ContainerDep) -> dict[str, str]:
     """Dev-only OIDC-compatible JWT issuer (disabled whenever external OIDC JWKS is configured)."""
     cfg = container.settings
-    if not cfg.enable_dev_auth or cfg.oidc_jwks_url or not cfg.oidc_hmac_secret:
+    if not cfg.dev_token_enabled or not cfg.oidc_hmac_secret:
         raise HTTPException(status_code=403, detail="Dev token endpoint is disabled in OIDC JWKS mode")
     now = datetime.now(UTC)
     sub = f"dev:{body.email.strip().lower()}"
@@ -114,7 +136,7 @@ def issue_dev_token(body: DevTokenRequest, container: ContainerDep) -> dict[str,
 
 
 @router.get("/models")
-def list_models(container: ContainerDep) -> list[dict[str, Any]]:
+def list_models(ctx: TenantCtxDep, container: ContainerDep, project_id: str | None = None) -> list[dict[str, Any]]:
     return [
         {
             "model_id": m.model_id,
@@ -123,7 +145,7 @@ def list_models(container: ContainerDep) -> list[dict[str, Any]]:
             "description": m.description,
             "supports_vision": m.supports_vision,
         }
-        for m in container.agent_run_service.list_models()
+        for m in container.agent_run_service.list_models(ctx, project_id)
     ]
 
 
@@ -267,11 +289,48 @@ def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: Contain
                 "branch_id": b.branch_id,
                 "name": b.name,
                 "head_node_id": b.head_node_id,
+                "fork_from_node_id": b.fork_from_node_id,
+                "parent_branch_id": b.parent_branch_id,
                 "is_default": b.is_default,
+                "archived": b.archived,
             }
             for b in branches
         ],
     }
+
+
+@router.get("/conversations/{conversation_id}/graph")
+def graph_nodes(conversation_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[GraphNode]:
+    return container.agent_run_service.graph_nodes(ctx, conversation_id)
+
+
+@router.post("/branches/{branch_id}/references/prepare")
+def compare_branches(
+    branch_id: str, body: CompareRequest, ctx: TenantCtxDep, container: ContainerDep,
+) -> dict[str, Any]:
+    return container.agent_run_service.compare_branches(ctx, branch_id, body.branches)
+
+
+@router.post("/branches/{branch_id}/references/commit")
+def commit_reference(
+    branch_id: str, body: ReferenceRequest, ctx: TenantCtxDep, container: ContainerDep,
+) -> dict[str, str]:
+    node = container.agent_run_service.commit_reference(ctx, branch_id, body.target_head, body.sources)
+    return {"node_id": node.node_id}
+
+
+@router.patch("/branches/{branch_id}")
+def update_branch(
+    branch_id: str, body: UpdateBranchRequest, ctx: TenantCtxDep, container: ContainerDep,
+) -> dict[str, Any]:
+    branch = container.agent_run_service.update_branch(ctx, branch_id, name=body.name, archived=body.archived)
+    return {"branch_id": branch.branch_id, "name": branch.name, "archived": branch.archived}
+
+
+@router.post("/branches/{branch_id}/forks", status_code=201)
+def fork_branch(branch_id: str, body: ForkRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, str]:
+    branch = container.agent_run_service.fork_branch(ctx, branch_id, body.node_id, body.name)
+    return {"branch_id": branch.branch_id, "name": branch.name}
 
 
 @router.get("/branches/{branch_id}/messages")
@@ -280,6 +339,7 @@ def list_branch_messages(branch_id: str, ctx: TenantCtxDep, container: Container
     return [
         {
             "node_id": m.node_id,
+            "references": m.source_heads,
             "branch_id": m.branch_id,
             "role": m.role,
             "content": m.content,

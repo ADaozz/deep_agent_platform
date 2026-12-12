@@ -1,22 +1,25 @@
-"""Background Web Agent Run orchestration service wrapping deep_agent_cli (One Harness)."""
+"""Background Web Agent Run orchestration service wrapping Core (One Harness)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Never
 
 import structlog
 from agent.runtime.contracts import RunResult
+from agent.tools.human_input import validate_human_input_values
 
 from packages.contracts.runtime import (
     RUN_FAILURE_MESSAGE,
+    ContextArchiveSink,
     PlatformRunStatus,
     PresentationEvent,
     PresentationEventType,
@@ -25,20 +28,24 @@ from packages.contracts.runtime import (
 )
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.file_service import LibraryFileService
+from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
     Branch,
     Conversation,
+    GraphNode,
     MessageNode,
     ModelOption,
     RunCommand,
     RunCommandType,
+    RunConflictError,
     RunRecord,
 )
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.ports import (
     AuditRepository,
     ConversationRepository,
+    CredentialVaultPort,
     ModelFactoryPort,
     RunEventBusPort,
     RunRepository,
@@ -47,6 +54,7 @@ from packages.platform_core.domain.ports import (
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.runtime_adapter import PlatformRunnerFactory, ScopedAgentRunner, map_run_result_status
+from packages.runtime_adapter.event_projector import approval_summary
 
 logger = structlog.get_logger(__name__)
 
@@ -180,11 +188,12 @@ class _CoalescingRunEventSink:
 
 
 class AgentRunService:
-    """Manages conversations, background deep_agent_cli runs, HITL controls, and SSE replay."""
+    """Manages conversations, background Core runs, HITL controls, and SSE replay."""
 
     def __init__(
         self,
         *,
+        tenancy: TenancyService,
         conversations: ConversationRepository,
         runs: RunRepository,
         workspaces: WorkspaceRepository,
@@ -198,9 +207,12 @@ class AgentRunService:
         sandbox_toolchain_mounts: tuple[Any, ...] = (),
         sandbox_env_set: Mapping[str, str] | None = None,
         checkpointer_factory: Callable[[TenantContext], Any] | None = None,
+        archive_sink_factory: Callable[[TenantContext], ContextArchiveSink] | None = None,
         lease_provider_factory: Callable[[TenantContext], Any] | None = None,
-        max_workers: int = 8,
+        dispatch: Callable[[dict[str, str]], None],
+        vault: CredentialVaultPort,
     ) -> None:
+        self._tenancy = tenancy
         self._conversations = conversations
         self._runs = runs
         self._workspaces = workspaces
@@ -214,23 +226,24 @@ class AgentRunService:
         self._sandbox_toolchain_mounts = sandbox_toolchain_mounts
         self._sandbox_env_set = dict(sandbox_env_set or {})
         self._checkpointer_factory = checkpointer_factory
+        self._archive_sink_factory = archive_sink_factory
         self._lease_provider_factory = lease_provider_factory
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dap-agent-run")
-        self._active_lock = Lock()
-        self._active_runners: dict[str, ScopedAgentRunner] = {}
+        self._dispatch = dispatch
+        self._vault = vault
 
-    def close(self) -> None:
-        with self._active_lock:
-            runners = list(self._active_runners.values())
-        for r in runners:
-            try:
-                r.request_cancel()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("agent_run.shutdown_cancel_failed", error_type=type(exc).__name__)
-        self._executor.shutdown(wait=True, cancel_futures=False)
+    @staticmethod
+    def _ref(run: RunRecord, command: str = "") -> dict[str, str]:
+        return {"tenant": run.tenant_id, "principal": run.principal_id, "run": run.run_id,
+                "revision": run.updated_at.isoformat(), "command": command}
 
-    def list_models(self) -> list[ModelOption]:
-        return self._models.list_models()
+    @staticmethod
+    def _input_path(run: RunRecord) -> str:
+        return f"platform/inputs/{run.tenant_id}/{run.principal_id}/{run.run_id}/{run.updated_at.isoformat()}"
+
+    def list_models(self, ctx: TenantContext, project_id: str | None = None) -> list[ModelOption]:
+        if project_id is not None:
+            self._tenancy.get_project(ctx, project_id)
+        return self._models.list_models(ctx, project_id)
 
     def _workspace_sandbox_root(self, tenant_id: str, branch_id: str) -> Path:
         root = self._runtime_data_dir / "workspaces" / tenant_id / branch_id
@@ -253,6 +266,8 @@ class AgentRunService:
         if ws is None:
             raise ResourceNotFoundError(f"Workspace '{workspace_id}' not found")
         authorize_workspace_access(ctx, ws, write=True)
+        if project_id is not None and self._tenancy.get_project(ctx, project_id).workspace_id != workspace_id:
+            raise AuthorizationError("Project does not belong to this workspace")
         if permission_mode not in {"ask", "auto", "allow"}:
             raise ValueError(f"Unsupported permission_mode: {permission_mode!r}")
 
@@ -315,7 +330,105 @@ class AgentRunService:
         if ws is None:
             raise ResourceNotFoundError(f"Workspace '{conv.workspace_id}' not found")
         authorize_workspace_access(ctx, ws, write=False)
+        if conv.project_id is not None and self._tenancy.get_project(ctx, conv.project_id).workspace_id != ws.workspace_id:
+            raise AuthorizationError("Project does not belong to this workspace")
         return conv, self._conversations.list_branches(ctx, conv.conversation_id)
+
+    def graph_nodes(self, ctx: TenantContext, conversation_id: str) -> list[GraphNode]:
+        self.get_conversation(ctx, conversation_id)
+        return self._conversations.graph_nodes(ctx, conversation_id)
+
+    def _reference_scope(self, ctx: TenantContext, target: str, sources: Sequence[str]) -> dict[str, Branch]:
+        if not sources or target in sources or len(set(sources)) != len(sources):
+            raise ValueError("Select distinct source branches")
+        branch = self._conversations.get_branch(ctx, target)
+        if branch is None:
+            raise ResourceNotFoundError("Target unavailable")
+        conv, branches = self.get_conversation(ctx, branch.conversation_id)
+        authorize_workspace_access(ctx, self._tenancy.get_workspace(ctx, conv.workspace_id), write=True)
+        if conv.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot change this conversation")
+        by_id = {b.branch_id: b for b in branches}
+        if any(key not in by_id for key in sources):
+            raise ResourceNotFoundError("Source unavailable")
+        return by_id
+
+    def compare_branches(self, ctx: TenantContext, target: str, sources: Sequence[str]) -> dict[str, Any]:
+        branches = self._reference_scope(ctx, target, sources)
+        heads: dict[str, MessageNode] = {}
+        versions: dict[str, set[str]] = {}
+        for key in (target, *sources):
+            messages = self._conversations.list_messages(ctx, key, limit=1)
+            if not messages:
+                raise RunConflictError("Empty branch")
+            heads[key] = messages[0]
+            for path, file_id in (messages[0].file_snapshot or {}).items():
+                versions.setdefault(path, set()).add(file_id)
+
+        def preview(key: str) -> dict[str, Any]:
+            return {"branch_id": key, "name": branches[key].name, "content": heads[key].content,
+                    "files": sorted(heads[key].file_snapshot or {})}
+
+        return {
+            "target": preview(target), "sources": [preview(key) for key in sources],
+            "conflicts": sorted(path for path, ids in versions.items() if len(ids) > 1),
+            "revision": {"target_head": heads[target].node_id,
+                         "sources": {key: heads[key].node_id for key in sources}},
+        }
+
+    def commit_reference(
+        self, ctx: TenantContext, target: str, target_head: str, sources: Mapping[str, str],
+    ) -> MessageNode:
+        branches = self._reference_scope(ctx, target, list(sources))
+        revision = json.dumps([ctx.tenant_id, target, target_head, sorted(sources.items())])
+        node_id = "ref_" + hashlib.sha256(revision.encode()).hexdigest()
+        latest = self._conversations.list_messages(ctx, target, limit=1)
+        if not latest:
+            raise RunConflictError("Empty branch")
+        return self._conversations.append_message(ctx, MessageNode(
+            node_id=node_id, tenant_id=ctx.tenant_id, conversation_id=branches[target].conversation_id,
+            branch_id=target, parent_node_id=target_head, role="system", source_heads=sources,
+            content="引用分支", file_snapshot=latest[0].file_snapshot,
+        ))
+
+    def update_branch(
+        self, ctx: TenantContext, branch_id: str, *, name: str | None, archived: bool | None,
+    ) -> Branch:
+        branch = self._conversations.get_branch(ctx, branch_id)
+        if branch is None:
+            raise ResourceNotFoundError("Branch unavailable")
+        conv, _ = self.get_conversation(ctx, branch.conversation_id)
+        authorize_workspace_access(ctx, self._tenancy.get_workspace(ctx, conv.workspace_id), write=True)
+        if conv.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot change this branch")
+        if (name is None and archived is None) or (name is not None and not name.strip()):
+            raise ValueError("Missing branch changes")
+        return self._conversations.update_branch(
+            ctx, branch_id, name=name.strip() if name else None, archived=archived,
+        )
+
+    def fork_branch(self, ctx: TenantContext, branch_id: str, node_id: str, name: str) -> Branch:
+        lineage = self.list_messages(ctx, branch_id)
+        node = next((m for m in lineage if m.node_id == node_id and m.role in {"user", "assistant"}), None)
+        if node is None:
+            raise ResourceNotFoundError("Message not on this branch")
+        conv, branches = self.get_conversation(ctx, node.conversation_id)
+        authorize_workspace_access(ctx, self._tenancy.get_workspace(ctx, conv.workspace_id), write=True)
+        if conv.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot fork this conversation")
+        branch = Branch(
+            branch_id=f"br_{uuid.uuid4().hex[:20]}", conversation_id=conv.conversation_id,
+            tenant_id=ctx.tenant_id, name=name.strip() or f"分支 {len(branches)}",
+            runtime_thread_id=f"th_{uuid.uuid4().hex[:20]}", parent_branch_id=branch_id,
+            fork_from_node_id=node_id, head_node_id=node_id,
+        )
+        root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+        try:
+            self._files.restore_snapshot(ctx, root, node.file_snapshot or {})
+            return self._conversations.create_branch(ctx, branch)
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
 
     def list_messages(self, ctx: TenantContext, branch_id: str) -> list[MessageNode]:
         branch = self._conversations.get_branch(ctx, branch_id)
@@ -328,6 +441,7 @@ class AgentRunService:
         run = self._runs.get_run(ctx, run_id)
         if run is None:
             raise ResourceNotFoundError(f"Run '{run_id}' not found")
+        self.get_conversation(ctx, run.conversation_id)
         return run
 
     def list_runs_for_branch(self, ctx: TenantContext, branch_id: str) -> list[RunRecord]:
@@ -367,7 +481,14 @@ class AgentRunService:
             raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
         conv, _branches = self.get_conversation(ctx, branch.conversation_id)
 
+        if ctx.principal_id != conv.owner_principal_id:
+            raise AuthorizationError("Only the conversation owner can start a private run")
         effective_model = model_id or conv.model_id
+        options = self.list_models(ctx, conv.project_id)
+        if effective_model == "default" and options:
+            effective_model = options[0].model_id
+        if effective_model not in {option.model_id for option in options}:
+            raise ValueError("Model is not configured")
         effective_perm = permission_mode or conv.permission_mode
         if effective_perm not in {"ask", "auto", "allow"}:
             raise ValueError(f"Unsupported permission_mode: {effective_perm!r}")
@@ -375,32 +496,7 @@ class AgentRunService:
         if effective_effort not in {"default", "quick", "think", "deep"}:
             raise ValueError(f"Unsupported reasoning_effort: {effective_effort!r}")
 
-        sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
-        attachment_refs, baseline_hashes = self._files.materialize_attachments_to_workspace(
-            ctx,
-            workspace_id=conv.workspace_id,
-            attachment_ids=attachment_ids,
-            sandbox_workspace_root=sandbox_root,
-        )
-
-        # Auto-title new conversations from the first user prompt.
-        if conv.title == "New Conversation" and clean_prompt:
-            self._conversations.update_conversation_title(ctx, conv.conversation_id, clean_prompt[:48])
-
         run_id = f"run_{uuid.uuid4().hex[:20]}"
-        user_msg = MessageNode(
-            node_id=f"msg_{uuid.uuid4().hex[:20]}",
-            conversation_id=conv.conversation_id,
-            branch_id=branch.branch_id,
-            tenant_id=ctx.tenant_id,
-            parent_node_id=branch.head_node_id,
-            role="user",
-            content=clean_prompt,
-            attachments=attachment_refs,
-            run_id=run_id,
-        )
-        self._conversations.append_message(ctx, user_msg)
-
         run = RunRecord(
             run_id=run_id,
             tenant_id=ctx.tenant_id,
@@ -412,26 +508,51 @@ class AgentRunService:
             model_id=effective_model,
             permission_mode=effective_perm,
             reasoning_effort=effective_effort,
+            skill_versions={pin.skill_id: pin.version for pin in self._builtin_skills},
             prompt_text=clean_prompt,
         )
         created_run = self._runs.create_run(ctx, run)
 
-        # Enrich prompt with materialized file locations (clean references, no raw base64).
-        effective_input = clean_prompt
-        if attachment_refs:
-            listed = "\n".join(f"- files/{ref.filename} ({ref.content_type}, {ref.size_bytes} bytes)" for ref in attachment_refs)
-            effective_input = f"{clean_prompt}\n\n[Attached files available in workspace]:\n{listed}"
+        try:
+            # The previous turn could have committed a new head during model resolution.
+            branch = self._conversations.get_branch(ctx, branch_id)
+            if branch is None:
+                raise ResourceNotFoundError("Branch no longer available")
+            sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+            attachment_refs, hashes = self._files.materialize_attachments_to_workspace(
+                ctx,
+                workspace_id=conv.workspace_id,
+                attachment_ids=attachment_ids,
+                sandbox_workspace_root=sandbox_root,
+            )
 
-        self._executor.submit(
-            self._execute_turn_background,
-            ctx=ctx,
-            conv=conv,
-            branch=branch,
-            run=created_run,
-            sandbox_root=sandbox_root,
-            baseline_hashes=baseline_hashes,
-            action=lambda runner: runner.invoke(effective_input),
-        )
+            # Auto-title new conversations from the first user prompt.
+            if conv.title == "New Conversation" and clean_prompt:
+                self._conversations.update_conversation_title(ctx, conv.conversation_id, clean_prompt[:48])
+
+            previous = self._conversations.list_messages(ctx, branch_id, limit=1)
+            snapshot = dict(previous[0].file_snapshot or {}) if previous else {}
+            snapshot.update({f"files/{a.filename}": a.file_id for a in attachment_refs})
+            user_msg = MessageNode(
+                node_id=f"msg_{uuid.uuid4().hex[:20]}",
+                conversation_id=conv.conversation_id,
+                branch_id=branch.branch_id,
+                tenant_id=ctx.tenant_id,
+                parent_node_id=branch.head_node_id,
+                role="user",
+                content=clean_prompt,
+                attachments=attachment_refs,
+                file_snapshot={key: value for key, value in snapshot.items() if key in hashes},
+                run_id=run_id,
+            )
+            self._conversations.append_message(ctx, user_msg)
+
+            self._dispatch(self._ref(created_run))
+        except Exception:
+            self._runs.update_run_state(
+                ctx, run_id, status=PlatformRunStatus.FAILED, error_message=RUN_FAILURE_MESSAGE, completed=True, expected=created_run,
+            )
+            raise
         return created_run
 
     def submit_command(
@@ -444,8 +565,43 @@ class AgentRunService:
         payload: Mapping[str, Any] | None = None,
     ) -> RunCommand:
         run = self.get_run(ctx, run_id)
-        if run.principal_id != ctx.principal_id and ctx.role.value != "org_admin":
-            raise AuthorizationError("Only the run owner or org_admin can control this run")
+        if run.principal_id != ctx.principal_id:
+            raise AuthorizationError("Only the run owner can control this run")
+
+        # Only persist structured control data. Form submissions use the non-persisted channel.
+        data = dict(payload or {})
+        allowed = {
+            RunCommandType.STEER: {"text"},
+            RunCommandType.FOLLOW_UP: {"text"},
+            RunCommandType.APPROVE_TOOL: {"tool_call_id"},
+            RunCommandType.REJECT_TOOL: {"tool_call_id", "message"},
+            RunCommandType.DECIDE_TOOLS: {"decisions"},
+            RunCommandType.PAUSE: set(),
+            RunCommandType.CANCEL: set(),
+            RunCommandType.CONTINUE: set(),
+        }
+        if command_type not in allowed or data.keys() - allowed[command_type]:
+            raise ValueError("Invalid control payload")
+        if command_type is RunCommandType.DECIDE_TOOLS:
+            decisions = data.get("decisions")
+            if not isinstance(decisions, list) or not decisions or any(
+                not isinstance(item, dict)
+                or item.keys() - {"decision", "message", "tool_call_id"}
+                or not all(isinstance(v, str) for v in item.values())
+                or not item.get("tool_call_id")
+                or item.get("decision") not in ("approve", "reject")
+                for item in decisions
+            ):
+                raise ValueError("Invalid tool decisions")
+        elif not all(isinstance(value, str) for value in data.values()):
+            raise ValueError("Invalid control value")
+
+        if command_type in {RunCommandType.STEER, RunCommandType.FOLLOW_UP} and not data.get("text", "").strip():
+            raise ValueError("Control command requires non-empty text")
+        if command_type in {RunCommandType.APPROVE_TOOL, RunCommandType.REJECT_TOOL} and not data.get("tool_call_id"):
+            raise ValueError("Approval requires a tool call ID")
+        if not idempotency_key.strip():
+            raise ValueError("Missing idempotency key")
 
         cmd = RunCommand(
             command_id=f"cmd_{uuid.uuid4().hex[:20]}",
@@ -454,80 +610,80 @@ class AgentRunService:
             principal_id=ctx.principal_id,
             idempotency_key=idempotency_key.strip(),
             command_type=command_type,
-            payload=dict(payload or {}),
+            payload=data,
         )
         stored, created = self._runs.record_command(ctx, cmd)
         if not created:
-            return stored  # Idempotent replay — never execute duplicate side effects.
+            if stored.command_type != command_type or stored.payload != data or stored.status == "failed":
+                raise RunConflictError("Command key already used or rejected")
+            return stored
 
-        with self._active_lock:
-            live_runner = self._active_runners.get(run.run_id)
+        def conflict() -> Never:
+            self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+            raise RunConflictError("Command does not match the current run state")
 
-        # Immediate in-flight commands
+        if run.completed_at is not None:
+            conflict()
         if command_type is RunCommandType.CANCEL:
-            if live_runner is not None:
-                live_runner.request_cancel()
+            if run.status is PlatformRunStatus.RUNNING:
+                return stored
+            elif run.status in {PlatformRunStatus.PAUSED, PlatformRunStatus.WAITING_INPUT,
+                                PlatformRunStatus.WAITING_APPROVAL, PlatformRunStatus.QUEUED}:
+                if self._runs.update_run_state(
+                    ctx, run.run_id, status=PlatformRunStatus.CANCELLED, completed=True, expected=run,
+                ) is None:
+                    conflict()
             else:
-                self._runs.update_run_state(ctx, run.run_id, status=PlatformRunStatus.CANCELLED, completed=True)
+                conflict()
             self._runs.mark_command_processed(ctx, stored.command_id)
             return stored
 
-        if command_type is RunCommandType.PAUSE:
-            if live_runner is not None:
-                live_runner.request_pause()
-            self._runs.mark_command_processed(ctx, stored.command_id)
+        if command_type in {RunCommandType.PAUSE, RunCommandType.STEER, RunCommandType.FOLLOW_UP}:
+            if run.status is not PlatformRunStatus.RUNNING:
+                conflict()
             return stored
 
-        if command_type is RunCommandType.STEER:
-            text = str((payload or {}).get("text") or "").strip()
-            if not text:
-                raise ValueError("steer command requires non-empty text")
-            if live_runner is not None:
-                live_runner.steer(text)
-            self._runs.mark_command_processed(ctx, stored.command_id)
-            return stored
+        if command_type is RunCommandType.CONTINUE:
+            if run.status is not PlatformRunStatus.PAUSED:
+                conflict()
+        else:
+            pending = (run.pending_interaction or {}).get("pending_tool_calls", [])
+            pending_ids = {item["tool_call_id"] for item in pending}
+            requested = [item["tool_call_id"] for item in data.get("decisions", [data])]
+            if run.status is not PlatformRunStatus.WAITING_APPROVAL or not set(requested) <= pending_ids:
+                conflict()
+            if command_type is RunCommandType.DECIDE_TOOLS and (
+                len(requested) != len(pending_ids) or set(requested) != pending_ids
+            ):
+                conflict()
 
-        if command_type is RunCommandType.FOLLOW_UP:
-            text = str((payload or {}).get("text") or "").strip()
-            if not text:
-                raise ValueError("follow_up command requires non-empty text")
-            if live_runner is not None:
-                live_runner.follow_up(text)
-            self._runs.mark_command_processed(ctx, stored.command_id)
-            return stored
-
-        # Resume commands (approve_tool, reject_tool, decide_tools, submit_human_input, continue)
-        action = self._build_resume_action(command_type, payload or {})
-        self._queue_resume(ctx=ctx, run=run, action=action, command_id=stored.command_id)
+        # Resume commands (approve_tool, reject_tool, decide_tools, continue)
+        self._queue_resume(ctx=ctx, run=run, command_id=stored.command_id)
         return stored
 
     def _queue_resume(
-        self,
-        *,
-        ctx: TenantContext,
-        run: RunRecord,
-        action: Callable[[ScopedAgentRunner], RunResult],
-        command_id: str | None = None,
+        self, *, ctx: TenantContext, run: RunRecord, command_id: str = "",
+        form: dict[str, Any] | None = None,
     ) -> None:
-        branch = self._conversations.get_branch(ctx, run.branch_id)
-        if branch is None:
-            raise ResourceNotFoundError(f"Branch '{run.branch_id}' not found")
-        conv, _ = self.get_conversation(ctx, run.conversation_id)
-        sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
-        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
-
-        baseline_hashes = snapshot_workspace_files_hashes(sandbox_root)
-        self._executor.submit(
-            self._execute_turn_background,
-            ctx=ctx,
-            conv=conv,
-            branch=branch,
-            run=run,
-            sandbox_root=sandbox_root,
-            baseline_hashes=baseline_hashes,
-            action=action,
-            command_id=command_id,
+        claimed = self._runs.update_run_state(
+            ctx, run.run_id, status=PlatformRunStatus.RECOVERING, expected=run,
         )
+        if claimed is None:
+            if command_id:
+                self._runs.mark_command_processed(ctx, command_id, status="failed")
+            raise RunConflictError("This interaction has already changed")
+        try:
+            if form is not None:
+                self._vault.put_secret(self._input_path(claimed), form)
+            self._dispatch(self._ref(claimed, command_id))
+        except Exception:
+            restored = self._runs.update_run_state(
+                ctx, run.run_id, status=run.status, pending_interaction=run.pending_interaction,
+                expected=claimed,
+            )
+            if restored and form is not None:
+                self._vault.delete_secret(self._input_path(claimed))
+            raise
 
     def submit_human_input_secure(
         self,
@@ -539,26 +695,28 @@ class AgentRunService:
     ) -> None:
         """Resume a human-input interrupt without persisting secret values.
 
-        Secret fields travel separately to deep_agent_cli's SecretStore; they are never written
+        Secret fields travel separately to Core's SecretStore; they are never written
         to run_commands, chat messages, audit metadata, or the ordinary run event stream.
         """
         run = self.get_run(ctx, run_id)
-        if run.principal_id != ctx.principal_id and ctx.role.value != "org_admin":
-            raise AuthorizationError("Only the run owner or org_admin can submit input for this run")
+        if run.principal_id != ctx.principal_id:
+            raise AuthorizationError("Only the run owner can submit input for this run")
         if run.status is not PlatformRunStatus.WAITING_INPUT:
             raise ValueError("Run is not waiting for human input")
 
         secret_map = {str(key): str(value) for key, value in (secrets or {}).items()}
-        if overlap := set(secret_map) & set(values):
-            raise ValueError(f"Secret fields must not be submitted in plain values: {', '.join(sorted(overlap))}")
+        prompt = (run.pending_interaction or {}).get("prompt") or {}
+        fields = prompt.get("fields") or []
+        secret_ids = {f["id"] for f in fields if f["type"] == "secret"}
+        public_ids = {f["id"] for f in fields if f["type"] != "secret"}
+        if secret_map.keys() - secret_ids or values.keys() - public_ids or secret_ids & public_ids:
+            raise ValueError("Input fields do not match the pending form")
+        validate_human_input_values({**values, **secret_map}, prompt)
 
         self._queue_resume(
             ctx=ctx,
             run=run,
-            action=lambda runner: runner.submit_human_input(
-                dict(values),
-                secrets=secret_map or None,
-            ),
+            form={"values": dict(values), "secrets": secret_map},
         )
         self._audits.append(
             ctx,
@@ -581,57 +739,93 @@ class AgentRunService:
     ) -> Callable[[ScopedAgentRunner], RunResult]:
         if command_type is RunCommandType.APPROVE_TOOL:
             tcid = str(payload.get("tool_call_id") or "")
-            if not tcid:
-                raise ValueError("approve_tool requires tool_call_id")
             return lambda r: r.approve_tool(tcid)
         if command_type is RunCommandType.REJECT_TOOL:
             tcid = str(payload.get("tool_call_id") or "")
-            if not tcid:
-                raise ValueError("reject_tool requires tool_call_id")
             msg = payload.get("message")
             return lambda r: r.reject_tool(tcid, str(msg) if msg else None)
         if command_type is RunCommandType.DECIDE_TOOLS:
             decisions = list(payload.get("decisions") or [])
-            if not decisions:
-                raise ValueError("decide_tools requires non-empty decisions")
             return lambda r: r.decide_tools(decisions)
-        if command_type is RunCommandType.SUBMIT_HUMAN_INPUT:
-            values = dict(payload.get("values") or {})
-            return lambda r: r.submit_human_input(values)
         if command_type is RunCommandType.CONTINUE:
             return lambda r: r.continue_run()
         raise ValueError(f"Unsupported resume command: {command_type}")
 
-    def _execute_turn_background(
-        self,
-        *,
-        ctx: TenantContext,
-        conv: Conversation,
-        branch: Branch,
-        run: RunRecord,
-        sandbox_root: Path,
-        baseline_hashes: dict[str, str],
-        action: Callable[[ScopedAgentRunner], RunResult],
-        command_id: str | None = None,
+    def deliver_controls(self, ctx: TenantContext, runner: ScopedAgentRunner) -> None:
+        for cmd in self._runs.controls(ctx, runner.scope.run_id):
+            if cmd.command_type is RunCommandType.CANCEL:
+                runner.request_cancel()
+            elif cmd.command_type is RunCommandType.PAUSE:
+                runner.request_pause()
+            elif cmd.command_type is RunCommandType.STEER:
+                runner.steer(cmd.payload["text"])
+            elif cmd.command_type is RunCommandType.FOLLOW_UP:
+                runner.follow_up(cmd.payload["text"])
+            self._runs.mark_command_processed(ctx, cmd.command_id)
+
+    def execute_turn(
+        self, ctx: TenantContext, ref: dict[str, str], monitor: Callable[[ScopedAgentRunner], Any],
     ) -> None:
+        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
+
+        run = self.get_run(ctx, ref["run"])
+        if run.principal_id != ctx.principal_id or run.updated_at.isoformat() != ref["revision"]:
+            return
+        if run.status not in (PlatformRunStatus.QUEUED, PlatformRunStatus.RECOVERING):
+            return
+        command_id = ref["command"] or None
         initial_seq = self._runs.get_last_sequence(ctx, run.run_id)
         sink = _CoalescingRunEventSink(
             ctx=ctx,
             run_id=run.run_id,
-            conversation_id=conv.conversation_id,
-            branch_id=branch.branch_id,
+            conversation_id=run.conversation_id,
+            branch_id=run.branch_id,
             runs=self._runs,
             event_bus=self._bus,
             initial_sequence=initial_seq,
         )
         runner: ScopedAgentRunner | None = None
         try:
-            self._runs.update_run_state(ctx, run.run_id, status=PlatformRunStatus.PREPARING, started=True)
+            if self._runs.update_run_state(
+                ctx, run.run_id, status=PlatformRunStatus.PREPARING, started=True, expected=run,
+            ) is None:
+                return
+            conv, branches = self.get_conversation(ctx, run.conversation_id)
+            branch = next(b for b in branches if b.branch_id == run.branch_id)
+            ws = self._tenancy.get_workspace(ctx, conv.workspace_id)
+            authorize_workspace_access(ctx, ws, write=True)
+            if conv.owner_principal_id != ctx.principal_id or branch.runtime_thread_id != run.runtime_thread_id:
+                raise AuthorizationError("Invalid execution scope")
+            sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+            pins = tuple(
+                pin for pin in self._builtin_skills if run.skill_versions.get(pin.skill_id) == pin.version
+            )
+            if len(pins) != len(run.skill_versions):
+                raise AuthorizationError("Pinned skill version unavailable")
+            if run.status is PlatformRunStatus.QUEUED:
+                message = self._runs.input_message(ctx, run.run_id)
+                prompt = run.prompt_text
+                if message.attachments:
+                    listed = "\n".join(
+                        f"- files/{a.filename} ({a.content_type}, {a.size_bytes} bytes)" for a in message.attachments
+                    )
+                    prompt += f"\n\n[Attached files available in workspace]:\n{listed}"
+                action = lambda r: r.invoke(prompt)
+            elif command_id:
+                cmd = self._runs.get_command(ctx, run.run_id, command_id)
+                action = self._build_resume_action(cmd.command_type, cmd.payload)
+            else:
+                path = self._input_path(run)
+                form = self._vault.get_secret(path)
+                if form is None:
+                    raise ValueError("Missing form")
+                self._vault.delete_secret(path)
+                action = lambda r: r.submit_human_input(form["values"], secrets=form["secrets"] or None)
             lease_provider = self._lease_provider_factory(ctx) if self._lease_provider_factory else None
             factory = PlatformRunnerFactory(
                 runtime_data_dir=self._runtime_data_dir,
                 lease_provider=lease_provider,
-                owner_id=f"api-worker-{run.run_id}",
+                owner_id=f"agent-worker-{run.run_id}",
             )
             scope = RuntimeScope(
                 tenant_id=ctx.tenant_id,
@@ -644,10 +838,12 @@ class AgentRunService:
                 workspace_root=sandbox_root,
                 sandbox_mode="restricted",
                 permission_mode=run.permission_mode,
-                skill_pins=self._builtin_skills,
+                skill_pins=pins,
             )
             model = self._models.build_model(
                 run.model_id,
+                ctx=ctx,
+                project_id=conv.project_id,
                 session_id=branch.runtime_thread_id,
                 reasoning_effort=run.reasoning_effort,
             )
@@ -655,17 +851,25 @@ class AgentRunService:
 
             runner = factory.create_runner(
                 scope=scope,
-                model=model,
+                model=model.client,
+                settings=model.settings,
                 checkpointer=checkpointer,
+                archive_sink=self._archive_sink_factory(ctx) if self._archive_sink_factory else None,
                 event_sink=sink,
                 extra_read_only_mounts=self._sandbox_toolchain_mounts,
                 sandbox_env_set=self._sandbox_env_set,
             )
-            with self._active_lock:
-                self._active_runners[run.run_id] = runner
-
+            if branch.fork_from_node_id and run.status is PlatformRunStatus.QUEUED and not runner.has_checkpoint():
+                history = self._conversations.list_messages(ctx, branch.branch_id)
+                if not history or history[-1].node_id != message.node_id:
+                    raise RunConflictError("Fork head changed")
+                runner.seed_history([(m.node_id, m.role, m.content) for m in history[:-1]])
+            baseline_hashes = snapshot_workspace_files_hashes(sandbox_root)
             self._runs.update_run_state(ctx, run.run_id, status=PlatformRunStatus.RUNNING)
-            result = action(runner)
+            with monitor(runner):
+                result = action(runner)
+            if not runner.lease.heartbeat():
+                raise RuntimeError("Execution ownership lost")
             sink.flush()
 
             # Capture any new/modified deliverables in `<workspace>/files/` as versioned Artifacts.
@@ -700,7 +904,7 @@ class AgentRunService:
                         {
                             "tool_call_id": c.get("toolCallId") or c.get("tool_call_id") or "",
                             "name": c.get("name") or "",
-                            "description": c.get("description") or f"操作：{c.get('name', 'tool')}",
+                            "description": approval_summary(c),
                         }
                         for c in (result.pending_tool_calls or ())
                     ],
@@ -718,13 +922,17 @@ class AgentRunService:
             }
 
             if final_status is PlatformRunStatus.COMPLETED and (result.output or captured):
-                fresh_branch = self._conversations.get_branch(ctx, branch.branch_id)
+                source = self._runs.input_message(ctx, run.run_id)
+                snapshot = dict(source.file_snapshot or {})
+                snapshot.update({art.relative_path: ver.file_id for art, ver in captured})
+                hashes = snapshot_workspace_files_hashes(sandbox_root)
                 assistant_msg = MessageNode(
                     node_id=f"msg_{uuid.uuid4().hex[:20]}",
                     conversation_id=conv.conversation_id,
                     branch_id=branch.branch_id,
                     tenant_id=ctx.tenant_id,
-                    parent_node_id=fresh_branch.head_node_id if fresh_branch else None,
+                    parent_node_id=source.node_id,
+                    file_snapshot={key: value for key, value in snapshot.items() if key in hashes},
                     role="assistant",
                     content=result.output or "已生成产物文件。",
                     run_id=run.run_id,
@@ -763,8 +971,6 @@ class AgentRunService:
             if command_id is not None:
                 self._runs.mark_command_processed(ctx, command_id, status="failed")
         finally:
-            with self._active_lock:
-                self._active_runners.pop(run.run_id, None)
             if runner is not None:
                 try:
                     runner.close()

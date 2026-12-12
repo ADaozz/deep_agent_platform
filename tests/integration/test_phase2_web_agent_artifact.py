@@ -2,7 +2,7 @@
 
 Verifies:
 - Real Excel (.xlsx), Word (.docx), PDF (.pdf), PNG (.png) uploads & Base Library reuse
-- Real deep_agent_cli AgentRunner execution in Bubblewrap with read-only pinned Office Skills
+- Real deep-agent-core AgentRunner execution in Bubblewrap with read-only pinned Office Skills
 - Real HITL approval -> idempotent resume -> usable .docx deliverable -> LibreOffice PDF preview
 - Attention Management (zero raw tool args/stdout/thinking in SSE) & Last-Event-ID reconnect
 - Background execution survival without an open SSE connection
@@ -15,6 +15,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
 import openpyxl
@@ -27,12 +28,14 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 from PIL import Image
-from pypdf import PdfWriter
+from pptx import Presentation
+from pypdf import PdfReader, PdfWriter
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.main import create_app
-from apps.api.settings import PlatformSettings
+from packages.contracts.runtime import RuntimeModel
 from packages.platform_core.domain.conversations import ModelOption
+from packages.platform_core.domain.tenancy import TenantContext
 
 
 def _make_sample_xlsx() -> bytes:
@@ -72,7 +75,7 @@ def _make_sample_png() -> bytes:
 
 
 class OfficeDeliverableChatModel(BaseChatModel):
-    """Scripted chat model that inspects all 4 real uploaded files and creates a real .docx artifact."""
+    """Scripted chat model that inspects all 4 real uploaded files and creates three Office artifacts."""
 
     @property
     def _llm_type(self) -> str:
@@ -109,6 +112,10 @@ class OfficeDeliverableChatModel(BaseChatModel):
                 "out.add_heading('Q1 Platform Report', level=1); "
                 "out.add_paragraph(f'Budget={val}; Pages={pages}; Image={size}; SkillRO={skill_ok}; Brief={brief}'); "
                 "out.save('files/summary_report.docx'); "
+                "from pptx import Presentation; "
+                "deck = Presentation(); slide = deck.slides.add_slide(deck.slide_layouts[0]); "
+                "slide.shapes.title.text = f'Budget={val}'; deck.save('files/summary.pptx'); "
+                "book = openpyxl.Workbook(); book.active['A1'] = val; book.save('files/summary.xlsx'); "
                 "print('INTERNAL_RAW_STDOUT_DO_NOT_LEAK', val)\""
             )
             return ChatResult(
@@ -133,7 +140,7 @@ class OfficeDeliverableChatModel(BaseChatModel):
 
 
 class TestModelFactory:
-    def list_models(self) -> list[ModelOption]:
+    def list_models(self, ctx: TenantContext, project_id: str | None = None) -> list[ModelOption]:
         return [
             ModelOption(
                 model_id="default",
@@ -147,21 +154,26 @@ class TestModelFactory:
         self,
         model_id: str,
         *,
+        ctx: TenantContext,
+        project_id: str | None = None,
         session_id: str | None = None,
         reasoning_effort: str | None = None,
-    ) -> BaseChatModel:
+    ) -> RuntimeModel:
         del model_id, session_id, reasoning_effort
-        return OfficeDeliverableChatModel()
+        return RuntimeModel(OfficeDeliverableChatModel())
 
 
 @pytest.fixture(scope="module")
 def phase2_env() -> Iterator[tuple[PlatformContainer, TestClient]]:
-    container = build_container(PlatformSettings(), model_factory=TestModelFactory())
-    app = create_app(container=container)
-    client = TestClient(app)
-    yield container, client
-    client.close()
-    container.close()
+    from tests.integration.worker_process import isolated_worker
+
+    with isolated_worker(TestModelFactory()) as settings:
+        container = build_container(settings, model_factory=TestModelFactory())
+        app = create_app(container=container)
+        client = TestClient(app)
+        yield container, client
+        client.close()
+        container.close()
 
 
 def _parse_sse_lines(raw_text: str) -> list[dict[str, Any]]:
@@ -273,13 +285,27 @@ def test_gate2_real_attachments_hitl_artifact_preview_and_sse_reconnect(
     assert waiting["status"] == "WAITING_APPROVAL", f"Unexpected status: {waiting}"
     pending = waiting["pending_interaction"]["pending_tool_calls"]
     assert len(pending) == 1
+    assert pending[0]["description"] == "执行 Python 代码"
+    assert "args" not in pending[0]
     tool_call_id = pending[0]["tool_call_id"]
+
+    competing = client.post(
+        f"/api/v1/branches/{branch_id}/runs", headers=hdrs,
+        json={"prompt": "不得写入历史", "attachment_ids": ["invalid-file"]},
+    )
+    assert competing.status_code == 409
+    assert len(client.get(f"/api/v1/branches/{branch_id}/messages", headers=hdrs).json()) == 1
 
     # 4. Approve tool call with idempotency key (and replay identical key to verify idempotency)
     decision_body = {
         "idempotency_key": f"approve-{tag}",
         "decisions": [{"tool_call_id": tool_call_id, "decision": "approve"}],
     }
+    invalid = client.post(
+        f"/api/v1/approvals/{run_id}/decisions", headers=hdrs,
+        json={"idempotency_key": f"old-{tag}", "decisions": [{"tool_call_id": "stale", "decision": "approve"}]},
+    )
+    assert invalid.status_code == 409
     d1 = client.post(f"/api/v1/approvals/{run_id}/decisions", headers=hdrs, json=decision_body)
     d2 = client.post(f"/api/v1/approvals/{run_id}/decisions", headers=hdrs, json=decision_body)
     assert d1.status_code == 202 and d2.status_code == 202
@@ -306,7 +332,8 @@ def test_gate2_real_attachments_hitl_artifact_preview_and_sse_reconnect(
 
     # ArtifactAvailable MUST appear before the final RunCompleted!
     event_types = [e["event_type"] for e in all_events]
-    assert "ArtifactAvailable" in event_types
+    assert event_types.count("ArtifactAvailable") == 3
+    assert event_types[-1] == "RunCompleted"
     assert "RunCompleted" in event_types
     assert event_types.index("ArtifactAvailable") < len(event_types) - 1
 
@@ -322,27 +349,46 @@ def test_gate2_real_attachments_hitl_artifact_preview_and_sse_reconnect(
 
     # 6. Verify usable Deliverable Artifact (.docx) + real LibreOffice PDF Preview!
     arts = client.get("/api/v1/artifacts", headers=hdrs, params={"conversation_id": conv_id}).json()
-    assert len(arts) == 1
-    art = arts[0]
-    assert art["filename"] == "summary_report.docx"
-
-    dl = client.get(f"/api/v1/artifacts/{art['artifact_id']}/download", headers=hdrs)
-    assert dl.status_code == 200
-    parsed_doc = Document(io.BytesIO(dl.content))
+    assert len(arts) == 3
+    assert {item["filename"] for item in arts} == {"summary_report.docx", "summary.xlsx", "summary.pptx"}
+    files = {}
+    for art in arts:
+        url = f"/api/v1/artifacts/{art['artifact_id']}"
+        dl = client.get(url + "/download", headers=hdrs)
+        assert dl.status_code == 200
+        files[art["filename"]] = io.BytesIO(dl.content)
+        preview = client.get(url + "/preview", headers=hdrs)
+        assert preview.status_code == 200
+        assert preview.headers["content-type"].startswith("application/pdf")
+        assert preview.content.startswith(b"%PDF-")
+        assert len(PdfReader(io.BytesIO(preview.content)).pages) >= 1
+    assert openpyxl.load_workbook(files["summary.xlsx"]).active["A1"].value == 125000
+    assert Presentation(files["summary.pptx"]).slides[0].shapes.title.text == "Budget=125000"
+    parsed_doc = Document(files["summary_report.docx"])
     full_doc_text = "\n".join(p.text for p in parsed_doc.paragraphs)
     assert "Budget=125000" in full_doc_text
     assert "Pages=1" in full_doc_text
     assert "Image=(64, 64)" in full_doc_text
     assert "SkillRO=True" in full_doc_text
 
-    # LibreOffice PDF preview check
-    preview = client.get(f"/api/v1/artifacts/{art['artifact_id']}/preview", headers=hdrs)
-    assert preview.status_code == 200
-    assert preview.headers["content-type"].startswith("application/pdf")
-    assert preview.content.startswith(b"%PDF-")
+    stale = client.post(
+        f"/api/v1/approvals/{run_id}/decisions", headers=hdrs,
+        json={**decision_body, "idempotency_key": f"stale-{tag}"},
+    )
+    assert stale.status_code == 409
+    assert client.get(f"/api/v1/runs/{run_id}", headers=hdrs).json()["status"] == "COMPLETED"
 
     # 7. Verify conversation messages persisted cleanly (user with 4 attachments + assistant answer)
     msgs = client.get(f"/api/v1/branches/{branch_id}/messages", headers=hdrs).json()
     assert len(msgs) == 2
     assert msgs[0]["role"] == "user" and len(msgs[0]["attachments"]) == 4
     assert msgs[1]["role"] == "assistant" and "summary_report.docx" in msgs[1]["content"]
+
+    # An assistant fork restores exported files without repeating the generating command.
+    forked = client.post(f"/api/v1/branches/{branch_id}/forks", headers=hdrs, json={"node_id": msgs[1]["node_id"]})
+    assert forked.status_code == 201
+    child = forked.json()["branch_id"]
+    inherited = Path(_container.settings.runtime_data_dir) / "workspaces" / tenant_id / child / "files"
+    for name, data in files.items():
+        assert (inherited / name).read_bytes() == data.getvalue()
+    assert client.get(f"/api/v1/branches/{child}/runs", headers=hdrs).json() == []

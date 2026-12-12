@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shlex
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from agent.runtime.contracts import RunEvent, RunResult
@@ -36,8 +38,58 @@ _WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 _SEARCH_TOOLS = frozenset({"web_search", "web_fetch", "knowledge_search"})
 
 
+def approval_summary(call: Mapping[str, Any]) -> str:
+    """Describe only recognized actions. Never treat a label as an authorization decision."""
+    name = call.get("name")
+    if name in _READ_TOOLS:
+        return "读取工作区文件"
+    if name in _WRITE_TOOLS or name == "apply_patch":
+        return "修改工作区文件"
+    if name in _SEARCH_TOOLS:
+        return "检索相关资料"
+    if name == "delete_file":
+        return "删除工作区文件"
+    if name == "start_task":
+        return "委派子任务"
+    if name != "execute":
+        return "调用外部工具"
+
+    fallback = "运行工作区命令"
+    args = call.get("args")
+    command = args.get("command") if isinstance(args, Mapping) else None
+    if not isinstance(command, str) or any(c in command for c in "\r\n$`"):
+        return fallback
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        return fallback
+    if not words or any(word and not word.strip(lexer.punctuation_chars) for word in words):
+        return fallback
+    if words[:2] == ["uv", "run"]:
+        words = words[2:]
+    if words[:1] in (["python"], ["python3"]):
+        if words[1:2] == ["-m"]:
+            words = words[2:]
+        elif words[1:2] == ["-c"]:
+            return "执行 Python 代码"
+    if words[:1] == ["pytest"]:
+        return "运行 Python 测试"
+    if words[:1] == ["rm"]:
+        return "删除工作区文件或目录"
+    if words[:2] in (["npm", "ci"], ["npm", "install"], ["pip", "install"], ["uv", "sync"]):
+        return "安装项目依赖"
+    if words[:3] == ["npm", "run", "build"]:
+        return "构建项目"
+    if words[:2] == ["npm", "test"]:
+        return "运行项目测试"
+    return fallback
+
+
 def map_run_result_status(status: str) -> PlatformRunStatus:
-    """Map deep_agent_cli RunResult.status to PlatformRunStatus."""
+    """Map Core RunResult.status to PlatformRunStatus."""
     mapping = {
         "completed": PlatformRunStatus.COMPLETED,
         "failed": PlatformRunStatus.FAILED,
@@ -51,7 +103,7 @@ def map_run_result_status(status: str) -> PlatformRunStatus:
 
 
 class PresentationProjector:
-    """Projects raw deep_agent_cli RunEvent & delta streams into Level 0/1 PresentationEvents.
+    """Projects raw Core RunEvent & delta streams into Level 0/1 PresentationEvents.
 
     Design guarantees:
     - Deterministic, zero-LLM projection.

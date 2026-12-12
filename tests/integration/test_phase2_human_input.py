@@ -1,11 +1,12 @@
 """Phase 2 — secure structured human input integration test.
 
-Exercises the real FastAPI endpoint, deep_agent_cli request_human_input interrupt,
+Exercises the real FastAPI endpoint, Core request_human_input interrupt,
 SecretStore submission, and the PostgreSQL/audit no-plaintext invariant.
 """
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from collections.abc import Iterator, Sequence
@@ -22,8 +23,9 @@ from sqlalchemy import text
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.main import create_app
-from apps.api.settings import PlatformSettings
+from packages.contracts.runtime import RuntimeModel
 from packages.platform_core.domain.conversations import ModelOption
+from packages.platform_core.domain.tenancy import TenantContext
 
 SECRET_VALUE = "super-secret-value-phase2"
 
@@ -47,6 +49,8 @@ class HumanInputChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         del stop, run_manager, kwargs
+        if os.environ.get("DAP_TEST_SLOW_TURN"):
+            time.sleep(5)
         if any(message.type == "tool" for message in messages):
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="human-input-complete"))])
         return ChatResult(
@@ -84,27 +88,32 @@ class HumanInputChatModel(BaseChatModel):
 
 
 class HumanInputModelFactory:
-    def list_models(self) -> list[ModelOption]:
+    def list_models(self, ctx: TenantContext, project_id: str | None = None) -> list[ModelOption]:
         return [ModelOption(model_id="default", label="Human Input Contract", provider="local")]
 
     def build_model(
         self,
         model_id: str,
         *,
+        ctx: TenantContext,
+        project_id: str | None = None,
         session_id: str | None = None,
         reasoning_effort: str | None = None,
-    ) -> BaseChatModel:
+    ) -> RuntimeModel:
         del model_id, session_id, reasoning_effort
-        return HumanInputChatModel()
+        return RuntimeModel(HumanInputChatModel())
 
 
 @pytest.fixture(scope="module")
 def human_env() -> Iterator[tuple[PlatformContainer, TestClient]]:
-    container = build_container(PlatformSettings(), model_factory=HumanInputModelFactory())
-    client = TestClient(create_app(container=container))
-    yield container, client
-    client.close()
-    container.close()
+    from tests.integration.worker_process import isolated_worker
+
+    with isolated_worker(HumanInputModelFactory()) as settings:
+        container = build_container(settings, model_factory=HumanInputModelFactory())
+        client = TestClient(create_app(container=container))
+        yield container, client
+        client.close()
+        container.close()
 
 
 def _wait_for_status(client: TestClient, headers: dict[str, str], run_id: str, targets: set[str]) -> dict[str, Any]:
@@ -154,6 +163,19 @@ def test_secure_human_input_keeps_secrets_out_of_persistence(
     prompt = waiting["pending_interaction"]["prompt"]
     assert prompt["title"] == "配置服务"
     assert [field["type"] for field in prompt["fields"]] == ["text", "secret"]
+
+    for route, body in (
+        ("commands", {"command_type": "submit_human_input", "idempotency_key": "wrong-channel",
+                      "payload": {"values": {"token": SECRET_VALUE}}}),
+        ("commands", {"command_type": "cancel", "idempotency_key": "wrong-payload",
+                      "payload": {"secrets": {"token": SECRET_VALUE}}}),
+        ("human-input", {"values": {"token": SECRET_VALUE}}),
+        ("human-input", {"secrets": {"name": SECRET_VALUE}}),
+        ("human-input", {"secrets": {"unknown": SECRET_VALUE}}),
+    ):
+        invalid = client.post(f"/api/v1/runs/{run_id}/{route}", headers=headers, json=body)
+        assert invalid.status_code == 422
+        assert SECRET_VALUE not in invalid.text
 
     submitted = client.post(
         f"/api/v1/runs/{run_id}/human-input",

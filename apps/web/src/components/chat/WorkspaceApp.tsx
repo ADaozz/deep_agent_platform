@@ -5,6 +5,7 @@ import {
   Bot,
   FileText,
   FolderOpen,
+  GitBranch,
   Info,
   Menu,
   MessageSquarePlus,
@@ -67,7 +68,10 @@ import {
   submitHumanInput,
   uploadLibraryFile,
 } from "@/lib/api";
-import { type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
+import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
+import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
+import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
+import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
 import { extractWebSources } from "@/lib/citations";
 import { useTheme } from "@/lib/theme";
 
@@ -84,7 +88,11 @@ export function WorkspaceApp() {
   const modal = useModalHost();
   const { theme, setTheme } = useTheme();
   const queryClient = useQueryClient();
-  const abortRef = useRef<AbortController | null>(null);
+  const streams = useRef(new Map<string, AbortController>());
+  useEffect(() => {
+    const active = streams.current;
+    return () => { active.forEach(controller => controller.abort()); active.clear(); };
+  }, []);
   const lastSequencesRef = useRef<Record<string, number>>({});
   const [sendError, setSendError] = useState<string | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
@@ -94,7 +102,6 @@ export function WorkspaceApp() {
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [interactionReceipt, setInteractionReceipt] = useState<string | null>(null);
-  const [liveTrace, setLiveTrace] = useState<Array<{ sequence: number; summary: string; phase: string }>>([]);
   const [deleting, setDeleting] = useState(false);
   const [uploadFailures, setUploadFailures] = useState(0);
   const [deleteFailed, setDeleteFailed] = useState(false);
@@ -123,12 +130,7 @@ export function WorkspaceApp() {
     activeBranchId,
     selectedModelId,
     permissionMode,
-    activeRunId,
-    activeRunStatus,
-    streamingText,
-    activitySummary,
-    activityPhase,
-    pendingInteraction,
+    runs,
     attachments,
     inspectedArtifact,
     setSession,
@@ -137,16 +139,39 @@ export function WorkspaceApp() {
     setSelectedModelId,
     setPermissionMode,
     beginRun,
-    appendStreamDelta,
-    setActivitySummary,
-    setRunStatus,
-    clearActiveRun,
+    patchRun,
     addAttachment,
     updateAttachment,
     removeAttachment,
     clearAttachments,
     setInspectedArtifact,
   } = useWorkspaceStore();
+  const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
+    (activeBranchId && runs[activeBranchId]) || emptyRun;
+  const setRunStatus = useCallback((activeRunStatus: string, pendingInteraction: PendingInteraction | null) => {
+    if (activeRunId && activeBranchId) patchRun(activeBranchId, activeRunId, () => ({ activeRunStatus, pendingInteraction }));
+  }, [patchRun, activeBranchId, activeRunId]);
+
+  const { data: branches = [] } = useQuery({
+    queryKey: ["branches", activeConversationId],
+    queryFn: () => fetchBranches(session!, activeConversationId!),
+    enabled: !!session && !!activeConversationId,
+  });
+
+  async function fork(node: string) {
+    if (!session || !activeConversationId || !activeBranchId) return;
+    const name = await modal.open(BranchNameDialog, { action: "创建分支", initialName: `分支 ${branches.length || 1}` });
+    if (!name) return;
+    try {
+      const created = await forkBranch(session, activeBranchId, node, name);
+      await queryClient.invalidateQueries({ queryKey: ["branches", activeConversationId] });
+      if (useWorkspaceStore.getState().activeBranchId === activeBranchId) {
+        setActiveConversation(activeConversationId, created.branch_id);
+      }
+    } catch {
+      setSendError("未能创建分支，请检查消息及文件权限。");
+    }
+  }
 
   useEffect(() => {
     if (session) return;
@@ -262,30 +287,32 @@ export function WorkspaceApp() {
   const subscribeToRun = useCallback(
     (runId: string, branchId: string, conversationId: string) => {
       if (!session) return;
-      abortRef.current?.abort();
+      streams.current.get(branchId)?.abort();
       const ctrl = new AbortController();
-      abortRef.current = ctrl;
-
+      streams.current.set(branchId, ctrl);
+      const setRunStatus = (activeRunStatus: string, pendingInteraction?: PendingInteraction | null) =>
+        patchRun(branchId, runId, () => ({ activeRunStatus, pendingInteraction: pendingInteraction ?? null }));
       const handleEvent = (evt: PresentationEventEnvelope) => {
-        lastSequencesRef.current[runId] = Math.max(lastSequencesRef.current[runId] ?? 0, evt.sequence);
+        if (ctrl.signal.aborted || evt.run_id !== runId || evt.branch_id !== branchId ||
+            evt.conversation_id !== conversationId || evt.tenant_id !== session.tenantId) return;
+        lastSequencesRef.current[runId] = evt.sequence;
         if (evt.event_type === "MessageDelta") {
-          appendStreamDelta(String(evt.payload.text ?? ""));
+          patchRun(branchId, runId, current => ({ streamingText: current.streamingText + String(evt.payload.text ?? "") }));
         } else if (evt.event_type === "ActivitySummaryUpdated") {
           const summary = String(evt.payload.summary ?? "");
           const phase = String(evt.payload.phase ?? "thinking");
-          setActivitySummary(summary, phase);
-          if (summary) {
-            setLiveTrace((current) =>
-              current[current.length - 1]?.summary === summary
-                ? current
-                : [...current, { sequence: evt.sequence, summary, phase }].slice(-50),
-            );
-          }
+          patchRun(branchId, runId, ({ liveTrace }) => ({
+            activitySummary: summary, activityPhase: phase,
+            liveTrace: !summary || liveTrace.at(-1)?.summary === summary
+              ? liveTrace : [...liveTrace, { sequence: evt.sequence, summary, phase }].slice(-50),
+          }));
         } else if (evt.event_type === "ArtifactAvailable") {
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
         } else if (evt.event_type === "ApprovalRequired") {
-          setInteractionReceipt(null);
-          setInteractionError(null);
+          if (useWorkspaceStore.getState().activeBranchId === branchId) {
+            setInteractionReceipt(null);
+            setInteractionError(null);
+          }
           setRunStatus("WAITING_APPROVAL", {
             kind: "approval",
             pending_tool_calls: (evt.payload.pending_tool_calls as Array<{
@@ -295,8 +322,10 @@ export function WorkspaceApp() {
             }>) ?? [],
           });
         } else if (evt.event_type === "HumanInputRequired") {
-          setInteractionReceipt(null);
-          setInteractionError(null);
+          if (useWorkspaceStore.getState().activeBranchId === branchId) {
+            setInteractionReceipt(null);
+            setInteractionError(null);
+          }
           setRunStatus("WAITING_INPUT", {
             kind: "human_input",
             prompt: (evt.payload.prompt as HumanInputPrompt) ?? {},
@@ -310,7 +339,7 @@ export function WorkspaceApp() {
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
           void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.workspaceId] });
           if (finalStatus === "COMPLETED") {
-            clearActiveRun();
+            patchRun(branchId, runId, () => emptyRun);
           }
         }
       };
@@ -321,9 +350,14 @@ export function WorkspaceApp() {
         handleEvent,
         ctrl.signal,
         lastSequencesRef.current[runId] ?? 0,
-      );
+      ).catch(() => {
+        if (!ctrl.signal.aborted && useWorkspaceStore.getState().activeBranchId === branchId)
+          setSendError("连接中断，请重新打开此分支。");
+      }).finally(() => {
+        if (streams.current.get(branchId) === ctrl) streams.current.delete(branchId);
+      });
     },
-    [session, appendStreamDelta, setActivitySummary, setRunStatus, clearActiveRun, queryClient],
+    [session, patchRun, queryClient],
   );
 
   // Reconnect automatically if returning to a branch with an active or waiting background run
@@ -332,14 +366,15 @@ export function WorkspaceApp() {
     let cancelled = false;
     fetchBranchRuns(session, activeBranchId)
       .then((runs) => {
-        if (cancelled) return;
+        if (cancelled || streams.current.has(activeBranchId)) return;
         const latest = runs[0];
         if (!latest) return;
-        if (["QUEUED", "PREPARING", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
-          setLiveTrace([]);
-          beginRun(latest.run_id);
-          setRunStatus(latest.status, latest.pending_interaction);
-          if (["QUEUED", "PREPARING", "RUNNING"].includes(latest.status)) {
+        if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
+          beginRun(activeBranchId, latest.run_id);
+          patchRun(activeBranchId, latest.run_id, () => ({
+            activeRunStatus: latest.status, pendingInteraction: latest.pending_interaction,
+          }));
+          if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING"].includes(latest.status)) {
             subscribeToRun(latest.run_id, activeBranchId, activeConversationId);
           }
         }
@@ -347,11 +382,10 @@ export function WorkspaceApp() {
       .catch(() => {});
     return () => {
       cancelled = true;
-      abortRef.current?.abort();
     };
-  }, [session, activeBranchId, activeConversationId, beginRun, setRunStatus, subscribeToRun]);
+  }, [session, activeBranchId, activeConversationId, beginRun, patchRun, subscribeToRun]);
 
-  useEffect(() => { setSendError(null); }, [activeConversationId]);
+  useEffect(() => { setSendError(null); }, [activeConversationId, activeBranchId]);
 
   const uploadSingleFile = useCallback(
     async (file: File, existingLocalId?: string) => {
@@ -465,10 +499,8 @@ export function WorkspaceApp() {
         reasoning_effort: effort?.id,
       });
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
-      if (useWorkspaceStore.getState().activeBranchId !== branchId) return;
-      clearAttachments();
-      setLiveTrace([]);
-      beginRun(run.run_id);
+      if (useWorkspaceStore.getState().activeBranchId === branchId) clearAttachments();
+      beginRun(branchId, run.run_id);
       subscribeToRun(run.run_id, branchId, convId);
     },
     [
@@ -497,7 +529,7 @@ export function WorkspaceApp() {
 
   useEffect(() => {
     setInteractionReceipt(null);
-  }, [activeConversationId]);
+  }, [activeConversationId, activeBranchId]);
 
   const handleApprovalSubmit = useCallback(
     async (decisions: ApprovalDecision[]) => {
@@ -568,7 +600,8 @@ export function WorkspaceApp() {
     ],
   );
 
-  const isRunning = activeRunStatus === "RUNNING" || activeRunStatus === "PREPARING" || activeRunStatus === "QUEUED";
+  const archived = branches.find(b => b.branch_id === activeBranchId)?.archived;
+  const isRunning = activeRunStatus === "RECOVERING" || activeRunStatus === "RUNNING" || activeRunStatus === "PREPARING" || activeRunStatus === "QUEUED";
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const items = Array.from(e.clipboardData.items);
@@ -800,8 +833,13 @@ export function WorkspaceApp() {
           </section>
         ) : (
           <>
+            {session && activeConversationId && activeBranchId && (
+              <BranchNavigation key={activeConversationId} session={session} conversation={activeConversationId} branches={branches} current={activeBranchId}
+                select={id => setActiveConversation(activeConversationId, id)}
+                waiting={new Set(branches.filter(b => runs[b.branch_id]?.pendingInteraction).map(b => b.branch_id))} />
+            )}
             {/* Conversation Stream */}
-            <MessageScrollerProvider autoScroll defaultScrollPosition="end">
+            <MessageScrollerProvider key={activeBranchId} autoScroll defaultScrollPosition="end">
               <MessageScroller className="min-h-0 flex-1">
                 <MessageScrollerViewport className="px-2 py-4 sm:px-4 sm:py-8" aria-label="对话消息">
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
@@ -825,7 +863,20 @@ export function WorkspaceApp() {
                     scrollAnchor={msg.role === "user" && msg.node_id === [...messages].reverse().find((item) => item.role === "user")?.node_id}
                   >
                   <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
-                    {msg.role === "user" ? (
+                    {msg.role === "system" && msg.references ? (
+                      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                        引用分支
+                        {Object.entries(msg.references).map(([id, node]) => {
+                          const branch = branches.find(b => b.branch_id === id);
+                          return branch && session && (
+                            <button key={id} className="rounded-full border px-3 py-1 hover:bg-muted [overflow-wrap:anywhere]"
+                              onClick={() => void modal.open(ReferencedMessage, { session, branch, node })}>
+                              {branch.is_default ? "主干" : branch.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : msg.role === "user" ? (
                       <div className="max-w-[80%] space-y-2 rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
                         {msg.attachments.length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
@@ -891,6 +942,15 @@ export function WorkspaceApp() {
                       </div>
                     )}
                   </div>
+                  {msg.role !== "system" && (
+                    <div className={msg.role === "user" ? "flex justify-end" : "flex"}>
+                      <button type="button" title="从这里创建分支" aria-label="从这里创建分支"
+                        onClick={() => void fork(msg.node_id)}
+                        className="rounded-lg p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
+                        <GitBranch className="size-4" />
+                      </button>
+                    </div>
+                  )}
                   </MessageScrollerItem>
                 ))}
 
@@ -984,8 +1044,9 @@ export function WorkspaceApp() {
                   </p>
                 )}
                 {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
+                {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
                 <PromptBox
-                  disabled={!session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
+                  disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
                   className="mx-auto"
                   value={promptInput}
                   onValueChange={setPromptInput}

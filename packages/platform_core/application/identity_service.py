@@ -31,6 +31,12 @@ class IdentityService:
         self._principals = principals
         self._tenants = tenants
 
+    def worker_context(self, principal_id: str, tenant_id: str) -> TenantContext:
+        principal = self._principals.get_by_id(principal_id)
+        if principal is None or not principal.is_active:
+            raise AuthenticationError("Inactive worker principal")
+        return self.resolve_tenant_context(principal, tenant_id)
+
     def authenticate(self, bearer_token: str) -> Principal:
         if not bearer_token or not bearer_token.strip():
             raise AuthenticationError("Missing bearer token")

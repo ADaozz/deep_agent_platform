@@ -6,7 +6,7 @@ import hashlib
 import mimetypes
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
@@ -153,6 +153,20 @@ class LibraryFileService:
             ),
         )
 
+    def restore_snapshot(self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str]) -> None:
+        """Restore into a new, unpublished branch only. Never read another branch's live workspace."""
+        for relative, file_id in snapshot.items():
+            path = Path(relative)
+            if not path.is_relative_to("files") or ".." in path.parts or len(path.parts) < 2:
+                raise ValueError("Invalid file snapshot")
+            item, data = self.download_file(ctx, file_id)
+            if hashlib.sha256(data).hexdigest() != item.sha256:
+                raise ValueError("File version mismatch")
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                output.write(data)
+
     def materialize_attachments_to_workspace(
         self,
         ctx: TenantContext,
@@ -163,6 +177,8 @@ class LibraryFileService:
     ) -> tuple[tuple[FileAttachmentRef, ...], dict[str, str]]:
         """Copy attached files into `<sandbox_workspace_root>/files/` for immediate Agent access."""
         files_dir = sandbox_workspace_root / "files"
+        if files_dir.is_symlink():
+            raise ValueError("Invalid workspace files directory")
         files_dir.mkdir(parents=True, exist_ok=True)
         refs: list[FileAttachmentRef] = []
         for fid in attachment_ids:
@@ -174,6 +190,8 @@ class LibraryFileService:
                     raise AuthorizationError("Unauthorized attachment workspace")
                 authorize_workspace_access(ctx, ws, write=False)
             dest = files_dir / item.filename
+            if dest.is_symlink():
+                raise ValueError("Invalid attachment destination")
             dest.write_bytes(data)
             refs.append(
                 FileAttachmentRef(
@@ -190,7 +208,7 @@ class LibraryFileService:
 def snapshot_workspace_files_hashes(sandbox_workspace_root: Path) -> dict[str, str]:
     """Compute relative-path -> sha256 snapshot of all regular files under `<workspace>/files/`."""
     files_dir = sandbox_workspace_root / "files"
-    if not files_dir.is_dir():
+    if files_dir.is_symlink() or not files_dir.is_dir():
         return {}
     result: dict[str, str] = {}
     for p in sorted(files_dir.rglob("*")):

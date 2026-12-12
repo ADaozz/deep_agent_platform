@@ -34,6 +34,7 @@ from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
 from packages.contracts.runtime import RuntimeScope
 from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
+from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
@@ -322,6 +323,41 @@ def test_gate1_full_multitenant_isolation(
         finally:
             r_a2.close()
 
+        # The index is private even in a team workspace. Rebuild the Runner and
+        # the sink between compactions and verify persisted parent references.
+        conv, branch = container.agent_run_service.create_conversation(alpha_ctx, workspace_id=alpha_team_ws_id)
+        assert client.get("/api/v1/models").status_code == 401
+        assert client.get(f"/api/v1/conversations/{conv.conversation_id}", headers=bob_hdrs).status_code == 404
+        assert client.get(f"/api/v1/branches/{branch.branch_id}/messages", headers=bob_hdrs).status_code == 404
+        for idx in range(2):
+            scope = RuntimeScope(
+                tenant_id=alpha_id, principal_id=alpha_ctx.principal_id, workspace_id=alpha_team_ws_id,
+                conversation_id=conv.conversation_id, branch_id=branch.branch_id,
+                runtime_thread_id=branch.runtime_thread_id, run_id=f"arch_{run_tag}_{idx}",
+                workspace_root=tmp_path / "archives",
+            )
+            runner = factory.create_runner(
+                scope=scope, model=HistoryMarkerModel(), checkpointer=alpha_saver,
+                archive_sink=PostgresArchiveSink(container.db, alpha_ctx),
+            )
+            try:
+                assert runner.invoke(f"constraint {idx}").status == "completed"
+                assert runner.compact_context(force=True).status == "compacted"
+                runner.sync_archives()
+            finally:
+                runner.close()
+        query = text("SELECT archive_id, parent_id, checkpoint_ref FROM runtime.context_archives "
+                     "WHERE branch_id=:branch ORDER BY created_at")
+        with container.db.tenant_transaction(alpha_ctx) as conn:
+            rows = conn.execute(query, {"branch": branch.branch_id}).all()
+            assert len(rows) == 2
+            assert rows[0].parent_id is None
+            assert rows[1].parent_id == rows[0].archive_id
+            assert rows[0].checkpoint_ref != rows[1].checkpoint_ref
+        for other in (bob_ctx, beta_ctx):
+            with container.db.tenant_transaction(other) as conn:
+                assert not conn.execute(query, {"branch": branch.branch_id}).all()
+
     # Re-registering the same logical thread is idempotent even though both the composite PK
     # and scoped_thread_key unique constraint already match (the ON CONFLICT target must cover both).
     scoped_key = f"{alpha_id}:{shared_guess_tid}"
@@ -369,6 +405,11 @@ def test_gate1_full_multitenant_isolation(
     lease1.release()  # Stale release must NOT delete worker-2's lease.
     assert lease2.heartbeat() is True
     lease2.release()
+    lease3 = alpha_leases.try_acquire(lease_thread, owner_id="worker-2")
+    assert lease3 is not None and lease3.fencing_token > lease2.fencing_token
+    alpha_leases.release(lease2)
+    assert lease3.heartbeat()
+    lease3.release()
 
     # Durable PostgreSQL ApprovalJournal isolation & replay prevention.
     journal_alpha = PostgresApprovalJournal(container.db, alpha_ctx)
@@ -490,3 +531,15 @@ async def test_gate1_persistent_temporal_service_roundtrip(tmp_path: Path) -> No
             )
     assert res["status"] == "completed"
     assert "persistent_systemd_temporal_ok" in res["output"]
+
+def test_production_app_has_no_dev_issuer(gate1_env):
+    from dataclasses import replace
+
+    _settings, container, _ = gate1_env
+    production = PlatformSettings(
+        environment="production", oidc_jwks_url="https://id.example/keys", oidc_algorithms="RS256",
+    )
+    app = create_app(container=replace(container, settings=production))
+    assert "/api/v1/auth/dev-token" not in app.openapi()["paths"]
+    with TestClient(app) as client:
+        assert client.post("/api/v1/auth/dev-token", json={}).status_code == 404

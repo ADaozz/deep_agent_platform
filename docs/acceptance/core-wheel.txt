@@ -1,0 +1,147 @@
+agent/__init__.py
+agent/prompts.py
+agent/redaction.py
+agent/bootstrap/__init__.py
+agent/bootstrap/factory.py
+agent/bootstrap/runtime_settings.py
+agent/bootstrap/prompts/AGENTS.md
+agent/bootstrap/prompts/subagent.md
+agent/bootstrap/prompts/system.md
+agent/context/__init__.py
+agent/context/_upstream.py
+agent/context/archive.py
+agent/context/budget.py
+agent/context/contracts.py
+agent/context/ledger.py
+agent/context/manager.py
+agent/context/metrics.py
+agent/context/projection.py
+agent/context/recovery.py
+agent/context/compactors/__init__.py
+agent/context/compactors/base.py
+agent/context/compactors/provider_native.py
+agent/context/compactors/summary.py
+agent/context/policies/__init__.py
+agent/context/policies/deduplicate.py
+agent/context/policies/observation_masking.py
+agent/context/policies/tool_compaction.py
+agent/core/__init__.py
+agent/core/edit_ops.py
+agent/core/error_taxonomy.py
+agent/core/http_env.py
+agent/core/io_atomic.py
+agent/core/path_rules.py
+agent/core/proc_sampler.py
+agent/core/repo_search.py
+agent/core/usage.py
+agent/execution/__init__.py
+agent/execution/backend.py
+agent/execution/environment.py
+agent/execution/filesystem.py
+agent/execution/layout.py
+agent/execution/lifecycle.py
+agent/execution/mutations.py
+agent/execution/network.py
+agent/execution/ownership.py
+agent/execution/policy.py
+agent/execution/pool.py
+agent/execution/ports.py
+agent/execution/process.py
+agent/execution/ripgrep.py
+agent/execution/service_observation.py
+agent/execution/types.py
+agent/execution/worker.py
+agent/mcp/__init__.py
+agent/mcp/adapter.py
+agent/mcp/bridge.py
+agent/mcp/config.py
+agent/mcp/contracts.py
+agent/mcp/manager.py
+agent/middleware/__init__.py
+agent/middleware/context_management.py
+agent/middleware/model_hooks.py
+agent/middleware/payload_recovery.py
+agent/middleware/steering.py
+agent/middleware/workspace_filesystem.py
+agent/models/__init__.py
+agent/models/catalog.py
+agent/models/client.py
+agent/models/http.py
+agent/models/messages.py
+agent/models/profile.py
+agent/models/proxy.py
+agent/models/session_summary.py
+agent/models/stream_lifecycle.py
+agent/runtime/__init__.py
+agent/runtime/approval_policy.py
+agent/runtime/auto_approval.py
+agent/runtime/cancellation.py
+agent/runtime/configuration.py
+agent/runtime/contracts.py
+agent/runtime/control.py
+agent/runtime/events.py
+agent/runtime/graph_execution.py
+agent/runtime/metrics.py
+agent/runtime/permissions.py
+agent/runtime/reconciler.py
+agent/runtime/review.md
+agent/runtime/runner.py
+agent/secrets/__init__.py
+agent/secrets/store.py
+agent/sessions/__init__.py
+agent/sessions/attachments.py
+agent/sessions/contracts.py
+agent/sessions/images.py
+agent/sessions/lifecycle.py
+agent/sessions/locks.py
+agent/sessions/reader.py
+agent/sessions/snapshots.py
+agent/sessions/summary.py
+agent/sessions/transcript.py
+agent/ssh/__init__.py
+agent/ssh/askpass.py
+agent/ssh/backend.py
+agent/ssh/config.py
+agent/ssh/known_hosts.py
+agent/ssh/manager.py
+agent/ssh/remote_ext.py
+agent/ssh/transport.py
+agent/subagents/__init__.py
+agent/subagents/configuration.py
+agent/subagents/log_store.py
+agent/subagents/manager.py
+agent/subagents/notifications.py
+agent/subagents/runtime.py
+agent/tools/__init__.py
+agent/tools/catalog.py
+agent/tools/execute.py
+agent/tools/human_input.py
+agent/tools/ssh_transfer.py
+agent/tools/subagent_tasks.py
+agent/tools/web.py
+agent/tools/prompts/delegation.md
+agent/tools/prompts/delegation_root.md
+agent/tools/prompts/delegation_sync.md
+deep_agent_core-0.4.1.dist-info/METADATA
+deep_agent_core-0.4.1.dist-info/WHEEL
+deep_agent_core-0.4.1.dist-info/licenses/LICENSE
+deep_agent_core-0.4.1.dist-info/RECORD
+
+Metadata-Version: 2.5
+Name: deep-agent-core
+Version: 0.4.1
+Summary: Shared agent runtime
+License-Expression: MIT
+License-File: LICENSE
+Requires-Python: <3.14,>=3.12
+Requires-Dist: cryptography<51,>=43
+Requires-Dist: deepagents==0.7.35
+Requires-Dist: httpx[socks]<1,>=0.27
+Requires-Dist: langchain-core<2.0,>=1.7.7
+Requires-Dist: langchain-openai<1.8.0,>=1.7.4
+Requires-Dist: langchain[mcp]<2.0,>=1.4.9
+Requires-Dist: langgraph-prebuilt<2,>=1.1.1
+Requires-Dist: langgraph<2.0,>=1.2.20
+Requires-Dist: py-key-value-aio[filetree]<0.5,>=0.4.4
+Requires-Dist: pyyaml<7.0,>=6.0
+Requires-Dist: ripgrep-bin<16,>=15.2.0

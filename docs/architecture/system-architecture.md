@@ -2,11 +2,13 @@
 
 ## 1. Architectural Thesis
 
-**One Harness. Graph-native Conversation. Persistent Knowledge. Global Memory. Composable Capabilities. Durable Workflows. Tenant Isolation. Minimal Cognitive Load.**
+**One Core. Graph-native Conversation. Persistent Knowledge. Global Memory. Composable Capabilities. Durable Workflows. Tenant Isolation. Minimal Cognitive Load.**
 
 The platform is an **Agent-native Workspace** structured around the loop:
 
 `Explore -> Execute -> Converge -> Evolve`
+
+> FastAPI dispatches Agent turns through Temporal to `apps/agent_worker`. The separate workflow and knowledge workers remain planned. See [platform verification](../acceptance/platform-branches-report.md).
 
 ---
 
@@ -34,7 +36,7 @@ Runtime Adapter (packages/runtime_adapter + packages/contracts)
   SkillSnapshotMaterializer | ContextArchiveSink | PresentationProjector
 
 Execution Plane (apps/agent_worker — Isolated OCI + Bubblewrap)
-  deep_agent_cli v0.4.1 (pinned @ 1a182248)
+  deep-agent-core (independent wheel, 0.4.1)
   AgentRunner | create_agent | LangGraph | ContextManager | ContextArchive
   MCPManager | SecretStore | BubblewrapBackend | SubAgentRuntime
 

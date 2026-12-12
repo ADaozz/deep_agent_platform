@@ -1,0 +1,17 @@
+[Unit]
+Description=Deep Agent Platform Agent Worker
+After=deep-agent-platform-infra.target
+Requires=deep-agent-platform-infra.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/deep_agent_platform
+ExecStart=%h/projects/deep_agent_platform/.venv/bin/python -m apps.agent_worker.main
+UMask=0077
+NoNewPrivileges=yes
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

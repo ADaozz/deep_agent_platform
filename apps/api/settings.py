@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from packages.platform_core.adapters.models.catalog_factory import PlatformModel
 
 
 class PlatformSettings(BaseSettings):
+    models: tuple[PlatformModel, ...] = ()
     model_config = SettingsConfigDict(env_prefix="DAP_", env_file=".env", extra="ignore")
 
     # PostgreSQL 17 (NOBYPASSRLS app role)
@@ -31,12 +36,14 @@ class PlatformSettings(BaseSettings):
     openbao_init_file: str = "/home/neo/project/deep_agent_platform/.platform/secrets/openbao-init.json"
 
     # Temporal
+    agent_queue: str = "dap-agent"
     temporal_target: str = "127.0.0.1:27233"
 
     # Runtime & Skills
-    runtime_data_dir: str = "/home/neo/project/deep_agent_platform/.platform/runtime"
-    builtin_skills_dir: str = "/home/neo/project/deep_agent_platform/skills/builtin"
+    runtime_data_dir: str = ".platform/runtime"
+    builtin_skills_dir: str = "skills/builtin"
     cors_origins: str = "http://localhost:23000,http://127.0.0.1:23000"
+    environment: Literal["development", "production"] = "development"
     enable_dev_auth: bool = True
 
     # OIDC / JWT
@@ -45,6 +52,21 @@ class PlatformSettings(BaseSettings):
     oidc_jwks_url: str | None = None
     oidc_hmac_secret: str | None = "dap-local-dev-oidc-hmac-secret-change-in-prod"
     oidc_algorithms: str = "HS256"
+
+    @model_validator(mode="after")
+    def validate_production_identity(self) -> PlatformSettings:
+        if self.environment == "production":
+            if not self.oidc_jwks_url or not self.oidc_jwks_url.startswith("https://"):
+                raise ValueError("Production requires an HTTPS JWKS endpoint")
+            algorithms = {alg.strip() for alg in self.oidc_algorithms.split(",")}
+            if not algorithms <= {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA"}:
+                raise ValueError("Production requires asymmetric OIDC signatures")
+        return self
+
+    @property
+    def dev_token_enabled(self) -> bool:
+        return bool(self.environment == "development" and self.enable_dev_auth
+                    and not self.oidc_jwks_url and self.oidc_hmac_secret)
 
     def resolved_openbao_token(self) -> str:
         if self.openbao_token:

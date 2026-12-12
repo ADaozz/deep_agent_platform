@@ -25,3 +25,13 @@
 | `InteractionHost` | shadcn/ui base-nova + platform | MIT primitives | Inline human input and per-item decisions | Questionnaire, Field, Input Group, Input OTP, Item, Collapsible | Separate secrets payload and compact receipt | Vitest covers custom answers, secret separation, batch expansion and decisions |
 | `ModalHost.confirm` | shadcn/ui base-nova | MIT primitives | Deletion and high-risk confirmation | Base UI AlertDialog | Promise result, abort on stale approval, bounded height | Alert title/description, keyboard dismissal, Vitest and Chromium |
 | `AttachmentTray` | shadcn/ui base-nova | MIT primitives | Composer file references | Attachment, AbortController | Truncate long filenames, retry or cancel | Accessible labels, Vitest and Chromium |
+
+## 对话图谱与分支
+
+| 能力 | 组件与许可证 | 验证 |
+|---|---|---|
+| 分支导航、命名和引用 | 复用 ModalHost、Button、Input、Checkbox、Dialog 和 Lucide。宽图谱沿用 ModalHost 的关闭和返回值管理 | Chromium 创建、改名、归档、恢复、比较、回看来源 |
+| 完整图谱 | [React Flow UI](https://reactflow.dev/ui) 的画布、默认节点、BaseEdge、Controls、Background。@xyflow/react 12.12.1，MIT，保留画布署名 | 点击节点切换，真实响应式布局和深浅色 |
+| 自动布局 | [ELK 示例](https://reactflow.dev/examples/layout/elkjs)，elkjs 0.11.1，EPL-2.0。按需加载，复用布局输出的折点 | Vitest 验证共享节点、引用和路径，浏览器复核跨层连线 |
+
+对话只在显式请求图谱时加载画布。Skill 包没有定义界面组件的入口。工作流编辑器及其节点状态不在本轮验收范围。

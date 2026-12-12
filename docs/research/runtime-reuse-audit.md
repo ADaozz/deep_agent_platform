@@ -4,10 +4,12 @@
 
 | Repository | Location / Remote | Branch / Version | Locked Commit | Audit Verdict |
 |---|---|---|---|---|
-| `deep_agent_cli` | `https://github.com/ADaozz/deep_agent_cli.git` | `main` (`v0.4.1`) | `1a1822480cdda08eaaef1714a9acabdd546ef7c8` | **Primary Agent Harness (Direct Dependency)** — pinned in `pyproject.toml` and `uv.lock`; zero source copying. |
+| `deep_agent_cli` | `https://github.com/ADaozz/deep_agent_cli.git` | `main` (`v0.4.1`) | `1a1822480cdda08eaaef1714a9acabdd546ef7c8` | **Transitional baseline (R0)** — replaced by the independent Core wheel in R1. Direct CLI distribution dependency is an architecture defect, not the target state. |
 | `agent_platform` | `/home/neo/project/agent_platform` | `main` | `c0b80c8` | **Selective Asset Reuse Only** — `platform_app/agent_core/` is an outdated forked copy of `deep_agent_cli` and MUST NOT be reused; `docx-ooxml-skill/`, `pptx-ooxml-skill/`, and specific utility patterns (`url_safety.py`, `office_review.py`, `office_repair.py`, `artifact_runtime.py`) are reusable. |
 
 > Note: `git fetch` on `deep_agent_cli` confirmed `origin/main` is at `1a1822480cdda08eaaef1714a9acabdd546ef7c8`, matching the initial baseline with no newer commits on `main`.
+
+> R1 update (2026-12-12): the target is **One Core, Multiple Products**. The platform must consume `deep-agent-core`, not the full CLI distribution. The reuse matrix below remains the capability inventory; see [Core boundary](../architecture/core-boundary.md) and [Core extraction plan](core-extraction-plan.md) for the dependency correction.
 
 ---
 

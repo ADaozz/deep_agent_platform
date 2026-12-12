@@ -15,13 +15,25 @@ from packages.platform_core.domain.conversations import (
     Branch,
     Conversation,
     FileAttachmentRef,
+    GraphNode,
     MessageNode,
     RunCommand,
     RunCommandType,
+    RunConflictError,
     RunRecord,
     StoredFile,
 )
 from packages.platform_core.domain.tenancy import TenantContext
+
+
+def _lock_branch(conn: Any, branch_id: str) -> Any:
+    # Serialize archive and reservation, including the interval before the first message is written.
+    row = conn.execute(text("""
+        SELECT conversation_id, head_node_id, is_default, archived FROM conversation.branches WHERE branch_id = :bid FOR UPDATE
+    """), {"bid": branch_id}).mappings().first()
+    if row is None:
+        raise RunConflictError("Branch unavailable")
+    return row
 
 
 class PostgresConversationRepository:
@@ -60,31 +72,58 @@ class PostgresConversationRepository:
                     "status": conversation.status,
                 },
             ).mappings().one()
-            brow = conn.execute(
-                text(
-                    """
-                    INSERT INTO conversation.branches (
-                        branch_id, conversation_id, tenant_id, name, runtime_thread_id,
-                        parent_branch_id, fork_from_node_id, head_node_id, is_default
-                    )
-                    VALUES (:bid, :cid, :tid, :name, :rtid, :pbid, :fnode, :hnode, :isdef)
-                    RETURNING branch_id, conversation_id, tenant_id, name, runtime_thread_id,
-                              parent_branch_id, fork_from_node_id, head_node_id, is_default, created_at, updated_at
-                    """
-                ),
-                {
-                    "bid": default_branch.branch_id,
-                    "cid": default_branch.conversation_id,
-                    "tid": default_branch.tenant_id,
-                    "name": default_branch.name,
-                    "rtid": default_branch.runtime_thread_id,
-                    "pbid": default_branch.parent_branch_id,
-                    "fnode": default_branch.fork_from_node_id,
-                    "hnode": default_branch.head_node_id,
-                    "isdef": default_branch.is_default,
-                },
-            ).mappings().one()
+            brow = self._insert_branch(conn, default_branch)
         return self._to_conv(crow), self._to_branch(brow)
+
+    def update_branch(
+        self, ctx: TenantContext, branch_id: str, *, name: str | None, archived: bool | None,
+    ) -> Branch:
+        with self._db.tenant_transaction(ctx) as conn:
+            branch = _lock_branch(conn, branch_id)
+            if branch["is_default"]:
+                raise RunConflictError("Main branch cannot be changed")
+            if archived and conn.execute(text("""
+                SELECT 1 FROM runtime.runs WHERE branch_id = :bid
+                AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+            """), {"bid": branch_id}).first():
+                raise RunConflictError("Branch still has an active run")
+            row = conn.execute(text("""
+                UPDATE conversation.branches SET name = coalesce(:name, name),
+                    archived = coalesce(:archived, archived), updated_at = now()
+                WHERE branch_id = :bid RETURNING *
+            """), {"bid": branch_id, "name": name, "archived": archived}).mappings().one()
+            return self._to_branch(row)
+
+    def create_branch(self, ctx: TenantContext, branch: Branch) -> Branch:
+        with self._db.tenant_transaction(ctx) as conn:
+            return self._to_branch(self._insert_branch(conn, branch))
+
+    @staticmethod
+    def _insert_branch(conn: Any, branch: Branch) -> Any:
+        return conn.execute(
+            text(
+                """
+                INSERT INTO conversation.branches (
+                    branch_id, conversation_id, tenant_id, name, runtime_thread_id,
+                    parent_branch_id, fork_from_node_id, head_node_id, is_default
+                )
+                VALUES (:bid, :cid, :tid, :name, :rtid, :pbid, :fnode, :hnode, :isdef)
+                RETURNING branch_id, conversation_id, tenant_id, name, runtime_thread_id,
+                          parent_branch_id, fork_from_node_id, head_node_id, is_default, archived, created_at, updated_at
+                """
+            ),
+            {
+                "bid": branch.branch_id,
+                "cid": branch.conversation_id,
+                "tid": branch.tenant_id,
+                "name": branch.name,
+                "rtid": branch.runtime_thread_id,
+                "pbid": branch.parent_branch_id,
+                "fnode": branch.fork_from_node_id,
+                "hnode": branch.head_node_id,
+                "isdef": branch.is_default,
+            },
+        ).mappings().one()
 
     def get_conversation(self, ctx: TenantContext, conversation_id: str) -> Conversation | None:
         with self._db.tenant_transaction(ctx) as conn:
@@ -142,7 +181,7 @@ class PostgresConversationRepository:
             row = conn.execute(
                 text(
                     "SELECT branch_id, conversation_id, tenant_id, name, runtime_thread_id, "
-                    "parent_branch_id, fork_from_node_id, head_node_id, is_default, created_at, updated_at "
+                    "parent_branch_id, fork_from_node_id, head_node_id, is_default, archived, created_at, updated_at "
                     "FROM conversation.branches WHERE branch_id = :bid"
                 ),
                 {"bid": branch_id},
@@ -154,7 +193,7 @@ class PostgresConversationRepository:
             rows = conn.execute(
                 text(
                     "SELECT branch_id, conversation_id, tenant_id, name, runtime_thread_id, "
-                    "parent_branch_id, fork_from_node_id, head_node_id, is_default, created_at, updated_at "
+                    "parent_branch_id, fork_from_node_id, head_node_id, is_default, archived, created_at, updated_at "
                     "FROM conversation.branches WHERE conversation_id = :cid ORDER BY created_at ASC"
                 ),
                 {"cid": conversation_id},
@@ -175,16 +214,35 @@ class PostgresConversationRepository:
             ensure_ascii=False,
         )
         with self._db.tenant_transaction(ctx) as conn:
+            if message.source_heads:
+                heads = {**message.source_heads, message.branch_id: message.parent_node_id}
+                locked = {key: _lock_branch(conn, key) for key in sorted(heads)}
+                existing = conn.execute(text("""
+                    SELECT * FROM conversation.message_nodes WHERE node_id = :id AND branch_id = :branch
+                """), {"id": message.node_id, "branch": message.branch_id}).mappings().first()
+                if existing:
+                    return self._to_msg(existing)
+                if locked[message.branch_id]["archived"] or any(
+                    row["conversation_id"] != message.conversation_id or row["head_node_id"] != heads[key]
+                    for key, row in locked.items()
+                ):
+                    raise RunConflictError("Branch changed, compare again")
+                if conn.execute(text("""
+                    SELECT 1 FROM runtime.runs WHERE branch_id = ANY(:ids)
+                    AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                """), {"ids": list(heads)}).first():
+                    raise RunConflictError("Wait for active runs before referencing branches")
             row = conn.execute(
                 text(
                     """
                     INSERT INTO conversation.message_nodes (
                         node_id, conversation_id, branch_id, tenant_id,
-                        parent_node_id, role, content, attachments, run_id
+                        parent_node_id, role, content, attachments, run_id, source_heads, file_snapshot
                     )
-                    VALUES (:nid, :cid, :bid, :tid, :pnid, :role, :content, CAST(:att AS jsonb), :rid)
+                    VALUES (:nid, :cid, :bid, :tid, :pnid, :role, :content, CAST(:att AS jsonb), :rid,
+                            CAST(:sources AS jsonb), CAST(:snapshot AS jsonb))
                     RETURNING node_id, conversation_id, branch_id, tenant_id,
-                              parent_node_id, role, content, attachments, run_id, created_at
+                              parent_node_id, role, content, attachments, run_id, source_heads, file_snapshot, created_at
                     """
                 ),
                 {
@@ -196,30 +254,56 @@ class PostgresConversationRepository:
                     "role": message.role,
                     "content": message.content,
                     "att": att_json,
+                    "sources": json.dumps(dict(message.source_heads)),
+                    "snapshot": json.dumps(dict(message.file_snapshot or {})),
                     "rid": message.run_id,
                 },
             ).mappings().one()
-            conn.execute(
+            updated = conn.execute(
                 text(
                     "UPDATE conversation.branches SET head_node_id = :nid, updated_at = NOW() "
-                    "WHERE branch_id = :bid"
+                    "WHERE branch_id = :bid AND conversation_id = :cid "
+                    "AND head_node_id IS NOT DISTINCT FROM :parent"
                 ),
-                {"nid": message.node_id, "bid": message.branch_id},
+                {"nid": message.node_id, "bid": message.branch_id,
+                 "cid": message.conversation_id, "parent": message.parent_node_id},
             )
+            if updated.rowcount != 1:
+                raise RunConflictError("Branch head changed")
             conn.execute(
                 text("UPDATE conversation.conversations SET updated_at = NOW() WHERE conversation_id = :cid"),
                 {"cid": message.conversation_id},
             )
         return self._to_msg(row)
 
-    def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int = 200) -> list[MessageNode]:
+    def graph_nodes(self, ctx: TenantContext, conversation_id: str) -> list[GraphNode]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(text("""
+                SELECT node_id, branch_id, parent_node_id, role, left(content, 96) AS preview,
+                       source_heads AS "references"
+                FROM conversation.message_nodes
+                WHERE conversation_id = :id ORDER BY created_at, node_id
+            """), {"id": conversation_id}).mappings()
+            return [GraphNode(**row) for row in rows]
+
+    def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int | None = None) -> list[MessageNode]:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
                 text(
-                    "SELECT node_id, conversation_id, branch_id, tenant_id, "
-                    "parent_node_id, role, content, attachments, run_id, created_at "
-                    "FROM conversation.message_nodes WHERE branch_id = :bid "
-                    "ORDER BY created_at ASC LIMIT :lim"
+                    """
+                    WITH RECURSIVE lineage AS (
+                        SELECT n.*, 0 AS depth FROM conversation.branches b
+                        JOIN conversation.message_nodes n ON n.node_id = b.head_node_id
+                            AND n.conversation_id = b.conversation_id AND n.tenant_id = b.tenant_id
+                        WHERE b.branch_id = :bid
+                        UNION ALL
+                        SELECT n.*, l.depth + 1 FROM lineage l
+                        JOIN conversation.message_nodes n ON n.node_id = l.parent_node_id
+                            AND n.conversation_id = l.conversation_id AND n.tenant_id = l.tenant_id
+                        WHERE CAST(:lim AS integer) IS NULL OR l.depth + 1 < :lim
+                    )
+                    SELECT * FROM lineage ORDER BY depth DESC
+                    """
                 ),
                 {"bid": branch_id, "lim": limit},
             ).mappings().all()
@@ -254,6 +338,7 @@ class PostgresConversationRepository:
             fork_from_node_id=r["fork_from_node_id"],
             head_node_id=r["head_node_id"],
             is_default=r["is_default"],
+            archived=r["archived"],
             created_at=r["created_at"],
             updated_at=r["updated_at"],
         )
@@ -280,6 +365,8 @@ class PostgresConversationRepository:
             role=r["role"],
             content=r["content"],
             attachments=atts,
+            file_snapshot=r["file_snapshot"],
+            source_heads=r["source_heads"],
             run_id=r["run_id"],
             created_at=r["created_at"],
         )
@@ -289,18 +376,56 @@ class PostgresRunRepository:
     def __init__(self, db: PostgresDatabase) -> None:
         self._db = db
 
+    def input_message(self, ctx: TenantContext, run_id: str) -> MessageNode:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(text("""
+                SELECT * FROM conversation.message_nodes WHERE run_id=:run AND role='user'
+            """), {"run": run_id}).mappings().one()
+            return PostgresConversationRepository._to_msg(row)
+
+    def get_command(self, ctx: TenantContext, run_id: str, command_id: str) -> RunCommand:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(text("""
+                SELECT * FROM runtime.run_commands
+                WHERE run_id=:run AND command_id=:cmd AND status='accepted'
+            """), {"run": run_id, "cmd": command_id}).mappings().one()
+            return self._to_cmd(row)
+
+    def quarantine(self, ctx: TenantContext, run_id: str, revision: str) -> None:
+        # A disconnected worker might still own live processes. Retain the branch reservation.
+        with self._db.tenant_transaction(ctx) as conn:
+            conn.execute(text("""
+                UPDATE runtime.runs SET status='CLEANUP_PENDING', updated_at=NOW(),
+                    error_message='执行连接中断，等待核实运行状态'
+                WHERE run_id=:run AND principal_id=:owner AND completed_at IS NULL
+                AND ((status IN ('PREPARING','RUNNING') AND turn_revision=CAST(:rev AS timestamptz))
+                  OR (status IN ('QUEUED','RECOVERING') AND updated_at=CAST(:rev AS timestamptz)))
+            """), {"run": run_id, "owner": ctx.principal_id, "rev": revision})
+
+    def controls(self, ctx: TenantContext, run_id: str) -> list[RunCommand]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(text("""
+                SELECT * FROM runtime.run_commands WHERE run_id=:run AND status='accepted'
+                AND command_type IN ('cancel','pause','steer','follow_up') ORDER BY created_at
+            """), {"run": run_id}).mappings()
+            return [self._to_cmd(row) for row in rows]
+
     def create_run(self, ctx: TenantContext, run: RunRecord) -> RunRecord:
         with self._db.tenant_transaction(ctx) as conn:
+            if _lock_branch(conn, run.branch_id)["archived"]:
+                raise RunConflictError("Branch is archived")
             row = conn.execute(
                 text(
                     """
                     INSERT INTO runtime.runs (
                         run_id, tenant_id, principal_id, conversation_id, branch_id,
-                        runtime_thread_id, status, model_id, permission_mode, reasoning_effort, prompt_text
+                        runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text
                     )
-                    VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, :prompt)
+                    VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, CAST(:skills AS jsonb), :prompt)
+                    ON CONFLICT (tenant_id, branch_id)
+                    WHERE status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') DO NOTHING
                     RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
-                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, prompt_text,
+                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text,
                               output_text, error_message, pending_interaction,
                               created_at, started_at, completed_at, updated_at
                     """
@@ -316,9 +441,12 @@ class PostgresRunRepository:
                     "mid": run.model_id,
                     "pmode": run.permission_mode,
                     "effort": run.reasoning_effort,
+                    "skills": json.dumps(dict(run.skill_versions)),
                     "prompt": run.prompt_text,
                 },
-            ).mappings().one()
+            ).mappings().one_or_none()
+            if row is None:
+                raise RunConflictError("This branch already has an active run")
         return self._to_run(row)
 
     def get_run(self, ctx: TenantContext, run_id: str) -> RunRecord | None:
@@ -326,7 +454,7 @@ class PostgresRunRepository:
             row = conn.execute(
                 text(
                     "SELECT run_id, tenant_id, principal_id, conversation_id, branch_id, "
-                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, prompt_text, "
+                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text, "
                     "output_text, error_message, pending_interaction, "
                     "created_at, started_at, completed_at, updated_at "
                     "FROM runtime.runs WHERE run_id = :rid"
@@ -340,7 +468,7 @@ class PostgresRunRepository:
             rows = conn.execute(
                 text(
                     "SELECT run_id, tenant_id, principal_id, conversation_id, branch_id, "
-                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, prompt_text, "
+                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text, "
                     "output_text, error_message, pending_interaction, "
                     "created_at, started_at, completed_at, updated_at "
                     "FROM runtime.runs WHERE branch_id = :bid ORDER BY created_at DESC LIMIT :lim"
@@ -360,6 +488,7 @@ class PostgresRunRepository:
         pending_interaction: Any = None,
         started: bool = False,
         completed: bool = False,
+        expected: RunRecord | None = None,
     ) -> RunRecord | None:
         pending_json = (
             json.dumps(dict(pending_interaction), ensure_ascii=False, default=str)
@@ -372,15 +501,18 @@ class PostgresRunRepository:
                     """
                     UPDATE runtime.runs
                     SET status = :status,
+                        turn_revision = CASE WHEN :started THEN updated_at ELSE turn_revision END,
                         output_text = COALESCE(:out, output_text),
                         error_message = :err,
                         pending_interaction = CAST(:pending AS jsonb),
                         started_at = CASE WHEN :started AND started_at IS NULL THEN NOW() ELSE started_at END,
                         completed_at = CASE WHEN :completed THEN NOW() ELSE completed_at END,
                         updated_at = NOW()
-                    WHERE run_id = :rid
+                    WHERE run_id = :rid AND completed_at IS NULL AND status <> 'CLEANUP_PENDING'
+                      AND (CAST(:previous AS text) IS NULL OR
+                           (status = :previous AND updated_at = :revision))
                     RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
-                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, prompt_text,
+                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text,
                               output_text, error_message, pending_interaction,
                               created_at, started_at, completed_at, updated_at
                     """
@@ -393,6 +525,8 @@ class PostgresRunRepository:
                     "pending": pending_json,
                     "started": started,
                     "completed": completed,
+                    "previous": expected.status.value if expected else None,
+                    "revision": expected.updated_at if expected else None,
                 },
             ).mappings().first()
         return self._to_run(row) if row else None
@@ -526,6 +660,7 @@ class PostgresRunRepository:
             model_id=r["model_id"],
             permission_mode=r["permission_mode"],
             reasoning_effort=r["reasoning_effort"],
+            skill_versions=r["skill_versions"],
             prompt_text=r["prompt_text"],
             output_text=r["output_text"],
             error_message=r["error_message"],

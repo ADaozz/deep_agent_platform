@@ -62,10 +62,9 @@ e.依赖方向单向向内：外部实现依赖内部抽象，核心业务不依
 从用户行为反推运行链路，从实际影响确定验证范围，以最终结果判断正确性。
 ## Core Architectural Invariants
 
-1. **One Harness, Multiple Surfaces**:
-   - All Agent execution (Web Chat, Background Tasks, Workflow Agent Nodes, SubAgents) MUST execute through `deep_agent_cli` (`AgentRunner`, `create_agent`, `ContextManager`, `ContextArchive`, `MCPManager`, `SecretStore`, `BubblewrapBackend`, `SubAgentRuntime`).
-   - NEVER copy `agent/` from `deep_agent_cli` into this repository. `deep-agent-cli` is pinned as an external dependency in `pyproject.toml` and `uv.lock`.
-   - NEVER re-implement the Agent loop, tool loop, compaction algorithm, MCP protocol stack, or approval policy.
+1. **产品边界**
+   - 平台与终端是独立产品。以平台用户需求和可验证的结果决定复用范围。共享执行能力通过 deep-agent-core 的公开契约接入。
+   - 平台不安装 CLI 发行包，不启动 CLI，不读取终端用户目录，不维护旧产品兼容层。修改公共运行时先在内核仓库验证，再更新平台锁定的构建产物。
 
 2. **Attention Management First**:
    - Raw `RunEvent` -> Domain Events -> Presentation Events.
@@ -76,6 +75,7 @@ e.依赖方向单向向内：外部实现依赖内部抽象，核心业务不依
    - PostgreSQL RLS + server-side authorization; never trust client-supplied tenant IDs; never grant `BYPASSRLS` to application roles.
    - Bubblewrap (`bwrap`) is mandatory for local sandbox execution; fail closed if unavailable.
    - Skills are mounted **read-only** per run from pinned versioned snapshots; never expose the entire tenant skills directory.
+   - Skill 和平台呈现解耦。禁止按 Skill ID、目录、脚本、模板或专用输出协议定制组件。只通过通用消息、交互、文件与 Artifact 契约呈现结果。
 
 4. **Gate-Driven Development**:
    - Every phase requires design docs, implementation, unit/integration/contract tests, real execution verification, and a Phase Gate Report.
@@ -83,6 +83,10 @@ e.依赖方向单向向内：外部实现依赖内部抽象，核心业务不依
 
 ## Key Documentation
 
+- Core / CLI / Platform boundary: `docs/architecture/core-boundary.md`
+- Current State Audit (R0): `docs/research/current-state-audit.md`
+- Core Extraction Plan (R1): `docs/research/core-extraction-plan.md`
+- Requirement Traceability Matrix: `docs/product/requirement-traceability-matrix.md`
 - System Architecture: `docs/architecture/system-architecture.md`
 - Runtime Integration & Reuse Audit: `docs/research/runtime-reuse-audit.md`, `docs/architecture/runtime-integration.md`
 - Architecture Decision Records: `docs/adr/architecture-decisions.md`

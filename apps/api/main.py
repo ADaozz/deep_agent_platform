@@ -12,7 +12,9 @@ from fastapi.responses import JSONResponse
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.routers.v1 import router as v1_router
+from apps.api.routers.v1_agent import dev_router
 from apps.api.routers.v1_agent import router as v1_agent_router
+from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
@@ -61,12 +63,18 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
     async def _not_found(_req: Request, exc: ResourceNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
+    @app.exception_handler(RunConflictError)
+    async def _conflict(_req: Request, exc: RunConflictError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     @app.exception_handler(ValueError)
     async def _value_error(_req: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     app.include_router(v1_router)
     app.include_router(v1_agent_router)
+    if resolved_container.settings.dev_token_enabled:
+        app.include_router(dev_router)
     return app
 
 

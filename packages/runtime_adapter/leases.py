@@ -10,7 +10,7 @@ class LeaseConflictError(RuntimeError):
 
 
 class InMemoryExecutionLease:
-    """Thread-safe exclusive lease satisfying both ExecutionLease and deep_agent_cli SessionLease."""
+    """Thread-safe exclusive lease satisfying both ExecutionLease and Core SessionLease."""
 
     def __init__(
         self,

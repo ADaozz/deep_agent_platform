@@ -1,7 +1,7 @@
-"""Durable PostgreSQL ApprovalJournal adapter for deep_agent_cli AutoApprovalMiddleware.
+"""Durable PostgreSQL ApprovalJournal adapter for deep-agent-core AutoApprovalMiddleware.
 
 Resolves Phase 0 Audit Finding #1: replaces the in-memory SQLite fallback when running
-deep_agent_cli with langgraph-checkpoint-postgres (`PostgresSaver`).
+deep-agent-core with langgraph-checkpoint-postgres (`PostgresSaver`).
 """
 
 from __future__ import annotations
@@ -20,38 +20,13 @@ _STALE = "审批环境已变化，请在当前权限下重新发起。"
 _REPLAY = "此调用已处理或执行结果未知，已阻止重复执行。"
 
 
-class _CursorShim:
-    def __init__(self, row: tuple[int] | None) -> None:
-        self._row = row
-
-    def fetchone(self) -> tuple[int] | None:
-        return self._row
-
-
-class _HasThreadConnShim:
-    """Bridges deep_agent_cli ApprovalJournal.has_thread(saver, thread) to PostgreSQL without modifying CLI."""
-
-    def __init__(self, journal: PostgresApprovalJournal) -> None:
-        self._journal = journal
-
-    def execute(self, sql: str, params: tuple[object, ...] = ()) -> _CursorShim:
-        if "sqlite_master" in sql:
-            return _CursorShim((1,))
-        if params and isinstance(params[0], str):
-            thread = params[0].rstrip(":")
-            return _CursorShim((1,) if self._journal.has_thread_entries(thread) else None)
-        return _CursorShim(None)
-
-
 class PostgresApprovalJournal:
-    """RLS-scoped durable approval journal matching deep_agent_cli's ApprovalJournal contract."""
+    """RLS-scoped durable approval journal matching deep-agent-core's ApprovalJournal contract."""
 
     def __init__(self, db: PostgresDatabase, ctx: TenantContext) -> None:
         self._db = db
         self._ctx = ctx
         self._lock = Lock()
-        self.lock = self._lock
-        self.conn = _HasThreadConnShim(self)
         self._blocks: dict[str, tuple[int, int]] = {}
 
     @staticmethod

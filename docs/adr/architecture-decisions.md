@@ -1,10 +1,8 @@
 # Architecture Decision Records (ADR)
 
-## ADR-001: Pin `deep_agent_cli` as External Dependency ("One Harness, Multiple Surfaces")
-- **Status**: Accepted
-- **Context**: Legacy `agent_platform` copied `agent_core/` into the platform repo, causing drift from `deep_agent_cli` v0.4.1's context compaction, secrets redaction, subagents, and sandbox hardening.
-- **Decision**: Depend directly on `deep-agent-cli` pinned at commit `1a1822480cdda08eaaef1714a9acabdd546ef7c8` in `pyproject.toml` and `uv.lock`. Build a thin `packages/runtime_adapter/` layer implementing platform scopes, persistence, leasing, event projection, and archive hooks.
-- **Consequences**: Zero duplication of Agent loop/tools/compaction; no CLI source changes; upstreamable ports are tracked explicitly in `docs/research/runtime-reuse-audit.md`.
+## ADR-001 · 已由 ADR-011 取代
+
+旧设计直接依赖 CLI，导致平台安装终端组件并继承本地用户配置。平台已切换到独立 Core。
 
 ## ADR-002: Modular Monolith Control Plane + Isolated Execution Plane
 - **Status**: Accepted
@@ -31,7 +29,7 @@
 
 ## ADR-006 · 沙箱强制隔离（已采用）
 
-组合后端禁用 skills 路由仍会留下 CLI 默认物理挂载。平台从 `select_backend(check=False)` 获取原有 BubblewrapBackend，在首次执行前通过 `reconfigure` 移除默认目录，实际探测沙箱内不存在 `/skills`，再关闭探测池。任何失败都阻止 Runner 启动。租户运行固定 restricted，禁止切换模式。该实现依赖上游配置接口，升级后需要重跑挂载和预检契约。
+Core 的 SandboxConfig 默认不挂载可写 Skills，平台通过 fixed_mode 锁定 restricted，实际探测沙箱中不存在 /skills。CLI 自行注入可写目录。
 
 rootless runc 内嵌 Bubblewrap 已通过最小执行测试。生产 Worker 仍需独立配额、清理和故障测试。面向不可信租户前需评估 gVisor、Kata 或 MicroVM。
 
@@ -54,3 +52,14 @@ rootless runc 内嵌 Bubblewrap 已通过最小执行测试。生产 Worker 仍�
 ## ADR-010 · 交互与群组边界（已选型，群组待开发）
 
 沿用 base-nova 和 Rare UI 主题。InteractionHost 直接消费既有审批与人工输入协议。高风险确认与删除共用 ModalHost.confirm，批量操作以同一次 decide_tools 提交。群组沿用消息和 Runner 契约，采用独立气泡布局。持久 Agent 成员与临时 SubAgent 分开授权和计费，不引入额外前端 Agent Runtime。详见[群组设计](../design/group-conversation.md)。
+
+## ADR-011 · Agent Core 与产品解耦（已采用，R1 执行中）
+
+- **Status**: Accepted
+- **Context**: R0 时平台直接依赖完整 `deep-agent-cli` 发行包，导致 Rich/prompt_toolkit/TUI 依赖、CLI 用户目录假设和产品配置耦合进入 Web 平台。当时 Core 内 `Settings` 导入 `agent.cli.display` 与 `agent.companion.config`，`BubblewrapBackend` 会隐式创建 `~/.deep-agent/skills`，平台只能通过 `reconfigure` 和伪造隔离目录绕过。
+- **Decision**: 采用 **One Core, Multiple Products**。新增独立 `deep-agent-core`，CLI 与 Platform 都只消费 Core；Core 不导入任何 CLI/Companion/TUI 模块，不默认读取 `~/.deep-agent`，Sandbox/Skills/Session/配置路径全部显式注入；Platform 不安装 `deep-agent-cli`，不启动 CLI 子进程。首选在内核仓库拆分 Core；若内核仓库不可写，允许从固定 Commit 提取带 MIT License、源码映射和同步测试的过渡包，但不得复制 CLI 产品层，也不得把过渡包当作最终架构。
+- **Consequences**: Core 可独立构建、测试和发行；CLI 保持独立产品；Platform 去掉 CLI UI 依赖和用户目录假设。迁移期需要同时维护 CLI/Core 测试，R1 Gate 通过前不得在旧依赖上继续堆叠 Knowledge/Workflow/Group 功能。当前 R0 审计、可行性 spike 与 R1 计划见 `docs/research/current-state-audit.md`、`docs/research/core-extraction-plan.md`、`docs/architecture/core-boundary.md`。
+
+## ADR-012 · Skill 与平台呈现独立
+
+版本选择和授权属于平台，包内容由 Core 的 SkillsMiddleware 消费。内置包以内容摘要固定，Worker 只解析 Run 已授权的版本，快照不一致时拒绝执行。禁止以 Skill 名称、脚本、模板或输出协议选择组件。文件预览由通用 Artifact 类型与权限决定。跨进程版本漂移和专用组件依赖由测试守卫覆盖。
