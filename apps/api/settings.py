@@ -13,6 +13,9 @@ from packages.platform_core.adapters.models.catalog_factory import PlatformModel
 
 
 class PlatformSettings(BaseSettings):
+    knowledge_model_id: str | None = None
+    retrieval_port: int = 39141
+    retrieval_generation: str = "qwen3-embedding-0.6b-97b0c614-bm25-v1"
     models: tuple[PlatformModel, ...] = ()
     model_config = SettingsConfigDict(env_prefix="DAP_", env_file=".env", extra="ignore")
 

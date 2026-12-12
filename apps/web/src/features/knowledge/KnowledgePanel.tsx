@@ -98,14 +98,20 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
         </Button>
       </form>
       <div aria-live="polite" className="space-y-2">
-        {result?.citations.map(hit => <div key={hit.source_id} className="space-y-1 px-1">
-          <p className="whitespace-pre-wrap break-words">{hit.text}</p>
+        {result?.generated && <p className="whitespace-pre-wrap break-words px-1 leading-relaxed">{result.answer}</p>}
+        {result?.citations.map((hit, index) => <div key={hit.source_id} className="space-y-1 px-1">
+          {result.generated ? (
+            <details className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer break-words">[{index + 1}] {hit.filename} · {hit.location}</summary>
+              <p className="my-2 whitespace-pre-wrap break-words border-l-2 pl-3 leading-relaxed">{hit.text}</p>
+            </details>
+          ) : <p className="whitespace-pre-wrap break-words">{hit.text}</p>}
           <button className="flex max-w-full items-center gap-1 text-left text-xs text-muted-foreground hover:underline"
             onClick={() => download.mutate(hit)}>
-            <Paperclip className="size-3 shrink-0" /><span className="break-all">{hit.filename} · {hit.location}</span>
+            <Paperclip className="size-3 shrink-0" /><span className="break-all">{result.generated ? "下载原件" : hit.filename + " · " + hit.location}</span>
           </button>
         </div>)}
-        {result && !result.citations.length && <p>{result.answer}</p>}
+        {result && !result.generated && !result.citations.length && <p>{result.answer}</p>}
         {!!result?.skipped.length && <p className="break-all text-xs text-muted-foreground">未检索以下文件　{result.skipped.join("、")}</p>}
         {(busy.isError || spaces.isError || documents.isError || answer.isError || download.isError) &&
           <p role="alert" className="text-destructive">操作失败，请检查资料权限或重试。</p>}

@@ -152,3 +152,44 @@ def test_conflicting_sources_and_damaged_document():
         assert result["skipped"] == ["破损.docx"]
         assert {hit["filename"] for hit in result["citations"]} == {"旧标准.txt", "新标准.txt"}
         assert "400" in result["answer"] and "500" in result["answer"]
+
+
+@pytest.mark.integration
+def test_hybrid_scope_generation_and_purge():
+    from packages.platform_core.application.rag import frequencies
+
+    with TestClient(create_app()) as client:
+        ws = login(client)
+        container = client.app.state.container
+        ctx = container.identity_service.worker_context(
+            client.get("/api/v1/me").json()["principal_id"], client.headers["X-Tenant-Id"]
+        )
+        index = container.knowledge_service.index
+        space = client.post("/api/v1/knowledge/spaces", json={"name": "私人"}).json()["space_id"]
+        url = f"/api/v1/knowledge/spaces/{space}"
+        for name, content in [("a.txt", "CT-86 CT-86 零件明细"), ("b.txt", "无关资料"), ("c.txt", "CT-86 零件明细")]:
+            response = client.post(
+                url + "/uploads", data={"workspace_id": ws}, files={"file": (name, content.encode())}
+            )
+            assert response.status_code == 201
+        assert client.post("/api/v1/knowledge/ask", json={"question": "CT-86", "space_id": space}).is_success
+        rows = index.missing(ctx, space, "model-A")
+        assert len(rows) == 3
+        vector = [1.0] + [0.0] * 1023
+        for generation in ["model-A", "model-B"]:
+            assert len(index.missing(ctx, space, generation)) == 3
+            index.project(ctx, generation, [(r, vector, frequencies(r.body)) for r in rows])
+        assert index.hybrid(ctx, "base", "model-A", vector, ["ct-86"]) == ([], [])
+        assert index.hybrid(ctx, space, "unknown", vector, ["ct-86"]) == ([], [])
+        dense, lexical = index.hybrid(ctx, space, "model-A", vector, ["ct-86"])
+        assert len(dense) == 3
+        assert [r["filename"] for r in lexical] == ["a.txt", "c.txt"]
+        source = lexical[0]["file_id"]
+        assert client.delete(url + "/files/" + source).is_success
+        for generation in ["model-A", "model-B"]:
+            assert len(index.hybrid(ctx, space, generation, vector, ["ct-86"])[1]) == 1
+        assert client.delete("/api/v1/files/" + source).is_success
+        from sqlalchemy import text
+
+        with container.db.tenant_transaction(ctx) as conn:
+            assert conn.scalar(text("SELECT count(*) FROM knowledge.search_index WHERE file_id=:f"), {"f": source}) == 0

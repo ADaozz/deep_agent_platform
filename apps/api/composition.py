@@ -17,6 +17,7 @@ from packages.platform_core.adapters import documents
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
 from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
+from packages.platform_core.adapters.models.retrieval import QwenRetrieval
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
 from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
 from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
@@ -49,6 +50,7 @@ from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.identity_service import IdentityService
 from packages.platform_core.application.knowledge_service import KnowledgeService
+from packages.platform_core.application.rag import HybridQA
 from packages.platform_core.application.storage_service import TenantStorageService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
@@ -185,6 +187,11 @@ def build_container(
             sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
 
     tenancy = TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits)
+    identity = IdentityService(token_verifier=verifier, principals=principals, tenants=tenants)
+    factory = model_factory or DeepAgentModelFactory(cfg.models, vault_adapter)
+    index = KnowledgeIndex(db)
+    qa = HybridQA(index,QwenRetrieval(cfg.retrieval_port),factory,cfg.knowledge_model_id,
+                  cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
     agent_run_service = AgentRunService(
         dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
         vault=vault_adapter,
@@ -196,7 +203,7 @@ def build_container(
         file_service=file_service,
         artifact_service=artifact_service,
         event_bus=event_bus,
-        model_factory=model_factory or DeepAgentModelFactory(cfg.models, vault_adapter),
+        model_factory=factory,
         runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
         builtin_skills=discover_builtin_skills(Path(cfg.builtin_skills_dir).resolve()),
         sandbox_toolchain_mounts=toolchain_mounts,
@@ -215,13 +222,13 @@ def build_container(
         storage=s3_adapter,
         vault=vault_adapter,
         thread_registry=thread_registry,
-        identity_service=IdentityService(token_verifier=verifier, principals=principals, tenants=tenants),
+        identity_service=identity,
         tenancy_service=tenancy,
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
         vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
         cache_service=TenantCacheService(cache=redis_adapter),
         knowledge_service=KnowledgeService(
-            KnowledgeIndex(db), file_service, documents.parse_document, documents.FORMATS, documents.MAX_BYTES
+            index, file_service, documents.parse_document, documents.FORMATS, documents.MAX_BYTES, qa
         ),
         file_service=file_service,
         artifact_service=artifact_service,

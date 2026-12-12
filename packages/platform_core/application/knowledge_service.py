@@ -60,7 +60,8 @@ def vector(words):
 
 
 class KnowledgeService:
-    def __init__(self, index, files, parse, formats, max_bytes):
+    def __init__(self, index, files, parse, formats, max_bytes, qa=None):
+        self.qa = qa
         self.index = index
         self.files = files
         self.parse = parse
@@ -81,8 +82,7 @@ class KnowledgeService:
         self.index.include(ctx, space, item.file_id)
         return {"file_id": item.file_id}
 
-    def ask(self, ctx, space, question):
-        query = question_terms(question)
+    def index_documents(self, ctx, space):
         skipped = []
         deadline = monotonic() + 12
         for doc in self.index.documents(ctx, space):
@@ -109,6 +109,13 @@ class KnowledgeService:
                 skipped.append(name)
                 continue
             self.index.store(ctx, item, chunks)
+        return skipped
+
+    def ask(self, ctx, space, question):
+        skipped = self.index_documents(ctx,space)
+        query = question_terms(question)
+        if self.qa and self.qa.visible(ctx):
+            return {**self.qa.ask(ctx,space,question),"skipped":skipped}
         ranked = []
         if query:
             for hit in self.index.nearest(ctx, space, vector(query)):

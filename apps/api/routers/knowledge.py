@@ -1,9 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Form, UploadFile
+from fastapi import APIRouter, Form, HTTPException, UploadFile
 from pydantic import BaseModel, StringConstraints
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
+from packages.platform_core.application.rag import RetrievalError
 
 router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
 
@@ -19,7 +20,12 @@ class Space(BaseModel):
 
 @router.post("/ask")
 def ask(ctx: TenantCtxDep, container: ContainerDep, body: Question):
-    return container.knowledge_service.ask(ctx, body.space_id, body.question)
+    try:
+        return container.knowledge_service.ask(ctx, body.space_id, body.question)
+    except RetrievalError as exc:
+        if str(exc) == "indexing":
+            raise HTTPException(503, "资料正在索引，请重试") from None
+        raise HTTPException(503, "资料问答暂不可用，请重试") from None
 
 
 @router.get("/spaces")

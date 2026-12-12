@@ -547,7 +547,7 @@ interface Evidence {
   source_id: string; file_id: string; version_id: string;
   filename: string; location: string; text: string;
 }
-interface KnowledgeAnswer { answer: string; citations: Evidence[]; skipped: string[] }
+interface KnowledgeAnswer { generated?: boolean; answer: string; citations: Evidence[]; skipped: string[] }
 
 export function knowledgeApi(session: AuthSession) {
   const headers = authHeaders(session);

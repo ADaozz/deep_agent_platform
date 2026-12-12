@@ -79,6 +79,9 @@ class PlatformModel(BaseModel):
     api: Literal["responses", "chat_completions"] = "responses"
     input: tuple[Literal["text", "image"], ...] = ("text",)
     context_window: int = Field(default=0, ge=0)
+    trust_env: bool = False
+    max_retries: int = Field(default=5, ge=0, le=10)
+    stream_chunk_timeout: float = Field(default=120, gt=0)
     reasoning_efforts: tuple[str, ...] = ()
 
     tenant_id: str | None = Field(default=None, min_length=1)
@@ -97,7 +100,7 @@ class PlatformModel(BaseModel):
         return self
 
     def profile(self) -> ModelProfile:
-        return ModelProfile(**self.model_dump(exclude={"credential", "tenant_id", "principal_id", "project_id"}), api_key="")
+        return ModelProfile(**self.model_dump(exclude={"credential", "trust_env", "tenant_id", "principal_id", "project_id"}), api_key="")
 
 
 class DeepAgentModelFactory:
@@ -148,13 +151,14 @@ class DeepAgentModelFactory:
         key = (secret or {}).get("api_key")
         if not isinstance(key, str) or not key.strip():
             raise ValueError("Model credential is unavailable")
-        profile = replace(model.profile(), api_key=key)
+        headers = (secret or {}).get("headers", {})
+        profile = replace(model.profile(), api_key=key, headers=tuple(headers.items()))
         settings = Settings(llm_default=profile.id, llm_profiles=(profile,))
         client = build_chat_model(
             profile,
             streaming=True,
             reasoning_effort=_resolve_reasoning_effort(profile, reasoning_effort),
-            trust_env=False,
+            trust_env=model.trust_env,
             session_id=session_id,
         )
         return RuntimeModel(client=client, settings=settings)
