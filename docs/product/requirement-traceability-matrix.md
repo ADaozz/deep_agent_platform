@@ -59,13 +59,13 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| KNOW-01 | Base/Library | LibraryFileService 已有；无 Base 命名空间 | `file_service.py` | Gate 2 | 文件库通过；Base 未实现 | PARTIAL | 增加 Base/Library/Global/Archive/Conversation Index 模型 | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-02 | 自定义知识空间 | 无 | — | 无 | 未实现 | MISSING | 空间、成员、文件引入、绑定项目 | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-03 | Docling 结构化解析 | 仅 openpyxl/python-docx/python-pptx/pypdf | `pyproject.toml` | 无 | 未执行 | MISSING | 加 Docling + 页码/Sheet/Cell 结构 | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-04 | 关键词+向量混合检索 | 仅 `CREATE EXTENSION vector` | `0001` | 无 | 无索引 | MISSING | chunk/embedding/index/RRF/rerank | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-05 | 引用与来源呈现 | Web 搜索 citations 组件 | `citations.ts`、`web-search.tsx` | citations.test | Web 引用通过；知识引用未接 | PARTIAL | 统一 CitationReference 协议 | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-06 | `search_knowledge` 工具 | 无 | — | 无 | 未实现 | MISSING | 授权检索服务 + Core tool | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
-| KNOW-07 | 知识 ACL/撤权 | 文件 ACL/RLS 已有 | `rbac.py` | Gate 1 | 文件边界通过；索引未接 | PARTIAL | 检索前后双重授权与撤权传播 | 文件版本、ACL | Gate 4 检索、引用及撤权评测 |
+| KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传 | `file_service.py` | `test_knowledge.py` | 普通上传命中，专用上传排除 | PARTIAL | 归档、长期记忆和对话索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-02 | 自定义知识空间 | 私人知识库创建、专用上传、批量引入与移除 | `KnowledgePanel.tsx` | `test_knowledge.py` | 桌面及窄屏实测 | PARTIAL | 项目绑定和组织共享 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-03 | Docling 结构化解析 | Docling Markdown、Office、PDF 与纯文本解析 | `adapters/documents.py` | `test_knowledge.py` | DOCX、XLSX、Markdown、TXT 实测 | PARTIAL | PDF、PPTX 真实样例及 OCR | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-04 | 关键词+向量混合检索 | pgvector 词项哈希向量候选与精确词项校验 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 语义向量和标准集评估 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-05 | 引用与来源呈现 | 原文摘录、文件版本、段落或单元格定位、原件下载 | `KnowledgePanel.tsx` | `test_knowledge.py` | 下载字节一致 | PARTIAL | 对话内来源组件复用 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-06 | `search_knowledge` 工具 | 授权问答 API，尚未注册为 Agent 工具 | `routers/knowledge.py` | `test_knowledge.py` | 直接问答通过 | PARTIAL | 显式对话授权及 Core 工具接入 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-07 | 知识 ACL/撤权 | 用户和租户 RLS、检索时检查文件状态、删除清除索引 | `0013_knowledge.py` | `test_knowledge.py` | 同租户他人及跨租户拒绝、删除和移除通过 | PARTIAL | 组织共享撤权和派生记忆传播 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 
 ## 5. Global Memory 与 Context Archive
 
