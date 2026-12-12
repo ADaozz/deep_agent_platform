@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 from packages.contracts.runtime import PlatformRunStatus, PresentationEvent, RuntimeModel
 from packages.platform_core.domain.audit import AuditEvent
@@ -97,6 +97,8 @@ class AuditRepository(Protocol):
 
 @runtime_checkable
 class ObjectStoragePort(Protocol):
+    def upload_stream(self, key: str, stream: BinaryIO, *, content_type: str) -> None: ...
+    def download_stream(self, key: str, stream: BinaryIO) -> None: ...
     def put_object(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> str: ...
     def get_object(self, key: str) -> bytes: ...
     def delete_object(self, key: str) -> None: ...

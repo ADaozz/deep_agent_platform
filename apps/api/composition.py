@@ -148,7 +148,7 @@ def build_container(
     files = PostgresFileRepository(db)
     artifacts = PostgresArtifactRepository(db)
 
-    file_service = LibraryFileService(files=files, storage=s3_adapter, workspaces=workspaces, audits=audits)
+    file_service = LibraryFileService(files=files, storage=s3_adapter, workspaces=workspaces, audits=audits, upload_limit_mib=cfg.upload_limit_mib)
     artifact_service = ArtifactService(
         artifacts=artifacts,
         file_service=file_service,
@@ -192,7 +192,10 @@ def build_container(
     index = KnowledgeIndex(db)
     qa = HybridQA(index,QwenRetrieval(cfg.retrieval_port),factory,cfg.knowledge_model_id,
                   cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
+    knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa)
     agent_run_service = AgentRunService(
+        knowledge=knowledge,
+        resolve_context=identity.worker_context,
         dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
         vault=vault_adapter,
         tenancy=tenancy,
@@ -227,9 +230,7 @@ def build_container(
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
         vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
         cache_service=TenantCacheService(cache=redis_adapter),
-        knowledge_service=KnowledgeService(
-            index, file_service, documents.parse_document, documents.FORMATS, documents.MAX_BYTES, qa
-        ),
+        knowledge_service=knowledge,
         file_service=file_service,
         artifact_service=artifact_service,
         agent_run_service=agent_run_service,

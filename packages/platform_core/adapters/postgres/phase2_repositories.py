@@ -419,13 +419,13 @@ class PostgresRunRepository:
                     """
                     INSERT INTO runtime.runs (
                         run_id, tenant_id, principal_id, conversation_id, branch_id,
-                        runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text
+                        runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text
                     )
-                    VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, CAST(:skills AS jsonb), :prompt)
+                    VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, CAST(:skills AS jsonb), :knowledge, :prompt)
                     ON CONFLICT (tenant_id, branch_id)
                     WHERE status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') DO NOTHING
                     RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
-                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text,
+                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text,
                               output_text, error_message, pending_interaction,
                               created_at, started_at, completed_at, updated_at
                     """
@@ -442,6 +442,7 @@ class PostgresRunRepository:
                     "pmode": run.permission_mode,
                     "effort": run.reasoning_effort,
                     "skills": json.dumps(dict(run.skill_versions)),
+                    "knowledge": run.knowledge_space_id,
                     "prompt": run.prompt_text,
                 },
             ).mappings().one_or_none()
@@ -454,7 +455,7 @@ class PostgresRunRepository:
             row = conn.execute(
                 text(
                     "SELECT run_id, tenant_id, principal_id, conversation_id, branch_id, "
-                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text, "
+                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text, "
                     "output_text, error_message, pending_interaction, "
                     "created_at, started_at, completed_at, updated_at "
                     "FROM runtime.runs WHERE run_id = :rid"
@@ -468,7 +469,7 @@ class PostgresRunRepository:
             rows = conn.execute(
                 text(
                     "SELECT run_id, tenant_id, principal_id, conversation_id, branch_id, "
-                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text, "
+                    "runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text, "
                     "output_text, error_message, pending_interaction, "
                     "created_at, started_at, completed_at, updated_at "
                     "FROM runtime.runs WHERE branch_id = :bid ORDER BY created_at DESC LIMIT :lim"
@@ -512,7 +513,7 @@ class PostgresRunRepository:
                       AND (CAST(:previous AS text) IS NULL OR
                            (status = :previous AND updated_at = :revision))
                     RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
-                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, prompt_text,
+                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text,
                               output_text, error_message, pending_interaction,
                               created_at, started_at, completed_at, updated_at
                     """
@@ -661,6 +662,7 @@ class PostgresRunRepository:
             permission_mode=r["permission_mode"],
             reasoning_effort=r["reasoning_effort"],
             skill_versions=r["skill_versions"],
+            knowledge_space_id=r["knowledge_space_id"],
             prompt_text=r["prompt_text"],
             output_text=r["output_text"],
             error_message=r["error_message"],

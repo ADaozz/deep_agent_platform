@@ -261,6 +261,7 @@ export function startRun(
   body: {
     prompt: string;
     attachment_ids: string[];
+    knowledge_space_id?: string;
     model_id?: string;
     permission_mode?: string;
     reasoning_effort?: string;
@@ -542,7 +543,14 @@ export function fetchGraph(session: AuthSession, conversation: string) {
   return jsonRequest<GraphMessage[]>(`${API_BASE}/conversations/${conversation}/graph`, { headers: authHeaders(session) });
 }
 
-interface KnowledgeSpace { space_id: string; name: string }
+export interface KnowledgeSpace { space_id: string; name: string }
+interface IndexedDocument {
+  file_id: string;
+  filename: string;
+  indexed: boolean;
+  state: "pending" | "parsing" | "ready" | "unsupported" | "unreadable" | "interrupted";
+  chunks: number;
+}
 interface Evidence {
   source_id: string; file_id: string; version_id: string;
   filename: string; location: string; text: string;
@@ -556,10 +564,13 @@ export function knowledgeApi(session: AuthSession) {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   return {
+    sources: (run: string) => jsonRequest<(Evidence & { key: string })[]>(root + "/runs/" + run + "/sources", { headers }),
     spaces: () => jsonRequest<KnowledgeSpace[]>(root + "/spaces", { headers }),
     create: (name: string) => post<KnowledgeSpace>("/spaces", { name }),
-    documents: (id: string) => jsonRequest<Pick<LibraryFile, "file_id" | "filename">[]>(
+    documents: (id: string) => jsonRequest<IndexedDocument[]>(
       root + "/spaces/" + id + "/files", { headers }),
+    retry: (id: string, file: string) => jsonRequest<unknown>(
+      root + "/spaces/" + id + "/files/" + file + "/index", { method: "POST", headers }),
     include: (id: string, file: string) => jsonRequest<void>(
       root + "/spaces/" + id + "/files/" + file, { method: "PUT", headers }),
     remove: (id: string, file: string) => jsonRequest<void>(

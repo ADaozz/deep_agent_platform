@@ -35,7 +35,7 @@ _SUPPRESSED_EVENT_KINDS = frozenset(
 
 _READ_TOOLS = frozenset({"read_file", "ls", "glob", "grep"})
 _WRITE_TOOLS = frozenset({"write_file", "edit_file"})
-_SEARCH_TOOLS = frozenset({"web_search", "web_fetch", "knowledge_search"})
+_SEARCH_TOOLS = frozenset({"web_search", "web_fetch", "knowledge_search", "search_knowledge"})
 
 
 def approval_summary(call: Mapping[str, Any]) -> str:

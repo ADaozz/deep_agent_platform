@@ -124,11 +124,21 @@ class HybridQA:
         return len(rows)
 
     def retrieve(self, ctx, space, question):
+        if len(self.index.missing(ctx, space, self.generation, limit=17)) > 16:
+            # Immediate lookup while the versioned semantic projection is catching up.
+            candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
+            if not candidates:
+                return []
+            return self._rerank(question, candidates)
+        self.backfill(ctx, space)
         vector = self.inference.embed([question], query=True)[0]
         channels = self.index.hybrid(ctx, space, self.generation, vector, frequencies(question))
         hits = fuse(*channels)
         if not hits:
             return []
+        return self._rerank(question, hits)
+
+    def _rerank(self, question, hits):
         scores = self.inference.rank(question, [f"{h['filename']} {h['location']}\n{h['text']}" for h in hits])
         return [h for _, h in sorted(zip(scores, hits, strict=True), key=lambda p: -p[0])[:10]]
 
@@ -140,9 +150,6 @@ class HybridQA:
 
     def ask(self, ctx, space, question):
         try:
-            self.backfill(ctx, space)
-            if self.index.missing(ctx, space, self.generation, limit=1):
-                raise RetrievalError("indexing")
             hits = self.retrieve(ctx, space, question)
             if not hits:
                 return verified_answer([], [], [])

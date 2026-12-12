@@ -26,8 +26,10 @@ from packages.contracts.runtime import (
     RuntimeScope,
     SkillPin,
 )
+from packages.platform_core.application.agent_knowledge import KNOWLEDGE_INSTRUCTIONS, knowledge_tool
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.file_service import LibraryFileService
+from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
@@ -203,6 +205,8 @@ class AgentRunService:
         event_bus: RunEventBusPort,
         model_factory: ModelFactoryPort,
         runtime_data_dir: Path,
+        knowledge: KnowledgeService | None = None,
+        resolve_context: Callable[[str, str], TenantContext] | None = None,
         builtin_skills: tuple[SkillPin, ...] = (),
         sandbox_toolchain_mounts: tuple[Any, ...] = (),
         sandbox_env_set: Mapping[str, str] | None = None,
@@ -212,6 +216,8 @@ class AgentRunService:
         dispatch: Callable[[dict[str, str]], None],
         vault: CredentialVaultPort,
     ) -> None:
+        self._knowledge = knowledge
+        self._resolve_context = resolve_context
         self._tenancy = tenancy
         self._conversations = conversations
         self._runs = runs
@@ -472,6 +478,7 @@ class AgentRunService:
         model_id: str | None = None,
         permission_mode: str | None = None,
         reasoning_effort: str | None = None,
+        knowledge_space_id: str | None = None,
     ) -> RunRecord:
         clean_prompt = prompt.strip()
         if not clean_prompt and not attachment_ids:
@@ -496,6 +503,11 @@ class AgentRunService:
         if effective_effort not in {"default", "quick", "think", "deep"}:
             raise ValueError(f"Unsupported reasoning_effort: {effective_effort!r}")
 
+        if knowledge_space_id is not None:
+            if not self._knowledge or not self._resolve_context:
+                raise ValueError("Knowledge access not configured")
+            if knowledge_space_id != "base":
+                self._knowledge.index.require_space(ctx, knowledge_space_id)
         run_id = f"run_{uuid.uuid4().hex[:20]}"
         run = RunRecord(
             run_id=run_id,
@@ -508,6 +520,7 @@ class AgentRunService:
             model_id=effective_model,
             permission_mode=effective_perm,
             reasoning_effort=effective_effort,
+            knowledge_space_id=knowledge_space_id,
             skill_versions={pin.skill_id: pin.version for pin in self._builtin_skills},
             prompt_text=clean_prompt,
         )
@@ -849,7 +862,18 @@ class AgentRunService:
             )
             checkpointer = self._checkpointer_factory(ctx) if self._checkpointer_factory else None
 
+            tools = None
+            instructions = None
+            if run.knowledge_space_id:
+                if not self._knowledge or not self._resolve_context:
+                    raise AuthorizationError("Knowledge access unavailable")
+                if run.knowledge_space_id != "base":
+                    self._knowledge.index.require_space(ctx, run.knowledge_space_id)
+                tools = [knowledge_tool(self._knowledge, ctx, run, self._resolve_context)]
+                instructions = "\n".join(filter(None, [model.settings.agent_instructions, KNOWLEDGE_INSTRUCTIONS]))
             runner = factory.create_runner(
+                extra_tools=tools,
+                instructions=instructions,
                 scope=scope,
                 model=model.client,
                 settings=model.settings,

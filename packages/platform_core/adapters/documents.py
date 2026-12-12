@@ -1,36 +1,43 @@
 """Read untrusted documents in a bounded child without platform credentials."""
 
 import json
+import os
+import signal
 import subprocess
 import sys
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from zipfile import ZipFile
 
 FORMATS = {".docx", ".xlsx", ".pptx", ".pdf", ".md", ".txt"}
-MAX_BYTES = 8 * 1024 * 1024
 
 
-def parse_document(filename: str, data: bytes) -> list[list[str]]:
+def parse_document(filename, stream):
     suffix = Path(filename).suffix.lower()
-    if suffix not in FORMATS or len(data) > MAX_BYTES:
+    if suffix not in FORMATS:
         raise ValueError("Unsupported document")
-    result = subprocess.run(
+    with subprocess.Popen(
         [sys.executable, "-I", __file__, suffix],
-        input=data,
-        capture_output=True,
-        timeout=20,
-        check=True,
+        stdin=stream,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         env={"OPENBLAS_NUM_THREADS": "1", "HF_HUB_OFFLINE": "1", "HOME": "/nonexistent"},
-    )
-    return json.loads(result.stdout)
+    ) as child:
+        try:
+            for line in child.stdout:
+                yield json.loads(line)
+            if child.wait() != 0:
+                raise ValueError("Document parsing failed")
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
-def _blocks(suffix, data):
-    stream = BytesIO(data)
+def _blocks(suffix, stream):
+    size = os.fstat(stream.fileno()).st_size
     if suffix in {".docx", ".pptx", ".xlsx"}:
         with ZipFile(stream) as archive:
-            if sum(entry.file_size for entry in archive.infolist()) > 32 * 1024 * 1024:
+            if sum(entry.file_size for entry in archive.infolist()) > min(2 * 1024**3, max(128 * 1024**2, size * 100)):
                 raise ValueError("Expanded document too large")
         stream.seek(0)
     if suffix == ".docx":
@@ -70,13 +77,24 @@ def _blocks(suffix, data):
 
         for n, page in enumerate(PdfReader(stream).pages, 1):
             yield f"第 {n} 页", page.extract_text() or ""
+    elif suffix == ".md" and size > 1024 * 1024:
+        # Large text archives are line-addressable without constructing a full Docling tree.
+        heading = "Markdown"
+        fence = ""
+        for n, line in enumerate(TextIOWrapper(stream, encoding="utf-8-sig"), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("```", "~~~")):
+                fence = "" if fence and stripped.startswith(fence) else (fence or stripped[:3])
+            if not fence and stripped.startswith("#") and stripped.lstrip("#").startswith(" "):
+                heading = stripped.lstrip("#").strip()[:120]
+            yield f"{heading} · 行 {n}", line
     elif suffix == ".md":
         from docling.datamodel.base_models import DocumentStream, InputFormat
         from docling.document_converter import DocumentConverter
 
         doc = (
             DocumentConverter(allowed_formats=[InputFormat.MD])
-            .convert(DocumentStream(name="document.md", stream=stream))
+            .convert(DocumentStream(name="document.md", stream=BytesIO(stream.read())))
             .document
         )
         heading = "Markdown"
@@ -86,7 +104,7 @@ def _blocks(suffix, data):
             elif getattr(item, "text", None):
                 yield f"{heading} · 块 {n}", item.text
     else:
-        for n, line in enumerate(data.decode("utf-8-sig").splitlines(), 1):
+        for n, line in enumerate(TextIOWrapper(stream, encoding="utf-8-sig"), 1):
             yield f"行 {n}", line
 
 
@@ -94,12 +112,13 @@ if __name__ == "__main__":
     import resource
 
     resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2,) * 2)
-    resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
-    chunks = []
-    for location, body in _blocks(sys.argv[1], sys.stdin.buffer.read()):
+    resource.setrlimit(resource.RLIMIT_CPU, (180, 180))
+    signal.alarm(600)
+    for location, body in _blocks(sys.argv[1], sys.stdin.buffer):
         clean = body.replace("\x00", "").strip()
-        for start in range(0, len(clean), 720):
-            chunks.append((location.replace("\x00", ""), clean[start : start + 800]))
-            if len(chunks) > 2000:
-                raise ValueError("Too many chunks")
-    print(json.dumps(chunks, ensure_ascii=False))
+        start = 0
+        while start < len(clean):
+            print(json.dumps((location.replace("\x00", ""), clean[start : start + 800]), ensure_ascii=False))
+            if start + 800 >= len(clean):
+                break
+            start += 720

@@ -113,6 +113,7 @@ class RunRecord:
     model_id: str = "default"
     permission_mode: str = "ask"
     reasoning_effort: str = "default"
+    knowledge_space_id: str | None = None
     skill_versions: Mapping[str, str] = field(default_factory=dict)
     prompt_text: str = ""
     output_text: str = ""

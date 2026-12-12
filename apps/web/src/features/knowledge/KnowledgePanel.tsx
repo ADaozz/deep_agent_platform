@@ -19,7 +19,12 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
   const [creating, setCreating] = useState(false);
   const [question, setQuestion] = useState("");
   const spaces = useQuery({ queryKey: scope, queryFn: api.spaces });
-  const documents = useQuery({ queryKey: [...scope, space, version], queryFn: () => api.documents(space), enabled: space !== "base" });
+  const documents = useQuery({
+    queryKey: [...scope, space, version], queryFn: () => api.documents(space),
+    refetchInterval: query => query.state.data?.some(d =>
+      !d.indexed && (d.state === "parsing" || (d.state === "pending" && query.state.dataUpdateCount < 4))
+    ) ? 2000 : false,
+  });
   const answer = useMutation({ mutationFn: async () => ({ ...await api.ask(space, question.trim()), version }) });
   const result = answer.data?.version === version ? answer.data : undefined;
   const download = useMutation({ mutationFn: api.download });
@@ -30,7 +35,7 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
     },
     onSettled: () => {
       void spaces.refetch();
-      if (space !== "base") void documents.refetch();
+      void documents.refetch();
     },
   });
   const pending = busy.isPending || answer.isPending;
@@ -87,6 +92,18 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
           </Button>
         </span>)}
       </div>}
+      {documents.data?.filter(d => !d.indexed && d.state !== "pending").map(d => (
+        <div key={d.file_id} className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span className="truncate">{d.filename}</span>
+          {d.state === "parsing" ? <span className="shrink-0">正在解析 · {d.chunks} 段</span>
+            : d.state === "unsupported" ? <span className="shrink-0">暂不支持此格式</span>
+            : <>
+              <span className="shrink-0">{d.state === "interrupted" ? "处理已中断" : "无法读取文档内容"}</span>
+              <Button size="sm" variant="ghost" disabled={pending}
+                onClick={() => busy.mutate(async () => { await api.retry(space, d.file_id); })}>重试</Button>
+            </>}
+        </div>
+      ))}
       <form className="flex gap-2" onSubmit={e => {
         e.preventDefault();
         if (!pending && question.trim()) { download.reset(); answer.mutate(); }

@@ -9,7 +9,7 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 import jwt
-from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -68,6 +68,7 @@ class ForkRequest(BaseModel):
 
 
 class StartRunRequest(BaseModel):
+    knowledge_space_id: str | None = Field(default=None, min_length=1, max_length=64)
     prompt: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
     model_id: str | None = None
@@ -154,13 +155,14 @@ def list_models(ctx: TenantCtxDep, container: ContainerDep, project_id: str | No
 # Base Library & ChatGPT-Style File Uploads
 # -----------------------------------------------------------------------------
 @router.post("/files/uploads", status_code=201)
-async def upload_library_file(
+def upload_library_file(
+    background: BackgroundTasks,
     ctx: TenantCtxDep,
     container: ContainerDep,
     workspace_id: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
 ) -> dict[str, Any]:
-    data = await file.read()
+    data = file.file
     stored = container.file_service.upload_file(
         ctx,
         workspace_id=workspace_id,
@@ -168,6 +170,8 @@ async def upload_library_file(
         data=data,
         content_type=file.content_type,
     )
+    if stored.size_bytes >= 1024**2:
+        background.add_task(container.knowledge_service.index_file, ctx, stored.file_id)
     # Never expose internal object_key or storage paths to composer/UI.
     return {
         "file_id": stored.file_id,
@@ -378,6 +382,7 @@ def start_branch_run(
         model_id=body.model_id,
         permission_mode=body.permission_mode,
         reasoning_effort=body.reasoning_effort,
+        knowledge_space_id=body.knowledge_space_id,
     )
     return _serialize_run(run)
 

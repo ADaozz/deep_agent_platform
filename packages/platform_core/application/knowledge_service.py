@@ -60,13 +60,12 @@ def vector(words):
 
 
 class KnowledgeService:
-    def __init__(self, index, files, parse, formats, max_bytes, qa=None):
+    def __init__(self, index, files, parse, formats, qa=None):
         self.qa = qa
         self.index = index
         self.files = files
         self.parse = parse
         self.formats = formats
-        self.max_bytes = max_bytes
 
     def include(self, ctx, space, file_id):
         item = self.files.get_file(ctx, file_id)
@@ -76,11 +75,32 @@ class KnowledgeService:
 
     def upload(self, ctx, space, workspace_id, filename, data):
         self.index.require_space(ctx, space)
-        if Path(filename).suffix.lower() not in self.formats or len(data) > self.max_bytes:
+        if Path(filename).suffix.lower() not in self.formats:
             raise ValueError("Unsupported document")
         item = self.files.upload_file(ctx, workspace_id=workspace_id, filename=filename, data=data, source="knowledge")
         self.index.include(ctx, space, item.file_id)
         return {"file_id": item.file_id}
+
+    def index_file(self, ctx, file_id):
+        item = self.files.get_file(ctx, file_id)
+        if item.owner_principal_id != ctx.principal_id or item.source not in {"upload", "knowledge"}:
+            raise ResourceNotFoundError("File not found")
+        if Path(item.filename).suffix.lower() not in self.formats:
+            self.index.progress(ctx, item, "unsupported", 0)
+            return False
+        try:
+
+            def chunks():
+                with self.files.open_version(ctx, file_id) as (live, stream):
+                    if live.sha256 != item.sha256:
+                        raise ValueError("Version mismatch")
+                    for location, body in self.parse(item.filename, stream):
+                        yield location, body, vector(terms(body))
+
+            return self.index.store(ctx, item, chunks())
+        except (ValueError, subprocess.SubprocessError, ResourceNotFoundError):
+            self.index.progress(ctx, item, "unreadable", 0)
+            return False
 
     def index_documents(self, ctx, space):
         skipped = []
@@ -88,34 +108,19 @@ class KnowledgeService:
         for doc in self.index.documents(ctx, space):
             if doc["indexed"]:
                 continue
-            name = doc["filename"]
             if (
                 monotonic() >= deadline
-                or Path(name).suffix.lower() not in self.formats
-                or doc["size_bytes"] > self.max_bytes
+                or doc["state"] in {"unreadable", "unsupported"}
+                or not self.index_file(ctx, doc["file_id"])
             ):
-                skipped.append(name)
-                continue
-            try:
-                item, data = self.files.download_file(ctx, doc["file_id"])
-                if hashlib.sha256(data).hexdigest() != item.sha256:
-                    raise ValueError("File version mismatch")
-                chunks = [
-                    (loc, body, vector(tokens)) for loc, body in self.parse(name, data) if (tokens := terms(body))
-                ]
-                if not chunks:
-                    raise ValueError("Empty document")
-            except (ValueError, subprocess.SubprocessError, ResourceNotFoundError):
-                skipped.append(name)
-                continue
-            self.index.store(ctx, item, chunks)
+                skipped.append(doc["filename"])
         return skipped
 
     def ask(self, ctx, space, question):
-        skipped = self.index_documents(ctx,space)
+        skipped = self.index_documents(ctx, space)
         query = question_terms(question)
         if self.qa and self.qa.visible(ctx):
-            return {**self.qa.ask(ctx,space,question),"skipped":skipped}
+            return {**self.qa.ask(ctx, space, question), "skipped": skipped}
         ranked = []
         if query:
             for hit in self.index.nearest(ctx, space, vector(query)):

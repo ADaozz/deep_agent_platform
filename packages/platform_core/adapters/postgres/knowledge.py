@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from itertools import batched
 
 from sqlalchemy import text
 
@@ -62,7 +63,12 @@ class KnowledgeIndex:
                 for r in conn.execute(
                     text(
                         """
-                SELECT f.file_id,f.filename,f.size_bytes,f.sha256 AS version_id,EXISTS(
+                SELECT f.file_id,f.filename,f.size_bytes,f.sha256 AS version_id,
+                    COALESCE((SELECT CASE WHEN i.state='parsing' AND i.updated_at < now()-interval '10 minutes' THEN 'interrupted' ELSE i.state END FROM knowledge.ingestion i
+                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256),'pending') AS state,
+                    COALESCE((SELECT i.chunks FROM knowledge.ingestion i
+                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256),0) AS chunks,
+                    EXISTS(
                     SELECT FROM knowledge.chunks c WHERE c.file_id=f.file_id AND c.version_id=f.sha256
                 ) AS indexed
             """
@@ -72,6 +78,25 @@ class KnowledgeIndex:
                     {"owner": ctx.principal_id, "space": space},
                 ).mappings()
             ]
+
+    def progress(self, ctx, file, state, chunks):
+        with self.db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("""
+                INSERT INTO knowledge.ingestion(tenant_id,principal_id,file_id,version_id,state,chunks)
+                VALUES(:t,:p,:f,:v,:s,:n)
+                ON CONFLICT(tenant_id,principal_id,file_id,version_id)
+                DO UPDATE SET state=excluded.state,chunks=excluded.chunks,updated_at=now()
+            """),
+                {
+                    "t": ctx.tenant_id,
+                    "p": ctx.principal_id,
+                    "f": file.file_id,
+                    "v": file.sha256,
+                    "s": state,
+                    "n": chunks,
+                },
+            )
 
     def store(self, ctx, file, chunks):
         with self.db.tenant_transaction(ctx) as conn:
@@ -83,26 +108,50 @@ class KnowledgeIndex:
                 {"file": file.file_id, "owner": ctx.principal_id, "version": file.sha256},
             ):
                 return
+            if not conn.scalar(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:f,0))"), {"f": file.file_id}):
+                return False
+            if conn.scalar(
+                text("SELECT 1 FROM knowledge.chunks WHERE file_id=:f AND version_id=:v LIMIT 1"),
+                {"f": file.file_id, "v": file.sha256},
+            ):
+                return True
+            self.progress(ctx, file, "parsing", 0)
+            start = 0
+            for batch in batched(chunks, 256):
+                conn.execute(
+                    text("""
+                    INSERT INTO knowledge.chunks VALUES
+                    (:tenant,:owner,:file,:version,:n,:location,:body,CAST(:vector AS vector))
+                    ON CONFLICT DO NOTHING
+                """),
+                    [
+                        {
+                            "tenant": ctx.tenant_id,
+                            "owner": ctx.principal_id,
+                            "file": file.file_id,
+                            "version": file.sha256,
+                            "n": n,
+                            "location": loc,
+                            "body": body,
+                            "vector": json.dumps(vec),
+                        }
+                        for n, (loc, body, vec) in enumerate(batch, start)
+                    ],
+                )
+
+                start += len(batch)
+                if start % 1024 == 0:
+                    self.progress(ctx, file, "parsing", start)
+            if not start:
+                raise ValueError("No readable content")
             conn.execute(
                 text("""
-                INSERT INTO knowledge.chunks VALUES
-                (:tenant,:owner,:file,:version,:n,:location,:body,CAST(:vector AS vector))
-                ON CONFLICT DO NOTHING
+                UPDATE knowledge.ingestion SET state='ready',chunks=:n,updated_at=now()
+                WHERE file_id=:f AND version_id=:v
             """),
-                [
-                    {
-                        "tenant": ctx.tenant_id,
-                        "owner": ctx.principal_id,
-                        "file": file.file_id,
-                        "version": file.sha256,
-                        "n": n,
-                        "location": loc,
-                        "body": body,
-                        "vector": json.dumps(vec),
-                    }
-                    for n, (loc, body, vec) in enumerate(chunks)
-                ],
+                {"n": start, "f": file.file_id, "v": file.sha256},
             )
+            return True
 
     def nearest(self, ctx, space, vector):
         with self.db.tenant_transaction(ctx) as conn:
@@ -229,3 +278,125 @@ class KnowledgeIndex:
                 hit = dict(row)
                 channels[hit.pop("channel")].append(hit)
             return channels
+
+    def passages(self, ctx, space, *, exact="", anchor=None):
+        """Use literal substring matching or read the version surrounding a previously returned hit."""
+        where = (
+            "c.file_id=:file AND c.version_id=:version AND abs(c.ordinal-:n)<=2"
+            if anchor
+            else "strpos(lower(c.body),lower(:q))>0"
+        )
+        params = {"owner": ctx.principal_id, "space": space, "q": exact}
+        if anchor:
+            file, version, ordinal = anchor.split("/")
+            params.update(file=file, version=version, n=int(ordinal))
+        with self.db.tenant_transaction(ctx) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    text(
+                        """
+                WITH visible AS (SELECT f.file_id,f.filename,f.sha256 """
+                        + _VISIBLE
+                        + """)
+                SELECT f.filename,c.file_id,c.version_id,c.location,c.body AS text,
+                       concat(c.file_id,'/',c.version_id,'/',c.ordinal) AS source_id
+                FROM visible f JOIN knowledge.chunks c ON c.file_id=f.file_id AND c.version_id=f.sha256
+                WHERE """
+                        + where
+                        + " ORDER BY c.file_id,c.ordinal LIMIT 6"
+                    ),
+                    params,
+                ).mappings()
+            ]
+
+    def reserve_search(self, ctx, run_id, space):
+        with self.db.tenant_transaction(ctx) as conn:
+            return conn.scalar(
+                text("""
+                UPDATE runtime.runs SET knowledge_calls=knowledge_calls+1
+                WHERE run_id=:run AND knowledge_space_id=:space
+                  AND status='RUNNING' AND knowledge_calls<6
+                RETURNING 6-knowledge_calls
+            """),
+                {"run": run_id, "space": space},
+            )
+
+    def track(self, ctx, run_id, hits):
+        with self.db.tenant_transaction(ctx) as conn:
+            ids = conn.scalar(
+                text("""
+                SELECT knowledge_sources FROM runtime.runs WHERE run_id=:run AND status='RUNNING' FOR UPDATE
+            """),
+                {"run": run_id},
+            )
+            if ids is None:
+                raise ResourceNotFoundError("Inactive run")
+            for hit in hits:
+                if hit["source_id"] not in ids:
+                    ids.append(hit["source_id"])
+            conn.execute(
+                text("""
+                UPDATE runtime.runs SET knowledge_sources=CAST(:ids AS jsonb) WHERE run_id=:run
+            """),
+                {"run": run_id, "ids": json.dumps(ids)},
+            )
+
+    def sources(self, ctx, run_id):
+        """Resolve opaque run-local keys against live ACLs, never snapshot text in the run."""
+        with self.db.tenant_transaction(ctx) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    text("""
+                SELECT concat('K',s.n) AS key,s.id AS source_id,c.file_id,c.version_id,
+                       f.filename,c.location,c.body AS text
+                FROM runtime.runs r
+                CROSS JOIN LATERAL jsonb_array_elements_text(r.knowledge_sources)
+                    WITH ORDINALITY AS s(id,n)
+                JOIN knowledge.chunks c ON c.file_id=split_part(s.id,'/',1)
+                  AND c.version_id=split_part(s.id,'/',2) AND c.ordinal=split_part(s.id,'/',3)::int
+                JOIN artifact.files f ON f.file_id=c.file_id AND f.sha256=c.version_id AND f.status='ready'
+                JOIN identity.workspaces w ON w.workspace_id=f.workspace_id AND w.tenant_id=f.tenant_id
+                WHERE r.run_id=:run AND f.owner_principal_id=:owner
+                  AND ((r.knowledge_space_id='base' AND f.source='upload')
+                    OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id=r.knowledge_space_id
+                               AND m.file_id=c.file_id))
+                ORDER BY s.n
+            """),
+                    {"run": run_id, "owner": ctx.principal_id},
+                ).mappings()
+            ]
+
+    def unembedded_candidates(self, ctx, space, terms):
+        """Rank actual terms, avoiding hash collisions before semantic backfill completes."""
+        with self.db.tenant_transaction(ctx) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    text(
+                        """
+                WITH visible AS (SELECT f.file_id,f.filename,f.sha256 """
+                        + _VISIBLE
+                        + """),
+                docs AS MATERIALIZED (
+                  SELECT c.file_id,c.ordinal,lower(c.body) AS body
+                  FROM visible f JOIN knowledge.chunks c ON c.file_id=f.file_id AND c.version_id=f.sha256
+                ), matches AS (
+                  SELECT file_id,ordinal,term,count(*) OVER (PARTITION BY term) AS df
+                  FROM docs CROSS JOIN unnest(CAST(:words AS text[])) AS term
+                  WHERE strpos(body,term)>0
+                ), ranked AS (
+                  SELECT file_id,ordinal,sum(ln(1+(SELECT count(*) FROM docs)::float/df)) AS score
+                  FROM matches GROUP BY file_id,ordinal ORDER BY score DESC,file_id,ordinal LIMIT 8
+                )
+                SELECT f.filename,c.file_id,c.version_id,c.location,c.body AS text,
+                       concat(c.file_id,'/',c.version_id,'/',c.ordinal) AS source_id
+                FROM ranked r JOIN visible f USING(file_id)
+                JOIN knowledge.chunks c ON c.file_id=f.file_id AND c.version_id=f.sha256 AND c.ordinal=r.ordinal
+                ORDER BY r.score DESC,c.file_id,c.ordinal
+            """
+                    ),
+                    {"owner": ctx.principal_id, "space": space, "words": list(terms)[:32]},
+                ).mappings()
+            ]

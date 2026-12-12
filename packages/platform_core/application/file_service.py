@@ -7,7 +7,10 @@ import mimetypes
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryFile
+from typing import BinaryIO
 
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import FileAttachmentRef, StoredFile
@@ -21,7 +24,7 @@ from packages.platform_core.domain.ports import (
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext, Workspace, WorkspaceKind
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_UPLOAD_MIB = 512
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
 
 
@@ -45,7 +48,9 @@ class LibraryFileService:
         storage: ObjectStoragePort,
         workspaces: WorkspaceRepository,
         audits: AuditRepository,
+        upload_limit_mib: int = DEFAULT_UPLOAD_MIB,
     ) -> None:
+        self.max_upload_bytes = upload_limit_mib * 1024**2
         self._files = files
         self._storage = storage
         self._workspaces = workspaces
@@ -64,26 +69,37 @@ class LibraryFileService:
         *,
         workspace_id: str,
         filename: str,
-        data: bytes,
+        data: bytes | BinaryIO,
         content_type: str | None = None,
         source: str = "upload",
     ) -> StoredFile:
         workspace = self._check_workspace(ctx, workspace_id, write=True)
         if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL:
             raise AuthorizationError("Private knowledge requires a personal workspace")
-        if not data:
-            raise ValueError("File content cannot be empty")
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise ValueError(f"File exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)")
+        if isinstance(data, bytes):
+            size = len(data)
+            digest = hashlib.sha256(data).hexdigest()
+        else:
+            data.seek(0, 2)
+            size = data.tell()
+            if size > self.max_upload_bytes:
+                raise ValueError("File exceeds configured upload limit")
+            data.seek(0)
+            digest = hashlib.file_digest(data, "sha256").hexdigest()
+            data.seek(0)
+        if not size or size > self.max_upload_bytes:
+            raise ValueError("Invalid file size")
 
         safe_name = sanitize_filename(filename)
         guessed_ct, _ = mimetypes.guess_type(safe_name)
         resolved_ct = (content_type or guessed_ct or "application/octet-stream").split(";")[0].strip()
         file_id = f"fil_{uuid.uuid4().hex[:20]}"
-        digest = hashlib.sha256(data).hexdigest()
         object_key = f"tenants/{ctx.tenant_id}/workspaces/{workspace_id}/library/{file_id}/{safe_name}"
 
-        self._storage.put_object(object_key, data, content_type=resolved_ct)
+        if isinstance(data, bytes):
+            self._storage.put_object(object_key, data, content_type=resolved_ct)
+        else:
+            self._storage.upload_stream(object_key, data, content_type=resolved_ct)
         record = StoredFile(
             file_id=file_id,
             tenant_id=ctx.tenant_id,
@@ -91,7 +107,7 @@ class LibraryFileService:
             owner_principal_id=ctx.principal_id,
             filename=safe_name,
             content_type=resolved_ct,
-            size_bytes=len(data),
+            size_bytes=size,
             sha256=digest,
             object_key=object_key,
             source=source,
@@ -107,7 +123,7 @@ class LibraryFileService:
                 resource_type="file",
                 resource_id=created.file_id,
                 outcome=AuditOutcome.ALLOW,
-                metadata={"filename": safe_name, "size_bytes": len(data), "source": source},
+                metadata={"filename": safe_name, "size_bytes": size, "source": source},
             ),
         )
         return created
@@ -130,6 +146,17 @@ class LibraryFileService:
             raise ResourceNotFoundError(f"File '{file_id}' not found")
         self._check_workspace(ctx, item.workspace_id, write=False)
         return item
+
+    @contextmanager
+    def open_version(self, ctx: TenantContext, file_id: str):
+        item = self.get_file(ctx, file_id)
+        with TemporaryFile() as stream:
+            self._storage.download_stream(item.object_key, stream)
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != item.sha256:
+                raise ValueError("File version mismatch")
+            stream.seek(0)
+            yield item, stream
 
     def download_file(self, ctx: TenantContext, file_id: str) -> tuple[StoredFile, bytes]:
         item = self.get_file(ctx, file_id)

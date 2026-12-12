@@ -20,7 +20,7 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
 
-    client_max_body_size 100m;
+    client_max_body_size 513m;
 
     location /api/ {
         proxy_pass http://127.0.0.1:28000;

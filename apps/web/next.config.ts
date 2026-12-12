@@ -4,6 +4,7 @@ const apiOrigin = process.env.DAP_API_ORIGIN || "http://127.0.0.1:28000";
 
 const nextConfig: NextConfig = {
   devIndicators: false,
+  experimental: { middlewareClientMaxBodySize: (Number(process.env.DAP_UPLOAD_LIMIT_MIB || 512) + 1) * 1024 ** 2 },
   async rewrites() {
     return [
       {

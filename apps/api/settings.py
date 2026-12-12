@@ -13,6 +13,7 @@ from packages.platform_core.adapters.models.catalog_factory import PlatformModel
 
 
 class PlatformSettings(BaseSettings):
+    upload_limit_mib: int = 512
     knowledge_model_id: str | None = None
     retrieval_port: int = 39141
     retrieval_generation: str = "qwen3-embedding-0.6b-97b0c614-bm25-v1"

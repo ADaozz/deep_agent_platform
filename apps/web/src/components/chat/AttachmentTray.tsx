@@ -16,7 +16,7 @@ import {
   AttachmentMedia,
   AttachmentTitle,
 } from "@/components/ui/attachment";
-import { AlertCircle, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, Upload, X } from "lucide-react";
+import { BookOpen, AlertCircle, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, Upload, X } from "lucide-react";
 import React, { useRef, useState } from "react";
 
 import type { ComposerAttachment } from "@/lib/store";
@@ -107,10 +107,12 @@ export function AttachmentTray({
 export function AttachmentMenuButton({
   onSelectLocalFiles,
   onOpenLibrary,
+  onOpenKnowledge,
   disabled = false,
 }: {
   onSelectLocalFiles: (files: FileList | File[]) => void;
   onOpenLibrary: () => void;
+  onOpenKnowledge?: () => void;
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -167,6 +169,11 @@ export function AttachmentMenuButton({
           >
             <FolderOpen className="size-3.5" /> 从文件库选择
           </button>
+          {onOpenKnowledge && <button type="button" role="menuitem"
+            onClick={() => { setOpen(false); onOpenKnowledge(); }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted">
+            <BookOpen className="size-3.5" /> 使用知识库
+          </button>}
         </div>
       )}
     </div>

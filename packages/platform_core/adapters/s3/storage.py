@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import BinaryIO
+
 import boto3
+from boto3.s3.transfer import TransferConfig
 from botocore.client import Config as BotoConfig
 from botocore.exceptions import ClientError
 
@@ -34,6 +37,13 @@ class S3ObjectStorageAdapter:
             self._client.head_bucket(Bucket=self._bucket)
         except ClientError:
             self._client.create_bucket(Bucket=self._bucket)
+
+    def upload_stream(self, key: str, stream: BinaryIO, *, content_type: str) -> None:
+        self._client.upload_fileobj(stream, self._bucket, key, ExtraArgs={"ContentType": content_type},
+                                    Config=TransferConfig(use_threads=False))
+
+    def download_stream(self, key: str, stream: BinaryIO) -> None:
+        self._client.download_fileobj(self._bucket, key, stream, Config=TransferConfig(use_threads=False))
 
     def put_object(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> str:
         self._client.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=content_type)
