@@ -57,7 +57,7 @@ function RollingText({ text, roll }: { text: string; roll: boolean }) {
     })
 
     return (
-        <span aria-hidden className="relative inline-flex whitespace-pre">
+        <span aria-hidden className="relative inline-flex min-w-0 overflow-hidden whitespace-pre">
             <AnimatePresence mode="popLayout" initial={false}>
                 {letters.map(({ char, key }, i) => (
                     <motion.span
@@ -194,6 +194,7 @@ function ModelPicker({
         const pillWidth = trigger.offsetWidth
         const pillHeight = trigger.offsetHeight
         const height = content.offsetHeight
+        const panelWidth = content.offsetWidth
         const rootRect = root.getBoundingClientRect()
         // screen rects include any zoom or scale above the picker, while offsets and styles are in local pixels
         const scale = rootRect.width / root.offsetWidth || 1
@@ -214,7 +215,7 @@ function ModelPicker({
         const pillWindow = (at: Point) => {
             const top = -at.y
             const left = -at.x
-            const right = PANEL_WIDTH - left - pillWidth
+            const right = panelWidth - left - pillWidth
             const bottom = height - top - pillHeight
             return `inset(${top}px ${right}px ${bottom}px ${left}px round ${pillHeight / 2}px)`
         }
@@ -232,7 +233,7 @@ function ModelPicker({
             const place = {
                 x: Math.max(
                     (EDGE - rootRect.left) / scale,
-                    Math.min(aligned.x, (window.innerWidth - EDGE - rootRect.left) / scale - PANEL_WIDTH),
+                    Math.min(aligned.x, (window.innerWidth - EDGE - rootRect.left) / scale - panelWidth),
                 ),
                 y: Math.max(
                     (EDGE - rootRect.top) / scale,
@@ -249,7 +250,7 @@ function ModelPicker({
                 Object.assign(surface.style, {
                     left: `${place.x}px`,
                     top: `${place.y}px`,
-                    width: `${PANEL_WIDTH}px`,
+                    width: `${panelWidth}px`,
                     height: `${height}px`,
                     borderRadius: `${PANEL_RADIUS}px`,
                     opacity: '1',
@@ -264,7 +265,7 @@ function ModelPicker({
                     {
                         left: [0, place.x],
                         top: [0, place.y],
-                        width: [pillWidth, PANEL_WIDTH],
+                        width: [pillWidth, panelWidth],
                         height: [pillHeight, height],
                         borderRadius: [pillHeight / 2, PANEL_RADIUS],
                     },
@@ -420,22 +421,22 @@ function ModelPicker({
     const roll = !reduced && selected.id !== picked
 
     return (
-        <div ref={rootRef} data-slot="model-picker" className={cn('relative inline-flex', className)} {...props}>
+        <div ref={rootRef} data-slot="model-picker" className={cn('relative inline-flex min-w-0', className)} {...props}>
             <button
                 ref={triggerRef}
                 type="button"
                 aria-haspopup="listbox"
                 aria-expanded={open}
                 aria-controls={open ? listId : undefined}
-                aria-label={`Model: ${selected.name}`}
+                aria-label={`模型：${selected.name}`}
                 onClick={() => (open ? close(selectedId, 'pointer') : show())}
                 onKeyDown={onTriggerKey}
                 className={cn(
-                    'flex h-8 cursor-pointer items-center gap-2 rounded-full pr-2 pl-2.5 text-[13px] font-medium text-black/90 outline-none transition-colors hover:bg-black/[0.05] focus-visible:ring-2 focus-visible:ring-black/15 dark:text-white/90 dark:hover:bg-white/[0.07] dark:focus-visible:ring-white/25',
+                    'flex h-8 min-w-0 cursor-pointer items-center gap-2 rounded-full pr-2 pl-2.5 text-[13px] font-medium text-black/90 outline-none transition-colors hover:bg-black/[0.05] focus-visible:ring-2 focus-visible:ring-black/15 dark:text-white/90 dark:hover:bg-white/[0.07] dark:focus-visible:ring-white/25',
                     phase !== 'closed' && 'opacity-0',
                 )}
             >
-                <span ref={triggerIconRef} className="grid size-4 place-items-center">
+                <span ref={triggerIconRef} className="grid size-4 shrink-0 place-items-center">
                     <AnimatePresence mode="popLayout" initial={false}>
                         <motion.span
                             key={selected.id}
@@ -475,7 +476,7 @@ function ModelPicker({
                             'absolute top-0 left-0 z-50 flex flex-col [clip-path:inset(50%)]',
                             phase === 'closing' && 'pointer-events-none',
                         )}
-                        style={{ width: PANEL_WIDTH }}
+                        style={{ width: PANEL_WIDTH, maxWidth: "calc(100vw - 2rem)", maxHeight: "calc(100dvh - 5rem)" }}
                     >
                         {searchable && (
                             <div className="flex h-10 items-center gap-2 border-b border-black/[0.06] px-3.5 text-black/40 dark:border-white/[0.06] dark:text-white/40">

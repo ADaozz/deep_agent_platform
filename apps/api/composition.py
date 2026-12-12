@@ -161,8 +161,22 @@ def build_container(
     sandbox_env: dict[str, str] = {}
     venv_path = Path(sys.prefix).resolve()
     if (venv_path / "pyvenv.cfg").is_file():
-        toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
-        sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
+        # uv environments often symlink to a managed interpreter outside /usr.
+        # Mount only the interpreter distribution and site packages, never the user's home.
+        python_root = Path(sys.base_prefix).resolve()
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_packages = venv_path / "lib" / version / "site-packages"
+        if not python_root.is_relative_to("/usr"):
+            if not (python_root / "lib" / version / "os.py").is_file() or python_root in (Path("/"), Path.home()):
+                raise RuntimeError("Invalid Python distribution for sandbox")
+            toolchain_mounts = (
+                BindMount(source=python_root, destination="/opt/dap-python"),
+                BindMount(source=site_packages, destination="/opt/dap-packages"),
+            )
+            sandbox_env = {"PATH": "/opt/dap-python/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": "/opt/dap-packages"}
+        else:
+            toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
+            sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
 
     agent_run_service = AgentRunService(
         conversations=conversations,

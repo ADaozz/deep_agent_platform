@@ -1,0 +1,15 @@
+[Unit]
+Description=Deep Agent Platform — SeaweedFS S3
+PartOf=deep-agent-platform-infra.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/deep-agent-platform/data
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%h/.local/share/deep-agent-platform/bin/weed mini -ip=127.0.0.1 -ip.bind=127.0.0.1 -admin.ui=false -s3.iam=false -s3.port=29000 -s3.config=%h/.local/share/deep-agent-platform/config/s3.json -dir=%h/.local/share/deep-agent-platform/data/s3 -bucket=dap-objects
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=deep-agent-platform-infra.target

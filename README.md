@@ -1,5 +1,9 @@
 # deep_agent_platform
 
+本机运行与复核见[原生服务手册](infrastructure/systemd/native/README.md)和[Phase 0 验收记录](docs/acceptance/gate0-report.md)。下文包含规划架构和另一路 Docker 部署说明，原生服务已运行时不要混装同名单元。
+
+UI by [Rare UI](https://www.rareui.com).
+
 Multi-tenant Agent-native Workspace Platform built on top of `deep_agent_cli`.
 
 The platform runs every Agent execution (Web Chat, background tasks, workflow Agent nodes, SubAgents) through a single

@@ -22,3 +22,6 @@
 | `ModalHost` | Platform UI (`src/components/modal/ModalHost.tsx`) | MIT (Internal) | Programmatic Promise-based modal API (`AGENTS.md` §4) | React Context, `lucide-react` | Unified lifecycle for Library Picker, Theme Selector, and About dialogs | Focus trap, `Escape` cancel, `role="dialog"`, `aria-modal="true"`, Vitest tests |
 
 > Attribution Notice: Rare UI (`https://www.rareui.com`) is credited visibly in the application About modal and repository README.
+| `InteractionHost` | shadcn/ui base-nova + platform | MIT primitives | Inline human input and per-item decisions | Questionnaire, Field, Input Group, Input OTP, Item, Collapsible | Separate secrets payload and compact receipt | Vitest covers custom answers, secret separation, batch expansion and decisions |
+| `ModalHost.confirm` | shadcn/ui base-nova | MIT primitives | Deletion and high-risk confirmation | Base UI AlertDialog | Promise result, abort on stale approval, bounded height | Alert title/description, keyboard dismissal, Vitest and Chromium |
+| `AttachmentTray` | shadcn/ui base-nova | MIT primitives | Composer file references | Attachment, AbortController | Truncate long filenames, retry or cancel | Accessible labels, Vitest and Chromium |

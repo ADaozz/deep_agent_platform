@@ -1,0 +1,10 @@
+[Unit]
+Description=Maintain the local development vault session
+PartOf=deep-agent-platform-infra.target
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1d
+
+[Install]
+WantedBy=deep-agent-platform-infra.target

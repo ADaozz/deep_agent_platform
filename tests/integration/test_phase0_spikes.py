@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -55,10 +56,11 @@ def test_postgres_checkpointer_persistence_and_recovery(tmp_path: Path) -> None:
         pytest.skip("Set TEST_POSTGRES_URI to run PostgreSQL 17 checkpointer verification")
 
     with PostgresSaver.from_conn_string(pg_uri) as saver:
+        assert saver.conn.info.server_version // 10000 == 17
         saver.setup()
 
         factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
-        thread_id = f"pg_thread_{os.getpid()}"
+        thread_id = f"pg_thread_{uuid4().hex}"
         scope_1 = RuntimeScope(
             tenant_id="tenant_pg",
             principal_id="user_pg",
@@ -80,7 +82,8 @@ def test_postgres_checkpointer_persistence_and_recovery(tmp_path: Path) -> None:
         finally:
             runner_1.close()
 
-        # Turn 2 on a brand-new Runner #2 sharing the same PostgreSQL checkpointer & thread_id
+    # Reopen the connection as well as the Runner to rule out process-local state.
+    with PostgresSaver.from_conn_string(pg_uri) as saver:
         scope_2 = RuntimeScope(
             tenant_id="tenant_pg",
             principal_id="user_pg",

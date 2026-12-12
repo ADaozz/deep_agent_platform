@@ -16,7 +16,7 @@
 | Platform Requirement | Existing `deep_agent_cli` Module / Symbol | Reuse Strategy | Gaps / Adapter Requirements |
 |---|---|---|---|
 | Agent Loop & Harness | `agent.bootstrap.factory.create_agent`, `build_agent`, `AgentSpec`, `PreparedAgent` | **Direct Reuse** | Pass platform-constructed `checkpointer`, `backend`, `settings`, `mcp`, `skills`, `extra_tools`, `interrupt_on`, `thread_id`. |
-| Runner Lifecycle & Control | `agent.runtime.runner.AgentRunner`, `RunController` | **Direct Reuse** | Wrap via `PlatformRuntimeFactory` + `ScopedAgentRunner`; enforce one active main Runner per `branch_id` (`runtime_thread_id`), never invoke concurrently on one instance. |
+| Runner Lifecycle & Control | `agent.runtime.runner.AgentRunner`, `RunController` | **Direct Reuse** | Wrap via `PlatformRunnerFactory` + `ScopedAgentRunner`; enforce one active main Runner per `branch_id` (`runtime_thread_id`), never invoke concurrently on one instance. |
 | Streaming & Structured Events | `agent.runtime.contracts.RunEvent`, `RunResult`, `on_delta`, `on_event` | **Direct Reuse** | Project raw `RunEvent` -> Domain Events -> Presentation Events (`Attention Management`) in `packages/runtime_adapter`. |
 | HITL Approval & Human Input | `runner.approve_tool`, `reject_tool`, `decide_tools`, `submit_human_input`, `AutoApprovalMiddleware`, `ApprovalJournal` | **Direct Reuse + Adapter** | **Audit Finding #1**: `ApprovalJournal` (`agent/runtime/auto_approval.py`) checks `isinstance(saver, SqliteSaver)` and otherwise falls back to in-memory SQLite. For durable PostgreSQL deployments, attach a PostgreSQL-backed journal adapter via `saver._auto_approval_journal` (and propose upstream `ApprovalJournalStore` protocol). |
 | Steering, Follow-up, Pause, Cancel | `runner.steer`, `follow_up`, `request_pause`, `continue_run`, `request_cancel`, `deliver_notifications` | **Direct Reuse** | Expose through platform command queue (`run_commands`) with idempotency keys; distinguish cancel request vs. run end vs. background process cleanup. |
@@ -24,7 +24,7 @@
 | Checkpointing | `checkpointer` arg on `create_agent` / `AgentRunner` | **Direct Injection** | Inject `langgraph-checkpoint-postgres` (`PostgresSaver`) via `session_store.checkpointer`. Note: `runner.py:215` enforces `saver is self.session_store.checkpointer`. |
 | Context Budget & Compaction | `agent.context.manager.ContextManager`, `ContextBudget`, `ContextThresholds`, `agent.context.compactors.*` | **Direct Reuse** | Do not reimplement Stage 1 pruning, Stage 2 summarization, or overflow recovery. |
 | Context Archive | `agent.context.archive.ContextArchive` | **Direct Reuse + Sink Hook** | **Audit Finding #3**: `ContextArchive.offload_history()` writes to `{artifacts_root}/conversation_history/{session_id}.md`. Wrap or hook `ContextArchive` via `ContextArchiveSink` protocol so every compaction durably emits structured archive records (`archive_id`, `tenant_id`, `principal_id`, `conversation_id`, `branch_id`, `source_node_ids`, `checkpoint_ref`, `summary`, `parent_archive_ids`) into Base / Context Archive. |
-| Skills Loading & Mounting | `deepagents` `SkillsMiddleware`, `SandboxConfig.read_only_mounts` | **Direct Reuse + Security Hardening** | **Audit Finding #4**: `agent/execution/layout.py:113` mounts CLI `default_skills_dir()` at `/skills` as **read-write** (`False`). Platform MUST set `mount_skills=False` on `SandboxConfig` and mount a per-run materialized snapshot of authorized pinned skills via `SandboxConfig.read_only_mounts` (read-only `True`) at `/platform-skills`, passing `skills=("/platform-skills",)` to `create_agent`. |
+| Skills Loading & Mounting | `deepagents` `SkillsMiddleware`, `SandboxConfig.extra_read_only_mounts` | **Direct Reuse + Security Hardening** | **Audit Finding #4**: `agent/execution/layout.py:113` mounts CLI `default_skills_dir()` at `/skills` as **read-write** (`False`). Platform must remove the default skills mount via backend reconfiguration before the first probe and mount a per-run materialized snapshot of authorized pinned skills via `SandboxConfig.extra_read_only_mounts` (read-only `True`) at `/platform-skills`, passing `skills=("/platform-skills",)` to `create_agent`. |
 | Sandbox Isolation | `agent.execution.backend.BubblewrapBackend`, `WorkspaceCompositeBackend`, `SandboxPool`, `SandboxConfig` | **Direct Reuse** | Fail closed on `SandboxUnavailableError`. Default `SandboxMode.RESTRICTED`; disallow host `full-access` for tenants. Run inside isolated OCI containers with verified user/PID/mount namespaces. |
 | MCP Integration | `agent.mcp.manager.MCPManager`, `MCPMiddleware`, `agent.mcp.contracts` | **Direct Reuse** | Isolate per-tenant/per-run `MCPManager` instances; never run untrusted user stdio MCP servers inside the shared API process. |
 | Secrets & Redaction | `agent.secrets.store.SecretStore`, `agent.redaction.StreamingSecretRedactor` | **Direct Reuse + Broker** | Keep `SecretStore` for runtime injection (`resolve_sandbox_secrets`) and streaming redaction (`redaction_refs`, `acquire_redaction_hold`). Hydrate ephemeral run-scoped secrets from OpenBao via `SecretBroker` without exposing plaintext to prompts/logs/checkpoints. |
@@ -33,7 +33,7 @@
 
 ---
 
-## 3. Existing `agent_platform` (`/home/neo/project/agent_platform`) Audit
+## 3. Historical `agent_platform` (`/home/neo/project/agent_platform`) Audit
 
 | Module in Legacy `agent_platform` | Decision | Rationale |
 |---|---|---|
@@ -54,3 +54,19 @@ To keep `deep_agent_cli` clean and avoid platform leakage while eliminating duck
 2. `ApprovalJournalStore` protocol in `agent/runtime/auto_approval.py` (so non-SQLite checkpointers like `PostgresSaver` can plug in durable approval journals cleanly).
 3. `skills_read_only: bool = False` option on `SandboxConfig` (defaulting to `False` for CLI backwards compatibility, `True` for multi-tenant platforms).
 4. Complete `SessionStoreProtocol` extending `SessionRepository` with `touch`, `set_pending_config`, `append_model_metrics`, `save_turn_timing`, `cleanup_attachments`, and `checkpointer`.
+
+## 本次复核范围
+
+相邻 `../agent_platform` 为空。上面的旧路径和旧仓库结论来自历史记录。本轮审阅的是当前 deep_agent_platform 内已有的适配器、API 装配、领域服务、前端和测试。相邻 CLI 的开发分支保持原状。以 fetch 后的 origin/main 和独立归档运行基线。
+
+调用链为 API 装配 → AgentRunService → PlatformRunnerFactory → create_agent / AgentSpec / PreparedAgent → AgentRunner.invoke 或既有控制方法 → LangGraph。工作区、运行线程、租约和凭证作用域在装配时确定，流事件通过 PresentationProjector 转为有限用户事件。模型、MCP、SecretStore 和 SubAgent 路径仍由内核管理。外部 OAuth、真实模型与多租户协作未完成端到端验证。
+
+### SessionStore 公共接口核对
+
+| 职责 | CLI 成员 | 平台边界 |
+|---|---|---|
+| 构造与存储 | for_workspace, path, checkpointer, attachment_store | 平台工厂代替本地构造入口，Runner 与会话共享同一个 saver |
+| 锁与关闭 | try_acquire_session, wait_acquire_session, close | 平台租约，保留 CLI flock |
+| 会话访问 | create_session, get, list_sessions, resolve_prefix, set_summary_if_empty, touch, set_pending_config | 适配器内存元数据，业务会话由平台存储 |
+| 恢复与附件 | has_checkpoint, cleanup_attachments, attachment_storage_keys | 检查注入的 saver，使用工作区附件存储。全量键枚举仅用于 CLI |
+| 观测 | append_model_metrics, model_metrics_history, save_turn_timing, turn_timings | 当前适配器内存记录，进程退出后不可作为审计来源 |

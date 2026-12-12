@@ -11,7 +11,6 @@ import uuid
 from collections.abc import Iterator, Sequence
 from typing import Any
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -19,6 +18,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
+from sqlalchemy import text
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.main import create_app
@@ -167,15 +167,19 @@ def test_secure_human_input_keeps_secrets_out_of_persistence(
     assert completed["status"] == "COMPLETED", completed
     assert completed["output_text"] == "human-input-complete"
 
-    with psycopg.connect(container.settings.pg_checkpoint_url) as conn, conn.cursor() as cursor:
+    # Business tables live in the RLS-scoped application database, independently of checkpoints.
+    principal_id = client.get("/api/v1/me", headers=headers).json()["principal_id"]
+    with container.db.raw_scoped_transaction(tenant_id=tenant["tenant_id"], principal_id=principal_id) as conn:
+        assert conn.scalar(text("SELECT COUNT(*) FROM runtime.runs WHERE run_id = :run"), {"run": run_id}) == 1
         for table, column in (
             ("runtime.run_commands", "payload::text"),
             ("runtime.runs", "coalesce(prompt_text, '') || coalesce(output_text, '')"),
             ("runtime.run_events", "payload::text"),
             ("audit.audit_events", "coalesce(metadata::text, '')"),
         ):
-            cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} LIKE %s", (f"%{SECRET_VALUE}%",))
-            assert cursor.fetchone()[0] == 0, f"secret leaked into {table}"
+            count = conn.scalar(text(f"SELECT COUNT(*) FROM {table} WHERE {column} LIKE :secret"),
+                                {"secret": f"%{SECRET_VALUE}%"})
+            assert count == 0, f"secret leaked into {table}"
 
     audit = client.get("/api/v1/audit/events", headers=headers).json()
     assert any(event["action"] == "run.human_input" for event in audit)

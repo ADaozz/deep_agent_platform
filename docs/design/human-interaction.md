@@ -24,7 +24,7 @@ Backend semantics are unchanged: approvals use `decide_tools`; human input uses 
 
 - Every pending tool call is a separate `Item`, with a human-readable summary (`运行本地命令`, `修改工作区文件`, etc.) instead of the raw tool name.
 - Batch calls support per-item `允许` / `拒绝`; the final `提交决定` sends one `decide_tools` command.
-- Every `允许` opens an `AlertDialog` second confirmation; destructive calls use the destructive icon/title treatment.
+- Commands, high-risk actions and batch approval use `ModalHost.confirm` with the shared shadcn AlertDialog. Other individual decisions stay inline. Changing the requested operations discards stale confirmations.
 - More than two calls collapse additional rows behind a `Collapsible` disclosure.
 - The interaction collapses to `已允许 N 项操作...` after submission and the receipt survives run completion.
 

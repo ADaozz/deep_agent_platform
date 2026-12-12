@@ -54,7 +54,7 @@ export function AttachmentTray({
   if (!attachments.length) return null;
 
   return (
-    <AttachmentGroup className="mb-2 flex-wrap overflow-visible" data-testid="attachment-tray">
+    <AttachmentGroup className="mb-2 max-h-[25dvh] flex-wrap overflow-y-auto p-1" data-testid="attachment-tray">
       {attachments.map((att) => {
         const ext = fileExtensionLabel(att.filename, att.contentType);
         return (
@@ -93,7 +93,7 @@ export function AttachmentTray({
                   <RotateCcw />
                 </AttachmentAction>
               )}
-              <AttachmentAction aria-label={`移除 ${att.filename}`} onClick={() => onRemove(att.localId)}>
+              <AttachmentAction aria-label={`${att.status === "uploading" ? "取消上传" : "移除"} ${att.filename}`} onClick={() => onRemove(att.localId)}>
                 <X />
               </AttachmentAction>
             </AttachmentActions>
@@ -117,7 +117,8 @@ export function AttachmentMenuButton({
   const inputRef = useRef<HTMLInputElement>(null);
 
   return (
-    <div className="relative">
+    <div className="relative" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+      onKeyDown={event => { if (event.key === "Escape") { setOpen(false); event.currentTarget.querySelector("button")?.focus(); } }}>
       <input
         ref={inputRef}
         type="file"
@@ -134,6 +135,8 @@ export function AttachmentMenuButton({
       <button
         type="button"
         aria-label="添加附件"
+        aria-expanded={open}
+        aria-haspopup="menu"
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         className="flex size-8 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-40 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-800"

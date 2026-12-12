@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if systemctl --user cat deep-agent-platform-s3.service >/dev/null 2>&1; then
+  cd "$(dirname "$0")/../.."
+  export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+  exec .venv/bin/python infrastructure/scripts/check-native.py
+fi
+
 echo "=== systemd --user unit status ==="
 for unit in \
   deep-agent-platform-postgres.service \

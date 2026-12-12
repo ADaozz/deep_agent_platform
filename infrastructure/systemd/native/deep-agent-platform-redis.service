@@ -1,0 +1,15 @@
+[Unit]
+Description=Deep Agent Platform — Redis 7
+PartOf=deep-agent-platform-infra.target
+
+[Service]
+Type=notify
+WorkingDirectory=%h/.local/share/deep-agent-platform/data
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%h/.local/share/deep-agent-platform/usr/bin/redis-server %h/.local/share/deep-agent-platform/config/redis.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=deep-agent-platform-infra.target

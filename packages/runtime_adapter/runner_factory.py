@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from agent import AgentRunner, create_agent
 from agent.bootstrap.config import Settings
-from agent.execution.backend import BackendSelection, WorkspaceCompositeBackend, select_backend
+from agent.execution.backend import BackendSelection, BubblewrapBackend, WorkspaceCompositeBackend, select_backend
+from agent.execution.layout import sandbox_environment
 from agent.execution.policy import BindMount, SandboxConfig
-from agent.execution.types import ExecutionMode
+from agent.execution.types import ExecutionMode, SandboxUnavailableError
 from agent.runtime.contracts import RunResult
 from agent.secrets.store import SecretStore
-from deepagents.backends.protocol import BackendProtocol
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -33,12 +34,35 @@ from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
 from packages.runtime_adapter.skills_mount import PLATFORM_SKILLS_MOUNT_POINT, SkillSnapshotMaterializer
 
 
+class _TenantBackend(WorkspaceCompositeBackend):
+    def apply_sandbox_mode(self, mode: str) -> None:
+        # Upstream mode changes reattach the CLI user's writable skills directory.
+        raise PermissionError("Sandbox mode is fixed for the lifetime of a tenant run")
+
+
+def _tenant_backend(config: SandboxConfig) -> BackendSelection:
+    # Configure both shell mounts and file-tool routing before the first worker starts.
+    selected = select_backend(config, check=False)
+    executor = getattr(selected.backend, "executor", None)
+    if not isinstance(executor, BubblewrapBackend):
+        raise SandboxUnavailableError("Tenant execution requires Bubblewrap")
+    executor.reconfigure(executor.config, None, sandbox_environment(executor.config))
+    try:
+        probe = executor.execute("test ! -e /skills", timeout=5)
+        if probe.exit_code != 0:
+            raise SandboxUnavailableError("Tenant sandbox failed its isolation check")
+    finally:
+        if not executor.pool.shutdown("tenant preflight finished"):
+            raise SandboxUnavailableError("Sandbox preflight did not terminate")
+    return BackendSelection(_TenantBackend(executor, skills_dir=None), ExecutionMode.SANDBOXED)
+
+
 class ScopedAgentRunner:
     """Platform-scoped handle around a single deep_agent_cli AgentRunner instance.
 
     Enforces:
     - Exclusive branch/thread lease (one active main runner per runtime_thread_id).
-    - Read-only pinned skill mounts (`mount_skills=False` + `read_only_mounts`).
+    - Read-only pinned skill mounts via extra_read_only_mounts.
     - ContextArchiveSink attachment for Base / Context Archive persistence.
     - Deterministic PresentationProjector for Level 0/1 Web UI events.
     """
@@ -131,13 +155,15 @@ class ScopedAgentRunner:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         self._status = PlatformRunStatus.CLEANUP_PENDING
-        try:
-            self.runner.close()
-        finally:
-            self.session_store.close()
-            self.lease.release()
+        # AgentRunner.close() can refuse to release a still-active sandbox. Allow retry.
+        self.runner.close()
+        self.session_store.close()
+        if self.skill_snapshot_dir is not None:
+            shutil.rmtree(self.skill_snapshot_dir)
+            self.skill_snapshot_dir = None
+        self.lease.release()
+        self._closed = True
 
 
 class PlatformRunnerFactory:
@@ -162,7 +188,6 @@ class PlatformRunnerFactory:
         scope: RuntimeScope,
         model: BaseChatModel,
         checkpointer: Any | None = None,
-        backend: BackendProtocol | None = None,
         extra_tools: list[BaseTool] | None = None,
         interrupt_on: dict[str, Any] | None = None,
         instructions: str | None = None,
@@ -179,6 +204,7 @@ class PlatformRunnerFactory:
         if lease is None:
             raise LeaseConflictError(f"Runtime thread already leased: {scope.runtime_thread_id}")
 
+        skill_snapshot_dir = None
         try:
             scope.workspace_root.mkdir(parents=True, exist_ok=True)
             tenant_state_dir = self._runtime_data_dir / "tenants" / scope.tenant_id / scope.branch_id
@@ -201,15 +227,7 @@ class PlatformRunnerFactory:
                 protected_config_dir=isolated_config_dir,
             )
 
-            # Build fail-closed Bubblewrap backend without mounting host ~/.deep-agent/skills RW.
-            effective_backend = backend
-            backend_selection: BackendSelection | None = None
-            if effective_backend is None:
-                selected = select_backend(sandbox_cfg)
-                executor = getattr(selected.backend, "executor", selected.backend)
-                effective_backend = WorkspaceCompositeBackend(executor, skills_dir=None)
-                backend_selection = BackendSelection(effective_backend, ExecutionMode.SANDBOXED, selected.warning)
-
+            backend_selection = _tenant_backend(sandbox_cfg)
             effective_settings = settings or Settings(config_dir=isolated_config_dir)
             effective_saver = checkpointer if checkpointer is not None else InMemorySaver()
             session_store = PlatformSessionStoreAdapter(
@@ -228,7 +246,7 @@ class PlatformRunnerFactory:
                 interrupt_on=interrupt_on,
                 skills=skills_arg,
                 settings=effective_settings,
-                backend=effective_backend,
+                backend=backend_selection.backend,
                 backend_selection=backend_selection,
                 sandbox_config=sandbox_cfg,
                 mcp=mcp_manager,
@@ -266,4 +284,6 @@ class PlatformRunnerFactory:
             )
         except BaseException:
             lease.release()
+            if skill_snapshot_dir is not None:
+                shutil.rmtree(skill_snapshot_dir)
             raise

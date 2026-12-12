@@ -4,7 +4,7 @@
 - **Status**: Accepted
 - **Context**: Legacy `agent_platform` copied `agent_core/` into the platform repo, causing drift from `deep_agent_cli` v0.4.1's context compaction, secrets redaction, subagents, and sandbox hardening.
 - **Decision**: Depend directly on `deep-agent-cli` pinned at commit `1a1822480cdda08eaaef1714a9acabdd546ef7c8` in `pyproject.toml` and `uv.lock`. Build a thin `packages/runtime_adapter/` layer implementing platform scopes, persistence, leasing, event projection, and archive hooks.
-- **Consequences**: Zero duplication of Agent loop/tools/compaction; CLI remains 100% backwards compatible; upstreamable ports are tracked explicitly in `docs/research/runtime-reuse-audit.md`.
+- **Consequences**: Zero duplication of Agent loop/tools/compaction; no CLI source changes; upstreamable ports are tracked explicitly in `docs/research/runtime-reuse-audit.md`.
 
 ## ADR-002: Modular Monolith Control Plane + Isolated Execution Plane
 - **Status**: Accepted
@@ -27,14 +27,13 @@
 ## ADR-005: Read-Only Pinned Skill Snapshots per Run
 - **Status**: Accepted
 - **Context**: `deep_agent_cli`'s default CLI layout mounts `~/.deep-agent/skills` read-write at `/skills`. In a multi-tenant platform, mounting a shared skills directory RW risks cross-run tampering and tenant leakage.
-- **Decision**: Set `SandboxConfig(mount_skills=False)` for all platform runs. Materialize only the authorized, version-pinned skills from the run's `CapabilityManifest` into a per-run immutable directory and mount it read-only (`BindMount(..., read_only=True)`) at `/platform-skills`, passing `skills=("/platform-skills",)` to `create_agent`.
-- **Consequences**: Verified `EROFS` write protection inside Bubblewrap; deterministic skill versioning per run; zero exposure of unauthorized tenant skills.
+平台运行仅从可信、已授权的版本目录生成快照。每次尝试使用独立临时目录，拒绝符号链接、特殊文件和空版本。将快照加入 `extra_read_only_mounts`，挂载到 `/platform-skills`，交给原有 SkillsMiddleware。快照在 Runner 成功关闭后删除。注册表内容摘要与版本签名校验留待能力中心。
 
-## ADR-006: Sandbox Isolation & Fail-Closed Execution Policy
-- **Status**: Accepted
-- **Context**: Tenant-executed code and commands are untrusted.
-- **Decision**: Retain `deep_agent_cli`'s `BubblewrapBackend` in `SandboxMode.RESTRICTED` inside isolated OCI worker containers. Never fall back to unsandboxed host execution if Bubblewrap preflight fails (`SandboxUnavailableError`). Disallow tenant host `full-access`. Document security boundary honestly: standard OCI container + Bubblewrap is sufficient for trusted/internal tenants; hostile untrusted multi-tenant deployments require gVisor, Kata Containers, or MicroVM worker isolation.
-- **Consequences**: Guaranteed fail-closed behavior; container runtime requires user/PID/mount namespace capability (verified in Phase 0 spike).
+## ADR-006 · 沙箱强制隔离（已采用）
+
+组合后端禁用 skills 路由仍会留下 CLI 默认物理挂载。平台从 `select_backend(check=False)` 获取原有 BubblewrapBackend，在首次执行前通过 `reconfigure` 移除默认目录，实际探测沙箱内不存在 `/skills`，再关闭探测池。任何失败都阻止 Runner 启动。租户运行固定 restricted，禁止切换模式。该实现依赖上游配置接口，升级后需要重跑挂载和预检契约。
+
+rootless runc 内嵌 Bubblewrap 已通过最小执行测试。生产 Worker 仍需独立配额、清理和故障测试。面向不可信租户前需评估 gVisor、Kata 或 MicroVM。
 
 ## ADR-007: Three-Layer Event Pipeline for Attention Management
 - **Status**: Accepted
@@ -47,3 +46,11 @@
 - **Context**: Copying entire chat histories or duplicating heavy workspaces on every branch is wasteful and breaks provenance during merges.
 - **Decision**: Model conversations as a DAG (`MessageNode`, `MessageEdge`, `Branch`, `BranchHead`, `MergeRecord`). Default forks are lightweight `Context Fork`s (independent `runtime_thread_id` + checkpoint/context copy); file-editing tasks lazily materialize a `Workspace Fork` (Git worktree for Git repos, CoW/immutable manifest for plain files). Merges use two-phase `Prepare Merge -> Commit Merge` with optimistic locking on `BranchHead`.
 - **Consequences**: Fast branching, concurrent branch execution, auditable citations on merge, and no destructive LangGraph state-dict merging.
+
+## ADR-009 · 本机持久化基础设施（仅开发环境）
+
+当前 WSL 无可用 Docker，镜像拉取返回 401，尝试的 MinIO 归档返回 410。采用原生 systemd 用户单元与 linger。对象存储使用 SeaweedFS 的 S3 接口，应用继续使用同一 boto3 适配器。实测匿名请求受拒、上传、读取与重启后持久化。成本包括独立维护二进制及本机配置，尚未覆盖完整 S3 兼容矩阵。迁移需复制对象、核验键及校验和、切换端点与授权并复测历史引用。不能将本机 Raft 解封方式、Temporal start-dev、HTTP 回环端口和开发令牌签发带入生产。
+
+## ADR-010 · 交互与群组边界（已选型，群组待开发）
+
+沿用 base-nova 和 Rare UI 主题。InteractionHost 直接消费既有审批与人工输入协议。高风险确认与删除共用 ModalHost.confirm，批量操作以同一次 decide_tools 提交。群组沿用消息和 Runner 契约，采用独立气泡布局。持久 Agent 成员与临时 SubAgent 分开授权和计费，不引入额外前端 Agent Runtime。详见[群组设计](../design/group-conversation.md)。

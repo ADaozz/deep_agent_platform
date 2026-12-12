@@ -2,9 +2,11 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Bot,
   FileText,
   FolderOpen,
   Info,
+  Menu,
   MessageSquarePlus,
   Pause,
   Play,
@@ -26,6 +28,7 @@ import { useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
 import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import FluidOrb from "@/components/ui/fluid-orb";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { WebSearch } from "@/components/ui/web-search";
@@ -46,6 +49,7 @@ import {
   type ArtifactItem,
   type ConversationItem,
   type HumanInputPrompt,
+  type LibraryFile,
   type PresentationEventEnvelope,
   bootstrapDevSession,
   createConversation,
@@ -82,12 +86,30 @@ export function WorkspaceApp() {
   const queryClient = useQueryClient();
   const abortRef = useRef<AbortController | null>(null);
   const lastSequencesRef = useRef<Record<string, number>>({});
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [connectionFailed, setConnectionFailed] = useState(false);
+  const [sending, setSending] = useState(false);
   const [promptInput, setPromptInput] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [interactionReceipt, setInteractionReceipt] = useState<string | null>(null);
   const [liveTrace, setLiveTrace] = useState<Array<{ sequence: number; summary: string; phase: string }>>([]);
+  const [deleting, setDeleting] = useState(false);
+  const [uploadFailures, setUploadFailures] = useState(0);
+  const [deleteFailed, setDeleteFailed] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    const media = matchMedia("(max-width: 63.999rem)");
+    const update = () => {
+      setCompact(media.matches);
+      setNavOpen(false);
+    };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
   const [commandOpen, setCommandOpen] = useState(false);
   const [isMac, setIsMac] = useState(false);
   const commandReturnFocus = useRef<HTMLElement | null>(null);
@@ -129,8 +151,8 @@ export function WorkspaceApp() {
   useEffect(() => {
     if (session) return;
     bootstrapDevSession()
-      .then((s) => setSession(s))
-      .catch(() => {});
+      .then((s) => { setSession(s); setConnectionFailed(false); })
+      .catch(() => setConnectionFailed(true));
   }, [session, setSession]);
 
   useEffect(() => {
@@ -227,12 +249,13 @@ export function WorkspaceApp() {
       models.length
         ? models.map((m) => ({
             id: m.model_id,
+            icon: <Bot className="size-4" />,
             name: m.label.includes("/") ? m.label.split("/").slice(1).join("/") : m.label,
             // Older API deployments exposed the internal adapter name; never show it as a provider.
             provider: m.provider === "deep-agent-cli" ? undefined : m.provider,
             description: m.description === "Configured default model profile" ? undefined : m.description,
           }))
-        : [{ id: "default", name: "Default Model", provider: "Deep Agent" }],
+        : [{ id: "default", name: "默认模型", provider: "Deep Agent" }],
     [models],
   );
 
@@ -324,40 +347,45 @@ export function WorkspaceApp() {
       .catch(() => {});
     return () => {
       cancelled = true;
+      abortRef.current?.abort();
     };
   }, [session, activeBranchId, activeConversationId, beginRun, setRunStatus, subscribeToRun]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => { setSendError(null); }, [activeConversationId]);
 
   const uploadSingleFile = useCallback(
     async (file: File, existingLocalId?: string) => {
       if (!session) return;
       const localId = existingLocalId ?? `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+      const upload = new AbortController();
       if (existingLocalId) {
-        updateAttachment(localId, { status: "uploading", error: undefined });
+        updateAttachment(localId, { status: "uploading", error: undefined, upload });
       } else {
         addAttachment({
           localId,
           filename: file.name,
           contentType: file.type || "application/octet-stream",
           sizeBytes: file.size,
-          previewUrl,
+          previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
+          upload,
           status: "uploading",
           rawFile: file,
         });
       }
       try {
-        const uploaded = await uploadLibraryFile(session, file);
-        updateAttachment(localId, { fileId: uploaded.file_id, status: "ready" });
-      } catch (err) {
+        const uploaded = await uploadLibraryFile(session, file, upload.signal);
+        void queryClient.invalidateQueries({ queryKey: ["library", session.workspaceId] });
+        updateAttachment(localId, { fileId: uploaded.file_id, status: "ready", upload: undefined });
+      } catch {
+        if (upload.signal.aborted) return;
         updateAttachment(localId, {
           status: "error",
-          error: err instanceof Error ? err.message : "上传失败",
+          upload: undefined,
+          error: "上传失败",
         });
       }
     },
-    [session, addAttachment, updateAttachment],
+    [session, addAttachment, updateAttachment, queryClient],
   );
 
   const handleFilesSelected = useCallback(
@@ -368,6 +396,29 @@ export function WorkspaceApp() {
     },
     [uploadSingleFile],
   );
+
+  const handleDelete = async (file: LibraryFile) => {
+    if (!session || deleting) return;
+    setDeleteFailed(false);
+    setDeleting(true);
+    try {
+      if (!(await modal.confirm({
+        title: "从文件库删除此文件？",
+        description: file.filename,
+        action: "删除",
+        destructive: true,
+      }))) return;
+      await deleteLibraryFile(session, file.file_id);
+      for (const item of attachments) {
+        if (item.fileId === file.file_id) removeAttachment(item.localId);
+      }
+      await refetchLibrary();
+    } catch {
+      setDeleteFailed(true);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const handleOpenLibraryPicker = useCallback(async () => {
     if (!session) return;
@@ -400,12 +451,12 @@ export function WorkspaceApp() {
         });
         convId = created.conversation_id;
         branchId = created.default_branch_id;
-        setActiveConversation(convId, branchId);
+        if (useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
+        setActiveConversation(convId, branchId, true);
         void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.workspaceId] });
       }
 
-      setPromptInput("");
-      clearAttachments();
+
       const run = await startRun(session, branchId, {
         prompt: text.trim(),
         attachment_ids: readyIds,
@@ -414,6 +465,8 @@ export function WorkspaceApp() {
         reasoning_effort: effort?.id,
       });
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
+      if (useWorkspaceStore.getState().activeBranchId !== branchId) return;
+      clearAttachments();
       setLiveTrace([]);
       beginRun(run.run_id);
       subscribeToRun(run.run_id, branchId, convId);
@@ -456,17 +509,17 @@ export function WorkspaceApp() {
       setInteractionBusy(true);
       setInteractionError(null);
       setInteractionReceipt(null);
-      setRunStatus("RUNNING", null);
       try {
         await submitApprovalDecisions(session, activeRunId, decisions);
+        setRunStatus("RUNNING", null);
         const approved = decisions.filter((item) => item.decision === "approve").length;
         const rejected = decisions.length - approved;
         setInteractionReceipt(
-          `已允许 ${approved} 项操作${rejected > 0 ? `，拒绝 ${rejected} 项` : ""}`,
+          [approved && `已允许 ${approved} 项操作`, rejected && `已拒绝 ${rejected} 项操作`].filter(Boolean).join("，"),
         );
         subscribeToRun(activeRunId, activeBranchId, activeConversationId);
-      } catch (err) {
-        setInteractionError(err instanceof Error ? err.message : "提交失败，请重试");
+      } catch {
+        setInteractionError("提交失败，请检查当前任务状态。");
         setRunStatus("WAITING_APPROVAL", previousInteraction);
       } finally {
         setInteractionBusy(false);
@@ -491,13 +544,13 @@ export function WorkspaceApp() {
       setInteractionBusy(true);
       setInteractionError(null);
       setInteractionReceipt(null);
-      setRunStatus("RUNNING", null);
       try {
         await submitHumanInput(session, activeRunId, values, secrets);
+        setRunStatus("RUNNING", null);
         setInteractionReceipt(Object.keys(secrets).length > 0 ? "已安全提交信息" : "已提交补充信息");
         subscribeToRun(activeRunId, activeBranchId, activeConversationId);
-      } catch (err) {
-        setInteractionError(err instanceof Error ? err.message : "提交失败，请重试");
+      } catch {
+        setInteractionError("提交失败，请检查当前任务状态。");
         setRunStatus("WAITING_INPUT", previousInteraction);
       } finally {
         setInteractionBusy(false);
@@ -529,23 +582,9 @@ export function WorkspaceApp() {
     }
   };
 
-  return (
-    <div
-      className="flex h-screen w-full gap-2 overflow-hidden bg-white p-2 text-neutral-900 dark:bg-black dark:text-neutral-100"
-      onDragOver={(e) => {
-        e.preventDefault();
-        setIsDragging(true);
-      }}
-      onDragLeave={() => setIsDragging(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setIsDragging(false);
-        if (e.dataTransfer.files?.length) handleFilesSelected(e.dataTransfer.files);
-      }}
-    >
-      {/* Left Sidebar */}
-      <aside className="flex w-[320px] shrink-0 flex-col overflow-hidden rounded-[23px] bg-white xl:w-[360px] dark:bg-black">
-        <div className="flex items-center justify-between px-4 py-3.5">
+  const sidebar = (
+      <aside className="flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden bg-background text-foreground lg:w-72 xl:w-80">
+        <div className="flex items-center justify-between px-4 py-3.5 max-lg:pr-12">
           <span className="text-sm font-semibold tracking-tight">Deep Agent</span>
           <div className="flex items-center gap-1">
             <Tooltip>
@@ -557,23 +596,24 @@ export function WorkspaceApp() {
                 onClick={() => {
                   commandReturnFocus.current =
                     document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                  setNavOpen(false);
                   setCommandOpen(true);
                 }}
                 className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 <Search className="size-4" />
               </TooltipTrigger>
-              <TooltipContent side="bottom">
+              {!compact && <TooltipContent side="bottom">
                 全局搜索
                 <KbdGroup>
                   <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
                   <Kbd>K</Kbd>
                 </KbdGroup>
-              </TooltipContent>
+              </TooltipContent>}
             </Tooltip>
             <button
               type="button"
-              aria-label="Toggle theme"
+              aria-label="切换主题"
               onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
               className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
@@ -600,7 +640,7 @@ export function WorkspaceApp() {
             <button
               type="button"
               aria-label="关于平台"
-              onClick={() => void modal.open(AboutModal, {})}
+              onClick={() => { setNavOpen(false); void modal.open(AboutModal, {}); }}
               className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               <Info className="size-4" />
@@ -611,14 +651,14 @@ export function WorkspaceApp() {
         <nav className="space-y-1 px-2.5">
           <button
             type="button"
-            onClick={() => setActiveConversation(null, null)}
+            onClick={() => { setNavOpen(false); setActiveConversation(null, null); }}
             className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-200/60 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             <MessageSquarePlus className="size-4" /> 新建对话
           </button>
           <button
             type="button"
-            onClick={() => setActiveView(activeView === "library" ? "chat" : "library")}
+            onClick={() => { setNavOpen(false); setActiveView(activeView === "library" ? "chat" : "library"); }}
             className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
               activeView === "library"
                 ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
@@ -630,17 +670,17 @@ export function WorkspaceApp() {
         </nav>
 
         <div className="mt-4 flex-1 overflow-y-auto px-2.5">
-          <div className="px-3 pb-1.5 text-[11px] font-medium text-neutral-400">最近对话</div>
+          <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">最近对话</div>
           <div className="space-y-0.5">
             {conversations.map((conv) => (
               <button
                 key={conv.conversation_id}
                 type="button"
-                onClick={() => setActiveConversation(conv.conversation_id, conv.default_branch_id)}
+                onClick={() => { setNavOpen(false); setActiveConversation(conv.conversation_id, conv.default_branch_id); }}
                 className={`block w-full truncate rounded-lg px-3 py-2 text-left text-sm transition-colors ${
                   activeConversationId === conv.conversation_id && activeView === "chat"
                     ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                    : "text-neutral-600 hover:bg-neutral-200/40 dark:text-neutral-400 dark:hover:bg-neutral-800/60"
+                    : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
                 }`}
               >
                 {conv.title}
@@ -657,16 +697,49 @@ export function WorkspaceApp() {
             href="https://www.rareui.com"
             target="_blank"
             rel="noopener noreferrer"
-            className="mt-1 inline-block text-[11px] text-neutral-400 hover:underline"
+            className="mt-1 inline-block text-[11px] text-muted-foreground hover:underline"
           >
             UI by Rare UI
           </a>
         </div>
       </aside>
+  );
 
-      {/* Main Workspace */}
+  return (
+    <div
+      className="flex h-dvh w-full gap-2 overflow-hidden bg-background text-foreground lg:p-2"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={() => setIsDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (e.dataTransfer.files?.length) handleFilesSelected(e.dataTransfer.files);
+      }}
+    >
+      {!compact && sidebar}
       <main className="relative flex min-w-0 flex-1 flex-col">
-        <div className="squircle-card relative z-0 flex h-full min-h-0 flex-col overflow-hidden rounded-[45px] bg-[#ebebeb] p-4 dark:bg-[#121212]">
+        {compact && (
+          <header className="flex shrink-0 items-center justify-between px-2 py-1">
+            <Dialog open={navOpen} onOpenChange={setNavOpen}>
+              <DialogTrigger aria-label="打开导航" className="grid size-10 place-items-center rounded-lg hover:bg-muted">
+                <Menu className="size-5" />
+              </DialogTrigger>
+              <DialogContent className="left-0 h-dvh w-[min(22rem,100vw)] max-w-none translate-x-0 rounded-none p-0 sm:max-w-none">
+                <DialogTitle className="sr-only">工作空间导航</DialogTitle>
+                {sidebar}
+              </DialogContent>
+            </Dialog>
+            <span className="text-sm font-semibold">Deep Agent</span>
+            <button aria-label="新建对话" className="grid size-10 place-items-center rounded-lg hover:bg-muted"
+              onClick={() => setActiveConversation(null, null)}>
+              <MessageSquarePlus className="size-5" />
+            </button>
+          </header>
+        )}
+        <div className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-muted/60 p-2 lg:rounded-[36px] lg:p-4">
         {isDragging && (
           <div className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-neutral-400 bg-white/85 text-sm font-medium text-neutral-700 dark:bg-neutral-950/85 dark:text-neutral-200">
             释放文件以添加为附件
@@ -674,7 +747,7 @@ export function WorkspaceApp() {
         )}
 
         {activeView === "library" ? (
-          <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-8">
+          <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
               <h1 className="text-lg font-semibold">文件库</h1>
               <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900">
@@ -685,14 +758,21 @@ export function WorkspaceApp() {
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.length) {
-                      Promise.all(Array.from(e.target.files).map((f) => uploadLibraryFile(session!, f))).then(() =>
-                        refetchLibrary(),
-                      );
+                      if (!session) return;
+                      const files = Array.from(e.target.files);
+                      e.target.value = "";
+                      setUploadFailures(0);
+                      void Promise.allSettled(files.map((f) => uploadLibraryFile(session, f))).then((results) => {
+                        setUploadFailures(results.filter((r) => r.status === "rejected").length);
+                        return refetchLibrary();
+                      });
                     }
                   }}
                 />
               </label>
             </div>
+            {uploadFailures > 0 && <p role="alert" className="mb-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
+            {deleteFailed && <p role="alert" className="mb-2 text-sm text-destructive">文件删除失败，请重试。</p>}
             <div className="divide-y divide-neutral-200 rounded-2xl border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
               {libraryFiles.length === 0 ? (
                 <div className="py-12 text-center text-sm text-neutral-500">暂无文件</div>
@@ -701,14 +781,15 @@ export function WorkspaceApp() {
                   <div key={file.file_id} className="flex items-center justify-between px-4 py-3 text-sm">
                     <div className="flex min-w-0 items-center gap-3">
                       <FileText className="size-4 shrink-0 text-neutral-400" />
-                      <span className="truncate font-medium">{file.filename}</span>
-                      <span className="text-xs text-neutral-400">{Math.max(1, Math.round(file.size_bytes / 1024))} KB</span>
+                      <span className="truncate font-medium" title={file.filename}>{file.filename}</span>
+                      <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">{Math.max(1, Math.round(file.size_bytes / 1024))} KB</span>
                     </div>
                     <button
                       type="button"
                       aria-label={`删除 ${file.filename}`}
-                      onClick={() => void deleteLibraryFile(session!, file.file_id).then(() => refetchLibrary())}
-                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-red-600 dark:hover:bg-neutral-800"
+                      disabled={deleting}
+                      onClick={() => void handleDelete(file)}
+                      className="shrink-0 rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
                     >
                       <Trash2 className="size-4" />
                     </button>
@@ -722,15 +803,15 @@ export function WorkspaceApp() {
             {/* Conversation Stream */}
             <MessageScrollerProvider autoScroll defaultScrollPosition="end">
               <MessageScroller className="min-h-0 flex-1">
-                <MessageScrollerViewport className="px-4 py-8" aria-label="对话消息">
+                <MessageScrollerViewport className="px-2 py-4 sm:px-4 sm:py-8" aria-label="对话消息">
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
                 {messages.length === 0 && !activeRunId && (
                   <MessageScrollerItem messageId="empty-state">
-                  <div className="py-20 text-center">
+                  <div className="py-[min(10dvh,5rem)] text-center">
                     <div className="mb-6 flex justify-center">
                       <FluidOrb size={92} color="#6366F1" />
                     </div>
-                    <h1 className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100">
+                    <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100">
                       今天要推进哪项任务？
                     </h1>
                   </div>
@@ -752,7 +833,7 @@ export function WorkspaceApp() {
                               a.content_type.startsWith("audio/") ? (
                                 <VoiceAttachment key={a.file_id} session={session!} attachment={a} />
                               ) : (
-                                <Attachment key={a.file_id} size="xs" className="max-w-[220px]">
+                                <Attachment key={a.file_id} size="xs" className="max-w-[min(220px,100%)]">
                                   <AttachmentMedia>
                                     <FileText />
                                   </AttachmentMedia>
@@ -768,7 +849,7 @@ export function WorkspaceApp() {
                             )}
                           </div>
                         )}
-                        <div className="whitespace-pre-wrap">{msg.content}</div>
+                        <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
                       </div>
                     ) : (
                       <div className="space-y-3">
@@ -796,7 +877,7 @@ export function WorkspaceApp() {
                               key={art.artifact_id}
                               type="button"
                               onClick={() => setInspectedArtifact(art)}
-                              className="flex items-center gap-3 rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-left transition-colors hover:bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-neutral-800"
+                              className="flex max-w-full items-center gap-3 [overflow-wrap:anywhere] rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-left transition-colors hover:bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-neutral-800"
                             >
                               <FileText className="size-4 text-indigo-600" />
                               <div>
@@ -818,10 +899,17 @@ export function WorkspaceApp() {
                   <MessageScrollerItem messageId={`active-run-${activeRunId}`}>
                   <div className="space-y-3" data-testid="active-run-surface">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <AiStatus
-                        state={mapPhaseToAiStatus(activityPhase, activeRunStatus)}
-                        label={activitySummary || "正在处理任务"}
-                      />
+                      {isRunning ? (
+                        <AiStatus state={mapPhaseToAiStatus(activityPhase, activeRunStatus)}
+                          label={activitySummary || "正在处理任务"} />
+                      ) : !pendingInteraction && (
+                        <span role="status" className="text-sm text-muted-foreground">
+                          {activeRunStatus === "PAUSED" ? "任务已暂停"
+                            : activeRunStatus === "CANCELLED" ? "任务已取消"
+                            : activeRunStatus === "FAILED" ? "任务未完成。请核对已执行的操作后再试。"
+                            : activeRunStatus === "CANCELLING" ? "正在取消任务" : activitySummary}
+                        </span>
+                      )}
                       {isRunning && session && (
                         <div className="flex items-center gap-1.5">
                           <button
@@ -850,12 +938,13 @@ export function WorkspaceApp() {
                       )}
                     </div>
 
-                    {session && (
+                    {session && !pendingInteraction && (
                       <RunTrace session={session} runId={activeRunId} liveSteps={liveTrace} active={isRunning} />
                     )}
 
                     {(activeRunStatus === "WAITING_APPROVAL" || activeRunStatus === "WAITING_INPUT") && (
                       <InteractionHost
+                        key={activeRunId}
                         interaction={pendingInteraction}
                         busy={interactionBusy}
                         error={interactionError}
@@ -880,7 +969,7 @@ export function WorkspaceApp() {
             </MessageScrollerProvider>
 
             {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox */}
-            <div className="px-4 pb-6 pt-2" onPaste={handlePaste}>
+            <div className="px-1 pb-[max(env(safe-area-inset-bottom),0.5rem)] pt-2 sm:px-4 sm:pb-6" onPaste={handlePaste}>
               <div className="mx-auto w-full max-w-3xl">
                 <AttachmentTray
                   attachments={attachments}
@@ -889,18 +978,37 @@ export function WorkspaceApp() {
                     if (att.rawFile) void uploadSingleFile(att.rawFile, att.localId);
                   }}
                 />
+                {!session && connectionFailed && (
+                  <p role="alert" className="mb-2 text-center text-sm text-muted-foreground">
+                    无法连接工作空间。<button className="underline" onClick={() => location.reload()}>重试</button>
+                  </p>
+                )}
+                {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
                 <PromptBox
+                  disabled={!session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
                   className="mx-auto"
                   value={promptInput}
                   onValueChange={setPromptInput}
-                  onSubmit={(prompt, effort) => void handleSend(prompt, effort)}
+                  onSubmit={async (prompt, effort) => {
+                    setSending(true);
+                    setSendError(null);
+                    try {
+                      await handleSend(prompt, effort);
+                    } catch {
+                      setPromptInput(prompt);
+                      setSendError("未能确认任务已提交，请检查对话后再试。");
+                    } finally {
+                      setSending(false);
+                    }
+                  }}
                   status={isRunning ? "streaming" : "idle"}
                   onStop={() => {
                     if (session && activeRunId) void sendRunCommand(session, activeRunId, "cancel");
                   }}
-                  placeholder={["输入任务，或粘贴/拖拽文档开始协作...", "上传 Excel、Word、PDF 或图片进行分析..."]}
+                  placeholder="输入任务或添加文件"
+                  hint="长按选择思考深度"
                   actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex w-full min-w-0 items-center gap-1">
                       <VoiceRecorderButton
                         disabled={!session}
                         onRecorded={(file) => void uploadSingleFile(file)}
@@ -916,11 +1024,11 @@ export function WorkspaceApp() {
                         size="sm"
                         pressed={permissionMode === "ask"}
                         onPressedChange={(pressed) => setPermissionMode(pressed ? "ask" : "allow")}
-                        className="rounded-full px-2.5 text-xs"
+                        className="shrink-0 rounded-full px-2 text-xs"
                         title={permissionMode === "ask" ? "执行审批：询问" : "执行审批：允许（allow，不逐项确认）"}
-                        aria-label="切换执行审批模式"
+                        aria-label={permissionMode === "ask" ? "执行审批，当前询问" : "执行审批，当前允许"}
                       >
-                        {permissionMode === "ask" ? "审批: 询问" : "审批: 允许"}
+                        <span className="approval-label">审批</span>{permissionMode === "ask" ? "询问" : "允许"}
                       </Toggle>
                     </div>
                   }

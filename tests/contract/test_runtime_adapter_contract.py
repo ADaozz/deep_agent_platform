@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
@@ -223,6 +225,7 @@ def test_read_only_skill_mount_in_bubblewrap_and_symlink_guard(tmp_path: Path) -
                         "name": "execute",
                         "args": {
                             "command": (
+                                "test ! -e /skills && echo HOST_SKILLS_ABSENT && "
                                 f"cat {PLATFORM_SKILLS_MOUNT_POINT}/demo-skill/SKILL.md && "
                                 f"(touch {PLATFORM_SKILLS_MOUNT_POINT}/demo-skill/tamper.txt 2>&1 || echo READ_ONLY_ENFORCED)"
                             )
@@ -239,6 +242,7 @@ def test_read_only_skill_mount_in_bubblewrap_and_symlink_guard(tmp_path: Path) -
         assert result.status == "completed"
         tool_msgs = [m for turn in model.seen_messages for m in turn if m.type == "tool"]
         combined = "\n".join(str(m.content) for m in tool_msgs)
+        assert "HOST_SKILLS_ABSENT" in combined
         assert "# Demo" in combined
         assert "READ_ONLY_ENFORCED" in combined
         assert not (skill_src / "tamper.txt").exists()
@@ -247,7 +251,8 @@ def test_read_only_skill_mount_in_bubblewrap_and_symlink_guard(tmp_path: Path) -
 
 
 @pytest.mark.contract
-def test_hitl_approval_flow_approve_and_reject(tmp_path: Path) -> None:
+@pytest.mark.parametrize("approve", [True, False])
+def test_hitl_approval_flow_approve_and_reject(tmp_path: Path, approve: bool) -> None:
     factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
     scope = _make_scope(tmp_path, tenant_id="tenant_hitl", thread_id="thread_hitl", run_id="run_hitl", permission_mode="ask")
 
@@ -274,10 +279,14 @@ def test_hitl_approval_flow_approve_and_reject(tmp_path: Path) -> None:
         assert len(first.pending_tool_calls) == 1
         call_id = first.pending_tool_calls[0]["toolCallId"]
 
-        resumed = runner.approve_tool(call_id)
+        resumed = runner.approve_tool(call_id) if approve else runner.reject_tool(call_id)
         assert resumed.status == "completed"
         assert runner.status is PlatformRunStatus.COMPLETED
-        assert (scope.workspace_root / "approved.txt").read_text(encoding="utf-8") == "hello from hitl"
+        target = scope.workspace_root / "approved.txt"
+        if approve:
+            assert target.read_text() == "hello from hitl"
+        else:
+            assert not target.exists()
     finally:
         runner.close()
 
@@ -335,3 +344,103 @@ def test_presentation_projector_enforces_attention_management(tmp_path: Path) ->
     r2 = projector.on_event(RunEvent(type="tool_completed", name="read_file", result={"status": "ok"}))
     assert r1 is not None and "1" in r1.payload["summary"]
     assert r2 is not None and "2" in r2.payload["summary"]
+
+
+@pytest.mark.contract
+def test_pause_and_resume(tmp_path: Path) -> None:
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    runner = factory.create_runner(
+        scope=_make_scope(tmp_path), model=ScriptedChatModel(responses=[AIMessage(content="resumed")])
+    )
+    try:
+        runner.request_pause()
+        assert runner.invoke("start").status == "paused"
+        assert runner.status is PlatformRunStatus.PAUSED
+        assert runner.continue_run().output == "resumed"
+        assert runner.status is PlatformRunStatus.COMPLETED
+    finally:
+        runner.close()
+
+
+@pytest.mark.contract
+def test_cancel_active_command(tmp_path: Path) -> None:
+    scope = _make_scope(tmp_path)
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    call = {"id": "slow", "name": "execute", "args": {"command": "touch started && sleep 15"}}
+    model = ScriptedChatModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")])
+    runner = factory.create_runner(scope=scope, model=model)
+    try:
+        assert runner.invoke("start").status == "waiting_confirmation"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(runner.approve_tool, "slow")
+            deadline = monotonic() + 8
+            try:
+                while not (scope.workspace_root / "started").exists():
+                    assert monotonic() < deadline and not result.done()
+                    sleep(0.02)
+            finally:
+                runner.request_cancel()
+            assert result.result(timeout=5).status == "cancelled"
+            assert runner.status is PlatformRunStatus.CANCELLED
+    finally:
+        runner.close()
+
+
+@pytest.mark.contract
+def test_same_run_id_never_replaces_existing_snapshot(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    manifest = source / "SKILL.md"
+    manifest.write_text("first")
+    snapshots = SkillSnapshotMaterializer(tmp_path / "snapshots")
+    pins = (SkillPin("demo", "1", source),)
+    first, _ = snapshots.materialize(run_id="shared", pins=pins)
+    manifest.write_text("second")
+    second, _ = snapshots.materialize(run_id="shared", pins=(SkillPin("demo", "2", source),))
+    assert first and second and first != second
+    assert (first / "demo/SKILL.md").read_text() == "first"
+    assert (second / "demo/SKILL.md").read_text() == "second"
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../other", "/tmp/outside", "a/b", "bad\n"])
+def test_scope_rejects_unsafe_path_components(tmp_path: Path, bad_id: str) -> None:
+    with pytest.raises(ValueError):
+        _make_scope(tmp_path, branch_id=bad_id)
+    with pytest.raises(ValueError):
+        _make_scope(tmp_path, tenant_id=bad_id)
+
+
+def test_close_retains_lease_until_runtime_confirms_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
+    scope = _make_scope(tmp_path)
+    model = ScriptedChatModel(responses=[])
+    runner = factory.create_runner(scope=scope, model=model)
+
+    def incomplete() -> None:
+        raise RuntimeError("still active")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(runner.runner, "close", incomplete)
+            with pytest.raises(RuntimeError, match="still active"):
+                runner.close()
+            assert runner.status is PlatformRunStatus.CLEANUP_PENDING
+            assert runner.lease.heartbeat()
+            with pytest.raises(LeaseConflictError):
+                factory.create_runner(scope=scope, model=model)
+    finally:
+        runner.close()
+    assert runner.lease.released
+
+
+def test_presentation_never_echoes_failure_details_or_guesses_subagent_success(tmp_path: Path) -> None:
+    from agent.runtime.contracts import RunResult
+
+    projector = PresentationProjector(scope=_make_scope(tmp_path))
+    failed = projector.on_run_result(RunResult(status="failed", error="private-provider-response"))
+    assert "private-provider-response" not in str(failed.payload)
+    unknown = projector.on_event(RunEvent(type="subagent_finished", result={}))
+    assert unknown and "已完成" not in unknown.payload["summary"]
+    assert "private" not in str(projector.on_event(RunEvent(
+        type="subagent_finished", result={"status": "private"}
+    )).payload)

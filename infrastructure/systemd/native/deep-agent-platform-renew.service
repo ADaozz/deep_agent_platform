@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the local OpenBao application token
+After=deep-agent-platform-openbao.service
+Requires=deep-agent-platform-openbao.service
+
+[Service]
+Type=oneshot
+NoNewPrivileges=yes
+EnvironmentFile=%h/.local/share/deep-agent-platform/config/renew.env
+ExecStart=/usr/bin/python3 -c 'import http.client,os; c=http.client.HTTPConnection("127.0.0.1",28200,timeout=10); c.request("POST","/v1/auth/token/renew-self","{}",{"X-Vault-Token":os.environ["BAO_TOKEN"]}); exit(int(c.getresponse().status != 200))'

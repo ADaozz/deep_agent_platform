@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,6 +32,8 @@ def _validate_skill_tree(source_dir: Path) -> Path:
     for entry in resolved_root.rglob("*"):
         if entry.is_symlink():
             raise SkillSnapshotError(f"Symlinks are forbidden inside skill packages: {entry}")
+        if not entry.is_file() and not entry.is_dir():
+            raise SkillSnapshotError("Only directories and regular files are allowed")
         resolved = entry.resolve()
         if resolved != resolved_root and resolved_root not in resolved.parents:
             raise SkillSnapshotError(f"Path traversal detected in skill package: {entry}")
@@ -47,19 +50,26 @@ class SkillSnapshotMaterializer:
     def materialize(self, *, run_id: str, pins: Sequence[SkillPin]) -> tuple[Path | None, tuple[BindMount, ...]]:
         if not pins:
             return None, ()
-        run_dir = self._base_dir / f"run-{run_id}"
-        if run_dir.exists():
+        # A retry must never mutate a snapshot still mounted by another attempt.
+        if not run_id:
+            raise SkillSnapshotError("Missing run ID")
+        run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=self._base_dir))
+        try:
+            seen: set[str] = set()
+            for pin in pins:
+                if not _SAFE_SKILL_ID.fullmatch(pin.skill_id) or not pin.version.strip():
+                    raise SkillSnapshotError("Invalid skill ID or missing version")
+                if pin.skill_id in seen:
+                    raise SkillSnapshotError(f"Duplicate skill_id in run manifest: {pin.skill_id}")
+                seen.add(pin.skill_id)
+                source = _validate_skill_tree(pin.source_dir)
+                if run_dir.is_relative_to(source):
+                    raise SkillSnapshotError("Snapshot directory overlaps skill source")
+                dest = run_dir / pin.skill_id
+                shutil.copytree(source, dest, symlinks=True)
+                _validate_skill_tree(dest)
+            mount = BindMount(source=run_dir, destination=PLATFORM_SKILLS_MOUNT_POINT)
+            return run_dir, (mount,)
+        except BaseException:
             shutil.rmtree(run_dir)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        seen: set[str] = set()
-        for pin in pins:
-            if not _SAFE_SKILL_ID.match(pin.skill_id):
-                raise SkillSnapshotError(f"Invalid skill_id: {pin.skill_id!r}")
-            if pin.skill_id in seen:
-                raise SkillSnapshotError(f"Duplicate skill_id in run manifest: {pin.skill_id}")
-            seen.add(pin.skill_id)
-            validated_source = _validate_skill_tree(pin.source_dir)
-            dest = run_dir / pin.skill_id
-            shutil.copytree(validated_source, dest, symlinks=False)
-        mount = BindMount(source=run_dir, destination=PLATFORM_SKILLS_MOUNT_POINT)
-        return run_dir, (mount,)
+            raise

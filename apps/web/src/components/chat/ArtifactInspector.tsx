@@ -73,7 +73,7 @@ export function ArtifactInspector({
   return (
     <aside
       data-testid="artifact-inspector"
-      className="flex h-full w-full max-w-md flex-col border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-md flex-col xl:static border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
     >
       <div className="flex items-center justify-between border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex min-w-0 items-center gap-2">
@@ -85,7 +85,7 @@ export function ArtifactInspector({
             v{detail?.latest_version ?? artifact.latest_version}
           </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             aria-label="下载产物"

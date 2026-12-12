@@ -14,6 +14,7 @@ export interface ComposerAttachment {
   status: "uploading" | "ready" | "error";
   error?: string;
   rawFile?: File;
+  upload?: AbortController;
 }
 
 interface WorkspaceState {
@@ -40,7 +41,7 @@ interface WorkspaceState {
 
   setSession: (session: AuthSession) => void;
   setActiveView: (view: "chat" | "library") => void;
-  setActiveConversation: (conversationId: string | null, branchId: string | null) => void;
+  setActiveConversation: (conversationId: string | null, branchId: string | null, preserveDraft?: boolean) => void;
   setSelectedModelId: (modelId: string) => void;
   setPermissionMode: (mode: "ask" | "allow") => void;
 
@@ -56,6 +57,11 @@ interface WorkspaceState {
   clearAttachments: () => void;
 
   setInspectedArtifact: (artifact: ArtifactItem | null) => void;
+}
+
+function releaseAttachment(item: ComposerAttachment) {
+  item.upload?.abort();
+  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set) => ({
@@ -78,17 +84,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
 
   setSession: (session) => set({ session }),
   setActiveView: (activeView) => set({ activeView, inspectedArtifact: null }),
-  setActiveConversation: (activeConversationId, activeBranchId) =>
-    set({
-      activeView: "chat",
-      activeConversationId,
-      activeBranchId,
-      activeRunId: null,
-      activeRunStatus: null,
-      streamingText: "",
-      activitySummary: "",
-      pendingInteraction: null,
-      inspectedArtifact: null,
+  setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>
+    set((state) => {
+      if (!preserveDraft) state.attachments.forEach(releaseAttachment);
+      return {
+        attachments: preserveDraft ? state.attachments : [],
+        activeView: "chat",
+        activeConversationId,
+        activeBranchId,
+        activeRunId: null,
+        activeRunStatus: null,
+        streamingText: "",
+        activitySummary: "",
+        pendingInteraction: null,
+        inspectedArtifact: null,
+      };
     }),
   setSelectedModelId: (selectedModelId) => set({ selectedModelId }),
   setPermissionMode: (permissionMode) => set({ permissionMode }),
@@ -126,14 +136,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   removeAttachment: (localId) =>
     set((s) => {
       const target = s.attachments.find((a) => a.localId === localId);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      if (target) releaseAttachment(target);
       return { attachments: s.attachments.filter((a) => a.localId !== localId) };
     }),
   clearAttachments: () =>
     set((s) => {
-      s.attachments.forEach((a) => {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-      });
+      s.attachments.forEach(releaseAttachment);
       return { attachments: [] };
     }),
 

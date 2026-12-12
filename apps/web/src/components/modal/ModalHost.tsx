@@ -6,17 +6,29 @@
  * with centralized lifecycle, Escape handling, and accessibility semantics.
  */
 
-import { X } from "lucide-react";
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import React, { createContext, useCallback, useContext, useState } from "react";
 
 export interface ModalComponentProps<TResult> {
   resolve: (value: TResult) => void;
   dismiss: () => void;
 }
 
+interface Confirmation {
+  title: string;
+  description: React.ReactNode;
+  action: string;
+  destructive?: boolean;
+}
+
 interface ActiveModalEntry {
+  confirmation?: Confirmation;
   id: string;
-  render: (resolve: (val: unknown) => void, dismiss: () => void) => React.ReactNode;
+  render?: (resolve: (val: unknown) => void, dismiss: () => void) => React.ReactNode;
   resolvePromise: (val: unknown) => void;
 }
 
@@ -25,6 +37,7 @@ export interface ModalHostApi {
     Component: React.ComponentType<TProps & ModalComponentProps<TResult>>,
     props: TProps,
   ) => Promise<TResult | null>;
+  confirm: (options: Confirmation, signal?: AbortSignal) => Promise<boolean>;
   closeAll: () => void;
 }
 
@@ -66,6 +79,20 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const confirm = useCallback<ModalHostApi["confirm"]>((confirmation, signal) => {
+    if (signal?.aborted) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const id = crypto.randomUUID();
+      const dismiss = () => closeById(id, false);
+      signal?.addEventListener("abort", dismiss, { once: true });
+      const resolvePromise = (value: unknown) => {
+        signal?.removeEventListener("abort", dismiss);
+        resolve(value === true && !signal?.aborted);
+      };
+      setStack((prev) => [...prev, { id, confirmation, resolvePromise }]);
+    });
+  }, [closeById]);
+
   const closeAll = useCallback(() => {
     setStack((prev) => {
       prev.forEach((entry) => queueMicrotask(() => entry.resolvePromise(null)));
@@ -73,46 +100,39 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  useEffect(() => {
-    if (!stack.length) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        const top = stack[stack.length - 1];
-        if (top) closeById(top.id, null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stack, closeById]);
-
   return (
-    <ModalHostContext.Provider value={{ open, closeAll }}>
+    <ModalHostContext.Provider value={{ open, confirm, closeAll }}>
       {children}
-      {stack.map((entry) => (
-        <div
-          key={entry.id}
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) closeById(entry.id, null);
-          }}
-        >
-          <div className="relative w-full max-w-lg rounded-2xl border border-neutral-200 bg-white p-5 shadow-2xl ring-1 ring-black/[0.03] dark:border-neutral-800 dark:bg-neutral-950 dark:ring-white/[0.08]">
-            <button
-              type="button"
-              aria-label="Close dialog"
-              onClick={() => closeById(entry.id, null)}
-              className="absolute top-3.5 right-3.5 flex size-7 items-center justify-center rounded-full text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
-            >
-              <X className="size-4" />
-            </button>
-            {entry.render(
+      {stack.map((entry) => entry.confirmation ? (
+        <AlertDialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, false); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{entry.confirmation.title}</AlertDialogTitle>
+              <AlertDialogDescription className="min-w-0 whitespace-pre-line [overflow-wrap:anywhere]">
+                {entry.confirmation.description}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel onClick={() => closeById(entry.id, false)}>取消</AlertDialogCancel>
+              <AlertDialogAction
+                variant={entry.confirmation.destructive ? "destructive" : "default"}
+                onClick={() => closeById(entry.id, true)}
+              >
+                {entry.confirmation.action}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      ) : (
+        <Dialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, null); }}>
+          <DialogContent className="max-h-[90dvh] overflow-y-auto rounded-2xl p-5 sm:max-w-lg">
+            <DialogTitle className="sr-only">工作空间</DialogTitle>
+            {entry.render?.(
               (val) => closeById(entry.id, val),
               () => closeById(entry.id, null),
             )}
-          </div>
-        </div>
+          </DialogContent>
+        </Dialog>
       ))}
     </ModalHostContext.Provider>
   );

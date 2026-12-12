@@ -1,0 +1,18 @@
+[Unit]
+Description=Deep Agent Platform — PostgreSQL 17 + pgvector
+PartOf=deep-agent-platform-infra.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/deep-agent-platform/data
+UMask=0077
+NoNewPrivileges=yes
+Environment=LD_LIBRARY_PATH=%h/.local/share/deep-agent-platform/usr/lib/x86_64-linux-gnu
+KillSignal=SIGINT
+KillMode=mixed
+ExecStart=%h/.local/share/deep-agent-platform/usr/lib/postgresql/17/bin/postgres -D %h/.local/share/deep-agent-platform/data/postgres
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=deep-agent-platform-infra.target

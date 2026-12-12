@@ -1,3 +1,4 @@
+/// <reference types="vitest/jsdom" />
 import "@testing-library/jest-dom/vitest";
 
 // Minimal ResizeObserver polyfill for react-use-measure inside jsdom
@@ -34,3 +35,7 @@ if (typeof window !== "undefined" && !window.matchMedia) {
 if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
+
+// Node 26 defines an unavailable localStorage getter without a storage file.
+// Always use this test environment's own origin-scoped storage.
+Object.defineProperty(window, "localStorage", { configurable: true, value: jsdom.window.localStorage });

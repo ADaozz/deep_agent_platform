@@ -72,6 +72,23 @@ describe("Programmatic ModalHost API (AGENTS.md §4)", () => {
 });
 
 describe("shadcn approval interaction", () => {
+  it("shows each operation once when expanding and clears stale confirmations", async () => {
+    const user = userEvent.setup();
+    const calls = [1, 2, 3].map((id) => ({
+      tool_call_id: String(id), name: "execute", description: `检查文档 ${id}`,
+    }));
+    const onSubmit = vi.fn();
+    const view = render(<ApprovalInteraction calls={calls} onSubmit={onSubmit} />, { wrapper: ModalHostProvider });
+    await user.click(screen.getByRole("button", { name: "展开其余 1 项" }));
+    expect(screen.getAllByText("检查文档 3")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "全部允许" }));
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("检查文档 3");
+    view.rerender(<ApprovalInteraction calls={calls.slice(0, 1)} onSubmit={onSubmit} />);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "提交决定" })).toBeDisabled();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("supports per-item approve/reject decisions and one batch submission", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
@@ -83,6 +100,7 @@ describe("shadcn approval interaction", () => {
         ]}
         onSubmit={onSubmit}
       />,
+      { wrapper: ModalHostProvider },
     );
 
     expect(screen.getByText("待确认操作")).toBeInTheDocument();
@@ -112,6 +130,7 @@ describe("shadcn approval interaction", () => {
         busy
         onSubmit={() => {}}
       />,
+      { wrapper: ModalHostProvider },
     );
 
     expect(screen.getByRole("button", { name: "允许" })).toBeDisabled();
@@ -126,6 +145,7 @@ describe("shadcn approval interaction", () => {
         calls={[{ tool_call_id: "tc_1", name: "delete_file", description: "删除工作区文件" }]}
         onSubmit={() => {}}
       />,
+      { wrapper: ModalHostProvider },
     );
 
     await user.click(screen.getByRole("button", { name: "允许" }));
@@ -168,6 +188,25 @@ describe("shadcn human input interaction", () => {
 
     expect(onSubmit).toHaveBeenCalledWith({ name: "alpha" }, { token: "s3cr3t" });
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("token");
+  });
+
+  it("retains multiple choices and free text across questionnaire steps", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const other = { label: "Other:", value: "__other__", allowsCustomText: true };
+    render(<HumanInputInteraction onSubmit={onSubmit} prompt={{ fields: [
+      { id: "formats", label: "交付格式", type: "multi_select", required: true,
+        options: [{ label: "文档", value: "doc" }, { label: "表格", value: "xls" }, other] },
+      { id: "language", label: "语言", type: "single_select", required: true,
+        options: [{ label: "中文", value: "zh" }, other] },
+    ] }} />);
+    await user.click(screen.getByText("文档"));
+    await user.click(screen.getByText("表格"));
+    await user.type(screen.getByLabelText("交付格式的自定义答案"), "网页");
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    await user.type(screen.getByLabelText("语言的自定义答案"), "日语");
+    await user.click(screen.getByRole("button", { name: "提交" }));
+    expect(onSubmit).toHaveBeenCalledWith({ formats: ["doc", "xls", "网页"], language: "日语" }, {});
   });
 
   it("renders structured single-select prompts with Questionnaire", async () => {

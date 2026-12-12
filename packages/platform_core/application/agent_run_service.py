@@ -16,6 +16,7 @@ import structlog
 from agent.runtime.contracts import RunResult
 
 from packages.contracts.runtime import (
+    RUN_FAILURE_MESSAGE,
     PlatformRunStatus,
     PresentationEvent,
     PresentationEventType,
@@ -225,7 +226,7 @@ class AgentRunService:
             try:
                 r.request_cancel()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("agent_run.shutdown_cancel_failed", error=str(exc))
+                logger.warning("agent_run.shutdown_cancel_failed", error_type=type(exc).__name__)
         self._executor.shutdown(wait=True, cancel_futures=False)
 
     def list_models(self) -> list[ModelOption]:
@@ -739,24 +740,24 @@ class AgentRunService:
                 run.run_id,
                 status=final_status,
                 output_text=result.output or "",
-                error_message=result.error or None,
+                error_message=RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else None,
                 pending_interaction=pending_interaction,
                 completed=terminal,
             )
 
             if command_id is not None:
                 self._runs.mark_command_processed(ctx, command_id, status="processed")
-        except Exception as exc:
-            logger.exception("agent_run.failed", run_id=run.run_id, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - sanitize all worker failures at this boundary
+            logger.error("agent_run.failed", run_id=run.run_id, error_type=type(exc).__name__)
             sink.emit_custom(
                 PresentationEventType.RUN_COMPLETED,
-                {"status": PlatformRunStatus.FAILED.value, "output": "", "error": str(exc)},
+                {"status": PlatformRunStatus.FAILED.value, "output": "", "error": RUN_FAILURE_MESSAGE},
             )
             self._runs.update_run_state(
                 ctx,
                 run.run_id,
                 status=PlatformRunStatus.FAILED,
-                error_message=str(exc),
+                error_message=RUN_FAILURE_MESSAGE,
                 completed=True,
             )
             if command_id is not None:
@@ -768,4 +769,4 @@ class AgentRunService:
                 try:
                     runner.close()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("agent_run.runner_close_failed", run_id=run.run_id, error=str(exc))
+                    logger.warning("agent_run.runner_close_failed", run_id=run.run_id, error_type=type(exc).__name__)

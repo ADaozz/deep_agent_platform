@@ -10,17 +10,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogMedia,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useModalHost } from "@/components/modal/ModalHost";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -72,14 +62,15 @@ export function ApprovalInteraction({
   onSubmit: (decisions: ApprovalDecision[]) => void;
 }) {
   const [decisions, setDecisions] = useState<Record<string, "approve" | "reject">>({});
-  const [confirm, setConfirm] = useState<{ call?: PendingToolCall; all?: boolean } | null>(null);
+  const modal = useModalHost();
+  const pending = React.useRef<AbortController | null>(null);
   const [expanded, setExpanded] = useState(false);
 
-  const callKey = useMemo(() => calls.map((call) => call.tool_call_id).join("|"), [calls]);
+  const callKey = useMemo(() => JSON.stringify(calls.map(({ tool_call_id, name, description }) => [tool_call_id, name, description])), [calls]);
   useEffect(() => {
     setDecisions({});
     setExpanded(false);
-    setConfirm(null);
+    return () => pending.current?.abort();
   }, [callKey]);
 
   const allDecided = calls.length > 0 && calls.every((call) => decisions[call.tool_call_id]);
@@ -90,19 +81,35 @@ export function ApprovalInteraction({
     setDecisions((current) => ({ ...current, [id]: decision }));
   };
 
-  const requestApprove = (call: PendingToolCall) => {
-    setConfirm({ call });
+  const requestApprove = async (call?: PendingToolCall) => {
+    if (call && !isHighRisk(call) && call.name !== "execute") {
+      decide(call.tool_call_id, "approve");
+      return;
+    }
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const destructive = call ? isHighRisk(call) : calls.some(isHighRisk);
+    const accepted = await modal.confirm({
+      title: !call ? `确认允许全部 ${calls.length} 项操作？` : destructive ? "确认高风险操作" : "确认允许此操作",
+      description: call ? summaryFor(call) : calls.map(summaryFor).join("\n"),
+      action: "允许执行",
+      destructive,
+    }, controller.signal);
+    if (!accepted || controller.signal.aborted) return;
+    if (call) decide(call.tool_call_id, "approve");
+    else setDecisions(Object.fromEntries(calls.map((item) => [item.tool_call_id, "approve" as const])));
   };
 
   const renderCall = (call: PendingToolCall) => {
     const decision = decisions[call.tool_call_id];
     return (
-      <Item key={call.tool_call_id} variant="outline" size="sm" className="items-start">
+      <Item key={call.tool_call_id} variant="outline" size="sm" className="flex-wrap items-start">
         <ItemMedia variant="icon" className={cn("mt-0.5 text-muted-foreground", isHighRisk(call) && "text-destructive")}>
           <ToolIcon name={call.name} />
         </ItemMedia>
-        <ItemContent>
-          <ItemTitle className="line-clamp-2 whitespace-normal">{summaryFor(call)}</ItemTitle>
+        <ItemContent className="min-w-[min(100%,7rem)]">
+          <ItemTitle className="whitespace-normal [overflow-wrap:anywhere]">{summaryFor(call)}</ItemTitle>
         </ItemContent>
         <ItemActions className="self-center">
           {decision ? (
@@ -110,7 +117,7 @@ export function ApprovalInteraction({
               <Badge variant={decision === "approve" ? "secondary" : "outline"}>
                 {decision === "approve" ? "已允许" : "已拒绝"}
               </Badge>
-              <Button type="button" size="xs" variant="ghost" onClick={() => {
+              <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => {
                 setDecisions((current) => {
                   const next = { ...current };
                   delete next[call.tool_call_id];
@@ -135,16 +142,16 @@ export function ApprovalInteraction({
     );
   };
 
-  const visibleCalls = expanded ? calls : calls.slice(0, 2);
+  const visibleCalls = calls.slice(0, 2);
   const hiddenCalls = calls.slice(2);
 
   return (
     <section aria-label="待确认操作" aria-busy={busy || undefined} className="rounded-xl border border-border bg-card p-3 text-card-foreground">
-      <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
         <div className="flex items-center gap-2">
           <ShieldAlert className="size-4 text-muted-foreground" />
           <span className="text-sm font-medium">待确认操作</span>
-          <Badge variant="outline">{calls.length} 项</Badge>
+          {calls.length > 1 && <Badge variant="outline">{calls.length} 项</Badge>}
         </div>
         <span className="text-xs text-muted-foreground">
           {approvedCount > 0 ? `允许 ${approvedCount}` : ""}
@@ -170,8 +177,8 @@ export function ApprovalInteraction({
       {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-        <div className="flex items-center gap-1.5">
-          <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => setConfirm({ all: true })}>
+        {calls.length > 1 && <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => void requestApprove()}>
             全部允许
           </Button>
           <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => {
@@ -179,10 +186,11 @@ export function ApprovalInteraction({
           }}>
             全部拒绝
           </Button>
-        </div>
+        </div>}
         <Button
           type="button"
           size="sm"
+          className="ml-auto"
           disabled={busy || !allDecided}
           onClick={() => onSubmit(calls.map((call) => ({ tool_call_id: call.tool_call_id, decision: decisions[call.tool_call_id] })))}
         >
@@ -190,41 +198,6 @@ export function ApprovalInteraction({
           提交决定
         </Button>
       </div>
-
-      <AlertDialog open={!!confirm} onOpenChange={(open) => !open && setConfirm(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogMedia className={cn(confirm?.call && isHighRisk(confirm.call) ? "bg-destructive/10 text-destructive" : undefined)}>
-              <ShieldAlert />
-            </AlertDialogMedia>
-            <AlertDialogTitle>
-              {confirm?.all ? `确认允许全部 ${calls.length} 项操作？` : confirm?.call && isHighRisk(confirm.call) ? "确认高风险操作" : "确认允许此操作"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirm?.all
-                ? "提交后将立即执行全部操作。"
-                : confirm?.call
-                  ? summaryFor(confirm.call)
-                  : ""}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (confirm?.all) {
-                  setDecisions(Object.fromEntries(calls.map((call) => [call.tool_call_id, "approve" as const])));
-                } else if (confirm?.call) {
-                  decide(confirm.call.tool_call_id, "approve");
-                }
-                setConfirm(null);
-              }}
-            >
-              允许执行
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </section>
   );
 }

@@ -313,7 +313,7 @@ export function submitHumanInput(
   });
 }
 
-export async function uploadLibraryFile(session: AuthSession, file: File): Promise<LibraryFile> {
+export async function uploadLibraryFile(session: AuthSession, file: File, signal?: AbortSignal): Promise<LibraryFile> {
   const form = new FormData();
   form.append("workspace_id", session.workspaceId);
   form.append("file", file);
@@ -321,6 +321,7 @@ export async function uploadLibraryFile(session: AuthSession, file: File): Promi
     method: "POST",
     headers: authHeaders(session),
     body: form,
+    signal,
   });
 }
 

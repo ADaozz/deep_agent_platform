@@ -8,6 +8,7 @@ from typing import Any
 from agent.runtime.contracts import RunEvent, RunResult
 
 from packages.contracts.runtime import (
+    RUN_FAILURE_MESSAGE,
     PlatformRunStatus,
     PresentationEvent,
     PresentationEventType,
@@ -191,8 +192,8 @@ class PresentationProjector:
 
         if kind == "subagent_finished":
             result = getattr(event, "result", None) or {}
-            status = result.get("status", "completed") if isinstance(result, dict) else "completed"
-            summary = "子任务已完成" if status == "completed" else f"子任务已结束（{status}）"
+            status = result.get("status") if isinstance(result, dict) else None
+            summary = "子任务已完成" if status == "completed" else "子任务已结束"
             return self._emit(
                 PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                 {"summary": summary, "phase": "subagents", "active": False},
@@ -225,6 +226,6 @@ class PresentationProjector:
             {
                 "status": platform_status.value,
                 "output": result.output or "",
-                "error": result.error or None,
+                "error": RUN_FAILURE_MESSAGE if platform_status is PlatformRunStatus.FAILED else None,
             },
         )

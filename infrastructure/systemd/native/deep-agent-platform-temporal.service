@@ -1,0 +1,15 @@
+[Unit]
+Description=Deep Agent Platform — Temporal development server
+PartOf=deep-agent-platform-infra.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/deep-agent-platform/data
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%h/.local/share/deep-agent-platform/bin/temporal server start-dev --ip 127.0.0.1 --port 27233 --ui-port 28233 --db-filename %h/.local/share/deep-agent-platform/data/temporal/temporal.db --log-level warn
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=deep-agent-platform-infra.target

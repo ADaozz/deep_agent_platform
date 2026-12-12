@@ -9,6 +9,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+RUN_FAILURE_MESSAGE = "任务未完成。请核对已执行的操作后再试。"
+
 
 class PlatformRunStatus(StrEnum):
     """Canonical platform-level run lifecycle states (Master Prompt Section 6.4)."""
@@ -77,14 +79,17 @@ class RuntimeScope:
     permission_mode: str = "ask"
     skill_pins: tuple[SkillPin, ...] = ()
     memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
-    allow_host_full_access: bool = False
 
     def __post_init__(self) -> None:
         if not self.tenant_id or not self.principal_id:
             raise ValueError("RuntimeScope requires non-empty tenant_id and principal_id")
         if not self.runtime_thread_id or not self.branch_id:
             raise ValueError("RuntimeScope requires non-empty branch_id and runtime_thread_id")
-        if self.sandbox_mode == "full-access" and not self.allow_host_full_access:
+        for name in ("tenant_id", "branch_id", "run_id", "runtime_thread_id"):
+            value = getattr(self, name)
+            if not value or not value.isprintable() or value in {".", ".."} or "/" in value or "\\" in value:
+                raise ValueError(f"Invalid {name} in RuntimeScope")
+        if self.sandbox_mode != "restricted":
             raise PermissionError("Host full-access sandbox mode is prohibited for tenant scopes")
 
 

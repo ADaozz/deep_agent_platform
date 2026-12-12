@@ -1,0 +1,6 @@
+[Unit]
+Description=Deep Agent Platform — Full Local Infrastructure Stack
+Wants=deep-agent-platform-postgres.service deep-agent-platform-s3.service deep-agent-platform-redis.service deep-agent-platform-openbao.service deep-agent-platform-temporal.service
+
+[Install]
+WantedBy=default.target

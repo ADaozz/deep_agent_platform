@@ -4,10 +4,11 @@
 
 ```bash
 # 1. Upstream deep_agent_cli v0.4.1 (1a182248) baseline regression
-cd /tmp/deep_agent_cli_audit && .venv/bin/pytest -q
+(cd "$CLI_BASELINE" && .venv/bin/python -m pytest -q -rs)
 
 # 2. Platform Phase 0 full verification (Contract + PG17 PostgresSaver + Temporal SDK + OCI Bubblewrap)
-bash -l /home/neo/project/deep_agent_platform/scripts/verify_phase0.sh
+# Optionally supply TEST_POSTGRES_URI pointing at a disposable database.
+bash scripts/verify_phase0.sh
 ```
 
 ## 2. Verified Contract Matrix
@@ -22,4 +23,4 @@ bash -l /home/neo/project/deep_agent_platform/scripts/verify_phase0.sh
 | Attention Management projection | `test_presentation_projector_enforces_attention_management` | Suppresses `context_compaction`, `model_metrics`, `thinking` deltas; never exposes raw tool args/stdout/exit codes; aggregates consecutive reads. |
 | PostgreSQL 17 Checkpointer recovery | `test_postgres_checkpointer_persistence_and_recovery` | `PostgresSaver` persists Turn 1 state; a brand-new `ScopedAgentRunner` on the same `runtime_thread_id` recovers full Turn 1 history on Turn 2. |
 | Temporal + AgentRunner integration | `test_temporal_workflow_executes_agent_runner_activity` | Temporal Workflow dispatches an Activity that instantiates and runs `ScopedAgentRunner` via `PlatformRunnerFactory`. |
-| OCI Container + Bubblewrap | `verify_phase0.sh` Step 4 | `bwrap --unshare-user --unshare-pid` executes inside an OCI container with `seccomp=unconfined` and `apparmor=unconfined` (without `--privileged`). |
+| OCI Container + Bubblewrap | `verify_phase0.sh` → `verify_oci_bwrap.sh` | Rootless runc launches `bwrap --unshare-all` with only CAP_SETFCAP in the parent namespace and a disposable rootfs. See the [test report](gate0-report.md) for scope. |

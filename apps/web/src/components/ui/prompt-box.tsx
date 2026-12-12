@@ -28,9 +28,9 @@ export type PromptBoxStatus = 'idle' | 'streaming'
 type RGB = [number, number, number]
 
 const DEFAULT_EFFORTS: PromptEffort[] = [
-    { id: 'quick', label: 'Quick' },
-    { id: 'think', label: 'Think', color: '#F5A524' },
-    { id: 'deep', label: 'Think deeply', color: '#F2552C' },
+    { id: 'quick', label: '快速' },
+    { id: 'think', label: '思考', color: '#F5A524' },
+    { id: 'deep', label: '深入思考', color: '#F2552C' },
 ]
 
 const NEUTRAL: RGB = [134, 133, 147]
@@ -420,7 +420,7 @@ function PromptBox({
                         }}
                         style={{ ...inputProps?.style, height: LINE }}
                         className={cn(
-                            'relative block w-full resize-none break-words bg-transparent text-[15px] leading-6 outline-none [scrollbar-width:thin] disabled:cursor-not-allowed',
+                            'relative block w-full resize-none break-words bg-transparent text-base sm:text-[15px] leading-6 outline-none [scrollbar-width:thin] disabled:cursor-not-allowed',
                             inputProps?.className,
                         )}
                     />
@@ -468,7 +468,7 @@ function PromptBox({
                 <span aria-live="polite" className="sr-only">
                     {charging ? effort.label : ''}
                 </span>
-                <span aria-hidden className="relative grid text-[13px] font-medium whitespace-nowrap">
+                <span aria-hidden className="prompt-effort relative grid text-[13px] font-medium whitespace-nowrap">
                     {/* the span collapses once its only child pops out, so a left anchor would fling the exit over the button */}
                     <AnimatePresence initial={false} mode="popLayout" anchorX="right">
                         {charging ? (
@@ -561,7 +561,7 @@ function PromptBox({
                         type="button"
                         data-slot="prompt-box-button"
                         disabled={!ready}
-                        aria-label={streaming ? 'Stop' : 'Send, hold to think harder'}
+                        aria-label={streaming ? '停止' : '发送，长按选择思考深度'}
                         style={{ scale: squeeze }}
                         // keeps focus in the textarea, so a press doesn't blur it and drop the charge
                         onMouseDown={(event) => event.preventDefault()}

@@ -106,7 +106,7 @@ export function VoiceRecorderButton({
   return (
     <div className="relative flex items-center">
       {recording && (
-        <div className="absolute bottom-full left-1/2 z-20 mb-2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-neutral-200 bg-white/95 px-3 py-1.5 shadow-lg backdrop-blur dark:border-neutral-700 dark:bg-neutral-900/95">
+        <div className="absolute bottom-full left-0 z-20 mb-2 flex items-center gap-2 rounded-full border border-neutral-200 bg-white/95 px-3 py-1.5 shadow-lg backdrop-blur dark:border-neutral-700 dark:bg-neutral-900/95">
           <MatrixOrb
             state="listening"
             size={22}
@@ -119,7 +119,7 @@ export function VoiceRecorderButton({
         </div>
       )}
       {error && (
-        <span className="absolute bottom-full left-1/2 z-20 mb-2 -translate-x-1/2 whitespace-nowrap rounded-lg bg-red-600 px-2.5 py-1 text-xs text-white">
+        <span className="absolute bottom-full left-0 z-20 mb-2 w-max max-w-[70vw] rounded-lg bg-red-600 px-2.5 py-1 text-xs text-white">
           {error}
         </span>
       )}
