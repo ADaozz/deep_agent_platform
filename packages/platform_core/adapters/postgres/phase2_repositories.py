@@ -741,7 +741,7 @@ class PostgresFileRepository:
         query: str | None = None,
         limit: int = 100,
     ) -> list[StoredFile]:
-        clauses = ["status = 'ready'"]
+        clauses = ["status = 'ready'", "workspace_id IN (SELECT workspace_id FROM identity.workspaces)"]
         params: dict[str, Any] = {"lim": limit}
         if workspace_id is not None:
             clauses.append("workspace_id = :wid")

@@ -1,0 +1,124 @@
+"""Extractive answers. Hashed lexical vectors select candidates, exact terms verify them."""
+
+import hashlib
+import re
+import subprocess
+from pathlib import Path
+from time import monotonic
+
+from packages.platform_core.domain.identity import ResourceNotFoundError
+
+
+def terms(value):
+    words = set()
+    for token in re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", value.casefold()):
+        if token.isascii():
+            words.add(token)
+        else:
+            words.update(token[i : i + 2] for i in range(len(token) - 1))
+    return words - {
+        "多少",
+        "是多",
+        "是哪",
+        "哪一",
+        "一天",
+        "什么",
+        "如何",
+        "请问",
+        "的是",
+        "the",
+        "is",
+        "of",
+        "what",
+        "how",
+        "many",
+    }
+
+
+def question_terms(question: str) -> set[str]:
+    # Strip question scaffolding before generating bigrams across word boundaries.
+    content = re.sub(r"请问|是多少元|是多少|是哪一天|是什么|什么时候|多少|如何|的|是", " ", question)
+    return terms(content)
+
+
+def supported(query: set[str], evidence: set[str]) -> bool:
+    # Allow intervening words, but never drop an unmatched subject to answer
+    # a question just because it shares a common attribute with a different one.
+    matches = query & evidence
+
+    def units(tokens):
+        return {unit for token in tokens for unit in ([token] if token.isascii() else token)}
+
+    return bool(matches) and units(matches) == units(query)
+
+
+def vector(words):
+    result = [0] * 384
+    for word in words:
+        result[int.from_bytes(hashlib.blake2s(word.encode(), digest_size=4).digest()) % 384] += 1
+    return result
+
+
+class KnowledgeService:
+    def __init__(self, index, files, parse, formats, max_bytes):
+        self.index = index
+        self.files = files
+        self.parse = parse
+        self.formats = formats
+        self.max_bytes = max_bytes
+
+    def include(self, ctx, space, file_id):
+        item = self.files.get_file(ctx, file_id)
+        if item.owner_principal_id != ctx.principal_id or item.source not in {"upload", "knowledge"}:
+            raise ResourceNotFoundError("File not found")
+        self.index.include(ctx, space, file_id)
+
+    def upload(self, ctx, space, workspace_id, filename, data):
+        self.index.require_space(ctx, space)
+        if Path(filename).suffix.lower() not in self.formats or len(data) > self.max_bytes:
+            raise ValueError("Unsupported document")
+        item = self.files.upload_file(ctx, workspace_id=workspace_id, filename=filename, data=data, source="knowledge")
+        self.index.include(ctx, space, item.file_id)
+        return {"file_id": item.file_id}
+
+    def ask(self, ctx, space, question):
+        query = question_terms(question)
+        skipped = []
+        deadline = monotonic() + 12
+        for doc in self.index.documents(ctx, space):
+            if doc["indexed"]:
+                continue
+            name = doc["filename"]
+            if (
+                monotonic() >= deadline
+                or Path(name).suffix.lower() not in self.formats
+                or doc["size_bytes"] > self.max_bytes
+            ):
+                skipped.append(name)
+                continue
+            try:
+                item, data = self.files.download_file(ctx, doc["file_id"])
+                if hashlib.sha256(data).hexdigest() != item.sha256:
+                    raise ValueError("File version mismatch")
+                chunks = [
+                    (loc, body, vector(tokens)) for loc, body in self.parse(name, data) if (tokens := terms(body))
+                ]
+                if not chunks:
+                    raise ValueError("Empty document")
+            except (ValueError, subprocess.SubprocessError, ResourceNotFoundError):
+                skipped.append(name)
+                continue
+            self.index.store(ctx, item, chunks)
+        ranked = []
+        if query:
+            for hit in self.index.nearest(ctx, space, vector(query)):
+                evidence = terms(hit["text"])
+                if supported(query, evidence):
+                    ranked.append((len(query & evidence), hit))
+        ranked.sort(key=lambda pair: -pair[0])
+        hits = [hit for score, hit in ranked[:5] if score == ranked[0][0]]
+        return {
+            "answer": "\n".join(h["text"] for h in hits) or "未找到相关依据。",
+            "citations": hits,
+            "skipped": skipped,
+        }

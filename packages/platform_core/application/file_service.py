@@ -19,7 +19,7 @@ from packages.platform_core.domain.ports import (
     WorkspaceRepository,
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext
+from packages.platform_core.domain.tenancy import TenantContext, Workspace, WorkspaceKind
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
@@ -51,11 +51,12 @@ class LibraryFileService:
         self._workspaces = workspaces
         self._audits = audits
 
-    def _check_workspace(self, ctx: TenantContext, workspace_id: str, *, write: bool) -> None:
+    def _check_workspace(self, ctx: TenantContext, workspace_id: str, *, write: bool) -> Workspace:
         ws = self._workspaces.get_workspace(ctx, workspace_id)
         if ws is None:
             raise ResourceNotFoundError(f"Workspace '{workspace_id}' not found")
         authorize_workspace_access(ctx, ws, write=write)
+        return ws
 
     def upload_file(
         self,
@@ -67,7 +68,9 @@ class LibraryFileService:
         content_type: str | None = None,
         source: str = "upload",
     ) -> StoredFile:
-        self._check_workspace(ctx, workspace_id, write=True)
+        workspace = self._check_workspace(ctx, workspace_id, write=True)
+        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL:
+            raise AuthorizationError("Private knowledge requires a personal workspace")
         if not data:
             raise ValueError("File content cannot be empty")
         if len(data) > MAX_UPLOAD_BYTES:

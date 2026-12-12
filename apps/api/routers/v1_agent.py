@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from urllib.parse import quote
 
 import jwt
 from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile
@@ -209,7 +210,7 @@ def download_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerD
     return Response(
         content=data,
         media_type=meta.content_type,
-        headers={"Content-Disposition": f'inline; filename="{meta.filename}"'},
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(meta.filename)}"},
     )
 
 

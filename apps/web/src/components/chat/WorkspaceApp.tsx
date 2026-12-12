@@ -18,6 +18,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Streamdown } from "streamdown";
 
 import { ArtifactInspector } from "@/components/chat/ArtifactInspector";
+import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { RunTrace } from "@/components/chat/RunTrace";
@@ -804,6 +805,8 @@ export function WorkspaceApp() {
                 />
               </label>
             </div>
+            {session && <KnowledgePanel key={[session.tenantId, session.principalId].join(":")}
+              version={libraryFiles.map(f => f.file_id).join(":")} session={session} refresh={() => void refetchLibrary()} />}
             {uploadFailures > 0 && <p role="alert" className="mb-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
             {deleteFailed && <p role="alert" className="mb-2 text-sm text-destructive">文件删除失败，请重试。</p>}
             <div className="divide-y divide-neutral-200 rounded-2xl border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">

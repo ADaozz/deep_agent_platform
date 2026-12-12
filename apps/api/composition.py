@@ -13,6 +13,7 @@ from psycopg_pool import ConnectionPool
 
 from apps.api.settings import PlatformSettings
 from packages.contracts.runtime import SkillPin
+from packages.platform_core.adapters import documents
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
 from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
@@ -21,6 +22,7 @@ from packages.platform_core.adapters.postgres.approval_journal import PostgresAp
 from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresArtifactRepository,
@@ -46,6 +48,7 @@ from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.identity_service import IdentityService
+from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.storage_service import TenantStorageService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
@@ -80,6 +83,7 @@ class PlatformContainer:
     vault_service: CredentialVaultService
     cache_service: TenantCacheService
     file_service: LibraryFileService
+    knowledge_service: KnowledgeService
     artifact_service: ArtifactService
     agent_run_service: AgentRunService
 
@@ -216,6 +220,9 @@ def build_container(
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
         vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
         cache_service=TenantCacheService(cache=redis_adapter),
+        knowledge_service=KnowledgeService(
+            KnowledgeIndex(db), file_service, documents.parse_document, documents.FORMATS, documents.MAX_BYTES
+        ),
         file_service=file_service,
         artifact_service=artifact_service,
         agent_run_service=agent_run_service,

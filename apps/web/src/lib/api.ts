@@ -541,3 +541,44 @@ export interface GraphMessage {
 export function fetchGraph(session: AuthSession, conversation: string) {
   return jsonRequest<GraphMessage[]>(`${API_BASE}/conversations/${conversation}/graph`, { headers: authHeaders(session) });
 }
+
+interface KnowledgeSpace { space_id: string; name: string }
+interface Evidence {
+  source_id: string; file_id: string; version_id: string;
+  filename: string; location: string; text: string;
+}
+interface KnowledgeAnswer { answer: string; citations: Evidence[]; skipped: string[] }
+
+export function knowledgeApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = API_BASE + "/knowledge";
+  const post = <T,>(path: string, body: object) => jsonRequest<T>(root + path, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  return {
+    spaces: () => jsonRequest<KnowledgeSpace[]>(root + "/spaces", { headers }),
+    create: (name: string) => post<KnowledgeSpace>("/spaces", { name }),
+    documents: (id: string) => jsonRequest<Pick<LibraryFile, "file_id" | "filename">[]>(
+      root + "/spaces/" + id + "/files", { headers }),
+    include: (id: string, file: string) => jsonRequest<void>(
+      root + "/spaces/" + id + "/files/" + file, { method: "PUT", headers }),
+    remove: (id: string, file: string) => jsonRequest<void>(
+      root + "/spaces/" + id + "/files/" + file, { method: "DELETE", headers }),
+    upload: (id: string, file: File) => {
+      const body = new FormData();
+      body.append("workspace_id", session.workspaceId);
+      body.append("file", file);
+      return jsonRequest(root + "/spaces/" + id + "/uploads", { method: "POST", headers, body });
+    },
+    ask: (space_id: string, question: string) => post<KnowledgeAnswer>("/ask", { space_id, question }),
+    download: async (hit: Evidence) => {
+      const response = await fetch(API_BASE + "/files/" + hit.file_id + "/content", { headers });
+      if (!response.ok) throw new Error("Source unavailable");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = hit.filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    },
+  };
+}

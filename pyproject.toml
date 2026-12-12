@@ -25,6 +25,7 @@ dependencies = [
   "python-pptx>=1.0,<2.0",
   "pypdf>=5.0,<7.0",
   "structlog>=24.4,<26.0",
+  "docling-slim[convert-core,format-html,format-markdown]>=2.150,<3",
 ]
 
 [dependency-groups]
