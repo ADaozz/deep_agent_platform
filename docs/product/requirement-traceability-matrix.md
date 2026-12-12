@@ -62,8 +62,8 @@
 | KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传 | `file_service.py` | `test_knowledge.py` | 普通上传命中，专用上传排除 | PARTIAL | 归档、长期记忆和对话索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-02 | 自定义知识空间 | 私人知识库创建、专用上传、批量引入与移除 | `KnowledgePanel.tsx` | `test_knowledge.py` | 桌面及窄屏实测 | PARTIAL | 项目绑定和组织共享 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-03 | Docling 结构化解析 | Docling Markdown、Office、PDF 与纯文本解析 | `adapters/documents.py` | `test_knowledge.py` | DOCX、XLSX、Markdown、TXT 实测 | PARTIAL | PDF、PPTX 真实样例及 OCR | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
-| KNOW-04 | 关键词+向量混合检索 | pgvector 词项哈希向量候选与精确词项校验 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 语义向量和标准集评估 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
-| KNOW-05 | 引用与来源呈现 | 原文摘录、文件版本、段落或单元格定位、原件下载 | `KnowledgePanel.tsx` | `test_knowledge.py` | 下载字节一致 | PARTIAL | 对话内来源组件复用 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-04 | 关键词+向量混合检索 | Qwen3 语义向量、SQL BM25、RRF、精排 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 扩大题库并评估分阶段召回 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-05 | 引用与来源呈现 | 生成结论、逐条引文核验、原文定位及下载 | `KnowledgePanel.tsx` | `test_knowledge.py` | 下载字节一致，跨文件差价引用通过 | PARTIAL | 对话内来源组件复用 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-06 | `search_knowledge` 工具 | 授权问答 API，尚未注册为 Agent 工具 | `routers/knowledge.py` | `test_knowledge.py` | 直接问答通过 | PARTIAL | 显式对话授权及 Core 工具接入 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-07 | 知识 ACL/撤权 | 用户和租户 RLS、检索时检查文件状态、删除清除索引 | `0013_knowledge.py` | `test_knowledge.py` | 同租户他人及跨租户拒绝、删除和移除通过 | PARTIAL | 组织共享撤权和派生记忆传播 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 

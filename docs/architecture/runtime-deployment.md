@@ -44,3 +44,26 @@ GROUP BY tenant_id, branch_id HAVING count(*) > 1;
 ## 故障处理
 
 已派发的任务可在原 API 进程退出后执行。执行 Activity 限制为一次尝试。Worker 丢失后，新的 Worker 通过隔离 Activity 按轮次标记 CLEANUP_PENDING，阻止同分支新运行。运维人员需核对租约、进程、Checkpoint 和外部副作用，禁止无条件重放。数据库提交到 Temporal 接收之间仍有故障窗口，尚无自动对账。跨机器 PTY、后台进程和异步子任务的恢复尚未验收。
+
+## 本地资料问答
+
+已配置的开发机在现有基础设施运行时执行 `./scripts/dev.sh`，访问 http://127.0.0.1:23000 的文件库。停止时按 Ctrl+C。无需单独注册系统服务。
+
+首次准备 Qwen3 推理环境时运行以下命令。
+
+```bash
+export DAP_QWEN_ROOT="$HOME/.local/share/deep-agent-platform/qwen3"
+uv venv --python 3.12 "$DAP_QWEN_ROOT/.venv"
+py="$DAP_QWEN_ROOT/.venv/bin/python"
+uv pip install --python "$py" torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python "$py" -r apps/retrieval/requirements.txt
+"$py" -m apps.retrieval.fetch
+```
+
+升级到迁移 0014。已有模型可直接把 `DAP_KNOWLEDGE_MODEL_ID` 指向允许接收问题和候选原文的模型。若需一次性迁移个人模型，在已配置 OpenBao 的环境运行以下命令，将输出的 JSON 存入本地 DAP_MODELS。密钥和请求头仅写入 OpenBao。
+
+```bash
+uv run python -m scripts.import_model --config "$HOME/.deep-agent/config.yaml" --provider opencode-go --model deepseek-v4.1-flash --tenant "$TENANT" --principal "$PRINCIPAL"
+```
+
+大文件可提前执行 `uv run python -m apps.knowledge_worker.main --tenant "$TENANT" --principal "$PRINCIPAL" --space base`。切换索引使用 DAP_RETRIEVAL_GENERATION，同一代只应使用同一套权重和分词规则。旧代保留至文件删除。
