@@ -7,13 +7,11 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
-  Info,
   Menu,
   MessageSquarePlus,
   Pause,
   Play,
   Search,
-  Settings,
   Trash2,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -30,6 +28,7 @@ import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/Attachme
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
 import { RunTrace } from "@/components/chat/RunTrace";
+import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
 import { VoiceAttachment } from "@/components/chat/VoiceAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
@@ -898,14 +897,6 @@ export function WorkspaceApp() {
                 <path d="M12 19.6l8.85 -8.85" />
               </svg>
             </button>
-            <button
-              type="button"
-              aria-label="关于平台"
-              onClick={() => { setNavOpen(false); void modal.open(AboutModal, {}); }}
-              className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            >
-              <Info className="size-4" />
-            </button>
           </div>
         </div>
 
@@ -956,32 +947,21 @@ export function WorkspaceApp() {
           </div>
         </div>
 
-        <div className="border-t border-neutral-200 px-3 py-2.5 text-xs text-neutral-500 dark:border-neutral-800">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0 px-1">
-              <div className="truncate font-medium text-neutral-800 dark:text-neutral-200">
-                {session?.displayName ?? "正在连接..."}
-              </div>
-              <a
-                href="https://www.rareui.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-0.5 inline-block text-[11px] text-muted-foreground hover:underline"
-              >
-                UI by Rare UI
-              </a>
-            </div>
-            <button
-              type="button"
-              aria-label="设置"
-              onClick={() => openSettings()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/60 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
-            >
-              <Settings className="size-4" />
-              <span>设置</span>
-            </button>
-          </div>
-        </div>
+        <SidebarUserMenu
+          session={session}
+          onOpenSettings={(tab) => {
+            setNavOpen(false);
+            openSettings(tab ? { initialTab: tab } : undefined);
+          }}
+          onOpenAbout={() => {
+            setNavOpen(false);
+            void modal.open(AboutModal, {});
+          }}
+          onLogout={() => {
+            setNavOpen(false);
+            window.location.reload();
+          }}
+        />
       </aside>
   );
 
