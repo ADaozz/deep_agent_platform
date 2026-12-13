@@ -192,10 +192,11 @@ def build_container(
     index = KnowledgeIndex(db)
     qa = HybridQA(index,QwenRetrieval(cfg.retrieval_port),factory,cfg.knowledge_model_id,
                   cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
-    knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa)
+    knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa, tenancy=tenancy)
     agent_run_service = AgentRunService(
         knowledge=knowledge,
         resolve_context=identity.worker_context,
+        project_space_resolver=knowledge.bound_project_space_ids,
         dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
         vault=vault_adapter,
         tenancy=tenancy,

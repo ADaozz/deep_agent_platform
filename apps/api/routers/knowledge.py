@@ -84,3 +84,18 @@ def retry_index(ctx: TenantCtxDep, container: ContainerDep, space: str, file_id:
     if not any(d["file_id"] == file_id for d in service.index.documents(ctx, space)):
         raise HTTPException(404, "File not found")
     background.add_task(service.index_file, ctx, file_id)
+
+
+@router.get("/projects/{project_id}/spaces")
+def list_project_spaces(ctx: TenantCtxDep, container: ContainerDep, project_id: str):
+    return container.knowledge_service.project_spaces(ctx, project_id)
+
+
+@router.put("/projects/{project_id}/spaces/{space_id}", status_code=204)
+def bind_project_space(ctx: TenantCtxDep, container: ContainerDep, project_id: str, space_id: str):
+    container.knowledge_service.bind_project_space(ctx, project_id, space_id)
+
+
+@router.delete("/projects/{project_id}/spaces/{space_id}", status_code=204)
+def unbind_project_space(ctx: TenantCtxDep, container: ContainerDep, project_id: str, space_id: str):
+    container.knowledge_service.unbind_project_space(ctx, project_id, space_id)

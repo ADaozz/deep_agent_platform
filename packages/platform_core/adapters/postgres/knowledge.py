@@ -58,6 +58,57 @@ class KnowledgeIndex:
         with self.db.tenant_transaction(ctx) as conn:
             return conn.scalar(text("SELECT name FROM knowledge.spaces WHERE space_id=:id"), {"id": space})
 
+    def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
+        self.require_space(ctx, space_id)
+        with self.db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("""
+                INSERT INTO knowledge.project_spaces(tenant_id, principal_id, project_id, space_id)
+                VALUES (:tenant, :owner, :project_id, :space_id)
+                ON CONFLICT DO NOTHING
+                """),
+                {
+                    "tenant": ctx.tenant_id,
+                    "owner": ctx.principal_id,
+                    "project_id": project_id,
+                    "space_id": space_id,
+                },
+            )
+            name = conn.scalar(text("SELECT name FROM knowledge.spaces WHERE space_id=:id"), {"id": space_id})
+        return {"project_id": project_id, "space_id": space_id, "name": str(name or "")}
+
+    def unbind_project_space(self, ctx, project_id: str, space_id: str) -> None:
+        with self.db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("""
+                DELETE FROM knowledge.project_spaces
+                WHERE project_id = :project_id AND space_id = :space_id
+                """),
+                {"project_id": project_id, "space_id": space_id},
+            )
+
+    def project_spaces(self, ctx, project_id: str) -> list[dict[str, str]]:
+        with self.db.tenant_transaction(ctx) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    text("""
+                    SELECT s.space_id, s.name
+                    FROM knowledge.project_spaces ps
+                    JOIN knowledge.spaces s
+                      ON s.tenant_id = ps.tenant_id
+                     AND s.principal_id = ps.principal_id
+                     AND s.space_id = ps.space_id
+                    WHERE ps.project_id = :project_id
+                    ORDER BY s.name, s.space_id
+                    """),
+                    {"project_id": project_id},
+                ).mappings()
+            ]
+
+    def project_space_ids(self, ctx, project_id: str) -> tuple[str, ...]:
+        return tuple(item["space_id"] for item in self.project_spaces(ctx, project_id))
+
     def include(self, ctx, space, file_id):
         self.require_space(ctx, space)
         with self.db.tenant_transaction(ctx) as conn:

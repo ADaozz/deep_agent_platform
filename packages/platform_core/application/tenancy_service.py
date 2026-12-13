@@ -191,20 +191,29 @@ class TenancyService:
             self.get_workspace(ctx, workspace_id)
         return self._projects.list_projects(ctx, workspace_id=workspace_id)
 
-    def get_project(self, ctx: TenantContext, project_id: str) -> Project:
+    def require_project_access(
+        self,
+        ctx: TenantContext,
+        project_id: str,
+        *,
+        minimum_role: ProjectRole = ProjectRole.VIEWER,
+    ) -> Project:
         project = self._projects.get_project(ctx, project_id)
         if project is None:
             raise ResourceNotFoundError(f"Project '{project_id}' not found")
         ws = self.get_workspace(ctx, project.workspace_id)
-        authorize_workspace_access(ctx, ws, write=False)
+        authorize_workspace_access(ctx, ws, write=minimum_role is not ProjectRole.VIEWER)
         member = self._projects.get_project_member(ctx, project.project_id, ctx.principal_id)
         authorize_project_action(
             ctx,
             project_tenant_id=project.tenant_id,
             membership=member,
-            minimum_role=ProjectRole.VIEWER,
+            minimum_role=minimum_role,
         )
         return project
+
+    def get_project(self, ctx: TenantContext, project_id: str) -> Project:
+        return self.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)
 
     def add_project_member(
         self,

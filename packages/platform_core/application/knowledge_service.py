@@ -6,7 +6,8 @@ import subprocess
 from pathlib import Path
 from time import monotonic
 
-from packages.platform_core.domain.identity import ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.tenancy import ProjectRole
 
 
 def terms(value):
@@ -60,12 +61,36 @@ def vector(words):
 
 
 class KnowledgeService:
-    def __init__(self, index, files, parse, formats, qa=None):
+    def __init__(self, index, files, parse, formats, qa=None, tenancy=None):
         self.qa = qa
         self.index = index
         self.files = files
         self.parse = parse
         self.formats = formats
+        self.tenancy = tenancy
+
+    def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
+        if self.tenancy is not None:
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        return self.index.bind_project_space(ctx, project_id, space_id)
+
+    def unbind_project_space(self, ctx, project_id: str, space_id: str) -> None:
+        if self.tenancy is not None:
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        self.index.unbind_project_space(ctx, project_id, space_id)
+
+    def project_spaces(self, ctx, project_id: str) -> list[dict[str, str]]:
+        if self.tenancy is not None:
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)
+        return self.index.project_spaces(ctx, project_id)
+
+    def bound_project_space_ids(self, ctx, project_id: str) -> tuple[str, ...]:
+        if self.tenancy is not None:
+            try:
+                self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)
+            except (AuthorizationError, ResourceNotFoundError):
+                return ()
+        return self.index.project_space_ids(ctx, project_id)
 
     def include(self, ctx, space, file_id):
         item = self.files.get_file(ctx, file_id)

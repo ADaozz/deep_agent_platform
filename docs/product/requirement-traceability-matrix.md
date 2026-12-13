@@ -1,7 +1,7 @@
 # 需求追踪矩阵 — V1.0
 
-- 基线：`deep_agent_platform@1e0aba0b`，`deep_agent_cli@1a182248`
-- 日期：2026-12-12
+- 基线：`deep_agent_platform@fed639f` + P0-1（`0017_project_knowledge_spaces`），`deep-agent-core@0.4.2`
+- 日期：2026-12-13
 - 状态定义：
   - **VERIFIED**：本轮真实运行通过，有命令/结果。
   - **IMPLEMENTED**：有实现，但本轮未完成充分验收。
@@ -15,9 +15,9 @@
 
 | 状态 | 数量 |
 |---|---:|
-| VERIFIED | 24 |
+| VERIFIED | 27 |
 | IMPLEMENTED | 8 |
-| PARTIAL | 21 |
+| PARTIAL | 18 |
 | PLANNED | 0 |
 | MISSING | 21 |
 | BROKEN | 0 |
@@ -29,7 +29,7 @@
 |---|---|---|---|---|---|---|---|---|---|
 | TEN-01 | 个人工作空间 | Tenant + Workspace(kind=personal) + RLS | `domain/tenancy.py`、`tenancy_service.py`、`0001` | Gate 1 | Gate 1 通过个人 WS 隔离 | VERIFIED | — | 身份与 RLS | 组织内外访问矩阵无越权 |
 | TEN-02 | 组织/团队工作空间 | Tenant、team workspace、membership | 同上 | Gate 1 | Gate 1 通过 | VERIFIED | 组织配额未实现 | 身份与 RLS | 组织内外访问矩阵无越权 |
-| TEN-03 | 项目与项目成员 | Project + ProjectMember + API | `domain/tenancy.py`、`v1.py` | Gate 1 部分 | 项目创建/读取/隔离通过 | IMPLEMENTED | 项目 UI、项目级默认模型/知识未接 | 身份与 RLS | 组织内外访问矩阵无越权 |
+| TEN-03 | 项目与项目成员 | Project + ProjectMember + API + 项目知识空间绑定（`0017`） | `domain/tenancy.py`、`v1.py`、`knowledge.py` | Gate 1 + `test_project_knowledge_binding` | 项目创建/读取/隔离与项目知识绑定通过 | IMPLEMENTED | 项目前端 UI、项目级默认模型未接 | 身份与 RLS | 组织内外访问矩阵无越权 |
 | TEN-04 | Owner/Admin/Member/Guest 与项目角色 | `TenantRole`、`ProjectRole`、RBAC | `domain/rbac.py` | 单元 + Gate 1 | 通过 | PARTIAL | Guest 细粒度策略未单独验收 | 身份与 RLS | 组织内外访问矩阵无越权 |
 | TEN-05 | DB/Checkpoint/S3/Redis/OpenBao 隔离 | RLS、scoped checkpointer、S3 prefix、Redis key、Vault grant | `adapters/*` | Gate 1 | Gate 1 五类边界通过 | VERIFIED | 索引/知识空间隔离待 Phase 4 | 身份与 RLS | 组织内外访问矩阵无越权 |
 | TEN-06 | 组织/用户配额 | 无 | — | 无 | 未实现 | MISSING | 需 quota 表、服务、API、Worker 校验 | 身份与 RLS | 组织内外访问矩阵无越权 |
@@ -40,8 +40,8 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| CONV-01 | 流式回答 | SSE + PresentationProjector | `v1_agent.py`、`event_projector.py` | Gate 2 | Gate 2 SSE 断言通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
-| CONV-02 | 模型选择与推理强度 | 受权目录、真实 Profile 注入 | catalog_factory.py | 模型单测及浏览器 | 本地模型真实回复，推理档位仅单测 | PARTIAL | 在线推理档位实测 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
+| CONV-01 | 流式回答 | SSE（零缓冲直通）+ `PresentationProjector`（正文/思考增量）+ CJK `StreamingResponse` | `v1_agent.py`、`event_projector.py`、`events/route.ts` | Gate 2 + `test_event_streaming_projector` + `streaming-trace.test` | 真实模型浏览器逐段流式、零 `ERR_ABORTED`、嵌套可展开思考过程实测通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
+| CONV-02 | 模型选择与推理强度 | 受权目录、真实 Profile 注入、PromptBox 推理档位 | `catalog_factory.py`、`WorkspaceApp.tsx` | 模型单测 + 真实浏览器 | 真实模型 `quick`/`deep` 档位流式推理与回答实测通过 | VERIFIED | 多模型在线切换待多模型配置实测 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-03 | 文件附件/Library | AttachmentTray、LibraryFileService、S3 | `file_service.py`、`WorkspaceApp.tsx` | Gate 2 + 前端 21 | 4 类真实上传/库复用通过 | VERIFIED | 视频/连接器文件未验收 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-04 | 工具审批/补充输入 | `InteractionHost`、`decide_tools`、`request_human_input` | `interaction/*`、`agent_run_service.py` | 契约 + Phase 2 | 通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-05 | 暂停/继续/取消 | Runner 控制方法 + 命令表 | `agent_run_service.py` | 契约 3 项 | 通过 | VERIFIED | 长任务取消清理需更多场景 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
@@ -60,11 +60,11 @@
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
 | KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传 | `file_service.py` | `test_knowledge.py` | 普通上传命中，专用上传排除 | PARTIAL | 归档、长期记忆和对话索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
-| KNOW-02 | 自定义知识空间 | 私人知识库创建、专用上传、批量引入与移除 | `KnowledgePanel.tsx` | `test_knowledge.py` | 桌面及窄屏实测 | PARTIAL | 项目绑定和组织共享 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-02 | 自定义知识空间 | 私人知识库、专用上传、批量引入/移除与项目显式绑定（`0017`） | `KnowledgePanel.tsx`、`knowledge.py`、`0017` | `test_knowledge.py`、`test_project_knowledge_binding.py` | 桌面/窄屏及项目绑定范围隔离实测通过 | PARTIAL | 组织共享知识库与项目绑定前端页 | 文件版本、ACL | [Dynamic Agent 验收](../acceptance/dynamic-agent-report.md) |
 | KNOW-03 | Docling 结构化解析 | Docling Markdown、Office、PDF 与纯文本解析 | `adapters/documents.py` | `test_knowledge.py` | DOCX、XLSX、Markdown、TXT 实测 | PARTIAL | PDF、PPTX 真实样例及 OCR | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-04 | 关键词+向量混合检索 | Qwen3 语义向量、SQL BM25、RRF、精排 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 扩大题库并评估分阶段召回 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
-| KNOW-05 | 引用与来源呈现 | 生成结论、逐条引文核验、原文定位及下载 | `KnowledgePanel.tsx` | `test_knowledge.py` | 下载字节一致，跨文件差价引用通过 | PARTIAL | 对话内来源组件复用 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
-| KNOW-06 | `search_knowledge` 工具 | 授权问答 API，尚未注册为 Agent 工具 | `routers/knowledge.py` | `test_knowledge.py` | 直接问答通过 | PARTIAL | 显式对话授权及 Core 工具接入 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-05 | 引用与来源呈现 | 问答引文核验、对话内 `KnowledgeSources` 原文展开与下载（含默认范围动态 RAG） | `KnowledgePanel.tsx`、`ChatKnowledge.tsx` | `test_knowledge.py`、`test_dynamic_agent_runtime.py`、`citations.test.ts` | 真实浏览器动态 RAG 来源展开与下载一致通过 | VERIFIED | — | 文件版本、ACL | [Dynamic Agent 验收](../acceptance/dynamic-agent-report.md) |
+| KNOW-06 | `search_knowledge` 工具 | `DynamicCapabilityMiddleware` + `discover_tools` + 按需 `search_knowledge` 与渐进指令 | `dynamic_capabilities.py`、`agent_knowledge.py` | 单元/契约/集成 + 真实模型 Case 1–6 | 真实模型普通问答零加载、自主发现检索、Worker 恢复不重置预算全通过 | VERIFIED | — | 文件版本、ACL | [Dynamic Agent 验收](../acceptance/dynamic-agent-report.md) |
 | KNOW-07 | 知识 ACL/撤权 | 用户和租户 RLS、检索时检查文件状态、删除清除索引 | `0013_knowledge.py` | `test_knowledge.py` | 同租户他人及跨租户拒绝、删除和移除通过 | PARTIAL | 组织共享撤权和派生记忆传播 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 
 ## 5. Global Memory 与 Context Archive
@@ -87,7 +87,7 @@
 | CAP-03 | Skill Builder | 无 | — | 无 | 未实现 | MISSING | 测试/发布/回滚 | 身份、Vault | Gate 5 不共享个人凭证 |
 | CAP-04 | Connectors（MCP/OAuth/API） | 仅 Core MCPManager；平台无领域 | `agent/mcp/*` | 无 | 未实现 | MISSING | Definition/Installation/Connection/Grant | 身份、Vault | Gate 5 不共享个人凭证 |
 | CAP-05 | Credential Vault | OpenBao + grant/reveal/revoke | `vault_service.py`、`v1.py` | Gate 1 | 通过（默认拒绝 REVEAL） | VERIFIED | 模型/MCP SecretBroker 接入 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-06 | Capability Manifest | RuntimeScope 有部分字段 | `contracts/runtime.py` | 无 | 未实现 | PARTIAL | 生成/固定/授权交集 | 身份、Vault | Gate 5 不共享个人凭证 |
+| CAP-06 | Capability Manifest | Tool/Skill/Connector/Credential 四类独立契约 + `CapabilityDiscoveryService` 与按需授权 | `contracts/capabilities.py`、`dynamic_capabilities.py` | `test_dynamic_capabilities.py`、`test_dynamic_capabilities_contract.py` | 动态 RAG 能力发现、版本记录与实时撤权通过 | PARTIAL | 接入 MCP Connector 与用户 Skill 发现 | 身份、Vault | Gate 5 不共享个人凭证 |
 | CAP-07 | 组织、个人、项目模型 | DAP_MODELS + OpenBao | catalog_factory.py | test_model_catalog_factory | 默认优先级和未授权选择通过 | PARTIAL | 自助管理与逐次撤销 | 身份、Vault | Gate 5 不共享个人凭证 |
 | CAP-08 | Skill 与呈现解耦 | 通用消息、文件和成果 | apps/web/src、event_projector.py | test_skill_boundary | 包名、路径守卫及通用 Office 交付 | IMPLEMENTED | 继续审查新增包的专用协议 | 通用 Artifact 契约 | 增删 Skill 不改变 UI，界面不读取包或挂载路径 |
 
@@ -149,4 +149,4 @@
 
 ## 12. 证据索引
 
-见[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。R3 独立 Worker、图谱收束、知识和记忆评测、能力中心、工作流、群组及生产验收尚未完成。
+见[Dynamic Agent 与流式验收](../acceptance/dynamic-agent-report.md)、[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。R3 独立 Worker、图谱收束、全局记忆与跨压缩归档召回、能力中心、工作流、群组及生产验收尚未完成。
