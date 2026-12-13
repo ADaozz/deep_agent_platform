@@ -45,3 +45,7 @@ export function useTheme() {
   }
   return ctx;
 }
+
+export function useOptionalTheme() {
+  return useContext(ThemeContext);
+}

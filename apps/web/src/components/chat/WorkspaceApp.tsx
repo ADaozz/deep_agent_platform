@@ -13,16 +13,18 @@ import {
   Pause,
   Play,
   Search,
+  Settings,
   Trash2,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Streamdown } from "streamdown";
 
 import { ArtifactInspector } from "@/components/chat/ArtifactInspector";
-import { KnowledgePicker, KnowledgeSources } from "@/features/knowledge/ChatKnowledge";
+import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
+import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDrawer";
+import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
-import { MemoryModal } from "@/features/memory/MemoryModal";
+import { SettingsModal } from "@/features/settings/SettingsModal";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
@@ -38,7 +40,6 @@ import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, 
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import FluidOrb from "@/components/ui/fluid-orb";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
-import { WebSearch } from "@/components/ui/web-search";
 import { ModelPicker, type PickerModel } from "@/components/ui/model-picker";
 import {
   MessageScroller,
@@ -79,8 +80,8 @@ import {
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
 import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
 import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
+import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
-import { extractWebSources } from "@/lib/citations";
 import { useTheme } from "@/lib/theme";
 
 function mapPhaseToAiStatus(phase: string, status: string | null): AiStatusState {
@@ -105,7 +106,7 @@ export function WorkspaceApp() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [sending, setSending] = useState(false);
-  const [draftGlobalMemory, setDraftGlobalMemory] = useState(true);
+  const [draftGlobalMemory, setDraftGlobalMemory] = useState<boolean>(DEFAULT_USER_SETTINGS.defaultGlobalMemory);
   const [updatingMemoryPolicy, setUpdatingMemoryPolicy] = useState(false);
   const [promptInput, setPromptInput] = useState("");
   const [isDragging, setIsDragging] = useState(false);
@@ -143,6 +144,7 @@ export function WorkspaceApp() {
     runs,
     attachments,
     inspectedArtifact,
+    inspectedCitation,
     setSession,
     setActiveView,
     setActiveConversation,
@@ -155,6 +157,7 @@ export function WorkspaceApp() {
     removeAttachment,
     clearAttachments,
     setInspectedArtifact,
+    setInspectedCitation,
   } = useWorkspaceStore();
   const [knowledge, setKnowledge] = useState<(KnowledgeSpace & { scope: string }) | null>(null);
   const draftScope = JSON.stringify([session?.tenantId, session?.principalId, activeBranchId]);
@@ -164,6 +167,32 @@ export function WorkspaceApp() {
     const choice = await modal.open(KnowledgePicker, { session, current: selectedSpace?.space_id });
     if (choice) setKnowledge({ ...choice, scope: draftScope });
   };
+
+  useEffect(() => {
+    const saved = loadUserSettings();
+    setDraftGlobalMemory(saved.defaultGlobalMemory);
+    setPermissionMode(saved.defaultPermissionMode);
+  }, [setPermissionMode]);
+
+  const startNewConversation = useCallback(() => {
+    const saved = loadUserSettings();
+    setDraftGlobalMemory(saved.defaultGlobalMemory);
+    setPermissionMode(saved.defaultPermissionMode);
+    setActiveConversation(null, null);
+  }, [setActiveConversation, setPermissionMode]);
+
+  const openSettings = useCallback(() => {
+    setNavOpen(false);
+    void modal.open(SettingsModal, {
+      session,
+      onSettingsChange: (next: UserSettings) => {
+        if (!useWorkspaceStore.getState().activeConversationId) {
+          setDraftGlobalMemory(next.defaultGlobalMemory);
+          setPermissionMode(next.defaultPermissionMode);
+        }
+      },
+    });
+  }, [modal, session, setPermissionMode]);
   const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
     (activeBranchId && runs[activeBranchId]) || emptyRun;
   const setRunStatus = useCallback((activeRunStatus: string, pendingInteraction: PendingInteraction | null) => {
@@ -293,17 +322,6 @@ export function WorkspaceApp() {
     queryFn: () => fetchMessages(session!, activeBranchId!),
     enabled: !!session && !!activeBranchId,
   });
-
-  const sourcesByMessage = useMemo(
-    () =>
-      new Map(
-        messages.map((message) => [
-          message.node_id,
-          message.role === "assistant" ? extractWebSources(message.content) : [],
-        ]),
-      ),
-    [messages],
-  );
 
   const { data: artifacts = [] } = useQuery({
     queryKey: ["artifacts", activeConversationId],
@@ -782,7 +800,7 @@ export function WorkspaceApp() {
         <nav className="space-y-1 px-2.5">
           <button
             type="button"
-            onClick={() => { setNavOpen(false); setActiveConversation(null, null); }}
+            onClick={() => { setNavOpen(false); startNewConversation(); }}
             className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-200/60 dark:text-neutral-200 dark:hover:bg-neutral-800"
           >
             <MessageSquarePlus className="size-4" /> 新建对话
@@ -797,18 +815,6 @@ export function WorkspaceApp() {
             }`}
           >
             <FolderOpen className="size-4" /> 文件库
-          </button>
-          <button
-            type="button"
-            disabled={!session}
-            onClick={() => {
-              if (!session) return;
-              setNavOpen(false);
-              void modal.open(MemoryModal, { session });
-            }}
-            className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-200/60 disabled:opacity-40 dark:text-neutral-300 dark:hover:bg-neutral-800"
-          >
-            <Brain className="size-4" /> 长期记忆
           </button>
         </nav>
 
@@ -832,18 +838,31 @@ export function WorkspaceApp() {
           </div>
         </div>
 
-        <div className="border-t border-neutral-200 px-4 py-3 text-xs text-neutral-500 dark:border-neutral-800">
-          <div className="truncate font-medium text-neutral-800 dark:text-neutral-200">
-            {session?.displayName ?? "正在连接..."}
+        <div className="border-t border-neutral-200 px-3 py-2.5 text-xs text-neutral-500 dark:border-neutral-800">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 px-1">
+              <div className="truncate font-medium text-neutral-800 dark:text-neutral-200">
+                {session?.displayName ?? "正在连接..."}
+              </div>
+              <a
+                href="https://www.rareui.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-0.5 inline-block text-[11px] text-muted-foreground hover:underline"
+              >
+                UI by Rare UI
+              </a>
+            </div>
+            <button
+              type="button"
+              aria-label="设置"
+              onClick={openSettings}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/60 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
+            >
+              <Settings className="size-4" />
+              <span>设置</span>
+            </button>
           </div>
-          <a
-            href="https://www.rareui.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mt-1 inline-block text-[11px] text-muted-foreground hover:underline"
-          >
-            UI by Rare UI
-          </a>
         </div>
       </aside>
   );
@@ -877,7 +896,7 @@ export function WorkspaceApp() {
             </Dialog>
             <span className="text-sm font-semibold">Deep Agent</span>
             <button aria-label="新建对话" className="grid size-10 place-items-center rounded-lg hover:bg-muted"
-              onClick={() => setActiveConversation(null, null)}>
+              onClick={startNewConversation}>
               <MessageSquarePlus className="size-5" />
             </button>
           </header>
@@ -1017,22 +1036,12 @@ export function WorkspaceApp() {
                     ) : (
                       <div className="space-y-3">
                         {msg.run_id && session && <RunTrace session={session} runId={msg.run_id} />}
-                        {(sourcesByMessage.get(msg.node_id)?.length ?? 0) > 0 && (
-                          <WebSearch
-                            sources={sourcesByMessage.get(msg.node_id) ?? []}
-                            status="done"
-                            label={`引用了 ${sourcesByMessage.get(msg.node_id)?.length ?? 0} 个来源`}
-                            defaultOpen={false}
-                          />
-                        )}
-                        {msg.content.includes("|") && msg.content.includes("---") ? (
-                          <div className="prose prose-sm dark:prose-invert max-w-none">
-                            <Streamdown>{msg.content}</Streamdown>
-                          </div>
-                        ) : (
-                          <StreamingResponse text={msg.content} status="done" actions={false} />
-                        )}
-                        {msg.run_id && session && <KnowledgeSources session={session} run={msg.run_id} answer={msg.content} />}
+                        <AssistantMessageContent
+                          session={session}
+                          runId={msg.run_id}
+                          content={msg.content}
+                          onSelectCitation={(citation, siblings) => setInspectedCitation(citation, siblings)}
+                        />
                         {/* Artifact cards generated by this run */}
                         {artifacts
                           .filter((art) => art.run_id === msg.run_id)
@@ -1233,12 +1242,21 @@ export function WorkspaceApp() {
         </div>
       </main>
 
-      {/* Optional Right Inspector — closed by default, opens only when user clicks an Artifact */}
+      {/* Optional Right Inspector — closed by default, opens when clicking an Artifact or Inline Citation */}
       {session && inspectedArtifact && (
         <ArtifactInspector
           session={session}
           artifact={inspectedArtifact}
           onClose={() => setInspectedArtifact(null)}
+        />
+      )}
+      {session && inspectedCitation && (
+        <CitationPreviewDrawer
+          session={session}
+          citation={inspectedCitation.active}
+          siblings={inspectedCitation.siblings}
+          onSelectSibling={(next) => setInspectedCitation(next, inspectedCitation.siblings)}
+          onClose={() => setInspectedCitation(null)}
         />
       )}
 
@@ -1249,8 +1267,9 @@ export function WorkspaceApp() {
         files={libraryFiles}
         loading={conversationsLoading}
         error={conversationsError ? "无法加载对话" : null}
-        onNewChat={() => setActiveConversation(null, null)}
+        onNewChat={startNewConversation}
         onOpenLibrary={() => setActiveView("library")}
+        onOpenSettings={openSettings}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         onAbout={() => void modal.open(AboutModal, {})}
         onSelectConversation={(conversation: ConversationItem) =>

@@ -109,6 +109,22 @@ class KnowledgeIndex:
     def project_space_ids(self, ctx, project_id: str) -> tuple[str, ...]:
         return tuple(item["space_id"] for item in self.project_spaces(ctx, project_id))
 
+    def file_chunks(self, ctx, file_id: str, version_id: str, *, limit: int = 400) -> list[dict[str, object]]:
+        with self.db.tenant_transaction(ctx) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    text("""
+                        SELECT ordinal, location, body AS text
+                        FROM knowledge.chunks
+                        WHERE file_id = :file_id AND version_id = :version_id
+                        ORDER BY ordinal ASC
+                        LIMIT :lim
+                    """),
+                    {"file_id": file_id, "version_id": version_id, "lim": limit},
+                ).mappings()
+            ]
+
     def include(self, ctx, space, file_id):
         self.require_space(ctx, space)
         with self.db.tenant_transaction(ctx) as conn:

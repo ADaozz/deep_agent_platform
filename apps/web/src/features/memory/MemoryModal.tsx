@@ -13,9 +13,7 @@ const KIND_LABELS: Record<MemoryItem["kind"], string> = {
   constraint: "约束",
 };
 
-export function MemoryModal({
-  session,
-}: { session: AuthSession } & ModalComponentProps<void>) {
+export function MemoryManager({ session }: { session: AuthSession }) {
   const [items, setItems] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -99,11 +97,6 @@ export function MemoryModal({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2 pr-8">
-        <Brain className="size-4 text-muted-foreground" />
-        <h2 className="text-base font-semibold">长期记忆</h2>
-      </div>
-
       <form onSubmit={(e) => void handleAdd(e)} className="space-y-2 rounded-xl border border-border/80 p-3">
         <div className="flex flex-wrap gap-2">
           <select
@@ -241,6 +234,20 @@ export function MemoryModal({
           ))
         )}
       </div>
+    </div>
+  );
+}
+
+export function MemoryModal({
+  session,
+}: { session: AuthSession } & ModalComponentProps<void>) {
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-2 pr-8">
+        <Brain className="size-4 text-muted-foreground" />
+        <h2 className="text-base font-semibold">长期记忆</h2>
+      </div>
+      <MemoryManager session={session} />
     </div>
   );
 }

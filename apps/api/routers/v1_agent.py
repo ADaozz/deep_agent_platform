@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -15,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
+from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.application.agent_run_service import serialize_presentation_event
 from packages.platform_core.domain.conversations import GraphNode, RunCommandType
 from packages.runtime_adapter.event_projector import project_run_trace
@@ -244,6 +247,92 @@ def download_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerD
         media_type=meta.content_type,
         headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(meta.filename)}"},
     )
+
+
+@router.get("/files/{file_id}/chunks")
+def get_library_file_chunks(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    """Return structured document passages for the right-side citation preview drawer."""
+    meta = container.file_service.get_file(ctx, file_id)
+    suffix = Path(meta.filename).suffix.lower()
+    chunks = container.knowledge_service.index.file_chunks(ctx, meta.file_id, meta.sha256, limit=400)
+    if not chunks and suffix in container.knowledge_service.formats:
+        try:
+            with container.file_service.open_version(ctx, file_id) as (_live, stream):
+                chunks = [
+                    {"ordinal": idx, "location": loc, "text": body}
+                    for idx, (loc, body) in enumerate(container.knowledge_service.parse(meta.filename, stream))
+                    if idx < 400
+                ]
+        except ValueError:
+            chunks = []
+    elif not chunks and (
+        meta.content_type.startswith("text/")
+        or "json" in meta.content_type
+        or suffix in {".txt", ".md", ".csv", ".json", ".py", ".ts", ".tsx", ".js", ".yaml", ".yml"}
+    ):
+        _, raw = container.file_service.download_file(ctx, file_id)
+        decoded = raw.decode("utf-8", errors="replace")
+        chunks = [
+            {"ordinal": idx, "location": f"段落 {idx + 1}", "text": part.strip()}
+            for idx, part in enumerate(decoded.split("\n\n"))
+            if part.strip() and idx < 400
+        ]
+    return {
+        "file_id": meta.file_id,
+        "filename": meta.filename,
+        "content_type": meta.content_type,
+        "size_bytes": meta.size_bytes,
+        "can_render_pdf": suffix in {".pdf", ".docx", ".pptx", ".xlsx", ".doc", ".ppt", ".xls"},
+        "can_render_image": meta.content_type.startswith("image/"),
+        "chunks": chunks,
+    }
+
+
+@router.get("/files/{file_id}/preview")
+def preview_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    """Render an inline PDF/image/text preview for a user-owned library or knowledge file."""
+    meta, data = container.file_service.download_file(ctx, file_id)
+    suffix = Path(meta.filename).suffix.lower()
+    if suffix in {".docx", ".pptx", ".xlsx", ".doc", ".ppt", ".xls"}:
+        converted = LibreOfficePreviewAdapter().generate_preview(meta.filename, data, meta.content_type)
+        if converted is None:
+            raise HTTPException(status_code=415, detail="Office PDF preview unavailable")
+        pdf_bytes, pdf_ct = converted
+        return Response(
+            content=pdf_bytes,
+            media_type=pdf_ct,
+            headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(Path(meta.filename).stem + '.pdf')}"},
+        )
+    return Response(
+        content=data,
+        media_type=meta.content_type,
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(meta.filename)}"},
+    )
+
+
+@router.get("/files/{file_id}/spreadsheet")
+def preview_library_spreadsheet(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    """Return original spreadsheet sheets & cell rows for native Excel preview with exact row highlighting."""
+    meta, data = container.file_service.download_file(ctx, file_id)
+    suffix = Path(meta.filename).suffix.lower()
+    if suffix != ".xlsx":
+        raise HTTPException(status_code=415, detail="Spreadsheet preview requires .xlsx")
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    sheets: list[dict[str, Any]] = []
+    try:
+        for ws in wb.worksheets[:20]:
+            rows: list[list[str]] = []
+            for idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                if idx > 500:
+                    break
+                cells = ["" if v is None else str(v) for v in row[:40]]
+                rows.append(cells)
+            sheets.append({"name": ws.title, "rows": rows})
+    finally:
+        wb.close()
+    return {"file_id": meta.file_id, "filename": meta.filename, "sheets": sheets}
 
 
 @router.delete("/files/{file_id}", status_code=204)

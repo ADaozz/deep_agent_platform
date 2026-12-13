@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from io import BytesIO
 
+import openpyxl
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
@@ -106,11 +108,50 @@ def test_project_knowledge_binding_crud_rls_and_dynamic_scope() -> None:
             assert "proj_spec.txt" in filenames
             assert "private_only.txt" not in filenames
 
+            # Verify right-side citation preview chunks endpoint honors RLS and returns passages.
+            cited_file_id = next(src["file_id"] for src in sources if src["filename"] == "proj_spec.txt")
+            chunks_resp = client_a.get(f"/api/v1/files/{cited_file_id}/chunks")
+            assert chunks_resp.status_code == 200
+            chunks_payload = chunks_resp.json()
+            assert chunks_payload["filename"] == "proj_spec.txt"
+            assert any("ALPHA-PROJ-42" in c["text"] for c in chunks_payload["chunks"])
+            assert client_b.get(f"/api/v1/files/{cited_file_id}/chunks").status_code in {403, 404}
+
             # Verify GET /runs/{run_id}/trace returns clean chronological trace without MessageDeltas.
             trace_resp = client_a.get(f"/api/v1/runs/{run_id}/trace")
             assert trace_resp.status_code == 200
             trace_items = trace_resp.json()["items"]
             assert any(item["kind"] == "step" and "依据" in item["summary"] for item in trace_items)
+
+            # Verify spreadsheet preview endpoint returns sheet rows and enforces RLS.
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            assert ws is not None
+            ws.title = "住宿标准"
+            ws.append(["城市", "上限"])
+            ws.append(["杭州", 480])
+            buf = BytesIO()
+            wb.save(buf)
+            xlsx_upload = client_a.post(
+                "/api/v1/files/uploads",
+                data={"workspace_id": ws_a},
+                files={
+                    "file": (
+                        "travel_budget.xlsx",
+                        buf.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            )
+            assert xlsx_upload.status_code == 201, xlsx_upload.text
+            xlsx_file_id = xlsx_upload.json()["file_id"]
+            sheet_resp = client_a.get(f"/api/v1/files/{xlsx_file_id}/spreadsheet")
+            assert sheet_resp.status_code == 200, sheet_resp.text
+            sheet_payload = sheet_resp.json()
+            assert sheet_payload["sheets"][0]["name"] == "住宿标准"
+            assert sheet_payload["sheets"][0]["rows"][1] == ["杭州", "480"]
+            assert client_b.get(f"/api/v1/files/{xlsx_file_id}/spreadsheet").status_code in {403, 404}
+            assert client_b.get(f"/api/v1/files/{xlsx_file_id}/preview").status_code in {403, 404}
 
             # Unbind bound_space and verify it is immediately removed from project spaces.
             assert client_a.delete(f"/api/v1/knowledge/projects/{project_id}/spaces/{bound_space}").status_code == 204

@@ -3,6 +3,8 @@
 import { Download, FileText, Loader2, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
+import { DocxDocumentViewer } from "@/components/citation/viewers/DocxDocumentViewer";
+import { PdfDocumentViewer } from "@/components/citation/viewers/PdfDocumentViewer";
 import { GridReveal } from "@/components/ui/grid-reveal";
 import {
   type ArtifactDetail,
@@ -24,6 +26,8 @@ export function ArtifactInspector({
   const [detail, setDetail] = useState<ArtifactDetail | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewPdf, setPreviewPdf] = useState<ArrayBuffer | null>(null);
+  const [previewDocx, setPreviewDocx] = useState<Blob | null>(null);
   const [previewType, setPreviewType] = useState<string>("");
   const [loading, setLoading] = useState(true);
 
@@ -33,17 +37,46 @@ export function ArtifactInspector({
     setLoading(true);
     setPreviewUrl(null);
     setPreviewText(null);
+    setPreviewPdf(null);
+    setPreviewDocx(null);
+
+    const isDocx = artifact.filename.toLowerCase().endsWith(".docx");
+    const contentEndpoint = isDocx
+      ? `/api/v1/artifacts/${artifact.artifact_id}/download`
+      : `/api/v1/artifacts/${artifact.artifact_id}/preview`;
 
     Promise.all([
       fetchArtifactDetail(session, artifact.artifact_id),
-      fetchAuthorizedBlob(session, `/api/v1/artifacts/${artifact.artifact_id}/preview`),
+      fetchAuthorizedBlob(session, contentEndpoint),
     ])
       .then(async ([det, { blob, contentType }]) => {
         if (!active) return;
         setDetail(det);
         setPreviewType(contentType);
-        if (contentType.startsWith("text/") || contentType.includes("json") || contentType.includes("markdown")) {
-          setPreviewText(await blob.text());
+        if (isDocx) {
+          setPreviewDocx(blob);
+        } else if (contentType.startsWith("text/") || contentType.includes("json") || contentType.includes("markdown")) {
+          setPreviewText(
+            typeof blob.text === "function"
+              ? await blob.text()
+              : await new Promise<string>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result ?? ""));
+                  reader.onerror = () => reject(reader.error);
+                  reader.readAsText(blob);
+                }),
+          );
+        } else if (contentType.includes("pdf")) {
+          setPreviewPdf(
+            typeof blob.arrayBuffer === "function"
+              ? await blob.arrayBuffer()
+              : await new Promise<ArrayBuffer>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(reader.result as ArrayBuffer);
+                  reader.onerror = () => reject(reader.error);
+                  reader.readAsArrayBuffer(blob);
+                }),
+          );
         } else {
           objectUrl = URL.createObjectURL(blob);
           setPreviewUrl(objectUrl);
@@ -58,7 +91,7 @@ export function ArtifactInspector({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [session, artifact.artifact_id]);
+  }, [session, artifact.artifact_id, artifact.filename]);
 
   const handleDownload = async () => {
     const { blob } = await fetchAuthorizedBlob(session, `/api/v1/artifacts/${artifact.artifact_id}/download`);
@@ -67,13 +100,13 @@ export function ArtifactInspector({
     a.href = url;
     a.download = artifact.filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
   };
 
   return (
     <aside
       data-testid="artifact-inspector"
-      className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-md flex-col xl:static border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-xl flex-col xl:static border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
     >
       <div className="flex items-center justify-between border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex min-w-0 items-center gap-2">
@@ -89,7 +122,7 @@ export function ArtifactInspector({
           <button
             type="button"
             aria-label="下载产物"
-            onClick={handleDownload}
+            onClick={() => void handleDownload()}
             className="flex size-8 items-center justify-center rounded-lg text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
           >
             <Download className="size-4" />
@@ -105,35 +138,37 @@ export function ArtifactInspector({
         </div>
       </div>
 
-      <div className="flex-1 overflow-auto p-4">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {loading ? (
-          <div className="flex h-48 items-center justify-center text-sm text-neutral-500">
+          <div className="flex flex-1 items-center justify-center text-sm text-neutral-500">
             <Loader2 className="mr-2 size-4 animate-spin" /> 加载预览
           </div>
+        ) : previewDocx ? (
+          <DocxDocumentViewer blob={previewDocx} filename={artifact.filename} />
+        ) : previewPdf ? (
+          <PdfDocumentViewer data={previewPdf} filename={artifact.filename} />
         ) : previewText !== null ? (
-          <pre className="whitespace-pre-wrap break-words rounded-xl bg-neutral-50 p-4 font-mono text-xs leading-relaxed text-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
-            {previewText}
-          </pre>
+          <div className="flex-1 overflow-auto p-4">
+            <pre className="whitespace-pre-wrap break-words rounded-xl bg-neutral-50 p-4 font-mono text-xs leading-relaxed text-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
+              {previewText}
+            </pre>
+          </div>
         ) : previewUrl && previewType.startsWith("image/") ? (
-          <GridReveal
-            src={previewUrl}
-            alt={artifact.filename}
-            aspect={4 / 3}
-            estimatedDuration={900}
-            className="border border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900"
-          />
-        ) : previewUrl && previewType.includes("pdf") ? (
-          <iframe
-            src={previewUrl}
-            title={artifact.filename}
-            className="h-[72vh] w-full rounded-xl border border-neutral-200 dark:border-neutral-800"
-          />
+          <div className="flex-1 overflow-auto p-4">
+            <GridReveal
+              src={previewUrl}
+              alt={artifact.filename}
+              aspect={4 / 3}
+              estimatedDuration={900}
+              className="border border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900"
+            />
+          </div>
         ) : (
-          <div className="flex h-48 flex-col items-center justify-center gap-2 text-sm text-neutral-500">
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-neutral-500">
             <span>暂不支持此格式在线预览</span>
             <button
               type="button"
-              onClick={handleDownload}
+              onClick={() => void handleDownload()}
               className="rounded-xl bg-neutral-900 px-3.5 py-1.5 text-xs font-medium text-white dark:bg-neutral-100 dark:text-neutral-900"
             >
               下载文件

@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderOpen, Info, MessageSquarePlus, MoonStar } from "lucide-react";
+import { FileText, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings } from "lucide-react";
 import React from "react";
 
 import {
@@ -25,6 +25,7 @@ export function CommandPalette({
   error,
   onNewChat,
   onOpenLibrary,
+  onOpenSettings,
   onToggleTheme,
   onAbout,
   onSelectConversation,
@@ -38,6 +39,7 @@ export function CommandPalette({
   error?: string | null;
   onNewChat: () => void;
   onOpenLibrary: () => void;
+  onOpenSettings?: () => void;
   onToggleTheme: () => void;
   onAbout: () => void;
   onSelectConversation: (conversation: ConversationItem) => void;
@@ -69,6 +71,12 @@ export function CommandPalette({
               <FolderOpen />
               文件库
             </CommandItem>
+            {onOpenSettings && (
+              <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onOpenSettings)}>
+                <Settings />
+                设置
+              </CommandItem>
+            )}
             <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onToggleTheme)}>
               <MoonStar />
               切换主题

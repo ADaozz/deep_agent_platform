@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 
+import type { CitationRef } from "@/components/citation/types";
 import type { ArtifactItem, AuthSession, PendingInteraction, RunTraceItem } from "@/lib/api";
 
 export interface ComposerAttachment {
@@ -52,6 +53,7 @@ interface WorkspaceState {
 
   // Optional Right Inspector (closed by default per Attention Management spec)
   inspectedArtifact: ArtifactItem | null;
+  inspectedCitation: { active: CitationRef; siblings: CitationRef[] } | null;
 
   setSession: (session: AuthSession) => void;
   setActiveView: (view: "chat" | "library") => void;
@@ -68,6 +70,7 @@ interface WorkspaceState {
   clearAttachments: () => void;
 
   setInspectedArtifact: (artifact: ArtifactItem | null) => void;
+  setInspectedCitation: (active: CitationRef | null, siblings?: CitationRef[]) => void;
 }
 
 function releaseAttachment(item: ComposerAttachment) {
@@ -86,9 +89,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   runs: {},
   attachments: [],
   inspectedArtifact: null,
+  inspectedCitation: null,
 
-  setSession: (session) => set({ session, runs: {} }),
-  setActiveView: (activeView) => set({ activeView, inspectedArtifact: null }),
+  setSession: (session) => set({ session, runs: {}, inspectedArtifact: null, inspectedCitation: null }),
+  setActiveView: (activeView) => set({ activeView, inspectedArtifact: null, inspectedCitation: null }),
   setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>
     set((state) => {
       if (!preserveDraft) state.attachments.forEach(releaseAttachment);
@@ -98,6 +102,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
         activeConversationId,
         activeBranchId,
         inspectedArtifact: null,
+        inspectedCitation: null,
       };
     }),
   setSelectedModelId: (selectedModelId) => set({ selectedModelId }),
@@ -132,5 +137,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
       return { attachments: [] };
     }),
 
-  setInspectedArtifact: (inspectedArtifact) => set({ inspectedArtifact }),
+  setInspectedArtifact: (inspectedArtifact) =>
+    set({ inspectedArtifact, ...(inspectedArtifact ? { inspectedCitation: null } : {}) }),
+  setInspectedCitation: (active, siblings = []) =>
+    set({
+      inspectedCitation: active ? { active, siblings: siblings.length ? siblings : [active] } : null,
+      ...(active ? { inspectedArtifact: null } : {}),
+    }),
 }));

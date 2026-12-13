@@ -70,7 +70,7 @@ export function RunTrace({
             {items.map((item) =>
               item.kind === "thinking" ? (
                 <TraceCollapsible key={`thinking-${item.round}-${item.sequence}`} defaultOpen={false}>
-                  <TraceCollapsibleTrigger>
+                  <TraceCollapsibleTrigger hideChevron>
                     <TraceLine status={item.active ? "running" : undefined} className="text-xs">
                       <TraceIcon>
                         {item.active ? (

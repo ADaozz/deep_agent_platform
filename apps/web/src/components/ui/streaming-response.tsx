@@ -4,6 +4,8 @@ import { Check, Copy, RotateCcw, ThumbsDown, ThumbsUp } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion, type Transition, type Variants } from 'motion/react'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { InlineCitationPill } from '@/components/citation/InlineCitationPill'
+import { type CitationRef, webLinkToCitationRef } from '@/components/citation/types'
 import { cn } from '@/lib/utils'
 
 export type StreamingResponseStatus = 'streaming' | 'done' | 'stopped'
@@ -42,6 +44,7 @@ type Inline =
     | { type: 'em'; children: Inline[] }
     | { type: 'code'; text: string }
     | { type: 'link'; href?: string; children: Inline[] }
+    | { type: 'citation'; keys: string[] }
 
 type Block =
     | { type: 'p'; text: string }
@@ -150,8 +153,21 @@ function closingParen(src: string, from: number) {
     return -1
 }
 
+const CITATION_GROUP_AT =
+    /^(?:(?:\[|【)\s*(?:(?:K\d+|M\d+|A\d+|\d+)(?:\s*[,，、;；]\s*(?:K\d+|M\d+|A\d+|\d+))*)\s*(?:\]|】)\s*)+/
+
+function plainInlineText(nodes: Inline[]): string {
+    return nodes
+        .map((n) => {
+            if (n.type === 'text' || n.type === 'code') return n.text
+            if (n.type === 'citation') return ''
+            return plainInlineText(n.children)
+        })
+        .join('')
+}
+
 // while streaming, an unclosed marker counts as closed so text never flashes raw asterisks and then reflows
-function parseInline(src: string, final: boolean): Inline[] {
+function parseInline(src: string, final: boolean, citationMap?: ReadonlyMap<string, CitationRef>): Inline[] {
     const out: Inline[] = []
     let text = ''
     let i = 0
@@ -168,6 +184,21 @@ function parseInline(src: string, final: boolean): Inline[] {
     while (i < src.length) {
         const c = src[i]
         const next = src[i + 1] ?? ''
+        if ((c === '[' || c === '【') && citationMap && citationMap.size > 0) {
+            const slice = src.slice(i)
+            const match = slice.match(CITATION_GROUP_AT)
+            if (match && slice[match[0].length] !== '(') {
+                const keys = Array.from(match[0].matchAll(/\b(K\d+|M\d+|A\d+|\d+)\b/g), (m) => m[1]).filter((k) =>
+                    citationMap.has(k),
+                )
+                if (keys.length > 0) {
+                    flush()
+                    out.push({ type: 'citation', keys: Array.from(new Set(keys)) })
+                    i += match[0].trimEnd().length
+                    continue
+                }
+            }
+        }
         if (c === '`') {
             const end = close('`', i + 1)
             if (end !== -2) {
@@ -180,7 +211,10 @@ function parseInline(src: string, final: boolean): Inline[] {
             const end = close('**', i + 2)
             if (end !== -2) {
                 flush()
-                out.push({ type: 'strong', children: parseInline(src.slice(i + 2, end < 0 ? undefined : end), final) })
+                out.push({
+                    type: 'strong',
+                    children: parseInline(src.slice(i + 2, end < 0 ? undefined : end), final, citationMap),
+                })
                 i = end < 0 ? src.length : end + 2
                 continue
             }
@@ -188,7 +222,10 @@ function parseInline(src: string, final: boolean): Inline[] {
             const end = close(c, i + 1)
             if (end !== -2) {
                 flush()
-                out.push({ type: 'em', children: parseInline(src.slice(i + 1, end < 0 ? undefined : end), final) })
+                out.push({
+                    type: 'em',
+                    children: parseInline(src.slice(i + 1, end < 0 ? undefined : end), final, citationMap),
+                })
                 i = end < 0 ? src.length : end + 1
                 continue
             }
@@ -204,7 +241,7 @@ function parseInline(src: string, final: boolean): Inline[] {
                     out.push({
                         type: 'link',
                         href: href && SAFE_HREF.test(href) ? href : undefined,
-                        children: parseInline(src.slice(i + 1, bracket < 0 ? undefined : bracket), final),
+                        children: parseInline(src.slice(i + 1, bracket < 0 ? undefined : bracket), final, citationMap),
                     })
                     i = paren >= 0 ? paren + 1 : after === '(' || bracket < 0 ? src.length : bracket + 1
                     continue
@@ -276,7 +313,14 @@ function Word({ animate, ink, children }: { animate: boolean; ink?: string; chil
     return <span ref={ref}>{children}</span>
 }
 
-type Ctx = { i: number; from: number; ink?: string; caret: React.ReactNode }
+type Ctx = {
+    i: number
+    from: number
+    ink?: string
+    caret: React.ReactNode
+    citations?: ReadonlyMap<string, CitationRef>
+    onSelectCitation?: (citation: CitationRef) => void
+}
 
 function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
     return nodes.flatMap((node): React.ReactNode[] => {
@@ -296,6 +340,20 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
                     </Word>
                 )
             })
+        }
+        if (node.type === 'citation') {
+            const resolved = node.keys
+                .map((k) => ctx.citations?.get(k))
+                .filter((item): item is CitationRef => Boolean(item))
+            if (resolved.length === 0) return []
+            ctx.i += 1
+            return [
+                <InlineCitationPill
+                    key={`cit${key}-${ctx.i}`}
+                    citations={resolved}
+                    onSelect={ctx.onSelectCitation}
+                />,
+            ]
         }
         if (node.type === 'code') {
             ctx.i += 1
@@ -317,6 +375,18 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
         }
         if (node.type === 'em') {
             return [<em key={`e${key}`}>{children}</em>]
+        }
+        if (node.type === 'link' && node.href && /^https?:\/\//i.test(node.href) && ctx.onSelectCitation) {
+            ctx.i += 1
+            const linkLabel = plainInlineText(node.children).trim()
+            const matched = ctx.citations?.get(node.href) ?? webLinkToCitationRef(node.href, linkLabel)
+            return [
+                <InlineCitationPill
+                    key={`wcit${key}-${ctx.i}`}
+                    citations={[matched]}
+                    onSelect={ctx.onSelectCitation}
+                />,
+            ]
         }
         return [
             node.href ? (
@@ -458,6 +528,8 @@ export type StreamingResponseProps = Omit<React.ComponentProps<'div'>, 'children
     speed?: number
     ink?: string
     actions?: boolean
+    citations?: ReadonlyMap<string, CitationRef>
+    onSelectCitation?: (citation: CitationRef) => void
     defaultFeedback?: StreamingResponseFeedback
     onFeedback?: (feedback: StreamingResponseFeedback) => void
     onRetry?: () => void
@@ -470,6 +542,8 @@ function StreamingResponse({
     speed = SPEED,
     ink,
     actions = true,
+    citations,
+    onSelectCitation,
     defaultFeedback = null,
     onFeedback,
     onRetry,
@@ -540,7 +614,14 @@ function StreamingResponse({
     const caretTrack = useRef<CaretTrack>(null)
     const caret = !settled ? <Caret key="caret" ink={ink} reduced={reduced} trackRef={caretTrack} /> : null
 
-    const ctx: Ctx = { i: 0, from: reduced ? Infinity : run ? 0 : initialWords, ink, caret }
+    const ctx: Ctx = {
+        i: 0,
+        from: reduced ? Infinity : run ? 0 : initialWords,
+        ink,
+        caret,
+        citations,
+        onSelectCitation,
+    }
     const blocks = parseBlocks(visible)
     const content = blocks.map((block, n) => (
         <React.Fragment key={`b${run}-${n}`}>{renderBlock(block, ctx, n === blocks.length - 1 && !!caret, !streaming)}</React.Fragment>
@@ -649,7 +730,7 @@ function StreamingResponse({
 
 function renderBlock(block: Block, ctx: Ctx, caret: boolean, final = true): React.ReactNode {
     const inline = (src: string, withCaret: boolean) => {
-        const nodes = renderInline(parseInline(src, final), ctx)
+        const nodes = renderInline(parseInline(src, final, ctx.citations), ctx)
         return withCaret ? [...nodes, ctx.caret] : nodes
     }
     if (block.type === 'code') {

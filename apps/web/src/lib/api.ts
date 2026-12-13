@@ -388,6 +388,30 @@ export function deleteLibraryFile(session: AuthSession, fileId: string): Promise
   });
 }
 
+export interface FileChunkPreview {
+  file_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  can_render_pdf: boolean;
+  can_render_image: boolean;
+  chunks: Array<{ ordinal: number; location: string; text: string }>;
+}
+
+export function fetchFileChunks(session: AuthSession, fileId: string): Promise<FileChunkPreview> {
+  return jsonRequest<FileChunkPreview>(`${API_BASE}/files/${fileId}/chunks`, { headers: authHeaders(session) });
+}
+
+export interface SpreadsheetPreview {
+  file_id: string;
+  filename: string;
+  sheets: Array<{ name: string; rows: string[][] }>;
+}
+
+export function fetchSpreadsheetPreview(session: AuthSession, fileId: string): Promise<SpreadsheetPreview> {
+  return jsonRequest<SpreadsheetPreview>(`${API_BASE}/files/${fileId}/spreadsheet`, { headers: authHeaders(session) });
+}
+
 export function fetchArtifacts(session: AuthSession, conversationId: string): Promise<ArtifactItem[]> {
   const qs = new URLSearchParams({ conversation_id: conversationId });
   return jsonRequest<ArtifactItem[]>(`${API_BASE}/artifacts?${qs}`, { headers: authHeaders(session) });

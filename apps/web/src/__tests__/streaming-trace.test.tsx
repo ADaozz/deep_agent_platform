@@ -123,9 +123,12 @@ describe("RunTrace nested thinking & empty suppression", () => {
     const thinkingLabel = screen.getByText("正在思考");
     expect(thinkingLabel).toBeInTheDocument();
     expect(thinkingLabel.closest('[data-slot="trace-line"]')).toHaveAttribute("data-status", "running");
+    // No trailing chevron arrow on nested thinking trigger — click the text directly to expand.
+    const thinkingTrigger = screen.getByRole("button", { name: /正在思考/ });
+    expect(thinkingTrigger.querySelectorAll('[data-slot="trace-icon"]')).toHaveLength(1);
     expect(screen.queryByText("步骤1：核对杭州住宿标准")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /正在思考/ }));
+    await user.click(thinkingTrigger);
     expect(screen.getByText("步骤1：核对杭州住宿标准")).toBeInTheDocument();
   });
 
