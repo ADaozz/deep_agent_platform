@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import os
 import re
 import shutil
 import tempfile
 from collections.abc import Sequence
+from io import BufferedRandom
 from pathlib import Path
 
 from agent.execution.policy import BindMount
@@ -57,6 +60,34 @@ def skill_version(source_dir: Path) -> str:
             with entry.open("rb") as stream:
                 digest.update(hashlib.file_digest(stream, "sha256").digest())
     return "sha256:" + digest.hexdigest()
+
+
+def snapshot_lock_path(snapshot_dir: Path) -> Path:
+    """Return the sibling flock path outside the bind-mounted directory (never visible inside sandbox)."""
+    return snapshot_dir.parent / f".lock-{snapshot_dir.name}"
+
+
+def acquire_snapshot_lock(snapshot_dir: Path) -> BufferedRandom:
+    lock_file = snapshot_lock_path(snapshot_dir).open("w+b")
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock_file
+
+
+def release_snapshot_lock(snapshot_dir: Path | None, lock_handle: BufferedRandom | None) -> None:
+    if lock_handle is not None:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_handle.close()
+        except OSError:
+            pass
+    if snapshot_dir is not None:
+        try:
+            os.unlink(snapshot_lock_path(snapshot_dir))
+        except OSError:
+            pass
 
 
 class SkillSnapshotMaterializer:

@@ -31,19 +31,14 @@ from packages.platform_core.application.vault_service import CredentialVaultServ
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import ModelOption
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.network_policy import validate_outbound_http_url
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
 from packages.platform_core.domain.rbac import require_org_admin
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 
 
 def _validate_base_url(base_url: str) -> str:
-    clean = base_url.strip().rstrip("/")
-    parsed = urlparse(clean)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("Model base_url must be a valid http(s) URL")
-    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-        raise ValueError("Model base_url must not contain embedded credentials, query, or fragment")
-    return clean
+    return validate_outbound_http_url(base_url, purpose="Model base_url", allow_query=False).rstrip("/")
 
 
 def _to_profile(cfg: ModelConfig, *, api_key: str, headers: dict[str, str] | None = None) -> ModelProfile:

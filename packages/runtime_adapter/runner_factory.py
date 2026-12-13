@@ -33,7 +33,12 @@ from packages.runtime_adapter.context_archive_hook import sync_archives
 from packages.runtime_adapter.event_projector import PresentationProjector, map_run_result_status
 from packages.runtime_adapter.leases import InMemoryExecutionLeaseProvider, LeaseConflictError
 from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
-from packages.runtime_adapter.skills_mount import PLATFORM_SKILLS_MOUNT_POINT, SkillSnapshotMaterializer
+from packages.runtime_adapter.skills_mount import (
+    PLATFORM_SKILLS_MOUNT_POINT,
+    SkillSnapshotMaterializer,
+    acquire_snapshot_lock,
+    release_snapshot_lock,
+)
 
 
 def _tenant_backend(config: SandboxConfig) -> BackendSelection:
@@ -71,6 +76,7 @@ class ScopedAgentRunner:
         lease: ExecutionLease,
         projector: PresentationProjector,
         skill_snapshot_dir: Path | None = None,
+        skill_snapshot_lock: Any | None = None,
         archive_sink: ContextArchiveSink | None = None,
     ) -> None:
         self.scope = scope
@@ -80,6 +86,7 @@ class ScopedAgentRunner:
         self.lease = lease
         self.projector = projector
         self.skill_snapshot_dir = skill_snapshot_dir
+        self._skill_snapshot_lock = skill_snapshot_lock
         self._status = PlatformRunStatus.PREPARING
         self._closed = False
 
@@ -182,8 +189,11 @@ class ScopedAgentRunner:
         self.runner.close()
         self.session_store.close()
         if self.skill_snapshot_dir is not None:
-            shutil.rmtree(self.skill_snapshot_dir)
+            snap_dir = self.skill_snapshot_dir
             self.skill_snapshot_dir = None
+            shutil.rmtree(snap_dir, ignore_errors=True)
+            release_snapshot_lock(snap_dir, self._skill_snapshot_lock)
+            self._skill_snapshot_lock = None
         self.lease.release()
         self._closed = True
 
@@ -228,6 +238,7 @@ class PlatformRunnerFactory:
             raise LeaseConflictError(f"Runtime thread already leased: {scope.runtime_thread_id}")
 
         skill_snapshot_dir = None
+        skill_snapshot_lock = None
         try:
             scope.workspace_root.mkdir(parents=True, exist_ok=True)
             tenant_state_dir = self._runtime_data_dir / "tenants" / scope.tenant_id / scope.branch_id
@@ -241,6 +252,8 @@ class PlatformRunnerFactory:
                 run_id=scope.run_id,
                 pins=scope.skill_pins,
             )
+            if skill_snapshot_dir is not None:
+                skill_snapshot_lock = acquire_snapshot_lock(skill_snapshot_dir)
 
             sandbox_cfg = SandboxConfig(
                 workspace=scope.workspace_root,
@@ -304,9 +317,11 @@ class PlatformRunnerFactory:
                 projector=projector,
                 archive_sink=archive_sink,
                 skill_snapshot_dir=skill_snapshot_dir,
+                skill_snapshot_lock=skill_snapshot_lock,
             )
         except BaseException:
             lease.release()
             if skill_snapshot_dir is not None:
-                shutil.rmtree(skill_snapshot_dir)
+                shutil.rmtree(skill_snapshot_dir, ignore_errors=True)
+                release_snapshot_lock(skill_snapshot_dir, skill_snapshot_lock)
             raise

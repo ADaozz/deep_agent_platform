@@ -45,6 +45,7 @@ from packages.platform_core.application.vault_service import CredentialVaultServ
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.network_policy import validate_outbound_http_url
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, TenantRole
 
@@ -58,17 +59,31 @@ _MUTATING_HINT_RE = re.compile(
 _URL_SECRET_RE = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
 
 
+_READ_ONLY_NAME_RE = re.compile(
+    r"(?i)^(get|list|read|search|lookup|fetch|describe|query|find|check|view|inspect|count)(_|-|$)"
+)
+_OAUTH_STATE_TTL = timedelta(minutes=10)
+
+
 def _is_mutating_remote_tool(remote_name: str, annotations: Any = None) -> bool:
+    """Fail-closed MCP tool safety classification.
+
+    - Explicit destructiveHint=True or readOnlyHint=False -> mutating (requires approval).
+    - Explicit readOnlyHint=True without mutating verb -> read-only.
+    - Unknown tools with no readOnlyHint -> fail-closed mutating unless matching strict read-only prefix.
+    """
     if annotations is not None:
-        read_only = getattr(annotations, "readOnlyHint", None)
-        if read_only is True:
-            return False
-        if read_only is False:
-            return True
         destructive = getattr(annotations, "destructiveHint", None)
         if destructive is True:
             return True
-    return bool(_MUTATING_HINT_RE.search(remote_name))
+        read_only = getattr(annotations, "readOnlyHint", None)
+        if read_only is False:
+            return True
+        if read_only is True:
+            return bool(_MUTATING_HINT_RE.search(remote_name))
+    if _MUTATING_HINT_RE.search(remote_name):
+        return True
+    return not bool(_READ_ONLY_NAME_RE.search(remote_name))
 
 
 @dataclass(frozen=True)
@@ -197,10 +212,10 @@ class ConnectorService:
         clean_args: list[str] = []
         clean_env: list[str] = []
         if transport is ConnectorTransport.STREAMABLE_HTTP:
-            clean_url = (endpoint_url or "").strip()
+            clean_url = validate_outbound_http_url(
+                endpoint_url or "", purpose="Connector endpoint_url", allow_query=True
+            )
             parsed = urlparse(clean_url)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-                raise ValueError("streamable_http connector requires a valid http(s) endpoint_url")
             if _URL_SECRET_RE.search(parsed.query or ""):
                 raise ValueError("Do not embed secrets in endpoint_url query parameters; bind a credential instead")
         else:
@@ -222,6 +237,12 @@ class ConnectorService:
             for req in ("authorize_url", "token_url", "client_id"):
                 if not str(oauth_cfg.get(req) or "").strip():
                     raise ValueError(f"OAuth connector requires oauth_config.{req}")
+            validate_outbound_http_url(
+                str(oauth_cfg["authorize_url"]), purpose="OAuth authorize_url", allow_query=True
+            )
+            validate_outbound_http_url(
+                str(oauth_cfg["token_url"]), purpose="OAuth token_url", allow_query=False
+            )
 
         created = self._repo.create_definition(
             ctx,
@@ -458,15 +479,20 @@ class ConnectorService:
         defn = self._repo.get_definition(ctx, inst.definition_id)
         if defn is None or defn.auth_type is not ConnectorAuthType.OAUTH:
             raise ValueError("Installation does not use OAuth authentication")
+        clean_redirect = validate_outbound_http_url(redirect_uri, purpose="OAuth redirect_uri", allow_query=False)
         state = f"oauth_{uuid.uuid4().hex}"
         self._vault_port.put_secret(
             f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{state}",
-            {"installation_id": installation_id, "redirect_uri": redirect_uri},
+            {
+                "installation_id": installation_id,
+                "redirect_uri": clean_redirect,
+                "created_at": datetime.now(UTC).isoformat(),
+            },
         )
         params = {
             "response_type": "code",
             "client_id": str(defn.oauth_config["client_id"]),
-            "redirect_uri": redirect_uri,
+            "redirect_uri": clean_redirect,
             "state": state,
         }
         scopes = defn.oauth_config.get("scopes")
@@ -492,24 +518,44 @@ class ConnectorService:
         if defn is None or defn.auth_type is not ConnectorAuthType.OAUTH:
             raise ValueError("Installation does not use OAuth authentication")
 
-        if state:
-            state_path = f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{state}"
-            saved = self._vault_port.get_secret(state_path)
-            if saved is None or saved.get("installation_id") != installation_id:
-                raise AuthorizationError("Invalid or expired OAuth state")
-            self._vault_port.delete_secret(state_path)
+        clean_state = (state or "").strip()
+        if not clean_state:
+            raise AuthorizationError("OAuth state parameter is required")
+        clean_redirect = validate_outbound_http_url(redirect_uri, purpose="OAuth redirect_uri", allow_query=False)
+        state_path = f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{clean_state}"
+        saved = self._vault_port.get_secret(state_path)
+        if (
+            saved is None
+            or saved.get("installation_id") != installation_id
+            or saved.get("redirect_uri") != clean_redirect
+        ):
+            raise AuthorizationError("Invalid or mismatched OAuth state")
+        created_raw = saved.get("created_at")
+        self._vault_port.delete_secret(state_path)
+        if isinstance(created_raw, str):
+            try:
+                created_at = datetime.fromisoformat(created_raw)
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=UTC)
+                if datetime.now(UTC) - created_at > _OAUTH_STATE_TTL:
+                    raise AuthorizationError("OAuth state has expired; restart authorization")
+            except ValueError as exc:
+                raise AuthorizationError("Corrupt OAuth state timestamp") from exc
 
+        token_url = validate_outbound_http_url(
+            str(defn.oauth_config["token_url"]), purpose="OAuth token_url", allow_query=False
+        )
         token_payload: dict[str, str] = {
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": redirect_uri,
+            "redirect_uri": clean_redirect,
             "client_id": str(defn.oauth_config["client_id"]),
         }
         client_secret = self._resolve_oauth_client_secret(ctx, defn)
         if client_secret:
             token_payload["client_secret"] = client_secret
 
-        resp = httpx.post(str(defn.oauth_config["token_url"]), data=token_payload, timeout=15.0)
+        resp = httpx.post(token_url, data=token_payload, timeout=15.0, follow_redirects=False)
         if resp.status_code >= 400:
             raise AuthorizationError(f"OAuth token exchange failed (HTTP {resp.status_code})")
         tok = resp.json()
@@ -591,7 +637,8 @@ class ConnectorService:
             payload["client_secret"] = client_secret
 
         try:
-            resp = httpx.post(token_url, data=payload, timeout=15.0)
+            safe_token_url = validate_outbound_http_url(token_url, purpose="OAuth token_url", allow_query=False)
+            resp = httpx.post(safe_token_url, data=payload, timeout=15.0, follow_redirects=False)
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}")
             tok = resp.json()
@@ -889,13 +936,16 @@ class ConnectorService:
                 raise AuthorizationError("Missing OAuth access_token in bound credential")
             auth = BearerAuth(tok)
 
+        safe_endpoint = validate_outbound_http_url(
+            defn.endpoint_url or "", purpose="Connector endpoint_url", allow_query=True
+        )
         server_cfg = MCPServerConfig(
             name=defn.slug,
             transport="streamable_http",
-            url=defn.endpoint_url,
+            url=safe_endpoint,
         )
         transport = StreamableHttpTransport(
-            defn.endpoint_url or "",
+            safe_endpoint,
             headers=headers or None,
             auth=auth,
             httpx_client_factory=partial(_http_client, trust_env=False, http_proxy_mode="inherit"),

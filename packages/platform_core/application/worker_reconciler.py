@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import os
 import shutil
 import time
 from collections.abc import Callable
@@ -14,6 +16,7 @@ from sqlalchemy import text
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
 from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.runtime_adapter.skills_mount import snapshot_lock_path
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +29,10 @@ class ReconciliationReport:
 
 
 def cleanup_stale_snapshots(runtime_data_dir: Path, *, max_age_seconds: float = 3600.0) -> int:
-    """Remove orphaned per-run read-only skill snapshot temp directories older than max_age_seconds."""
+    """Remove orphaned per-run read-only skill snapshot temp directories older than max_age_seconds.
+
+    Never deletes a snapshot currently locked by an active ScopedAgentRunner (OS-level flock).
+    """
     snap_dir = runtime_data_dir / "skill_snapshots"
     if not snap_dir.is_dir():
         return 0
@@ -35,11 +41,26 @@ def cleanup_stale_snapshots(runtime_data_dir: Path, *, max_age_seconds: float = 
     for child in snap_dir.iterdir():
         if not child.is_dir() or not child.name.startswith("run-"):
             continue
+        lock_file = snapshot_lock_path(child)
         try:
             age = now - child.stat().st_mtime
-            if age >= max_age_seconds:
-                shutil.rmtree(child, ignore_errors=True)
-                removed += 1
+            if age < max_age_seconds:
+                continue
+            with lock_file.open("a+b") as handle:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # Active runner holds this snapshot lock; never delete.
+                    continue
+                try:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed += 1
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            try:
+                os.unlink(lock_file)
+            except OSError:
+                pass
         except OSError:
             continue
     return removed

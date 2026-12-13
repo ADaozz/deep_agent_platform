@@ -74,7 +74,7 @@ from packages.runtime_adapter import (
     ScopedAgentRunner,
     map_run_result_status,
 )
-from packages.runtime_adapter.event_projector import approval_summary
+from packages.runtime_adapter.event_projector import approval_risk_level, approval_summary
 
 logger = structlog.get_logger(__name__)
 
@@ -1202,6 +1202,7 @@ class AgentRunService:
                             "tool_call_id": c.get("toolCallId") or c.get("tool_call_id") or "",
                             "name": c.get("name") or "",
                             "description": approval_summary(c),
+                            "risk_level": approval_risk_level(c),
                         }
                         for c in (result.pending_tool_calls or ())
                     ],

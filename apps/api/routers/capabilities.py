@@ -446,7 +446,7 @@ class StartOAuthRequest(BaseModel):
 class CompleteOAuthRequest(BaseModel):
     code: str = Field(min_length=1)
     redirect_uri: str = Field(min_length=4, max_length=512)
-    state: str | None = None
+    state: str = Field(min_length=1)
     account_label: str | None = None
 
 

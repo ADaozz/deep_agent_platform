@@ -22,7 +22,6 @@ import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import yaml
 from agent.execution.policy import SandboxConfig
@@ -37,6 +36,7 @@ from packages.platform_core.adapters.postgres.skills import (
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.network_policy import validate_git_repo_url
 from packages.platform_core.domain.ports import AuditRepository, ObjectStoragePort
 from packages.platform_core.domain.rbac import require_org_admin
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
@@ -343,15 +343,12 @@ class SkillService:
         ref: str,
         subpath: str = "",
     ) -> tuple[SkillRecord, SkillVersionRecord]:
-        clean_url = repo_url.strip()
+        clean_url = validate_git_repo_url(repo_url)
         clean_ref = ref.strip()
         if not clean_url or not clean_ref:
             raise ValueError("Git import requires both repo_url and pinned ref")
         if clean_ref.startswith("-"):
             raise ValueError("Invalid git ref")
-        parsed_url = urlparse(clean_url)
-        if parsed_url.scheme not in {"https", "http", "file"}:
-            raise ValueError("Only http(s) or local file:// Git URLs are allowed")
 
         env = {
             **os.environ,

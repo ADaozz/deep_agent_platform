@@ -128,6 +128,32 @@ def approval_summary(call: Mapping[str, Any]) -> str:
     return fallback
 
 
+_DESTRUCTIVE_CMD_WORDS = frozenset({"rm", "rmdir", "dd", "mkfs", "chmod", "chown", "kill", "pkill", "curl", "wget", "ssh", "scp"})
+
+
+def approval_risk_level(call: Mapping[str, Any]) -> str:
+    """Server-trusted approval risk classification ('standard' | 'high'). Frontend MUST NOT relax this."""
+    name = str(call.get("name") or "")
+    if name.startswith("mcp__") or name in {"delete_file", "delete", "ssh_upload", "ssh_download", "mcp_add", "mcp_remove"}:
+        return "high"
+    if name == "execute":
+        args = call.get("args")
+        command = args.get("command") if isinstance(args, Mapping) else None
+        if not isinstance(command, str) or any(c in command for c in "\r\n$`|;&><"):
+            return "high"
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            return "high"
+        if not words or any(w in _DESTRUCTIVE_CMD_WORDS for w in words):
+            return "high"
+        return "standard"
+    if name in _READ_TOOLS or name in _WRITE_TOOLS or name in _SEARCH_TOOLS or name == "apply_patch":
+        return "standard"
+    # Fail closed: unknown tools default to high risk.
+    return "high"
+
+
 def map_run_result_status(status: str) -> PlatformRunStatus:
     """Map Core RunResult.status to PlatformRunStatus."""
     mapping = {
