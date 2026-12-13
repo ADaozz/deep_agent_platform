@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowUp, Loader2, X } from "lucide-react";
+import { ArrowUp, BookOpen, FolderOpen, Loader2, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { CitationFooterBar } from "@/components/citation/CitationFooterBar";
@@ -11,6 +11,7 @@ import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SelectMenu } from "@/components/ui/select-menu";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { type AuthSession, knowledgeApi } from "@/lib/api";
 import { useWorkspaceStore } from "@/lib/store";
@@ -63,15 +64,24 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
   return (
     <div className="mb-5 space-y-3 rounded-2xl border p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <select aria-label="检索范围" className="max-w-full truncate rounded-lg bg-background p-1 font-medium"
-          value={space} disabled={pending} onChange={e => {
-            setSpace(e.target.value);
+        <SelectMenu
+          ariaLabel="检索范围"
+          value={space}
+          disabled={pending}
+          onChange={(nextSpace) => {
+            setSpace(nextSpace);
             answer.reset();
             busy.reset();
-          }}>
-          <option value="base">个人文件库</option>
-          {spaces.data?.map(s => <option key={s.space_id} value={s.space_id}>{s.name}</option>)}
-        </select>
+          }}
+          options={[
+            { value: "base", label: "个人文件库", icon: <FolderOpen className="size-3.5" /> },
+            ...(spaces.data ?? []).map((s) => ({
+              value: s.space_id,
+              label: s.name,
+              icon: <BookOpen className="size-3.5" />,
+            })),
+          ]}
+        />
         <Button size="sm" variant="ghost" disabled={pending} onClick={() => setCreating(!creating)}>
           {creating ? "取消" : "新建知识库"}
         </Button>

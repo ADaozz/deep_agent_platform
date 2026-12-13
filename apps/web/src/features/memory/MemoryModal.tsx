@@ -4,6 +4,7 @@ import { Brain, Check, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
+import { SelectMenu } from "@/components/ui/select-menu";
 import { type AuthSession, type MemoryItem, memoryApi } from "@/lib/api";
 
 const KIND_LABELS: Record<MemoryItem["kind"], string> = {
@@ -98,18 +99,19 @@ export function MemoryManager({ session }: { session: AuthSession }) {
   return (
     <div className="space-y-4">
       <form onSubmit={(e) => void handleAdd(e)} className="space-y-2 rounded-xl border border-border/80 p-3">
-        <div className="flex flex-wrap gap-2">
-          <select
-            aria-label="记忆类型"
+        <div className="flex flex-wrap items-center gap-2">
+          <SelectMenu
+            ariaLabel="记忆类型"
             value={draftKind}
-            onChange={(e) => setDraftKind(e.target.value as MemoryItem["kind"])}
-            className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none"
-          >
-            <option value="preference">偏好</option>
-            <option value="constraint">约束</option>
-            <option value="decision">决策</option>
-            <option value="fact">事实</option>
-          </select>
+            onChange={(val) => setDraftKind(val as MemoryItem["kind"])}
+            className="min-w-[84px]"
+            options={[
+              { value: "preference", label: "偏好" },
+              { value: "constraint", label: "约束" },
+              { value: "decision", label: "决策" },
+              { value: "fact", label: "事实" },
+            ]}
+          />
           <input
             type="text"
             value={draftKey}
