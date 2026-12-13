@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
 import { RunTrace } from "@/components/chat/RunTrace";
 import { StreamingResponse, wordEnds } from "@/components/ui/streaming-response";
 import {
@@ -157,5 +158,21 @@ describe("StreamingResponse Markdown table support", () => {
     expect(screen.getByRole("table")).toBeInTheDocument();
     expect(screen.getByText("杭州")).toBeInTheDocument();
     expect(screen.getByRole("table")).toHaveTextContent("600 元");
+  });
+});
+
+describe("CopyMessageButton", () => {
+  it("copies message content and shows checked feedback", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(<CopyMessageButton text="测试复制内容" />);
+    await user.click(screen.getByRole("button", { name: "复制消息" }));
+    expect(writeText).toHaveBeenCalledWith("测试复制内容");
+    expect(await screen.findByRole("button", { name: "已复制" })).toBeInTheDocument();
   });
 });
