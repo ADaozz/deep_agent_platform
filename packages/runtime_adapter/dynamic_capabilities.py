@@ -252,7 +252,7 @@ class DiscoverToolsArgs(BaseModel):
     query: str = Field(
         min_length=1,
         max_length=256,
-        description="自然语言描述当前任务所需的扩展能力（如：检索历史上传文件、查询内部规范、查询历史项目决策）。",
+        description="自然语言描述当前任务所需的扩展能力（如：检索历史上传文件、联网搜索网页、抓取网页内容、查询内部规范、查询历史项目决策）。",
     )
 
 
@@ -376,9 +376,10 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
         return StructuredTool.from_function(
             name=DISCOVER_TOOLS_NAME,
             description=(
-                "按需发现并加载当前任务所需的已授权扩展工具（例如检索用户历史上传的个人文件库、"
-                "知识库资料、组织内部规范、历史项目决策或外部连接器）。当现有工具不足以完成任务"
-                "或需要核查不在当前工作区中的资料时调用，传入能力需求描述；匹配的工具将在下一步可用。"
+                "按需发现并加载当前任务所需的已授权扩展工具（例如联网搜索网页、抓取网页内容、"
+                "检索用户历史上传的个人文件库、知识库资料、组织内部规范、历史项目决策、对比或综合收束当前对话的多个分支，或外部连接器）。"
+                "当现有工具不足以完成任务或需要核查不在当前工作区中的实时/外部资料时调用，传入能力需求描述；"
+                "匹配的工具将在下一步可用。"
             ),
             func=_discover,
             coroutine=_adiscover,

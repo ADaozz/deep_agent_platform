@@ -23,9 +23,11 @@ import {
   type Transition,
   type Variants,
 } from "motion/react";
+import { FileCode, FileImage, FileSpreadsheet, FileText, FolderSearch } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type WebSearchStatus = "searching" | "done";
+export type SearchSourceKind = "web" | "file";
+export type WebSearchStatus = "searching" | "done" | "error" | "cancelled";
 
 export type WebSource = {
   id: string;
@@ -33,6 +35,10 @@ export type WebSource = {
   url: string;
   snippet?: string;
   favicon?: string;
+  kind?: SearchSourceKind;
+  fileId?: string;
+  versionId?: string;
+  location?: string;
 };
 
 const COLUMNS = 4;
@@ -108,9 +114,19 @@ const siteName = (url: string) => {
   return parts.length > 1 ? parts[parts.length - 2] : parts[0];
 };
 
+const fileExtLabel = (filename: string) => {
+  const dot = filename.lastIndexOf(".");
+  if (dot > 0 && dot < filename.length - 1) {
+    return filename.slice(dot + 1).toUpperCase().slice(0, 6);
+  }
+  return "FILE";
+};
+
 export type WebSearchProps = Omit<ComponentProps<"div">, "children"> & {
   sources: WebSource[];
   status?: WebSearchStatus;
+  searchKind?: SearchSourceKind;
+  compact?: boolean;
   query?: string;
   label?: string;
   progress?: number;
@@ -118,11 +134,14 @@ export type WebSearchProps = Omit<ComponentProps<"div">, "children"> & {
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
+  onSourceSelect?: (source: WebSource) => void;
 };
 
 function WebSearch({
   sources,
   status = "done",
+  searchKind = "web",
+  compact = false,
   query,
   label,
   progress,
@@ -130,6 +149,7 @@ function WebSearch({
   open,
   defaultOpen = true,
   onOpenChange,
+  onSourceSelect,
   className,
   ...props
 }: WebSearchProps) {
@@ -195,9 +215,12 @@ function WebSearch({
     <div
       data-slot="web-search"
       data-status={status}
+      data-search-kind={searchKind}
+      data-compact={compact || undefined}
       data-open={isOpen || undefined}
       className={cn(
-        "flex w-[560px] max-w-full flex-col font-runde text-black dark:text-white",
+        "flex max-w-full flex-col font-runde text-black dark:text-white",
+        compact ? "w-full max-w-[480px]" : "w-[560px]",
         className,
       )}
       {...props}
@@ -207,9 +230,12 @@ function WebSearch({
         data-slot="web-search-trigger"
         onClick={toggle}
         aria-expanded={isOpen}
-        className="group flex h-10 w-fit max-w-full cursor-pointer items-center gap-2.5 rounded-full bg-[#F4F4F9] pl-1.5 pr-3.5 text-left outline-none transition-[background-color,box-shadow] hover:bg-white hover:shadow-[0_0_0_1px_rgba(0,0,0,0.04),0_1px_1px_rgba(0,0,0,0.04),0_2px_4px_-1px_rgba(0,0,0,0.08)] dark:hover:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#868593] dark:bg-[#1C1C1C] dark:hover:bg-[#232323]"
+        className={cn(
+          "group flex w-fit max-w-full cursor-pointer items-center rounded-full bg-[#F4F4F9] text-left outline-none transition-[background-color,box-shadow] hover:bg-white hover:shadow-[0_0_0_1px_rgba(0,0,0,0.04),0_1px_1px_rgba(0,0,0,0.04),0_2px_4px_-1px_rgba(0,0,0,0.08)] dark:hover:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#868593] dark:bg-[#1C1C1C] dark:hover:bg-[#232323]",
+          compact ? "h-8 gap-2 pl-1 pr-2.5" : "h-10 gap-2.5 pl-1.5 pr-3.5",
+        )}
       >
-        <GlobeTile searching={searching} progress={ring} reduced={reduced} />
+        <GlobeTile searching={searching} searchKind={searchKind} compact={compact} progress={ring} reduced={reduced} />
 
         {/* the label springs between widths, so the icons beside it glide instead of jumping */}
         <motion.span
@@ -222,7 +248,10 @@ function WebSearch({
           <span
             ref={measureRef}
             aria-hidden
-            className="pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap text-[14px] font-semibold"
+            className={cn(
+              "pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap",
+              compact ? "text-xs font-medium" : "text-[14px] font-semibold",
+            )}
           >
             {text}
           </span>
@@ -234,23 +263,28 @@ function WebSearch({
               animate="center"
               exit="exit"
               transition={swap}
-              className="truncate whitespace-nowrap text-[14px] font-semibold"
+              className={cn(
+                "truncate whitespace-nowrap",
+                compact ? "text-xs font-medium" : "text-[14px] font-semibold",
+              )}
             >
               {searching ? <Shimmer reduced={reduced}>{text}</Shimmer> : text}
             </motion.span>
           </AnimatePresence>
         </motion.span>
 
-        <FaviconStack sources={sources} reduced={reduced} />
+        <FaviconStack sources={sources} reduced={reduced} size={compact ? 16 : 20} />
 
-        <motion.span
-          className="-ml-0.5 shrink-0 text-[#868593] transition-colors group-hover:text-black dark:group-hover:text-white"
-          initial={false}
-          animate={{ rotate: isOpen ? 180 : 0 }}
-          transition={reduced ? INSTANT : OPEN}
-        >
-          <Chevron />
-        </motion.span>
+        {(count > 0 || searching) && (
+          <motion.span
+            className="-ml-0.5 shrink-0 text-[#868593] transition-colors group-hover:text-black dark:group-hover:text-white"
+            initial={false}
+            animate={{ rotate: isOpen ? 180 : 0 }}
+            transition={reduced ? INSTANT : OPEN}
+          >
+            <Chevron />
+          </motion.span>
+        )}
       </button>
 
       <AnimatePresence initial={false}>
@@ -258,7 +292,10 @@ function WebSearch({
           <Collapse key="sources" reduced={reduced}>
             <ol
               data-slot="web-search-sources"
-              className="relative grid grid-cols-2 gap-2 pt-2.5 sm:grid-cols-4"
+              className={cn(
+                "relative grid gap-2 pt-2",
+                compact ? "grid-cols-2 sm:grid-cols-3" : "grid-cols-2 pt-2.5 sm:grid-cols-4",
+              )}
             >
               <AnimatePresence mode="popLayout">
                 {shown.map((source, i) =>
@@ -269,6 +306,8 @@ function WebSearch({
                       source={source}
                       index={i + 1}
                       linked={linked}
+                      compact={compact}
+                      onSelect={onSourceSelect}
                     />,
                   ),
                 )}
@@ -374,11 +413,59 @@ function SourceCard({
   source,
   index,
   linked,
+  compact = false,
+  onSelect,
 }: {
   source: WebSource;
   index: number;
   linked: boolean;
+  compact?: boolean;
+  onSelect?: (source: WebSource) => void;
 }) {
+  const isFile = source.kind === "file";
+  const subtitle = isFile
+    ? source.location || fileExtLabel(source.title)
+    : siteName(source.url);
+  const content = (
+    <>
+      <span
+        className={cn(
+          "line-clamp-2 font-semibold text-black/85 transition-colors group-hover:text-black dark:text-white/85 dark:group-hover:text-white",
+          compact ? "text-xs leading-[16px]" : "text-[12.5px] leading-[17px]",
+        )}
+      >
+        {source.title}
+      </span>
+      <span className="flex items-center gap-1.5">
+        <Favicon source={source} size={compact ? 14 : 16} />
+        <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-[#868593]">
+          {subtitle}
+        </span>
+        <span className="text-[11px] font-semibold tabular-nums text-[#868593]/70">
+          {index}
+        </span>
+      </span>
+    </>
+  );
+
+  if (onSelect) {
+    return (
+      <button
+        type="button"
+        data-slot="web-search-source"
+        title={source.title}
+        onClick={() => onSelect(source)}
+        className={cn(
+          CARD_SHELL,
+          compact && "h-[72px] p-2",
+          "group justify-between",
+        )}
+      >
+        {content}
+      </button>
+    );
+  }
+
   return (
     <a
       data-slot="web-search-source"
@@ -386,22 +473,12 @@ function SourceCard({
       title={source.title}
       className={cn(
         CARD_SHELL,
+        compact && "h-[72px] p-2",
         "group justify-between",
         !linked && "cursor-default",
       )}
     >
-      <span className="line-clamp-2 text-[12.5px] font-semibold leading-[17px] text-black/85 transition-colors group-hover:text-black dark:text-white/85 dark:group-hover:text-white">
-        {source.title}
-      </span>
-      <span className="flex items-center gap-1.5">
-        <Favicon source={source} size={16} />
-        <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-[#868593]">
-          {siteName(source.url)}
-        </span>
-        <span className="text-[11px] font-semibold tabular-nums text-[#868593]/70">
-          {index}
-        </span>
-      </span>
+      {content}
     </a>
   );
 }
@@ -557,8 +634,80 @@ function FaviconStack({
   );
 }
 
+function FileTypeBadgeIcon({ filename, size }: { filename: string; size: number }) {
+  const lower = filename.toLowerCase();
+  const iconSize = Math.max(10, Math.round(size * 0.62));
+  if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv")) {
+    return (
+      <span
+        aria-hidden
+        className="flex shrink-0 items-center justify-center rounded-full bg-emerald-600/90 text-white"
+        style={{ width: size, height: size }}
+      >
+        <FileSpreadsheet style={{ width: iconSize, height: iconSize }} />
+      </span>
+    );
+  }
+  if (lower.endsWith(".pdf")) {
+    return (
+      <span
+        aria-hidden
+        className="flex shrink-0 items-center justify-center rounded-full bg-rose-600/90 text-white"
+        style={{ width: size, height: size }}
+      >
+        <FileText style={{ width: iconSize, height: iconSize }} />
+      </span>
+    );
+  }
+  if (lower.endsWith(".docx") || lower.endsWith(".doc")) {
+    return (
+      <span
+        aria-hidden
+        className="flex shrink-0 items-center justify-center rounded-full bg-blue-600/90 text-white"
+        style={{ width: size, height: size }}
+      >
+        <FileText style={{ width: iconSize, height: iconSize }} />
+      </span>
+    );
+  }
+  if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")) {
+    return (
+      <span
+        aria-hidden
+        className="flex shrink-0 items-center justify-center rounded-full bg-sky-600/90 text-white"
+        style={{ width: size, height: size }}
+      >
+        <FileImage style={{ width: iconSize, height: iconSize }} />
+      </span>
+    );
+  }
+  if (lower.endsWith(".py") || lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".json")) {
+    return (
+      <span
+        aria-hidden
+        className="flex shrink-0 items-center justify-center rounded-full bg-violet-600/90 text-white"
+        style={{ width: size, height: size }}
+      >
+        <FileCode style={{ width: iconSize, height: iconSize }} />
+      </span>
+    );
+  }
+  return (
+    <span
+      aria-hidden
+      className="flex shrink-0 items-center justify-center rounded-full bg-neutral-600/90 text-white"
+      style={{ width: size, height: size }}
+    >
+      <FileText style={{ width: iconSize, height: iconSize }} />
+    </span>
+  );
+}
+
 function Favicon({ source, size }: { source: WebSource; size: number }) {
   const [broken, setBroken] = useState(false);
+  if (source.kind === "file") {
+    return <FileTypeBadgeIcon filename={source.title} size={size} />;
+  }
   const name = siteName(source.url);
   const hue = hash(name) % 360;
   const image = source.favicon && !broken;
@@ -594,10 +743,14 @@ function Favicon({ source, size }: { source: WebSource; size: number }) {
 
 function GlobeTile({
   searching,
+  searchKind = "web",
+  compact = false,
   progress,
   reduced,
 }: {
   searching: boolean;
+  searchKind?: SearchSourceKind;
+  compact?: boolean;
   progress: number;
   reduced: boolean;
 }) {
@@ -627,18 +780,27 @@ function GlobeTile({
   }, [searching, progress, reduced, fill]);
 
   return (
-    <span className="relative flex size-7 shrink-0 items-center justify-center rounded-full bg-white text-[#868593] shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors group-hover:text-black dark:bg-[#2A2A2A] dark:group-hover:text-white">
-      <svg
-        aria-hidden
-        viewBox="0 0 24 24"
-        width={15}
-        height={15}
-        {...STROKE}
-        strokeWidth={2}
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z" />
-      </svg>
+    <span
+      className={cn(
+        "relative flex shrink-0 items-center justify-center rounded-full bg-white text-[#868593] shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors group-hover:text-black dark:bg-[#2A2A2A] dark:group-hover:text-white",
+        compact ? "size-6" : "size-7",
+      )}
+    >
+      {searchKind === "file" ? (
+        <FolderSearch className={compact ? "size-3.5" : "size-[15px]"} aria-hidden />
+      ) : (
+        <svg
+          aria-hidden
+          viewBox="0 0 24 24"
+          width={compact ? 13 : 15}
+          height={compact ? 13 : 15}
+          {...STROKE}
+          strokeWidth={2}
+        >
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z" />
+        </svg>
+      )}
       <motion.svg
         aria-hidden
         viewBox="0 0 28 28"
@@ -928,5 +1090,5 @@ function Caret({ reduced }: { reduced: boolean }) {
   );
 }
 
-export { WebSearch, WebSearchAnswer, WebSearchCitation };
+export { Shimmer, WebSearch, WebSearchAnswer, WebSearchCitation };
 export default WebSearch;

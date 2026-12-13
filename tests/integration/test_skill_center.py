@@ -235,10 +235,10 @@ def test_skill_center_upload_zip_git_immutable_versions_sandbox_and_runtime(tmp_
             captured_requests: list[dict] = []
 
             class _InspectHandler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                def log_message(self, format: str, *args: object) -> None:
                     return
 
-                def do_POST(self) -> None:  # noqa: N802
+                def do_POST(self) -> None:
                     length = int(self.headers.get("Content-Length", "0"))
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     captured_requests.append(body)
@@ -259,8 +259,8 @@ def test_skill_center_upload_zip_git_immutable_versions_sandbox_and_runtime(tmp_
                         "model": body.get("model", "gpt-skill-test"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
                     self.wfile.write(b"data: [DONE]\n\n")
 
             httpd = HTTPServer(("127.0.0.1", 0), _InspectHandler)

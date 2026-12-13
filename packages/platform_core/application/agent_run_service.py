@@ -37,7 +37,15 @@ from packages.platform_core.application.agent_knowledge import (
     resolve_knowledge_scope,
 )
 from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
+from packages.platform_core.application.agent_web import WebSearchCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.branch_convergence import (
+    BranchConvergenceCapabilityProvider,
+    BranchConvergenceRepositoryPort,
+    deterministic_convergence_node_id,
+    prepare_branch_convergence_record,
+    resolve_conflicts_into_file_plan,
+)
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
@@ -67,7 +75,7 @@ from packages.platform_core.domain.ports import (
     WorkspaceRepository,
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext
+from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 from packages.runtime_adapter import (
     DynamicCapabilityMiddleware,
     PlatformRunnerFactory,
@@ -319,6 +327,8 @@ class AgentRunService:
         connector_service: ConnectorService | None = None,
         resolve_context: Callable[[str, str], TenantContext] | None = None,
         project_space_resolver: Callable[[TenantContext, str], Sequence[str]] | None = None,
+        web_search_api_key_resolver: Callable[[TenantContext], str | None] | None = None,
+        web_search_trust_env: bool = False,
         extra_capability_providers: (
             Callable[[TenantContext, RunRecord, RuntimeScope], Sequence[DynamicToolCapabilityProvider]] | None
         ) = None,
@@ -329,6 +339,7 @@ class AgentRunService:
         checkpointer_factory: Callable[[TenantContext], Any] | None = None,
         archive_sink_factory: Callable[[TenantContext], ContextArchiveSink] | None = None,
         lease_provider_factory: Callable[[TenantContext], Any] | None = None,
+        branch_convergences: BranchConvergenceRepositoryPort | None = None,
         dispatch: Callable[[dict[str, str]], None],
         vault: CredentialVaultPort,
     ) -> None:
@@ -338,6 +349,8 @@ class AgentRunService:
         self._connector_service = connector_service
         self._resolve_context = resolve_context
         self._project_space_resolver = project_space_resolver
+        self._web_search_api_key_resolver = web_search_api_key_resolver
+        self._web_search_trust_env = web_search_trust_env
         self._extra_capability_providers = extra_capability_providers
         self._memory_policy_resolver = memory_policy_resolver
         self._tenancy = tenancy
@@ -356,6 +369,7 @@ class AgentRunService:
         self._checkpointer_factory = checkpointer_factory
         self._archive_sink_factory = archive_sink_factory
         self._lease_provider_factory = lease_provider_factory
+        self._branch_convergences = branch_convergences
         self._dispatch = dispatch
         self._vault = vault
 
@@ -394,9 +408,19 @@ class AgentRunService:
         ws = self._workspaces.get_workspace(ctx, workspace_id)
         if ws is None:
             raise ResourceNotFoundError(f"Workspace '{workspace_id}' not found")
-        authorize_workspace_access(ctx, ws, write=True)
-        if project_id is not None and self._tenancy.get_project(ctx, project_id).workspace_id != workspace_id:
-            raise AuthorizationError("Project does not belong to this workspace")
+        if project_id is not None:
+            authorize_workspace_access(ctx, ws, write=False)
+            proj = self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+            if proj.workspace_id != workspace_id:
+                raise AuthorizationError("Project does not belong to this workspace")
+            if proj.archived:
+                raise AuthorizationError("Project is archived")
+            if model_id == "default" and self._models is not None:
+                project_models = self._models.list_models(ctx, project_id=project_id)
+                if project_models:
+                    model_id = project_models[0].model_id
+        else:
+            authorize_workspace_access(ctx, ws, write=True)
         if permission_mode not in {"ask", "auto", "allow"}:
             raise ValueError(f"Unsupported permission_mode: {permission_mode!r}")
 
@@ -551,6 +575,142 @@ class AgentRunService:
             content="引用分支", file_snapshot=latest[0].file_snapshot,
         ))
 
+    def _convergence_repo(self) -> BranchConvergenceRepositoryPort:
+        if self._branch_convergences is None:
+            raise RuntimeError("Branch convergence repository unavailable")
+        return self._branch_convergences
+
+    def prepare_convergence(
+        self,
+        ctx: TenantContext,
+        *,
+        target_branch_id: str,
+        source_branch_ids: Sequence[str],
+        mode: str = "synthesis",
+        summary: str = "",
+    ) -> dict[str, Any]:
+        clean_sources = list(dict.fromkeys(s for s in source_branch_ids if s and s != target_branch_id))
+        if not clean_sources:
+            raise ValueError("At least one distinct source branch is required")
+        branches = self._reference_scope(ctx, target_branch_id, clean_sources)
+        target_msgs = self._conversations.list_messages(ctx, target_branch_id, limit=1)
+        if not target_msgs:
+            raise RunConflictError("Target branch is empty")
+        target_head = target_msgs[0]
+        source_heads: dict[str, MessageNode] = {}
+        for sid in clean_sources:
+            s_msgs = self._conversations.list_messages(ctx, sid, limit=1)
+            if not s_msgs:
+                raise RunConflictError(f"Source branch '{sid}' is empty")
+            source_heads[sid] = s_msgs[0]
+        return prepare_branch_convergence_record(
+            self._convergence_repo(),
+            ctx,
+            conversation_id=branches[target_branch_id].conversation_id,
+            target_branch=branches[target_branch_id],
+            target_head=target_head,
+            source_branches=[branches[sid] for sid in clean_sources],
+            source_heads=source_heads,
+            mode=mode,
+            summary=summary,
+        )
+
+    def commit_convergence(
+        self,
+        ctx: TenantContext,
+        *,
+        target_branch_id: str,
+        convergence_id: str,
+        summary: str = "",
+        conflict_resolutions: Mapping[str, str] | None = None,
+        calling_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        repo = self._convergence_repo()
+        rec = repo.get(ctx, convergence_id)
+        if rec is None or rec["target_branch_id"] != target_branch_id:
+            raise ResourceNotFoundError(f"Convergence '{convergence_id}' not found")
+        if rec["status"] == "committed":
+            return {
+                "convergence_id": convergence_id,
+                "status": "committed",
+                "mode": rec["mode"],
+                "commit_node_id": rec["commit_node_id"],
+                "source_heads": dict(rec["source_heads"] or {}),
+                "file_plan": dict(rec["file_plan"] or {}),
+            }
+        if rec["status"] != "prepared":
+            raise RunConflictError(f"Convergence '{convergence_id}' is {rec['status']}")
+
+        source_heads: dict[str, str] = dict(rec["source_heads"] or {})
+        branches = self._reference_scope(ctx, target_branch_id, list(source_heads.keys()))
+
+        # Concurrency check: verify target head and every source head are unchanged since Prepare.
+        cur_target = self._conversations.list_messages(ctx, target_branch_id, limit=1)
+        if not cur_target or cur_target[0].node_id != rec["target_head_node_id"]:
+            repo.mark_status(ctx, convergence_id, status="stale")
+            raise RunConflictError("Target branch head changed since prepare; please re-prepare")
+        for sid, expected_head in source_heads.items():
+            cur_src = self._conversations.list_messages(ctx, sid, limit=1)
+            if not cur_src or cur_src[0].node_id != expected_head:
+                repo.mark_status(ctx, convergence_id, status="stale")
+                raise RunConflictError(f"Source branch '{sid}' head changed since prepare; please re-prepare")
+
+        conflicts = list(rec["conflicts"] or [])
+        base_plan = dict(rec["file_plan"] or {})
+        final_plan, unresolved = resolve_conflicts_into_file_plan(
+            base_plan=base_plan,
+            conflicts=conflicts,
+            conflict_resolutions=conflict_resolutions or {},
+        )
+        if unresolved and rec["mode"] in {"adopt", "apply"}:
+            raise RunConflictError(f"Unresolved file conflicts: {', '.join(unresolved)}")
+
+        # Apply file snapshot to target branch sandbox workspace when mutating files.
+        if rec["mode"] in {"adopt", "apply"}:
+            root = self._workspace_sandbox_root(ctx.tenant_id, target_branch_id)
+            self._files.apply_snapshot(ctx, root, final_plan)
+
+        effective_summary = summary.strip() or str(rec["summary"] or "").strip() or f"分支收束（{rec['mode']}）"
+        node_id = deterministic_convergence_node_id(ctx.tenant_id, target_branch_id, convergence_id)
+        node = self._conversations.append_message(
+            ctx,
+            MessageNode(
+                node_id=node_id,
+                tenant_id=ctx.tenant_id,
+                conversation_id=branches[target_branch_id].conversation_id,
+                branch_id=target_branch_id,
+                parent_node_id=rec["target_head_node_id"],
+                role="system",
+                run_id=calling_run_id,
+                source_heads=source_heads,
+                content=effective_summary,
+                file_snapshot=final_plan,
+            ),
+        )
+        repo.mark_status(
+            ctx,
+            convergence_id,
+            status="committed",
+            commit_node_id=node.node_id,
+            summary=effective_summary,
+            file_plan=final_plan,
+        )
+        return {
+            "convergence_id": convergence_id,
+            "status": "committed",
+            "mode": rec["mode"],
+            "commit_node_id": node.node_id,
+            "source_heads": source_heads,
+            "file_plan": final_plan,
+        }
+
+    def list_convergences(self, ctx: TenantContext, branch_id: str) -> list[dict[str, Any]]:
+        branch = self._conversations.get_branch(ctx, branch_id)
+        if branch is None:
+            raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
+        self.get_conversation(ctx, branch.conversation_id)
+        return self._convergence_repo().list_for_branch(ctx, target_branch_id=branch_id)
+
     def update_branch(
         self, ctx: TenantContext, branch_id: str, *, name: str | None, archived: bool | None,
     ) -> Branch:
@@ -572,7 +732,7 @@ class AgentRunService:
         node = next((m for m in lineage if m.node_id == node_id and m.role in {"user", "assistant"}), None)
         if node is None:
             raise ResourceNotFoundError("Message not on this branch")
-        conv, branches = self.get_conversation(ctx, node.conversation_id)
+        conv, _branches = self.get_conversation(ctx, node.conversation_id)
         authorize_workspace_access(ctx, self._tenancy.get_workspace(ctx, conv.workspace_id), write=True)
         if conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot fork this conversation")
@@ -710,10 +870,15 @@ class AgentRunService:
             if branch is None:
                 raise ResourceNotFoundError("Branch no longer available")
             sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+            effective_attachment_ids = list(attachment_ids)
+            if conv.project_id:
+                for pfid in self._files.list_project_file_ids(ctx, conv.project_id):
+                    if pfid not in effective_attachment_ids:
+                        effective_attachment_ids.append(pfid)
             attachment_refs, hashes = self._files.materialize_attachments_to_workspace(
                 ctx,
                 workspace_id=conv.workspace_id,
-                attachment_ids=attachment_ids,
+                attachment_ids=effective_attachment_ids,
                 sandbox_workspace_root=sandbox_root,
             )
 
@@ -1094,6 +1259,14 @@ class AgentRunService:
                         resolve_live_policy=_resolve_live_memory_policy,
                     )
                 )
+            if self._web_search_api_key_resolver and self._resolve_context:
+                providers.append(
+                    WebSearchCapabilityProvider(
+                        resolve_context=self._resolve_context,
+                        api_key_resolver=self._web_search_api_key_resolver,
+                        trust_env=self._web_search_trust_env,
+                    )
+                )
             if self._connector_service and self._resolve_context:
                 connector_providers = build_connector_providers(
                     service=self._connector_service,
@@ -1104,23 +1277,34 @@ class AgentRunService:
                     audits=self._audits,
                 )
                 providers.extend(connector_providers)
+            if self._resolve_context and len([b for b in branches if not b.archived]) > 1:
+                providers.append(
+                    BranchConvergenceCapabilityProvider(
+                        run_service=self,
+                        conversation_id=conv.conversation_id,
+                        target_branch_id=branch.branch_id,
+                        resolve_context=self._resolve_context,
+                    )
+                )
             if self._extra_capability_providers is not None:
                 providers.extend(self._extra_capability_providers(ctx, run, scope))
 
             extra_middleware = (
                 [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
             )
-            connector_approval_tools = [
-                t for cp in connector_providers for t in cp.approval_tool_names
+            dynamic_approval_tools = [
+                t
+                for provider in providers
+                for t in getattr(provider, "approval_tool_names", ())
             ]
             interrupt_on_override: dict[str, Any] | None = None
-            if connector_approval_tools and scope.permission_mode == "ask":
+            if dynamic_approval_tools and scope.permission_mode == "ask":
                 from agent.mcp.contracts import host_interrupt_on
                 from agent.runtime.permissions import PermissionMode, interrupt_on_for_mode
 
                 interrupt_on_override = {
                     **(interrupt_on_for_mode(PermissionMode.ASK) or {}),
-                    **host_interrupt_on(connector_approval_tools),
+                    **host_interrupt_on(dynamic_approval_tools),
                 }
             archive_sink = None
             if self._archive_sink_factory:
@@ -1243,7 +1427,9 @@ class AgentRunService:
                         )
                     except (AuthorizationError, ResourceNotFoundError, ValueError, RuntimeError) as mem_exc:
                         logger.warning("memory.extract_turn_failed", run_id=run.run_id, error=str(mem_exc))
-                snapshot = dict(source.file_snapshot or {})
+                latest_nodes = self._conversations.list_messages(ctx, branch.branch_id, limit=1)
+                latest_head = latest_nodes[0] if latest_nodes else source
+                snapshot = dict(latest_head.file_snapshot or source.file_snapshot or {})
                 snapshot.update({art.relative_path: ver.file_id for art, ver in captured})
                 hashes = snapshot_workspace_files_hashes(sandbox_root)
                 assistant_msg = MessageNode(
@@ -1251,7 +1437,7 @@ class AgentRunService:
                     conversation_id=conv.conversation_id,
                     branch_id=branch.branch_id,
                     tenant_id=ctx.tenant_id,
-                    parent_node_id=source.node_id,
+                    parent_node_id=latest_head.node_id,
                     file_snapshot={key: value for key, value in snapshot.items() if key in hashes},
                     role="assistant",
                     content=result.output or "已生成产物文件。",

@@ -16,6 +16,7 @@ class Question(BaseModel):
 
 class Space(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    visibility: Annotated[str, StringConstraints(strip_whitespace=True)] = "personal"
 
 
 @router.post("/ask")
@@ -35,7 +36,14 @@ def spaces(ctx: TenantCtxDep, container: ContainerDep):
 
 @router.post("/spaces", status_code=201)
 def create(ctx: TenantCtxDep, container: ContainerDep, body: Space):
-    return container.knowledge_service.index.create(ctx, body.name)
+    from packages.platform_core.domain.rbac import require_org_admin
+
+    vis = body.visibility.lower()
+    if vis not in {"personal", "tenant"}:
+        raise HTTPException(400, "visibility must be 'personal' or 'tenant'")
+    if vis == "tenant":
+        require_org_admin(ctx, action="knowledge.create_org_space")
+    return container.knowledge_service.index.create(ctx, body.name, visibility=vis)
 
 
 @router.get("/spaces/{space}/files")

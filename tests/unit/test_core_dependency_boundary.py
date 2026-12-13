@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import tomllib
 from importlib.metadata import distribution
 from pathlib import Path
-from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 SCAN_ROOTS = (ROOT / "packages", ROOT / "apps" / "api", ROOT / "apps" / "agent_worker")
@@ -62,19 +60,51 @@ def test_distribution_boundary() -> None:
     locked = {p["name"]: p for p in tomllib.loads((ROOT / "uv.lock").read_text())["package"]}
     assert not {"deep-agent-cli", "prompt-toolkit", "langgraph-checkpoint-sqlite"}.intersection(locked)
     package = locked["deep-agent-core"]
-    wheel = ROOT / package["source"]["path"]
-    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-    assert package["wheels"][0]["hash"] == f"sha256:{digest}"
-    with ZipFile(wheel) as archive:
-        names = archive.namelist()
-        assert "agent/runtime/runner.py" in names
-        assert any(name.endswith("/licenses/LICENSE") for name in names)
-        for name in names:
-            assert not name.startswith(("agent/cli/", "agent/companion/", "agent/config.example.yaml"))
-            assert not name.endswith("entry_points.txt")
-            assert name.removesuffix(".py").replace("/", ".") not in FORBIDDEN_MODULES
+    source = package["source"]
+    rel_path = source.get("editable") or source.get("path")
+    assert rel_path, f"Expected local editable/path source for deep-agent-core, got: {source}"
+    core_root = ROOT / rel_path
+    assert core_root.is_dir(), f"Core source directory missing: {core_root}"
+    assert (core_root / "agent" / "runtime" / "runner.py").is_file()
+    assert (core_root / "LICENSE").is_file()
+    for py_file in (core_root / "agent").rglob("*.py"):
+        rel = py_file.relative_to(core_root).as_posix()
+        assert not rel.startswith(("agent/cli/", "agent/companion/", "agent/config.example.yaml"))
+        assert rel.removesuffix(".py").replace("/", ".") not in FORBIDDEN_MODULES
+        assert not _imported_roots(py_file), f"{rel} imports forbidden CLI/TUI module"
     core = distribution("deep-agent-core")
     assert core.version == package["version"]
-    for file in core.files or ():
-        if file.suffix == ".py":
-            assert not _imported_roots(file.locate()), file
+
+
+def test_core_has_zero_platform_imports_and_application_has_zero_raw_sql_imports() -> None:
+    core_dir = ROOT / "packages" / "deep_agent_core" / "agent"
+    core_violations: list[str] = []
+    for py_file in core_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            mods = (
+                [a.name for a in node.names]
+                if isinstance(node, ast.Import)
+                else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            )
+            for mod in mods:
+                if mod.startswith(("packages.", "apps.")):
+                    core_violations.append(f"{py_file.relative_to(ROOT)} imports {mod}")
+    assert not core_violations, "Core must never depend on platform packages:\n" + "\n".join(core_violations)
+
+    app_dir = ROOT / "packages" / "platform_core" / "application"
+    sql_violations: list[str] = []
+    for py_file in app_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            mods = (
+                [a.name for a in node.names]
+                if isinstance(node, ast.Import)
+                else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            )
+            for mod in mods:
+                if mod.split(".")[0] in {"sqlalchemy", "psycopg"}:
+                    sql_violations.append(f"{py_file.relative_to(ROOT)} imports {mod}")
+    assert not sql_violations, "Application layer must not embed raw SQLAlchemy/psycopg queries:\n" + "\n".join(
+        sql_violations
+    )

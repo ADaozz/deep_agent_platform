@@ -22,7 +22,7 @@ from packages.platform_core.domain.ports import (
     WorkspaceRepository,
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext, Workspace, WorkspaceKind
+from packages.platform_core.domain.tenancy import TenantContext, TenantRole, Workspace, WorkspaceKind
 
 DEFAULT_UPLOAD_MIB = 512
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
@@ -74,7 +74,7 @@ class LibraryFileService:
         source: str = "upload",
     ) -> StoredFile:
         workspace = self._check_workspace(ctx, workspace_id, write=True)
-        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL:
+        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and ctx.role is not TenantRole.ORG_ADMIN:
             raise AuthorizationError("Private knowledge requires a personal workspace")
         if isinstance(data, bytes):
             size = len(data)
@@ -140,6 +140,11 @@ class LibraryFileService:
             self._check_workspace(ctx, workspace_id, write=False)
         return self._files.list_files(ctx, workspace_id=workspace_id, query=query, limit=limit)
 
+    def list_project_file_ids(self, ctx: TenantContext, project_id: str, *, limit: int = 30) -> list[str]:
+        if hasattr(self._files, "list_project_file_ids"):
+            return self._files.list_project_file_ids(ctx, project_id, limit=limit)
+        return []
+
     def get_file(self, ctx: TenantContext, file_id: str) -> StoredFile:
         item = self._files.get_file(ctx, file_id)
         if item is None or item.status != "ready":
@@ -196,6 +201,22 @@ class LibraryFileService:
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as output:
                 output.write(data)
+
+    def apply_snapshot(self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str]) -> None:
+        """Apply a converged file snapshot to an existing branch workspace (overwriting changed files safely)."""
+        validated: list[tuple[Path, bytes]] = []
+        for relative, file_id in snapshot.items():
+            path = Path(relative)
+            if not path.is_relative_to("files") or ".." in path.parts or len(path.parts) < 2:
+                raise ValueError("Invalid file snapshot")
+            item, data = self.download_file(ctx, file_id)
+            if hashlib.sha256(data).hexdigest() != item.sha256:
+                raise ValueError("File version mismatch")
+            validated.append((path, data))
+        for path, data in validated:
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
     def materialize_attachments_to_workspace(
         self,

@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from typing import Any, Self
 from urllib.parse import parse_qs
 
 import fastmcp
@@ -76,7 +76,7 @@ class _RealFastMCPServer:
         self._server = uvicorn.Server(self._config)
         self._thread = threading.Thread(target=self._server.run, daemon=True)
 
-    def __enter__(self) -> _RealFastMCPServer:
+    def __enter__(self) -> Self:
         self._thread.start()
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
@@ -86,7 +86,7 @@ class _RealFastMCPServer:
             time.sleep(0.05)
         raise RuntimeError("FastMCP test server failed to start")
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self._server.should_exit = True
         self._thread.join(timeout=5.0)
 
@@ -100,10 +100,10 @@ class _LocalOAuthServer:
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
                 grant_type = form.get("grant_type")
@@ -139,11 +139,11 @@ class _LocalOAuthServer:
         self.token_url = f"http://127.0.0.1:{self._httpd.server_port}/token"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
-    def __enter__(self) -> _LocalOAuthServer:
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -157,10 +157,10 @@ class _ScriptedOpenAIServer:
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 srv.requests.append(body)
@@ -196,7 +196,7 @@ class _ScriptedOpenAIServer:
                                 }
                             ],
                         }
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                     done = {
                         "id": f"cmpl-{len(srv.requests)}",
                         "object": "chat.completion.chunk",
@@ -204,7 +204,7 @@ class _ScriptedOpenAIServer:
                         "model": body.get("model", "scripted"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
                 else:
                     chunk = {
                         "id": f"cmpl-{len(srv.requests)}",
@@ -222,19 +222,19 @@ class _ScriptedOpenAIServer:
                         "model": body.get("model", "scripted"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
 
         self._httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._httpd.server_port}/v1"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
-    def __enter__(self) -> _ScriptedOpenAIServer:
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -262,8 +262,12 @@ def test_connector_center_oauth_isolation_dynamic_mcp_approval_and_recovery() ->
     app = create_app(container=container)
 
     try:
-        with _RealFastMCPServer(accounts) as mcp_srv, _LocalOAuthServer() as oauth_srv:
-            with TestClient(app) as client_alice, TestClient(app) as client_bob:
+        with (
+            _RealFastMCPServer(accounts) as mcp_srv,
+            _LocalOAuthServer() as oauth_srv,
+            TestClient(app) as client_alice,
+            TestClient(app) as client_bob,
+        ):
                 ws_org = login(client_alice)
                 org_id = client_alice.headers["X-Tenant-Id"]
                 alice_id = client_alice.get("/api/v1/me").json()["principal_id"]
@@ -414,7 +418,7 @@ def test_connector_center_oauth_isolation_dynamic_mcp_approval_and_recovery() ->
                     msgs = body.get("messages") or []
                     last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
                     tool_names = _tool_names_in_request(body)
-                    has_tool_result = any(m.get("role") == "tool" for m in msgs)
+                    any(m.get("role") == "tool" for m in msgs)
 
                     if "Python GIL" in str(last_user):
                         return {"content": "GIL is Python's Global Interpreter Lock."}

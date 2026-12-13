@@ -416,6 +416,35 @@ class MemoryService:
         )
         return {"revoked_memories": revoked_memories, "revoked_archives": revoked_archives}
 
+    def propagate_member_revocation(
+        self,
+        ctx: TenantContext,
+        *,
+        target_principal_id: str,
+        project_id: str | None = None,
+    ) -> dict[str, int]:
+        """Revoke derived memories & archives for a member removed from a project or organization."""
+        from packages.platform_core.domain.tenancy import TenantRole
+
+        target_ctx = TenantContext(
+            tenant_id=ctx.tenant_id,
+            principal_id=target_principal_id,
+            role=TenantRole.MEMBER,
+        )
+        revoked_memories = self._repo.revoke_for_member(target_ctx, project_id=project_id)
+
+        self._audit(
+            ctx,
+            action="memory.member_revocation",
+            resource_id=project_id or ctx.tenant_id,
+            metadata={
+                "target_principal_id": target_principal_id,
+                "project_id": project_id,
+                "revoked_memories": revoked_memories,
+            },
+        )
+        return {"revoked_memories": revoked_memories}
+
     def _apply_denial(
         self,
         ctx: TenantContext,

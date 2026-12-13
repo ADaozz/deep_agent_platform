@@ -117,3 +117,40 @@ def test_scoped_defaults_and_unauthorized_selection():
     with pytest.raises(ValueError):
         factory.build_model("project", ctx=CTX)
     vault.get_secret.assert_not_called()
+
+
+def test_online_opencode_go_profile_supplies_required_session_header() -> None:
+    from datetime import UTC, datetime
+
+    from packages.platform_core.adapters.postgres.model_configs import ModelConfig, ModelScope
+    from packages.platform_core.application.model_catalog_service import _to_profile
+
+    now = datetime.now(UTC)
+    cfg = ModelConfig(
+        config_id="mdl_test",
+        tenant_id="org",
+        owner_principal_id="user",
+        scope=ModelScope.ORGANIZATION,
+        project_id=None,
+        model_id="opencode-go/deepseek-v4.1-flash",
+        display_name="deepseek-v4.1-flash",
+        provider="openai_compatible",
+        model_name="deepseek-v4.1-flash",
+        api_format="chat_completions",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        credential_id=None,
+        context_window=1000000,
+        input_modalities=("text", "image"),
+        reasoning_efforts=("low", "high", "max"),
+        is_default=True,
+        enabled=True,
+        created_at=now,
+        updated_at=now,
+    )
+    profile = _to_profile(cfg, api_key="k-test")
+    assert profile.source == "opencode-go"
+    assert profile.resolved_headers("sess-123")["x-opencode-session"] == "sess-123"
+    assert "User-Agent" in profile.resolved_headers("sess-123")
+
+    custom = _to_profile(cfg, api_key="k-test", headers={"x-opencode-session": "fixed-id", "User-Agent": "custom/1"})
+    assert custom.resolved_headers("sess-123") == {"x-opencode-session": "fixed-id", "User-Agent": "custom/1"}

@@ -95,13 +95,126 @@ def test_projector_handles_multi_turn_tools_and_chronological_trace(tmp_path: Pa
     assert final_delta is not None
     assert final_delta.payload == {"text": "杭州住宿费上限为 600 元/晚。", "reset": True}
 
-    # Active tool step updates in place on completion so 1 search = 1 crisp trace line.
+    # Active search step updates in place on completion so 1 search = 1 crisp trace item.
     trace = project_run_trace(projector.events, is_active=False)
     assert [(item["kind"], item.get("summary") or item.get("text")) for item in trace] == [
         ("thinking", "需要查规范"),
-        ("step", "已找到 2 条相关依据"),
+        ("search", "已找到 2 条相关依据"),
         ("thinking", "杭州上限为 600 元"),
     ]
+    assert trace[1]["search_kind"] == "file"
+    assert trace[1]["status"] == "done"
+    assert trace[1]["source_count"] == 2
+    assert all(not item["active"] for item in trace)
+
+
+def test_projector_aggregates_consecutive_searches_and_distinguishes_kinds(tmp_path: Path) -> None:
+    projector = PresentationProjector(_scope(tmp_path))
+
+    # Consecutive file searches aggregate under the same search_id and deduplicate sources.
+    projector.on_event(RunEvent(type="tool_started", name="search_knowledge"))
+    projector.on_event(
+        RunEvent(
+            type="tool_completed",
+            name="search_knowledge",
+            result={
+                "evidence": [
+                    {"file_id": "f1", "filename": "差旅规范.docx", "location": "段落 2", "text": "杭州上限 480 元"},
+                ]
+            },
+        )
+    )
+    projector.on_event(RunEvent(type="tool_started", name="search_knowledge"))
+    projector.on_event(
+        RunEvent(
+            type="tool_completed",
+            name="search_knowledge",
+            result={
+                "evidence": [
+                    {"file_id": "f1", "filename": "差旅规范.docx", "location": "段落 2", "text": "杭州上限 480 元"},
+                    {"file_id": "f2", "filename": "财务补充.pdf", "location": "第 3 页", "text": "例外条款"},
+                ]
+            },
+        )
+    )
+    # Ordinary read_file and memory search MUST NOT be classified as search kind.
+    projector.on_event(RunEvent(type="tool_started", name="read_file"))
+    projector.on_event(RunEvent(type="tool_completed", name="read_file", result={"ok": True}))
+    projector.on_event(RunEvent(type="tool_started", name="search_memory"))
+    projector.on_event(RunEvent(type="tool_completed", name="search_memory", result={"evidence": [{"k": 1}]}))
+
+    # Web search uses search_kind="web" with sanitized URLs.
+    projector.on_event(RunEvent(type="tool_started", name="web_search"))
+    projector.on_event(
+        RunEvent(
+            type="tool_completed",
+            name="web_search",
+            result={"results": [{"title": "Rare UI Docs", "url": "https://www.rareui.com/components/websearch"}]},
+        )
+    )
+
+    trace = project_run_trace(projector.events, is_active=False)
+    assert [t["kind"] for t in trace] == ["search", "step", "step", "search"]
+    assert trace[0]["search_kind"] == "file"
+    assert trace[0]["source_count"] == 2
+    assert len(trace[0]["source_refs"]) == 2
+    assert trace[1]["phase"] == "reading"
+    assert trace[2]["phase"] == "memory"
+    assert trace[3]["search_kind"] == "web"
+    assert trace[3]["source_count"] == 1
+    assert trace[3]["source_refs"][0]["url"] == "https://www.rareui.com/components/websearch"
+
+
+def test_projector_tracks_per_tool_steps_edit_diffs_and_token_usage(tmp_path: Path) -> None:
+    from agent.runtime.contracts import RunResult
+
+    from packages.runtime_adapter.event_projector import extract_run_telemetry
+
+    projector = PresentationProjector(_scope(tmp_path))
+    projector.on_event(RunEvent(type="assistant_started"))
+    projector.on_event(
+        RunEvent(
+            type="model_metrics",
+            result={"input_tokens": 500, "output_tokens": 120, "reasoning_tokens": 40},
+        )
+    )
+    # Duplicate raw usage on the same turn MUST NOT double-count.
+    projector.on_event(RunEvent(type="usage", result={"input_tokens": 500, "output_tokens": 120}))
+
+    # Two distinct tool calls (read_file + edit_file) -> 1-to-1 trace steps with exact diff counts.
+    projector.on_event(
+        RunEvent(type="tool_started", tool_call_id="tc_1", name="read_file", arguments={"file_path": "/app/main.py"})
+    )
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="tc_1", name="read_file", result={"ok": True}))
+
+    projector.on_event(
+        RunEvent(
+            type="tool_started",
+            tool_call_id="tc_2",
+            name="edit_file",
+            arguments={
+                "file_path": "/app/main.py",
+                "old_string": "a = 1\nb = 2\n",
+                "new_string": "a = 1\nb = 20\nc = 30\nd = 40\n",
+            },
+        )
+    )
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="tc_2", name="edit_file", result={"ok": True}))
+
+    projector.on_event(RunEvent(type="assistant_started"))
+    projector.on_event(RunEvent(type="model_metrics", result={"input_tokens": 600, "output_tokens": 80}))
+    projector.on_run_result(RunResult(status="completed", output="done"))
+
+    trace = project_run_trace(projector.events, is_active=False)
+    assert len(trace) == 2
+    assert trace[0]["step_id"] == "tc_1"
+    assert trace[0]["summary"] == "已阅读 main.py"
+    assert trace[1]["step_id"] == "tc_2"
+    assert trace[1]["file_diffs"] == [{"filename": "main.py", "added": 3, "removed": 1}]
+
+    usage, duration_ms = extract_run_telemetry(projector.events)
+    assert usage == {"input_tokens": 1100, "output_tokens": 200, "total_tokens": 1300, "reasoning_tokens": 40}
+    assert duration_ms is not None and duration_ms >= 0
 
 
 def test_projector_handles_retry_reset_and_ignores_duplicate_core_delta_events(tmp_path: Path) -> None:
@@ -176,3 +289,128 @@ def test_coalescing_sink_orders_thinking_and_message_deltas(tmp_path: Path) -> N
     assert [e.sequence for e in persisted] == [1, 2, 3, 4]
     assert len(published) == 4
     assert persisted[-1].payload["status"] == PlatformRunStatus.COMPLETED.value
+
+
+def test_project_run_trace_upgrades_legacy_search_events_to_unified_search_capsules() -> None:
+    def _evt(seq: int, etype: PresentationEventType, payload: dict[str, Any]) -> PresentationEvent:
+        return PresentationEvent(
+            event_id=f"evt_{seq}",
+            sequence=seq,
+            schema_version="1.0",
+            tenant_id="ten_legacy",
+            conversation_id="conv_legacy",
+            branch_id="br_legacy",
+            run_id="run_legacy",
+            event_type=etype,
+            payload=payload,
+        )
+
+    events = [
+        _evt(10, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": True, "summary": "正在检索相关资料"}),
+        _evt(11, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": True, "summary": "正在检索相关资料"}),
+        _evt(12, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": False, "summary": "未检索到相关依据"}),
+        _evt(13, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": False, "summary": "已找到 3 条相关依据"}),
+        _evt(14, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "继续追查"}),
+        _evt(15, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "", "done": True}),
+        _evt(20, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": True, "summary": "正在检索相关资料"}),
+        _evt(21, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "searching", "active": False, "summary": "未检索到相关依据"}),
+        _evt(22, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"phase": "memory", "active": False, "summary": "已召回 2 条相关记忆"}),
+    ]
+
+    trace = project_run_trace(events, is_active=False)
+    assert len(trace) == 4
+    assert trace[0]["kind"] == "search"
+    assert trace[0]["search_kind"] == "file"
+    assert trace[0]["summary"] == "已找到 3 条相关依据"
+    assert trace[0]["source_count"] == 3
+    assert trace[0]["status"] == "done"
+
+    assert trace[1]["kind"] == "thinking"
+    assert trace[2]["kind"] == "search"
+    assert trace[2]["search_kind"] == "file"
+    assert trace[2]["summary"] == "未检索到相关依据"
+    assert trace[2]["source_count"] == 0
+
+    # Memory search remains a separate step, not merged into file search capsules.
+    assert trace[3]["kind"] == "step"
+    assert trace[3]["phase"] == "memory"
+
+
+def test_projector_merges_consecutive_tools_silences_internal_and_simplifies_commands(tmp_path: Path) -> None:
+    projector = PresentationProjector(_scope(tmp_path))
+
+    # Internal tools and empty write_stdin polls must never surface.
+    assert projector.on_event(RunEvent(type="tool_started", tool_call_id="c0", name="compact_conversation")) is None
+    assert projector.on_event(RunEvent(type="tool_completed", tool_call_id="c0", name="compact_conversation", result="ok")) is None
+    assert (
+        projector.on_event(
+            RunEvent(type="tool_started", tool_call_id="ws0", name="write_stdin", arguments={"action": "write", "chars": ""})
+        )
+        is None
+    )
+    assert projector.on_event(RunEvent(type="tool_completed", tool_call_id="ws0", name="write_stdin", result="")) is None
+
+    # Serial file reads (1 file, then 2 files) merge into a single 3-file read step.
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="r1", name="read", arguments={"file_path": "/ws/a.py"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="r1", name="read", result="ok"))
+    projector.on_event(RunEvent(type="assistant_completed"))
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="r2", name="read", arguments={"file_path": "/ws/b.py"}))
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="r3", name="read", arguments={"file_path": "/ws/c.py"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="r2", name="read", result="ok"))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="r3", name="read", result="ok"))
+
+    # Consecutive shell commands simplify to "Ran N commands".
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="e1", name="execute", arguments={"command": "pytest"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="e1", name="execute", result={"exit_code": 0}))
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="e2", name="execute", arguments={"command": "ruff check"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="e2", name="execute", result={"exit_code": 0}))
+
+    # Consecutive edits merge file_diffs summing added/removed per file.
+    projector.on_event(
+        RunEvent(
+            type="tool_started",
+            tool_call_id="w1",
+            name="edit",
+            arguments={"file_path": "/ws/a.py", "old_string": "x = 1", "new_string": "x = 1\ny = 2"},
+        )
+    )
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="w1", name="edit", result="ok"))
+    projector.on_event(
+        RunEvent(
+            type="tool_started",
+            tool_call_id="w2",
+            name="edit",
+            arguments={"file_path": "/ws/a.py", "old_string": "y = 2", "new_string": "y = 3\nz = 4"},
+        )
+    )
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="w2", name="edit", result="ok"))
+
+    # Core delete, standalone web_fetch, and branch convergence tools align cleanly.
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="d1", name="delete", arguments={"file_path": "/ws/old.tmp"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="d1", name="delete", result="ok"))
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="f1", name="web_fetch", arguments={"url": "https://example.com"}))
+    projector.on_event(
+        RunEvent(
+            type="tool_completed",
+            tool_call_id="f1",
+            name="web_fetch",
+            artifact={"provider": "deepseek", "url": "https://example.com", "title": "Example"},
+        )
+    )
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="b1", name="inspect_branches", arguments={}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="b1", name="inspect_branches", result="{}"))
+
+    trace = project_run_trace(projector.events, is_active=False)
+    assert [(t["kind"], t.get("phase"), t.get("summary")) for t in trace] == [
+        ("step", "reading", "已阅读 3 个文件"),
+        ("step", "executing", "Ran 2 commands"),
+        ("step", "writing", "a.py"),
+        ("step", "deleting", "已删除 old.tmp"),
+        ("search", "searching", "已查看 1 个网页"),
+        ("step", "branch", "已完成查看分支结论与文件"),
+    ]
+    assert trace[2]["file_diffs"] == [{"filename": "a.py", "added": 3, "removed": 1}]
+    assert trace[4]["search_kind"] == "web"
+    assert trace[4]["source_refs"][0]["url"] == "https://example.com"
+
+

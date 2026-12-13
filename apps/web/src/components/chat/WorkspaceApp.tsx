@@ -5,6 +5,7 @@ import {
   Bot,
   Brain,
   FileText,
+  FolderKanban,
   FolderOpen,
   GitBranch,
   Menu,
@@ -12,6 +13,7 @@ import {
   Pause,
   Play,
   Search,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -23,6 +25,8 @@ import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
 import { AttentionPopover } from "@/features/attention/AttentionPopover";
+import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
+import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
 import { SettingsModal, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
@@ -60,9 +64,14 @@ import {
   type HumanInputPrompt,
   type LibraryFile,
   type PresentationEventEnvelope,
+  type ProjectItem,
+  type TenantSpace,
+  type TokenUsage,
   applyPresentationEventToTrace,
   bootstrapDevSession,
   createConversation,
+  createProject,
+  createTenantSpace,
   deleteLibraryFile,
   dismissAttention,
   fetchArtifacts,
@@ -72,6 +81,7 @@ import {
   fetchLibraryFiles,
   fetchMessages,
   fetchModels,
+  fetchProjects,
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
@@ -94,6 +104,28 @@ function mapPhaseToAiStatus(phase: string, status: string | null): AiStatusState
   if (phase === "writing") return "writing";
   if (phase === "reading" || phase === "executing" || phase === "subagents") return "analyzing";
   return "thinking";
+}
+
+function formatMessageTimestamp(iso: string): { label: string; full: string } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return { label: "", full: "" };
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const full = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}:${pad(date.getSeconds())}`;
+  return {
+    label: sameDay ? hm : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`,
+    full,
+  };
+}
+
+function formatTokenCount(total: number): string {
+  if (total >= 10000) return `${(total / 1000).toFixed(1)}k tokens`;
+  return `${total.toLocaleString()} tokens`;
 }
 
 export function WorkspaceApp() {
@@ -210,13 +242,143 @@ export function WorkspaceApp() {
     );
   }, [modal, session, setPermissionMode]);
 
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
+
   // Unified persisted L3 Needs-Attention queue (cross-conversation, branch & connector auth).
   const { data: attentionItems = [], refetch: refetchAttention } = useQuery({
-    queryKey: ["attention", session?.tenantId],
+    queryKey: ["attention", session?.tenantId, session?.principalId],
     queryFn: () => fetchAttention(session!),
     enabled: !!session,
     refetchInterval: 15000,
   });
+
+  const { data: projects = [], refetch: refetchProjects } = useQuery({
+    queryKey: ["projects", session?.tenantId, session?.principalId, session?.workspaceId],
+    queryFn: () => fetchProjects(session!),
+    enabled: !!session,
+  });
+
+  const activeProject: ProjectItem | null = useMemo(
+    () => projects.find((p) => p.project_id === activeProjectId) ?? null,
+    [projects, activeProjectId],
+  );
+
+  const drawerProject: ProjectItem | null = useMemo(
+    () => projects.find((p) => p.project_id === projectDrawerId) ?? null,
+    [projects, projectDrawerId],
+  );
+
+  const openProjectDrawer = useCallback(
+    (projectId: string) => {
+      setInspectedArtifact(null);
+      setInspectedCitation(null);
+      setProjectDrawerId(projectId);
+    },
+    [setInspectedArtifact, setInspectedCitation],
+  );
+
+  const handleCreateProject = useCallback(async () => {
+    if (!session) return;
+    setNavOpen(false);
+    const name = await modal.open(CreateProjectModal, {});
+    if (!name) return;
+    const created = await createProject(session, name);
+    await refetchProjects();
+    setActiveProjectId(created.project_id);
+    setActiveView("chat");
+    setActiveConversation(null, null);
+  }, [modal, refetchProjects, session, setActiveConversation, setActiveView]);
+
+  const handleSwitchSpace = useCallback(
+    (targetSpace: TenantSpace) => {
+      if (!session || targetSpace.tenant_id === session.tenantId) return;
+      try {
+        window.localStorage.setItem(
+          `dap.spacePos.${session.tenantId}`,
+          JSON.stringify({
+            conversationId: activeConversationId,
+            branchId: activeBranchId,
+            projectId: activeProjectId,
+            view: activeView,
+          }),
+        );
+        window.localStorage.setItem("dap.activeSpaceId", targetSpace.tenant_id);
+      } catch {
+        // Ignore storage quota errors.
+      }
+      // Abort active SSE streams so old-space events never cross-wire (does NOT cancel background server runs).
+      for (const { ctrl } of streams.current.values()) {
+        ctrl.abort();
+      }
+      streams.current.clear();
+      setInspectedArtifact(null);
+      setInspectedCitation(null);
+      setProjectDrawerId(null);
+      clearAttachments();
+      setKnowledge(null);
+      queryClient.clear();
+
+      const nextSession = {
+        ...session,
+        tenantId: targetSpace.tenant_id,
+        workspaceId: targetSpace.workspace_id,
+        tenantName: targetSpace.tenant_name,
+        role: targetSpace.role,
+      };
+      setSession(nextSession);
+
+      let restored = false;
+      try {
+        const raw = window.localStorage.getItem(`dap.spacePos.${targetSpace.tenant_id}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            conversationId?: string | null;
+            branchId?: string | null;
+            projectId?: string | null;
+            view?: "chat" | "library";
+          };
+          setActiveProjectId(parsed.projectId ?? null);
+          setActiveView(parsed.view === "library" ? "library" : "chat");
+          setActiveConversation(parsed.conversationId ?? null, parsed.branchId ?? null);
+          restored = true;
+        }
+      } catch {
+        // Ignore corrupt saved position.
+      }
+      if (!restored) {
+        setActiveProjectId(null);
+        setActiveView("chat");
+        setActiveConversation(null, null);
+      }
+    },
+    [
+      activeBranchId,
+      activeConversationId,
+      activeProjectId,
+      activeView,
+      clearAttachments,
+      queryClient,
+      session,
+      setActiveConversation,
+      setActiveView,
+      setInspectedArtifact,
+      setInspectedCitation,
+      setSession,
+    ],
+  );
+
+  const handleCreateSpace = useCallback(
+    async (name: string) => {
+      if (!session) return;
+      const created = await createTenantSpace(session, name);
+      const updatedSpaces = [...(session.spaces ?? []), created];
+      const nextSession = { ...session, spaces: updatedSpaces };
+      setSession(nextSession);
+      handleSwitchSpace(created);
+    },
+    [handleSwitchSpace, session, setSession],
+  );
 
   const handleSelectAttention = useCallback(
     (item: AttentionItem) => {
@@ -371,7 +533,7 @@ export function WorkspaceApp() {
   }, []);
 
   const { data: models = [] } = useQuery({
-    queryKey: ["models", session?.tenantId],
+    queryKey: ["models", session?.tenantId, session?.principalId],
     queryFn: () => fetchModels(session!),
     enabled: !!session,
   });
@@ -388,7 +550,7 @@ export function WorkspaceApp() {
     isLoading: conversationsLoading,
     isError: conversationsError,
   } = useQuery({
-    queryKey: ["conversations", session?.tenantId, session?.workspaceId],
+    queryKey: ["conversations", session?.tenantId, session?.principalId, session?.workspaceId],
     queryFn: () => fetchConversations(session!),
     enabled: !!session,
   });
@@ -416,9 +578,12 @@ export function WorkspaceApp() {
           archive_recall: enabled,
           project_memory: enabled,
         });
+        setSendError(null);
         await queryClient.invalidateQueries({
-          queryKey: ["conversations", session.tenantId, session.workspaceId],
+          queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
         });
+      } catch {
+        setSendError("未能更新记忆设置，请检查连接后重试。");
       } finally {
         setUpdatingMemoryPolicy(false);
       }
@@ -539,18 +704,33 @@ export function WorkspaceApp() {
         } else if (evt.event_type === "RunCompleted") {
           const finalStatus = String(evt.payload.status ?? "COMPLETED");
           const currentTrace = useWorkspaceStore.getState().runs[branchId]?.liveTrace ?? [];
+          const completedDurationMs =
+            typeof evt.payload.duration_ms === "number" ? evt.payload.duration_ms : null;
+          const completedUsage =
+            evt.payload.usage && typeof evt.payload.usage === "object"
+              ? (evt.payload.usage as TokenUsage)
+              : null;
           if (currentTrace.length > 0) {
             queryClient.setQueryData(
-              ["run-trace", runId],
-              currentTrace
-                .map((item) => ({ ...item, active: false }))
-                .filter((item) => (item.kind === "thinking" ? item.text.trim().length > 0 : item.summary.trim().length > 0)),
+              ["run-trace", session.tenantId, session.principalId, runId],
+              {
+                run_id: runId,
+                status: finalStatus,
+                duration_ms: completedDurationMs,
+                usage: completedUsage,
+                items: currentTrace
+                  .map((item) => ({ ...item, active: false }))
+                  .filter((item) => (item.kind === "thinking" ? item.text.trim().length > 0 : item.summary.trim().length > 0)),
+              },
             );
           }
           setRunStatus(finalStatus, null);
           const refreshMessages = queryClient.refetchQueries({ queryKey: ["messages", branchId] });
+          void queryClient.invalidateQueries({ queryKey: ["run-trace", session.tenantId, session.principalId, runId] });
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
-          void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.workspaceId] });
+          void queryClient.invalidateQueries({
+            queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+          });
           if (finalStatus === "COMPLETED") {
             void refreshMessages.finally(() => {
               patchRun(branchId, runId, () => emptyRun);
@@ -697,6 +877,7 @@ export function WorkspaceApp() {
         const created = await createConversation(session, {
           model_id: selectedModelId,
           permission_mode: permissionMode,
+          project_id: activeProjectId,
           memory_policy: {
             global_read: draftGlobalMemory,
             global_write: draftGlobalMemory,
@@ -708,7 +889,7 @@ export function WorkspaceApp() {
         branchId = created.default_branch_id;
         if (useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
         setActiveConversation(convId, branchId, true);
-        void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.workspaceId] });
+        void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId] });
       }
 
 
@@ -928,9 +1109,63 @@ export function WorkspaceApp() {
         />
 
         <div className="mt-4 flex-1 overflow-y-auto px-2.5">
-          <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">最近对话</div>
+          {projects.length > 0 && (
+            <div className="mb-4" data-testid="sidebar-projects-section">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+                <span>项目</span>
+                <button
+                  type="button"
+                  aria-label="新建项目"
+                  onClick={() => void handleCreateProject()}
+                  className="rounded px-1 text-[11px] hover:bg-muted hover:text-foreground"
+                >
+                  +
+                </button>
+              </div>
+              <div className="space-y-0.5">
+                {projects.map((proj) => (
+                  <div
+                    key={proj.project_id}
+                    className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm transition-colors ${
+                      activeProjectId === proj.project_id
+                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNavOpen(false);
+                        setActiveView("chat");
+                        setActiveProjectId((cur) => (cur === proj.project_id ? null : proj.project_id));
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <FolderKanban className="size-3.5 shrink-0" />
+                      <span className="truncate">{proj.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`配置项目 ${proj.name}`}
+                      onClick={() => openProjectDrawer(proj.project_id)}
+                      className="rounded p-1 text-muted-foreground opacity-70 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100"
+                    >
+                      <SlidersHorizontal className="size-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+            {activeProject ? `${activeProject.name} · 对话` : "最近对话"}
+          </div>
           <div className="space-y-0.5">
-            {conversations.map((conv) => (
+            {(activeProjectId
+              ? conversations.filter((c) => c.project_id === activeProjectId)
+              : conversations
+            ).map((conv) => (
               <button
                 key={conv.conversation_id}
                 type="button"
@@ -949,6 +1184,11 @@ export function WorkspaceApp() {
 
         <SidebarUserMenu
           session={session}
+          onSwitchSpace={(sp) => {
+            setNavOpen(false);
+            handleSwitchSpace(sp);
+          }}
+          onCreateSpace={handleCreateSpace}
           onOpenSettings={(tab) => {
             setNavOpen(false);
             openSettings(tab ? { initialTab: tab } : undefined);
@@ -1147,7 +1387,18 @@ export function WorkspaceApp() {
                       </div>
                     ) : (
                       <div className="space-y-3">
-                        {msg.run_id && session && <RunTrace session={session} runId={msg.run_id} />}
+                        {msg.run_id && session && (
+                          <RunTrace
+                            session={session}
+                            runId={msg.run_id}
+                            durationMs={msg.duration_ms}
+                            onSelectSource={(citation, siblings) => {
+                              setProjectDrawerId(null);
+                              setInspectedArtifact(null);
+                              setInspectedCitation(citation, siblings);
+                            }}
+                          />
+                        )}
                         <AssistantMessageContent
                           session={session}
                           runId={msg.run_id}
@@ -1176,16 +1427,61 @@ export function WorkspaceApp() {
                       </div>
                     )}
                   </div>
-                  {msg.role !== "system" && (
-                    <div className={msg.role === "user" ? "flex items-center justify-end gap-0.5" : "flex items-center gap-0.5"}>
-                      {msg.content && <CopyMessageButton text={msg.content} />}
-                      <button type="button" title="从这里创建分支" aria-label="从这里创建分支"
-                        onClick={() => void fork(msg.node_id)}
-                        className="rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-                        <GitBranch className="size-4" />
-                      </button>
-                    </div>
-                  )}
+                  {msg.role !== "system" && (() => {
+                    const ts = formatMessageTimestamp(msg.created_at);
+                    const totalTokens =
+                      msg.usage?.total_tokens ??
+                      ((msg.usage?.input_tokens ?? 0) + (msg.usage?.output_tokens ?? 0) || null);
+                    const tokenTitle = msg.usage
+                      ? [
+                          msg.usage.input_tokens ? `输入 ${msg.usage.input_tokens.toLocaleString()}` : "",
+                          msg.usage.output_tokens ? `输出 ${msg.usage.output_tokens.toLocaleString()}` : "",
+                          msg.usage.reasoning_tokens ? `思考 ${msg.usage.reasoning_tokens.toLocaleString()}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : "";
+                    return (
+                      <div
+                        className={
+                          msg.role === "user"
+                            ? "flex items-center justify-end gap-1.5"
+                            : "flex flex-wrap items-center gap-1.5"
+                        }
+                      >
+                        <div className="flex items-center gap-0.5">
+                          {msg.content && <CopyMessageButton text={msg.content} />}
+                          <button
+                            type="button"
+                            title="从这里创建分支"
+                            aria-label="从这里创建分支"
+                            onClick={() => void fork(msg.node_id)}
+                            className="rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                          >
+                            <GitBranch className="size-4" />
+                          </button>
+                        </div>
+                        {ts.label && (
+                          <time
+                            dateTime={msg.created_at}
+                            title={ts.full}
+                            className="text-sm leading-4 tabular-nums text-muted-foreground"
+                          >
+                            {ts.label}
+                          </time>
+                        )}
+                        {msg.role === "assistant" && totalTokens != null && totalTokens > 0 && (
+                          <span
+                            title={tokenTitle || undefined}
+                            data-testid="message-token-usage"
+                            className="text-sm leading-4 tabular-nums text-muted-foreground"
+                          >
+                            · {formatTokenCount(totalTokens)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                   </MessageScrollerItem>
                 ))}
 
@@ -1195,8 +1491,29 @@ export function WorkspaceApp() {
                   <div className="space-y-3" data-testid="active-run-surface">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       {isRunning ? (
-                        <AiStatus state={mapPhaseToAiStatus(activityPhase, activeRunStatus)}
-                          label={activitySummary || "正在处理任务"} />
+                        liveTrace.length === 0 ? (
+                          <AiStatus
+                            state={mapPhaseToAiStatus(activityPhase, activeRunStatus)}
+                            label="执行中···"
+                            className="h-6 gap-1.5 text-xs"
+                          />
+                        ) : (
+                          <div className="min-w-0 flex-1">
+                            {session && !pendingInteraction && (
+                              <RunTrace
+                                session={session}
+                                runId={activeRunId}
+                                liveItems={liveTrace}
+                                active={isRunning}
+                                onSelectSource={(citation, siblings) => {
+                                  setProjectDrawerId(null);
+                                  setInspectedArtifact(null);
+                                  setInspectedCitation(citation, siblings);
+                                }}
+                              />
+                            )}
+                          </div>
+                        )
                       ) : !pendingInteraction && (
                         <span role="status" className="text-sm text-muted-foreground">
                           {activeRunStatus === "PAUSED" ? "任务已暂停"
@@ -1233,8 +1550,18 @@ export function WorkspaceApp() {
                       )}
                     </div>
 
-                    {session && !pendingInteraction && (
-                      <RunTrace session={session} runId={activeRunId} liveItems={liveTrace} active={isRunning} />
+                    {!isRunning && session && !pendingInteraction && (
+                      <RunTrace
+                        session={session}
+                        runId={activeRunId}
+                        liveItems={liveTrace}
+                        active={false}
+                        onSelectSource={(citation, siblings) => {
+                          setProjectDrawerId(null);
+                          setInspectedArtifact(null);
+                          setInspectedCitation(citation, siblings);
+                        }}
+                      />
                     )}
 
                     {(activeRunStatus === "WAITING_APPROVAL" || activeRunStatus === "WAITING_INPUT") && (
@@ -1265,7 +1592,7 @@ export function WorkspaceApp() {
 
             {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox */}
             <div className="px-1 pb-[max(env(safe-area-inset-bottom),0.5rem)] pt-2 sm:px-4 sm:pb-6" onPaste={handlePaste}>
-              <div className="mx-auto w-full max-w-3xl">
+              <div className="mx-auto w-[560px] max-w-full">
                 <AttachmentTray
                   attachments={attachments}
                   onRemove={removeAttachment}
@@ -1280,10 +1607,26 @@ export function WorkspaceApp() {
                 )}
                 {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
-                {(selectedSpace ||
+                {(activeProject ||
+                  selectedSpace ||
                   globalMemoryEnabled !== savedDefaults.defaultGlobalMemory ||
                   permissionMode !== savedDefaults.defaultPermissionMode) && (
                   <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="composer-deviation-pills">
+                    {activeProject && (
+                      <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
+                        <button type="button" className="truncate py-1.5" onClick={() => openProjectDrawer(activeProject.project_id)}>
+                          项目 · {activeProject.name}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="退出当前项目上下文"
+                          className="ml-1.5 p-1 text-muted-foreground hover:text-foreground"
+                          onClick={() => setActiveProjectId(null)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
                     {selectedSpace && (
                       <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
                         <button type="button" className="truncate py-1.5" onClick={() => void pickKnowledge()}>
@@ -1378,15 +1721,15 @@ export function WorkspaceApp() {
         </div>
       </main>
 
-      {/* Optional Right Inspector — closed by default, opens when clicking an Artifact or Inline Citation */}
-      {session && inspectedArtifact && (
+      {/* Optional Right Inspector — mutually exclusive: at most ONE right drawer open at a time */}
+      {session && inspectedArtifact && !inspectedCitation && !drawerProject && (
         <ArtifactInspector
           session={session}
           artifact={inspectedArtifact}
           onClose={() => setInspectedArtifact(null)}
         />
       )}
-      {session && inspectedCitation && (
+      {session && inspectedCitation && !drawerProject && (
         <CitationPreviewDrawer
           session={session}
           citation={inspectedCitation.active}
@@ -1394,6 +1737,18 @@ export function WorkspaceApp() {
           jumpNonce={inspectedCitation.nonce}
           onSelectSibling={(next) => setInspectedCitation(next, inspectedCitation.siblings)}
           onClose={() => setInspectedCitation(null)}
+        />
+      )}
+      {session && drawerProject && (
+        <ProjectDrawer
+          session={session}
+          project={drawerProject}
+          onClose={() => setProjectDrawerId(null)}
+          onProjectUpdated={() => void refetchProjects()}
+          onProjectArchived={(pid) => {
+            if (activeProjectId === pid) setActiveProjectId(null);
+            void refetchProjects();
+          }}
         />
       )}
 
@@ -1405,6 +1760,7 @@ export function WorkspaceApp() {
         loading={conversationsLoading}
         error={conversationsError ? "无法加载对话" : null}
         onNewChat={startNewConversation}
+        onNewProject={() => void handleCreateProject()}
         onOpenLibrary={() => setActiveView("library")}
         onOpenSettings={() => openSettings()}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}

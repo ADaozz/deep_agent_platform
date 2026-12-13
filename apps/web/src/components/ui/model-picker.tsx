@@ -8,7 +8,6 @@ import {
     useReducedMotion,
     type AnimationPlaybackControls,
     type Transition,
-    type Variants,
 } from 'motion/react'
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
@@ -41,12 +40,6 @@ const SLIDE: Transition = { type: 'spring', duration: 0.3, bounce: 0.12 }
 const TRACK: Transition = { type: 'spring', duration: 0.18, bounce: 0 }
 const ROLL: Transition = { type: 'spring', duration: 0.42, bounce: 0.1 }
 const INSTANT: Transition = { duration: 0 }
-
-const swapVariants: Variants = {
-    enter: { opacity: 0, scale: 0.5, filter: 'blur(4px)' },
-    center: { opacity: 1, scale: 1, filter: 'blur(0px)' },
-    exit: { opacity: 0, scale: 0.5, filter: 'blur(4px)' },
-}
 
 function RollingText({ text, roll }: { text: string; roll: boolean }) {
     // letters keep their identity by occurrence, so the ones two names share slide into place instead of rolling
@@ -128,7 +121,7 @@ function ModelPicker({
 
     const rootRef = useRef<HTMLDivElement>(null)
     const triggerRef = useRef<HTMLButtonElement>(null)
-    const triggerIconRef = useRef<HTMLSpanElement>(null)
+    const triggerAnchorRef = useRef<HTMLSpanElement>(null)
     const surfaceRef = useRef<HTMLDivElement>(null)
     const contentRef = useRef<HTMLDivElement>(null)
     const listRef = useRef<HTMLDivElement>(null)
@@ -183,11 +176,11 @@ function ModelPicker({
     useLayoutEffect(() => {
         const root = rootRef.current
         const trigger = triggerRef.current
-        const pillIcon = triggerIconRef.current
+        const pillAnchor = triggerAnchorRef.current
         const surface = surfaceRef.current
         const content = contentRef.current
         const list = listRef.current
-        if (phase === 'closed' || !root || !trigger || !pillIcon || !surface || !content || !list) {
+        if (phase === 'closed' || !root || !trigger || !pillAnchor || !surface || !content || !list) {
             return
         }
 
@@ -199,16 +192,16 @@ function ModelPicker({
         // screen rects include any zoom or scale above the picker, while offsets and styles are in local pixels
         const scale = rootRect.width / root.offsetWidth || 1
 
-        // the content offset that sits a row's icon and center exactly on the pill's
+        // the content offset that sits a row's name and center directly on the trigger pill's
         const alignTo = (row: Element | null | undefined): Point | null => {
-            const icon = row?.querySelector('[data-slot="model-picker-icon"]')
-            if (!row || !icon) {
+            const target = row?.querySelector('[data-slot="model-picker-name"]') ?? row
+            if (!row || !target) {
                 return null
             }
             const box = content.getBoundingClientRect()
             const rowRect = row.getBoundingClientRect()
             return {
-                x: (pillIcon.getBoundingClientRect().left - rootRect.left - (icon.getBoundingClientRect().left - box.left)) / scale,
+                x: (pillAnchor.getBoundingClientRect().left - rootRect.left - (target.getBoundingClientRect().left - box.left)) / scale,
                 y: pillHeight / 2 - (rowRect.top + rowRect.height / 2 - box.top) / scale,
             }
         }
@@ -436,22 +429,9 @@ function ModelPicker({
                     phase !== 'closed' && 'opacity-0',
                 )}
             >
-                <span ref={triggerIconRef} className="grid size-4 shrink-0 place-items-center">
-                    <AnimatePresence mode="popLayout" initial={false}>
-                        <motion.span
-                            key={selected.id}
-                            variants={swapVariants}
-                            initial="enter"
-                            animate="center"
-                            exit="exit"
-                            transition={roll ? ROLL : INSTANT}
-                            className="col-start-1 row-start-1 grid size-4 place-items-center"
-                        >
-                            {selected.icon}
-                        </motion.span>
-                    </AnimatePresence>
+                <span ref={triggerAnchorRef} className="inline-flex min-w-0 items-center">
+                    <RollingText text={selected.name} roll={roll} />
                 </span>
-                <RollingText text={selected.name} roll={roll} />
                 <motion.span
                     className="grid place-items-center"
                     animate={{ opacity: phase === 'closed' ? 0.45 : 0 }}
@@ -547,7 +527,7 @@ function ModelPicker({
                                                 >
                                                     {model.icon}
                                                 </span>
-                                                <span className="relative min-w-0 flex-1 truncate">{model.name}</span>
+                                                <span data-slot="model-picker-name" className="relative min-w-0 flex-1 truncate">{model.name}</span>
                                                 {isSelected && (
                                                     <Check
                                                         className={cn(

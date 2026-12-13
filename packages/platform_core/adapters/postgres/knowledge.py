@@ -10,10 +10,22 @@ from sqlalchemy import text
 from packages.platform_core.domain.identity import ResourceNotFoundError
 
 _VISIBLE = """
-FROM artifact.files f JOIN identity.workspaces w USING (workspace_id,tenant_id)
-WHERE f.status='ready' AND f.owner_principal_id=:owner
-AND ((:include_base AND f.source='upload') OR EXISTS
-    (SELECT FROM knowledge.members m WHERE m.space_id = ANY(CAST(:space_ids AS text[])) AND m.file_id=f.file_id))
+FROM artifact.files f
+LEFT JOIN identity.workspaces w ON w.workspace_id = f.workspace_id AND w.tenant_id = f.tenant_id
+WHERE f.status='ready'
+AND (
+    (:include_base AND f.owner_principal_id=:owner AND f.source='upload' AND w.workspace_id IS NOT NULL)
+    OR EXISTS (
+        SELECT 1 FROM knowledge.members m
+        JOIN knowledge.spaces s
+          ON s.tenant_id = m.tenant_id
+         AND s.principal_id = m.principal_id
+         AND s.space_id = m.space_id
+        WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
+          AND m.file_id = f.file_id
+          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility = 'tenant')
+    )
+)
 """
 
 
@@ -34,15 +46,22 @@ class KnowledgeIndex:
             return [
                 dict(r)
                 for r in conn.execute(
-                    text("SELECT space_id,name FROM knowledge.spaces ORDER BY name,space_id")
+                    text(
+                        "SELECT space_id, name, visibility, principal_id AS owner_principal_id "
+                        "FROM knowledge.spaces ORDER BY visibility DESC, name, space_id"
+                    )
                 ).mappings()
             ]
 
-    def create(self, ctx, name):
-        row = {"space_id": uuid.uuid4().hex, "name": name}
+    def create(self, ctx, name, *, visibility: str = "personal"):
+        vis = "tenant" if visibility == "tenant" else "personal"
+        row = {"space_id": uuid.uuid4().hex, "name": name, "visibility": vis, "owner_principal_id": ctx.principal_id}
         with self.db.tenant_transaction(ctx) as conn:
             conn.execute(
-                text("INSERT INTO knowledge.spaces VALUES (:tenant,:owner,:space_id,:name)"),
+                text(
+                    "INSERT INTO knowledge.spaces(tenant_id, principal_id, space_id, name, visibility) "
+                    "VALUES (:tenant, :owner, :space_id, :name, :visibility)"
+                ),
                 dict(row, tenant=ctx.tenant_id, owner=ctx.principal_id),
             )
         return row
@@ -61,6 +80,12 @@ class KnowledgeIndex:
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
         self.require_space(ctx, space_id)
         with self.db.tenant_transaction(ctx) as conn:
+            space_row = conn.execute(
+                text("SELECT principal_id, name, visibility FROM knowledge.spaces WHERE space_id = :id"),
+                {"id": space_id},
+            ).mappings().first()
+            if not space_row:
+                raise ResourceNotFoundError("Knowledge space not found")
             conn.execute(
                 text("""
                 INSERT INTO knowledge.project_spaces(tenant_id, principal_id, project_id, space_id)
@@ -69,13 +94,17 @@ class KnowledgeIndex:
                 """),
                 {
                     "tenant": ctx.tenant_id,
-                    "owner": ctx.principal_id,
+                    "owner": space_row["principal_id"],
                     "project_id": project_id,
                     "space_id": space_id,
                 },
             )
-            name = conn.scalar(text("SELECT name FROM knowledge.spaces WHERE space_id=:id"), {"id": space_id})
-        return {"project_id": project_id, "space_id": space_id, "name": str(name or "")}
+        return {
+            "project_id": project_id,
+            "space_id": space_id,
+            "name": str(space_row["name"] or ""),
+            "visibility": str(space_row["visibility"] or "personal"),
+        }
 
     def unbind_project_space(self, ctx, project_id: str, space_id: str) -> None:
         with self.db.tenant_transaction(ctx) as conn:
@@ -93,14 +122,14 @@ class KnowledgeIndex:
                 dict(r)
                 for r in conn.execute(
                     text("""
-                    SELECT s.space_id, s.name
+                    SELECT s.space_id, s.name, s.visibility
                     FROM knowledge.project_spaces ps
                     JOIN knowledge.spaces s
                       ON s.tenant_id = ps.tenant_id
                      AND s.principal_id = ps.principal_id
                      AND s.space_id = ps.space_id
                     WHERE ps.project_id = :project_id
-                    ORDER BY s.name, s.space_id
+                    ORDER BY s.visibility DESC, s.name, s.space_id
                     """),
                     {"project_id": project_id},
                 ).mappings()
@@ -128,12 +157,22 @@ class KnowledgeIndex:
     def include(self, ctx, space, file_id):
         self.require_space(ctx, space)
         with self.db.tenant_transaction(ctx) as conn:
+            space_row = conn.execute(
+                text("SELECT principal_id, visibility FROM knowledge.spaces WHERE space_id = :id"),
+                {"id": space},
+            ).mappings().first()
+            if not space_row:
+                raise ResourceNotFoundError("Knowledge space not found")
+            if space_row["principal_id"] != ctx.principal_id and ctx.role.value != "org_admin":
+                from packages.platform_core.domain.identity import AuthorizationError
+
+                raise AuthorizationError("Only space owner or organization admin can modify shared knowledge spaces")
             conn.execute(
                 text("""
                 INSERT INTO knowledge.members VALUES (:tenant,:owner,:space,:file)
                 ON CONFLICT DO NOTHING
             """),
-                {"tenant": ctx.tenant_id, "owner": ctx.principal_id, "space": space, "file": file_id},
+                {"tenant": ctx.tenant_id, "owner": space_row["principal_id"], "space": space, "file": file_id},
             )
 
     def documents(self, ctx, space):
@@ -148,9 +187,9 @@ class KnowledgeIndex:
                         """
                 SELECT f.file_id,f.filename,f.size_bytes,f.sha256 AS version_id,
                     COALESCE((SELECT CASE WHEN i.state='parsing' AND i.updated_at < now()-interval '10 minutes' THEN 'interrupted' ELSE i.state END FROM knowledge.ingestion i
-                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256),'pending') AS state,
+                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256 ORDER BY i.updated_at DESC LIMIT 1),'pending') AS state,
                     COALESCE((SELECT i.chunks FROM knowledge.ingestion i
-                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256),0) AS chunks,
+                              WHERE i.file_id=f.file_id AND i.version_id=f.sha256 ORDER BY i.updated_at DESC LIMIT 1),0) AS chunks,
                     EXISTS(
                     SELECT FROM knowledge.chunks c WHERE c.file_id=f.file_id AND c.version_id=f.sha256
                 ) AS indexed
@@ -480,18 +519,34 @@ class KnowledgeIndex:
                 JOIN knowledge.chunks c ON c.file_id=split_part(s.id,'/',1)
                   AND c.version_id=split_part(s.id,'/',2) AND c.ordinal=split_part(s.id,'/',3)::int
                 JOIN artifact.files f ON f.file_id=c.file_id AND f.sha256=c.version_id AND f.status='ready'
-                JOIN identity.workspaces w ON w.workspace_id=f.workspace_id AND w.tenant_id=f.tenant_id
-                WHERE r.run_id=:run AND f.owner_principal_id=:owner
+                LEFT JOIN identity.workspaces w ON w.workspace_id=f.workspace_id AND w.tenant_id=f.tenant_id
+                WHERE r.run_id=:run
                   AND (
                     (r.knowledge_space_id IS NOT NULL AND (
-                      (r.knowledge_space_id='base' AND f.source='upload')
-                      OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id=r.knowledge_space_id
-                                 AND m.file_id=c.file_id)
+                      (r.knowledge_space_id='base' AND f.owner_principal_id=:owner AND f.source='upload' AND w.workspace_id IS NOT NULL)
+                      OR EXISTS (
+                        SELECT 1 FROM knowledge.members m
+                        JOIN knowledge.spaces s
+                          ON s.tenant_id = m.tenant_id
+                         AND s.principal_id = m.principal_id
+                         AND s.space_id = m.space_id
+                        WHERE m.space_id = r.knowledge_space_id
+                          AND m.file_id = c.file_id
+                          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility = 'tenant')
+                      )
                     ))
                     OR (r.knowledge_space_id IS NULL AND (
-                      (:include_base AND f.source='upload')
-                      OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
-                                 AND m.file_id=c.file_id)
+                      (:include_base AND f.owner_principal_id=:owner AND f.source='upload' AND w.workspace_id IS NOT NULL)
+                      OR EXISTS (
+                        SELECT 1 FROM knowledge.members m
+                        JOIN knowledge.spaces s
+                          ON s.tenant_id = m.tenant_id
+                         AND s.principal_id = m.principal_id
+                         AND s.space_id = m.space_id
+                        WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
+                          AND m.file_id = c.file_id
+                          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility = 'tenant')
+                      )
                     ))
                   )
                 ORDER BY s.n
@@ -526,7 +581,7 @@ class KnowledgeIndex:
                   WHERE strpos(body,term)>0
                 ), ranked AS (
                   SELECT file_id,ordinal,sum(ln(1+(SELECT count(*) FROM docs)::float/df)) AS score
-                  FROM matches GROUP BY file_id,ordinal ORDER BY score DESC,file_id,ordinal LIMIT 8
+                  FROM matches GROUP BY file_id,ordinal ORDER BY score DESC,file_id,ordinal LIMIT 12
                 )
                 SELECT f.filename,c.file_id,c.version_id,c.location,c.body AS text,
                        concat(c.file_id,'/',c.version_id,'/',c.ordinal) AS source_id
@@ -539,7 +594,10 @@ class KnowledgeIndex:
                         "owner": ctx.principal_id,
                         "include_base": include_base,
                         "space_ids": space_ids,
-                        "words": list(terms)[:32],
+                        "words": sorted(
+                            dict.fromkeys(terms),
+                            key=lambda w: (0 if (w.isascii() and any(ch.isdigit() for ch in w)) else (1 if w.isascii() else 2), -len(w)),
+                        )[:64],
                     },
                 ).mappings()
             ]

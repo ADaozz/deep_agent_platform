@@ -258,6 +258,34 @@ class PostgresTenantRepository:
             for r in rows
         ]
 
+    def remove_membership(self, ctx: TenantContext, target_principal_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("DELETE FROM identity.project_members WHERE principal_id = :pid"),
+                {"pid": target_principal_id},
+            )
+            conn.execute(
+                text(
+                    "UPDATE capability.connector_connections "
+                    "SET status = 'revoked', revoked_at = NOW(), updated_at = NOW() "
+                    "WHERE principal_id = :pid AND revoked_at IS NULL"
+                ),
+                {"pid": target_principal_id},
+            )
+            conn.execute(
+                text(
+                    "UPDATE capability.connector_grants "
+                    "SET revoked_at = NOW() "
+                    "WHERE principal_id = :pid AND revoked_at IS NULL"
+                ),
+                {"pid": target_principal_id},
+            )
+            res = conn.execute(
+                text("DELETE FROM identity.memberships WHERE principal_id = :pid"),
+                {"pid": target_principal_id},
+            )
+            return res.rowcount > 0
+
 
 class PostgresWorkspaceRepository:
     def __init__(self, db: PostgresDatabase) -> None:
@@ -327,7 +355,7 @@ class PostgresProjectRepository:
                     """
                     INSERT INTO identity.projects (project_id, tenant_id, workspace_id, name, description)
                     VALUES (:pid, :tid, :wid, :name, :desc)
-                    RETURNING project_id, tenant_id, workspace_id, name, description, created_at
+                    RETURNING project_id, tenant_id, workspace_id, name, description, archived, created_at
                     """
                 ),
                 {
@@ -358,31 +386,99 @@ class PostgresProjectRepository:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(
-                    "SELECT project_id, tenant_id, workspace_id, name, description, created_at "
+                    "SELECT project_id, tenant_id, workspace_id, name, description, archived, created_at "
                     "FROM identity.projects WHERE project_id = :pid"
                 ),
                 {"pid": project_id},
             ).mappings().first()
         return self._to_entity(row) if row else None
 
-    def list_projects(self, ctx: TenantContext, *, workspace_id: str | None = None) -> list[Project]:
+    def list_projects(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str | None = None,
+        include_archived: bool = False,
+    ) -> list[Project]:
+        archive_filter = "" if include_archived else " AND archived = false"
         with self._db.tenant_transaction(ctx) as conn:
             if workspace_id is not None:
                 rows = conn.execute(
                     text(
-                        "SELECT project_id, tenant_id, workspace_id, name, description, created_at "
-                        "FROM identity.projects WHERE workspace_id = :wid ORDER BY created_at"
+                        "SELECT project_id, tenant_id, workspace_id, name, description, archived, created_at "
+                        f"FROM identity.projects WHERE workspace_id = :wid{archive_filter} ORDER BY created_at"
                     ),
                     {"wid": workspace_id},
                 ).mappings().all()
             else:
+                where_sql = "" if include_archived else "WHERE archived = false "
                 rows = conn.execute(
                     text(
-                        "SELECT project_id, tenant_id, workspace_id, name, description, created_at "
-                        "FROM identity.projects ORDER BY created_at"
+                        "SELECT project_id, tenant_id, workspace_id, name, description, archived, created_at "
+                        f"FROM identity.projects {where_sql}ORDER BY created_at"
                     )
                 ).mappings().all()
         return [self._to_entity(r) for r in rows]
+
+    def update_project(
+        self,
+        ctx: TenantContext,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        archived: bool | None = None,
+    ) -> Project | None:
+        sets = ["updated_at = NOW()"]
+        params: dict[str, Any] = {"pid": project_id}
+        if name is not None:
+            sets.append("name = :name")
+            params["name"] = name
+        if description is not None:
+            sets.append("description = :desc")
+            params["desc"] = description
+        if archived is not None:
+            sets.append("archived = :archived")
+            sets.append("archived_at = CASE WHEN :archived THEN NOW() ELSE NULL END")
+            params["archived"] = archived
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    f"UPDATE identity.projects SET {', '.join(sets)} "
+                    "WHERE project_id = :pid "
+                    "RETURNING project_id, tenant_id, workspace_id, name, description, archived, created_at"
+                ),
+                params,
+            ).mappings().first()
+        return self._to_entity(row) if row else None
+
+    def list_project_members(self, ctx: TenantContext, project_id: str) -> list[ProjectMember]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT project_id, tenant_id, principal_id, role, created_at "
+                    "FROM identity.project_members WHERE project_id = :pid ORDER BY created_at"
+                ),
+                {"pid": project_id},
+            ).mappings().all()
+        return [
+            ProjectMember(
+                project_id=r["project_id"],
+                tenant_id=r["tenant_id"],
+                principal_id=r["principal_id"],
+                role=ProjectRole(r["role"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def remove_project_member(self, ctx: TenantContext, project_id: str, principal_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text("DELETE FROM identity.project_members WHERE project_id = :pid AND principal_id = :uid"),
+                {"pid": project_id, "uid": principal_id},
+            )
+            return res.rowcount > 0
 
     def get_project_member(self, ctx: TenantContext, project_id: str, principal_id: str) -> ProjectMember | None:
         with self._db.tenant_transaction(ctx) as conn:
@@ -437,6 +533,7 @@ class PostgresProjectRepository:
             workspace_id=row["workspace_id"],
             name=row["name"],
             description=row["description"],
+            archived=bool(row.get("archived", False)),
             created_at=row["created_at"],
         )
 

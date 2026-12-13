@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from packages.platform_core.adapters.models.catalog_factory import PlatformModel
@@ -18,6 +19,8 @@ class PlatformSettings(BaseSettings):
     retrieval_port: int = 39141
     retrieval_generation: str = "qwen3-embedding-0.6b-97b0c614-bm25-v1"
     models: tuple[PlatformModel, ...] = ()
+    deepseek_api_key: str | None = Field(default=None, repr=False)
+    web_search_trust_env: bool = False
     model_config = SettingsConfigDict(env_prefix="DAP_", env_file=".env", extra="ignore")
 
     # PostgreSQL 17 (NOBYPASSRLS app role)
@@ -71,6 +74,11 @@ class PlatformSettings(BaseSettings):
     def dev_token_enabled(self) -> bool:
         return bool(self.environment == "development" and self.enable_dev_auth
                     and not self.oidc_jwks_url and self.oidc_hmac_secret)
+
+    def resolved_deepseek_api_key(self) -> str:
+        if self.deepseek_api_key and self.deepseek_api_key.strip():
+            return self.deepseek_api_key.strip()
+        return (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 
     def resolved_openbao_token(self) -> str:
         if self.openbao_token:

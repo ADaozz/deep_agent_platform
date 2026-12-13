@@ -1,5 +1,13 @@
 /** Typed API client & SSE PresentationEvent stream consumer with Last-Event-ID reconnect. */
 
+export interface TenantSpace {
+  tenant_id: string;
+  role: string;
+  tenant_name: string;
+  tenant_slug: string;
+  workspace_id: string;
+}
+
 export interface AuthSession {
   token: string;
   principalId: string;
@@ -7,6 +15,24 @@ export interface AuthSession {
   displayName: string;
   tenantId: string;
   workspaceId: string;
+  tenantName?: string;
+  role?: string;
+  spaces?: TenantSpace[];
+}
+
+export interface ProjectItem {
+  project_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  name: string;
+  description: string;
+  archived?: boolean;
+}
+
+export interface ProjectMemberItem {
+  project_id: string;
+  principal_id: string;
+  role: "project_admin" | "editor" | "viewer";
 }
 
 export interface ModelItem {
@@ -73,6 +99,19 @@ export interface MessageAttachment {
   size_bytes: number;
 }
 
+export interface TokenUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  reasoning_tokens?: number;
+}
+
+export interface FileDiffSummary {
+  filename: string;
+  added: number;
+  removed: number;
+}
+
 export interface MessageItem {
   references?: Record<string, string>;
   node_id: string;
@@ -82,6 +121,8 @@ export interface MessageItem {
   run_id: string | null;
   attachments: MessageAttachment[];
   created_at: string;
+  duration_ms?: number | null;
+  usage?: TokenUsage | null;
 }
 
 export interface PendingToolCall {
@@ -95,6 +136,7 @@ export interface AttentionItem {
   item_id: string;
   kind: "approval" | "human_input" | "run_failed" | "connector_auth";
   summary: string;
+  tenant_id?: string;
   conversation_id?: string;
   conversation_title?: string;
   branch_id?: string;
@@ -244,28 +286,55 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     principal_id: string;
     email: string;
     display_name: string;
-    memberships: Array<{ tenant_id: string; role: string }>;
+    memberships: Array<{
+      tenant_id: string;
+      role: string;
+      tenant_name?: string;
+      tenant_slug?: string;
+      workspace_id?: string;
+    }>;
   }>(`${API_BASE}/me`, {
     headers: { Authorization: `Bearer ${token}` },
   });
 
-  let tenantId = me.memberships[0]?.tenant_id;
-  let workspaceId = "";
+  let spaces: TenantSpace[] = me.memberships.map((m) => ({
+    tenant_id: m.tenant_id,
+    role: m.role,
+    tenant_name: m.tenant_name || m.tenant_id,
+    tenant_slug: m.tenant_slug || "",
+    workspace_id: m.workspace_id || "",
+  }));
+
+  let activeSpace = spaces[0];
+  if (typeof window !== "undefined" && spaces.length > 0) {
+    const savedTid = window.localStorage.getItem("dap.activeSpaceId");
+    const matched = spaces.find((s) => s.tenant_id === savedTid);
+    if (matched) activeSpace = matched;
+  }
+
+  let tenantId = activeSpace?.tenant_id;
+  let workspaceId = activeSpace?.workspace_id || "";
+  let tenantName = activeSpace?.tenant_name || "个人空间";
+  let role = activeSpace?.role || "org_admin";
 
   if (!tenantId) {
     const slug = `ws-${me.principal_id.slice(-8).toLowerCase()}`;
-    const created = await jsonRequest<{ tenant_id: string; personal_workspace_id: string }>(`${API_BASE}/tenants`, {
+    const created = await jsonRequest<{ tenant_id: string; name: string; slug: string; personal_workspace_id: string }>(`${API_BASE}/tenants`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ name: `${me.display_name} Workspace`, slug }),
     });
     tenantId = created.tenant_id;
     workspaceId = created.personal_workspace_id;
-  } else {
+    tenantName = created.name;
+    role = "org_admin";
+    spaces = [{ tenant_id: tenantId, role, tenant_name: tenantName, tenant_slug: created.slug, workspace_id: workspaceId }];
+  } else if (!workspaceId) {
     const workspaces = await jsonRequest<Array<{ workspace_id: string; kind: string }>>(`${API_BASE}/workspaces`, {
       headers: { Authorization: `Bearer ${token}`, "X-Tenant-Id": tenantId },
     });
     workspaceId = workspaces.find((w) => w.kind === "personal")?.workspace_id ?? workspaces[0]?.workspace_id ?? "";
+    spaces = spaces.map((s) => (s.tenant_id === tenantId ? { ...s, workspace_id: workspaceId } : s));
   }
 
   return {
@@ -275,7 +344,104 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     displayName: me.display_name,
     tenantId,
     workspaceId,
+    tenantName,
+    role,
+    spaces,
   };
+}
+
+export async function createTenantSpace(session: AuthSession, name: string): Promise<TenantSpace> {
+  const slug = `org-${Math.random().toString(36).slice(2, 10)}`;
+  const created = await jsonRequest<{ tenant_id: string; name: string; slug: string; personal_workspace_id: string }>(`${API_BASE}/tenants`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: name.trim(), slug }),
+  });
+  return {
+    tenant_id: created.tenant_id,
+    role: "org_admin",
+    tenant_name: created.name,
+    tenant_slug: created.slug,
+    workspace_id: created.personal_workspace_id,
+  };
+}
+
+export function fetchProjects(session: AuthSession, includeArchived = false): Promise<ProjectItem[]> {
+  const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+  if (includeArchived) qs.set("include_archived", "true");
+  return jsonRequest<ProjectItem[]>(`${API_BASE}/projects?${qs}`, { headers: authHeaders(session) });
+}
+
+export function createProject(session: AuthSession, name: string): Promise<ProjectItem> {
+  return jsonRequest<ProjectItem>(`${API_BASE}/projects`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ workspace_id: session.workspaceId, name: name.trim(), description: "" }),
+  });
+}
+
+export function updateProject(
+  session: AuthSession,
+  projectId: string,
+  body: { name?: string; description?: string; archived?: boolean },
+): Promise<ProjectItem> {
+  return jsonRequest<ProjectItem>(`${API_BASE}/projects/${projectId}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function fetchProjectFiles(session: AuthSession, projectId: string): Promise<LibraryFile[]> {
+  return jsonRequest<LibraryFile[]>(`${API_BASE}/projects/${projectId}/files`, { headers: authHeaders(session) });
+}
+
+export async function attachProjectFile(session: AuthSession, projectId: string, fileId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/files/${fileId}`, {
+    method: "PUT",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export async function detachProjectFile(session: AuthSession, projectId: string, fileId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/files/${fileId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export function fetchProjectMembers(session: AuthSession, projectId: string): Promise<ProjectMemberItem[]> {
+  return jsonRequest<ProjectMemberItem[]>(`${API_BASE}/projects/${projectId}/members`, { headers: authHeaders(session) });
+}
+
+export async function removeProjectMember(session: AuthSession, projectId: string, principalId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/members/${principalId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export function fetchProjectKnowledgeSpaces(session: AuthSession, projectId: string): Promise<Array<{ space_id: string; name: string; visibility?: string }>> {
+  return jsonRequest(`${API_BASE}/knowledge/projects/${projectId}/spaces`, { headers: authHeaders(session) });
+}
+
+export async function bindProjectKnowledgeSpace(session: AuthSession, projectId: string, spaceId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/knowledge/projects/${projectId}/spaces/${spaceId}`, {
+    method: "PUT",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export async function unbindProjectKnowledgeSpace(session: AuthSession, projectId: string, spaceId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/knowledge/projects/${projectId}/spaces/${spaceId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
 }
 
 export function fetchModels(session: AuthSession): Promise<ModelItem[]> {
@@ -289,7 +455,7 @@ export function fetchConversations(session: AuthSession): Promise<ConversationIt
 
 export function createConversation(
   session: AuthSession,
-  params: { title?: string; model_id?: string; permission_mode?: string; memory_policy?: MemoryPolicyPayload },
+  params: { title?: string; model_id?: string; permission_mode?: string; project_id?: string | null; memory_policy?: MemoryPolicyPayload },
 ): Promise<ConversationItem> {
   return jsonRequest<ConversationItem>(`${API_BASE}/conversations`, {
     method: "POST",
@@ -299,6 +465,7 @@ export function createConversation(
       title: params.title ?? "New Conversation",
       model_id: params.model_id ?? "default",
       permission_mode: params.permission_mode ?? "ask",
+      ...(params.project_id ? { project_id: params.project_id } : {}),
       ...(params.memory_policy ? { memory_policy: params.memory_policy } : {}),
     }),
   });
@@ -457,11 +624,39 @@ export function fetchAuthorizedBlob(session: AuthSession, url: string): Promise<
   });
 }
 
+export interface SearchSourceRef {
+  id: string;
+  kind: "file" | "web";
+  title: string;
+  url?: string;
+  file_id?: string | null;
+  version_id?: string | null;
+  location?: string | null;
+  snippet?: string | null;
+  favicon?: string | null;
+}
+
 export interface RunTraceStep {
   kind: "step";
+  step_id?: string;
+  tool_name?: string;
   sequence: number;
   summary: string;
   phase: string;
+  active: boolean;
+  file_diffs?: FileDiffSummary[];
+}
+
+export interface RunTraceSearch {
+  kind: "search";
+  sequence: number;
+  search_id: string;
+  search_kind: "file" | "web";
+  status: "searching" | "done" | "error" | "cancelled";
+  summary: string;
+  phase: string;
+  source_refs: SearchSourceRef[];
+  source_count: number;
   active: boolean;
 }
 
@@ -473,7 +668,19 @@ export interface RunTraceThinking {
   active: boolean;
 }
 
-export type RunTraceItem = RunTraceStep | RunTraceThinking;
+export type RunTraceItem = RunTraceStep | RunTraceThinking | RunTraceSearch;
+
+function mergeSearchSources(existing: SearchSourceRef[], incoming: SearchSourceRef[]): SearchSourceRef[] {
+  const seen = new Set<string>();
+  const out: SearchSourceRef[] = [];
+  for (const ref of [...existing, ...incoming]) {
+    if (!ref?.id || seen.has(ref.id)) continue;
+    seen.add(ref.id);
+    out.push(ref);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
 
 /** Apply a single live PresentationEvent to the chronological RunTrace timeline. */
 export function applyPresentationEventToTrace(
@@ -511,35 +718,134 @@ export function applyPresentationEventToTrace(
     if (!summary) return items;
     const phase = String(evt.payload.phase ?? "");
     const active = Boolean(evt.payload.active);
+    const searchId = String(evt.payload.search_id ?? "").trim();
+    if (searchId) {
+      const searchKind: "file" | "web" = evt.payload.search_kind === "web" ? "web" : "file";
+      const rawStatus = String(evt.payload.status ?? (active ? "searching" : "done"));
+      const status: RunTraceSearch["status"] =
+        rawStatus === "searching" || rawStatus === "error" || rawStatus === "cancelled" ? rawStatus : "done";
+      const incomingRefs = Array.isArray(evt.payload.source_refs)
+        ? (evt.payload.source_refs as SearchSourceRef[])
+        : [];
+      const sourceCount = Number(evt.payload.source_count ?? incomingRefs.length) || incomingRefs.length;
+      const copy = items.map((item) => ({ ...item }));
+      const idx = copy.findIndex((item) => item.kind === "search" && item.search_id === searchId);
+      if (idx !== -1) {
+        const prev = copy[idx] as RunTraceSearch;
+        const merged = mergeSearchSources(prev.source_refs ?? [], incomingRefs);
+        copy[idx] = {
+          ...prev,
+          summary,
+          status,
+          active,
+          source_refs: merged,
+          source_count: Math.max(sourceCount, merged.length),
+        };
+        return copy;
+      }
+      copy.push({
+        kind: "search",
+        sequence: evt.sequence,
+        search_id: searchId,
+        search_kind: searchKind,
+        status,
+        summary,
+        phase: phase || "searching",
+        source_refs: incomingRefs,
+        source_count: Math.max(sourceCount, incomingRefs.length),
+        active,
+      });
+      return copy.slice(-60);
+    }
     const copy = items.map((item) => ({ ...item }));
+    const stepId = String(evt.payload.step_id ?? "").trim();
+    const toolName = String(evt.payload.tool_name ?? "").trim() || undefined;
+    const fileDiffs = Array.isArray(evt.payload.file_diffs)
+      ? (evt.payload.file_diffs as FileDiffSummary[])
+      : undefined;
+
+    if (stepId) {
+      const idx = copy.findIndex((item) => item.kind === "step" && item.step_id === stepId);
+      if (idx !== -1) {
+        const prev = copy[idx] as RunTraceStep;
+        copy[idx] = {
+          ...prev,
+          summary,
+          phase: phase || prev.phase,
+          active,
+          ...(fileDiffs !== undefined ? { file_diffs: fileDiffs } : {}),
+        };
+        return copy;
+      }
+      copy.push({
+        kind: "step",
+        step_id: stepId,
+        tool_name: toolName,
+        sequence: evt.sequence,
+        summary,
+        phase,
+        active,
+        ...(fileDiffs ? { file_diffs: fileDiffs } : {}),
+      });
+      return copy.slice(-60);
+    }
+
     if (!active) {
       for (let i = copy.length - 1; i >= 0; i -= 1) {
         const prev = copy[i];
-        if (prev.kind === "step" && prev.phase === phase && prev.active) {
+        if (prev.kind === "step" && !prev.step_id && prev.phase === phase && prev.active) {
           prev.summary = summary;
           prev.active = false;
+          if (fileDiffs) prev.file_diffs = fileDiffs;
           return copy;
         }
       }
     }
     const tail = copy.at(-1);
-    if (tail && tail.kind === "step" && tail.summary === summary) {
+    if (tail && tail.kind === "step" && !tail.step_id && tail.summary === summary) {
       tail.active = active;
       return copy;
     }
-    copy.push({ kind: "step", sequence: evt.sequence, summary, phase, active });
+    copy.push({
+      kind: "step",
+      sequence: evt.sequence,
+      summary,
+      phase,
+      active,
+      ...(fileDiffs ? { file_diffs: fileDiffs } : {}),
+    });
     return copy.slice(-60);
   }
 
   return items;
 }
 
-/** Fetch chronological Level-1 trace items (steps + collapsible thinking) without MessageDeltas. */
-export async function fetchRunTrace(session: AuthSession, runId: string): Promise<RunTraceItem[]> {
-  const data = await jsonRequest<{ items?: RunTraceItem[] }>(`${API_BASE}/runs/${runId}/trace`, {
+export interface RunTraceDetail {
+  run_id: string;
+  status: string;
+  duration_ms?: number | null;
+  usage?: TokenUsage | null;
+  items: RunTraceItem[];
+}
+
+/** Fetch chronological Level-1 trace items + elapsed duration & usage without MessageDeltas. */
+export async function fetchRunTraceDetail(session: AuthSession, runId: string): Promise<RunTraceDetail> {
+  const data = await jsonRequest<Partial<RunTraceDetail>>(`${API_BASE}/runs/${runId}/trace`, {
     headers: authHeaders(session),
   });
-  return Array.isArray(data.items) ? data.items : [];
+  return {
+    run_id: data.run_id ?? runId,
+    status: data.status ?? "COMPLETED",
+    duration_ms: typeof data.duration_ms === "number" ? data.duration_ms : null,
+    usage: data.usage ?? null,
+    items: Array.isArray(data.items) ? data.items : [],
+  };
+}
+
+/** Fetch chronological Level-1 trace items (steps + collapsible thinking) without MessageDeltas. */
+export async function fetchRunTrace(session: AuthSession, runId: string): Promise<RunTraceItem[]> {
+  const detail = await fetchRunTraceDetail(session, runId);
+  return detail.items;
 }
 
 /** Stream SSE PresentationEvents using fetch with automatic Last-Event-ID reconnect & sequence dedup. */
@@ -688,7 +994,7 @@ export function fetchGraph(session: AuthSession, conversation: string) {
   return jsonRequest<GraphMessage[]>(`${API_BASE}/conversations/${conversation}/graph`, { headers: authHeaders(session) });
 }
 
-export interface KnowledgeSpace { space_id: string; name: string }
+export interface KnowledgeSpace { space_id: string; name: string; visibility?: "personal" | "tenant" }
 interface IndexedDocument {
   file_id: string;
   filename: string;

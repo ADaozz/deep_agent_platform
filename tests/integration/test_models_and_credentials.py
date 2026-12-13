@@ -6,7 +6,7 @@ import json
 import threading
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,10 +27,10 @@ class _LocalOpenAIServer:
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 auth = self.headers.get("Authorization", "")
                 token = auth.removeprefix("Bearer ").strip()
                 server_ref.seen_tokens.append(token)
@@ -64,8 +64,8 @@ class _LocalOpenAIServer:
                         "model": body.get("model", "custom-model"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                    self.wfile.write(f"data: {json.dumps(done_chunk)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.write(f"data: {json.dumps(done_chunk)}\n\n".encode())
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.send_response(200)
@@ -87,11 +87,11 @@ class _LocalOpenAIServer:
         self.base_url = f"http://127.0.0.1:{self._httpd.server_port}/v1"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
-    def __enter__(self) -> _LocalOpenAIServer:
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -101,8 +101,11 @@ def test_online_model_config_credential_rotation_and_real_chat_run() -> None:
     """Case 1: Create credential in OpenBao, bind online model config, test connectivity, rotate key, run Agent."""
     container = build_container(PlatformSettings(knowledge_model_id=None))
     try:
-        with _LocalOpenAIServer({"sk-initial-v1"}) as srv:
-            with TestClient(create_app(container)) as client_a, TestClient(create_app(container)) as client_b:
+        with (
+            _LocalOpenAIServer({"sk-initial-v1"}) as srv,
+            TestClient(create_app(container)) as client_a,
+            TestClient(create_app(container)) as client_b,
+        ):
                 ws_a = login(client_a)
                 login(client_b)
 

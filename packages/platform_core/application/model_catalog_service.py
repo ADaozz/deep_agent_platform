@@ -46,6 +46,13 @@ def _to_profile(cfg: ModelConfig, *, api_key: str, headers: dict[str, str] | Non
     source = cfg.provider
     if source == "openai_compatible" and "opencode.ai/inference/go" in cfg.base_url:
         source = "opencode-go"
+    effective_headers = dict(headers or {})
+    if source == "opencode-go":
+        lower_keys = {k.lower() for k in effective_headers}
+        if "x-opencode-session" not in lower_keys:
+            effective_headers["x-opencode-session"] = "{session_id}"
+        if "user-agent" not in lower_keys:
+            effective_headers["User-Agent"] = "deep-agent/0.4.0"
     return ModelProfile(
         id=cfg.model_id,
         model=cfg.model_name,
@@ -56,7 +63,7 @@ def _to_profile(cfg: ModelConfig, *, api_key: str, headers: dict[str, str] | Non
         input=modalities,  # type: ignore[arg-type]
         context_window=cfg.context_window,
         reasoning_efforts=tuple(cfg.reasoning_efforts),
-        headers=tuple((headers or {}).items()),
+        headers=tuple(effective_headers.items()),
     )
 
 

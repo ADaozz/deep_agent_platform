@@ -20,7 +20,7 @@ from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.application.agent_run_service import serialize_presentation_event
 from packages.platform_core.domain.conversations import GraphNode, RunCommandType
-from packages.runtime_adapter.event_projector import project_run_trace
+from packages.runtime_adapter.event_projector import extract_run_telemetry, project_run_trace
 
 router = APIRouter(prefix="/api/v1", tags=["v1-agent"])
 
@@ -86,6 +86,17 @@ class CompareRequest(BaseModel):
 class ReferenceRequest(BaseModel):
     target_head: str = Field(min_length=1, max_length=128)
     sources: dict[str, str] = Field(min_length=1, max_length=16)
+
+
+class PrepareConvergenceRequest(BaseModel):
+    mode: str = Field(default="synthesis", pattern="^(reference|synthesis|adopt|apply)$")
+    source_branch_ids: list[str] = Field(min_length=1, max_length=20)
+    summary: str = Field(default="", max_length=8000)
+
+
+class CommitConvergenceRequest(BaseModel):
+    summary: str = Field(default="", max_length=8000)
+    conflict_resolutions: dict[str, str] = Field(default_factory=dict)
 
 
 class UpdateBranchRequest(BaseModel):
@@ -462,6 +473,48 @@ def commit_reference(
     return {"node_id": node.node_id}
 
 
+@router.post("/branches/{branch_id}/converge/prepare", status_code=201)
+def prepare_branch_convergence(
+    branch_id: str,
+    body: PrepareConvergenceRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.agent_run_service.prepare_convergence(
+        ctx,
+        target_branch_id=branch_id,
+        source_branch_ids=body.source_branch_ids,
+        mode=body.mode,
+        summary=body.summary,
+    )
+
+
+@router.post("/branches/{branch_id}/converge/{convergence_id}/commit")
+def commit_branch_convergence(
+    branch_id: str,
+    convergence_id: str,
+    body: CommitConvergenceRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.agent_run_service.commit_convergence(
+        ctx,
+        target_branch_id=branch_id,
+        convergence_id=convergence_id,
+        summary=body.summary,
+        conflict_resolutions=body.conflict_resolutions,
+    )
+
+
+@router.get("/branches/{branch_id}/convergences")
+def list_branch_convergences_endpoint(
+    branch_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> list[dict[str, Any]]:
+    return container.agent_run_service.list_convergences(ctx, branch_id)
+
+
 @router.patch("/branches/{branch_id}")
 def update_branch(
     branch_id: str, body: UpdateBranchRequest, ctx: TenantCtxDep, container: ContainerDep,
@@ -478,7 +531,41 @@ def fork_branch(branch_id: str, body: ForkRequest, ctx: TenantCtxDep, container:
 
 @router.get("/branches/{branch_id}/messages")
 def list_branch_messages(branch_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    from sqlalchemy import text
+
     msgs = container.agent_run_service.list_messages(ctx, branch_id)
+    run_ids = list({m.run_id for m in msgs if m.run_id})
+    run_meta: dict[str, dict[str, Any]] = {}
+    if run_ids:
+        with container.db.tenant_transaction(ctx) as conn:
+            run_rows = conn.execute(
+                text(
+                    """
+                    SELECT r.run_id, r.started_at, r.completed_at, r.created_at,
+                           e.payload AS completed_payload
+                    FROM runtime.runs r
+                    LEFT JOIN LATERAL (
+                        SELECT payload FROM runtime.run_events
+                        WHERE run_id = r.run_id AND event_type = 'RunCompleted'
+                        ORDER BY sequence DESC LIMIT 1
+                    ) e ON TRUE
+                    WHERE r.run_id = ANY(CAST(:rids AS text[]))
+                    """
+                ),
+                {"rids": run_ids},
+            ).mappings().all()
+            for r in run_rows:
+                completed_payload = r["completed_payload"] if isinstance(r["completed_payload"], dict) else {}
+                usage = completed_payload.get("usage") if isinstance(completed_payload.get("usage"), dict) else None
+                dur_ms = completed_payload.get("duration_ms")
+                if not isinstance(dur_ms, (int, float)):
+                    start_dt = r["started_at"] or r["created_at"]
+                    end_dt = r["completed_at"]
+                    dur_ms = int(max(0.0, (end_dt - start_dt).total_seconds() * 1000)) if start_dt and end_dt else None
+                run_meta[str(r["run_id"])] = {
+                    "duration_ms": int(dur_ms) if isinstance(dur_ms, (int, float)) else None,
+                    "usage": usage,
+                }
     return [
         {
             "node_id": m.node_id,
@@ -497,6 +584,8 @@ def list_branch_messages(branch_id: str, ctx: TenantCtxDep, container: Container
                 for a in m.attachments
             ],
             "created_at": m.created_at.isoformat(),
+            **({"duration_ms": run_meta[m.run_id]["duration_ms"]} if m.run_id and m.run_id in run_meta and run_meta[m.run_id]["duration_ms"] is not None else {}),
+            **({"usage": run_meta[m.run_id]["usage"]} if m.run_id and m.run_id in run_meta and run_meta[m.run_id]["usage"] is not None else {}),
         }
         for m in msgs
     ]
@@ -537,13 +626,97 @@ def get_run(run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str
 
 @router.get("/runs/{run_id}/trace")
 def get_run_trace(run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    """Return Level-1 chronological execution trace (steps + collapsible thinking rounds) without MessageDeltas."""
+    """Return Level-1 chronological execution trace (steps + collapsible thinking rounds) with elapsed duration & usage."""
     run = container.agent_run_service.get_run(ctx, run_id)
     events = container.agent_run_service.list_run_events(ctx, run.run_id, after_sequence=0)
+    usage, event_duration_ms = extract_run_telemetry(events)
+    start_dt = run.started_at or run.created_at
+    computed_ms = (
+        int(max(0.0, (run.completed_at - start_dt).total_seconds() * 1000))
+        if run.completed_at and start_dt
+        else None
+    )
+    duration_ms = computed_ms if computed_ms is not None else event_duration_ms
+    items = project_run_trace(events, is_active=run.status not in _SSE_TERMINAL_STATES)
+
+    # Hydrate authorized file source refs (file_id / version_id / snippets) for file-search capsules,
+    # including legacy runs stored before search_id / source_refs were persisted.
+    needs_file_sources = any(
+        item.get("kind") == "search"
+        and item.get("search_kind") == "file"
+        and (
+            (not item.get("source_refs") and int(item.get("source_count") or 0) > 0)
+            or any(not ref.get("file_id") for ref in (item.get("source_refs") or []))
+        )
+        for item in items
+    )
+    if needs_file_sources and getattr(container, "knowledge_service", None) is not None:
+        allowed_spaces = container.agent_run_service.resolve_run_knowledge_spaces(ctx, run)
+        run_sources = (
+            container.knowledge_service.index.sources(ctx, run.run_id, allowed_spaces=allowed_spaces)
+            if allowed_spaces
+            else []
+        )
+        by_name_loc: dict[tuple[str, str], dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        hydrated_all: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for idx, hit in enumerate(run_sources):
+            fid = str(hit.get("file_id") or "").strip()
+            vid = str(hit.get("version_id") or "").strip()
+            fname = str(hit.get("filename") or "").strip()
+            loc = str(hit.get("location") or "").strip()
+            snippet = str(hit.get("text") or "").strip()
+            if fname:
+                by_name.setdefault(fname, hit)
+                if loc:
+                    by_name_loc.setdefault((fname, loc), hit)
+            dedup_key = (fid or fname, loc)
+            if not (fid or fname) or dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            hydrated_all.append(
+                {
+                    "id": f"file:{fid or fname}:{loc or idx}",
+                    "kind": "file",
+                    "title": fname or fid,
+                    "file_id": fid or None,
+                    "version_id": vid or None,
+                    "location": loc or None,
+                    "snippet": snippet[:160] if snippet else None,
+                }
+            )
+            if len(hydrated_all) >= 20:
+                break
+        for item in items:
+            if item.get("kind") != "search" or item.get("search_kind") != "file":
+                continue
+            refs = item.get("source_refs") or []
+            if not refs and int(item.get("source_count") or 0) > 0 and hydrated_all:
+                item["source_refs"] = list(hydrated_all)
+                item["source_count"] = max(int(item.get("source_count") or 0), len(hydrated_all))
+            elif refs:
+                enriched: list[dict[str, Any]] = []
+                for ref in refs:
+                    updated = dict(ref)
+                    if not updated.get("file_id"):
+                        title = str(updated.get("title") or "").strip()
+                        loc = str(updated.get("location") or "").strip()
+                        match = by_name_loc.get((title, loc)) or by_name.get(title)
+                        if match is not None:
+                            updated["file_id"] = str(match.get("file_id") or "") or None
+                            updated["version_id"] = str(match.get("version_id") or "") or None
+                    enriched.append(updated)
+                item["source_refs"] = enriched
+
     return {
         "run_id": run.run_id,
         "status": run.status.value,
-        "items": project_run_trace(events, is_active=run.status not in _SSE_TERMINAL_STATES),
+        "started_at": start_dt.isoformat() if start_dt else None,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "duration_ms": duration_ms,
+        "usage": usage,
+        "items": items,
     }
 
 
@@ -769,24 +942,26 @@ def download_artifact(artifact_id: str, ctx: TenantCtxDep, container: ContainerD
 # ---------------------------------------------------------------------------
 
 
-def _dismiss_cache_key(ctx: TenantCtxDep, item_id: str) -> str:
-    return f"attention:dismissed:{ctx.principal_id}:{item_id}"
-
-
 @router.get("/attention")
 def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
-    """Aggregate persisted L3 items genuinely requiring this user's action (RLS-isolated, deduplicated)."""
+    """Aggregate persisted L3 items genuinely requiring this user's action (RLS-isolated, deduplicated).
+
+    Rules:
+    - Auto-recoverable states (e.g. CLEANUP_PENDING) NEVER appear in attention.
+    - Dismissed failed runs are filtered in SQL via `runtime.attention_dismissals` BEFORE LIMIT so counts never drift.
+    - Expired/errored connectors are surfaced ONLY when referenced by an active/blocked/recent failed run.
+    """
     from sqlalchemy import text
 
     items: list[dict[str, Any]] = []
     with container.db.tenant_transaction(ctx) as conn:
-        # 1. Active WAITING_APPROVAL / WAITING_INPUT runs + latest unread FAILED/CLEANUP_PENDING run per branch.
+        # 1. Active WAITING_APPROVAL / WAITING_INPUT runs + latest undismissed FAILED run per branch.
         run_rows = conn.execute(
             text(
                 """
                 WITH latest_per_branch AS (
                     SELECT DISTINCT ON (r.branch_id)
-                        r.run_id, r.conversation_id, r.branch_id, r.status,
+                        r.run_id, r.tenant_id, r.conversation_id, r.branch_id, r.status,
                         r.pending_interaction, r.error_message, r.updated_at,
                         c.title AS conversation_title,
                         b.name AS branch_name, b.is_default AS branch_is_default
@@ -797,10 +972,19 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                       AND b.archived = false
                     ORDER BY r.branch_id, r.created_at DESC
                 )
-                SELECT * FROM latest_per_branch
-                WHERE status IN ('WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED', 'CLEANUP_PENDING')
-                ORDER BY updated_at DESC
-                LIMIT 40
+                SELECT l.* FROM latest_per_branch l
+                WHERE l.status IN ('WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED')
+                  AND (
+                      l.status <> 'FAILED'
+                      OR NOT EXISTS (
+                          SELECT 1 FROM runtime.attention_dismissals d
+                          WHERE d.tenant_id = l.tenant_id
+                            AND d.principal_id = :pid
+                            AND d.item_id = 'run:' || l.run_id
+                      )
+                  )
+                ORDER BY l.updated_at DESC
+                LIMIT 50
                 """
             ),
             {"pid": ctx.principal_id},
@@ -810,9 +994,7 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
             run_id = str(row["run_id"])
             status = str(row["status"])
             item_id = f"run:{run_id}"
-            if status in {"FAILED", "CLEANUP_PENDING"}:
-                if container.cache_service.get(ctx, _dismiss_cache_key(ctx, item_id)) is not None:
-                    continue
+            if status == "FAILED":
                 kind = "run_failed"
                 summary = "任务未完成，需要核对后重试"
                 dismissible = True
@@ -842,6 +1024,7 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                     "item_id": item_id,
                     "kind": kind,
                     "summary": summary,
+                    "tenant_id": str(row["tenant_id"]),
                     "conversation_id": str(row["conversation_id"]),
                     "conversation_title": str(row["conversation_title"] or "未命名对话"),
                     "branch_id": str(row["branch_id"]),
@@ -852,12 +1035,12 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                 }
             )
 
-        # 2. Expired or errored personal connector connections on enabled installations.
+        # 2. Expired or errored personal connector connections ONLY if used by an active/blocked/recent failed run.
         conn_rows = conn.execute(
             text(
                 """
                 SELECT cc.connection_id, cc.installation_id, cc.status, cc.updated_at,
-                       cd.display_name
+                       cd.display_name, cd.slug
                 FROM capability.connector_connections cc
                 JOIN capability.connector_installations ci ON ci.installation_id = cc.installation_id
                 JOIN capability.connector_definitions cd ON cd.definition_id = ci.definition_id
@@ -866,6 +1049,17 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                   AND cc.status IN ('expired', 'error')
                   AND ci.enabled = true AND ci.revoked_at IS NULL
                   AND cd.enabled = true AND cd.deleted_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM runtime.runs r
+                      WHERE r.principal_id = :pid
+                        AND r.status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED')
+                        AND r.updated_at >= NOW() - INTERVAL '24 hours'
+                        AND (
+                            (r.connector_calls ? ci.installation_id)
+                            OR COALESCE(r.error_message, '') ILIKE ('%' || ci.installation_id || '%')
+                            OR COALESCE(r.error_message, '') ILIKE ('%' || cd.slug || '%')
+                        )
+                  )
                 ORDER BY cc.updated_at DESC
                 LIMIT 10
                 """
@@ -881,6 +1075,7 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                     "item_id": item_id,
                     "kind": "connector_auth",
                     "summary": f"授权已失效：请重新连接 {row['display_name']}",
+                    "tenant_id": ctx.tenant_id,
                     "installation_id": str(row["installation_id"]),
                     "dismissible": False,
                     "updated_at": row["updated_at"].isoformat(),
@@ -893,8 +1088,21 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
 
 @router.post("/attention/{item_id:path}/dismiss", status_code=204)
 def dismiss_attention_item(item_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
-    """Dismiss a dismissible L3 attention item (such as an acknowledged failed run)."""
+    """Persistently dismiss a dismissible L3 attention item (such as an acknowledged failed run)."""
+    from sqlalchemy import text
+
     if not item_id.startswith("run:"):
         raise HTTPException(status_code=400, detail="Only failed run notifications can be dismissed")
-    container.cache_service.set(ctx, _dismiss_cache_key(ctx, item_id), "1", ttl_seconds=30 * 86400)
+    with container.db.tenant_transaction(ctx) as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO runtime.attention_dismissals (tenant_id, principal_id, item_id, dismissed_at)
+                VALUES (:tid, :pid, :iid, NOW())
+                ON CONFLICT (tenant_id, principal_id, item_id)
+                DO UPDATE SET dismissed_at = NOW()
+                """
+            ),
+            {"tid": ctx.tenant_id, "pid": ctx.principal_id, "iid": item_id},
+        )
     return Response(status_code=204)

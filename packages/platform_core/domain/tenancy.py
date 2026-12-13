@@ -57,6 +57,7 @@ class Project:
     workspace_id: str
     name: str
     description: str = ""
+    archived: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 

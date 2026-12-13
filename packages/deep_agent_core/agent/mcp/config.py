@@ -1,0 +1,251 @@
+"""Parse and atomically store ~/.deep-agent/mcp.json (no plaintext secrets)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import shlex
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from agent.core.io_atomic import atomic_write_text as _core_atomic_write_text, read_private_text
+from agent.core.path_rules import valid_env_name
+from agent.mcp.contracts import valid_server_name
+
+
+class MCPConfigError(ValueError):
+    """The MCP catalog is missing a required field or has an illegal value."""
+
+
+class MCPAuthError(MCPConfigError):
+    """A server needs credentials that are missing or were not accepted."""
+
+
+_SECRET_FIELD = re.compile(r"(?i)token|secret|password|authorization|api_key|apikey")
+_URL_SECRET = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
+_SECRET_ARG = re.compile(r"(?i)^(?:--(?:token|access-token|api-key|api_key|password|secret|client-secret|header|auth|bearer)|-t)(?:=|$)")
+_ALLOWED_SERVER_FIELDS = frozenset({"auto_approve", "transport", "enabled", "url", "command", "args", "env_passthrough", "auth"})
+
+
+@dataclass(frozen=True)
+class MCPAuth:
+    type: str
+    token_env: str | None = None
+
+    def to_json(self) -> dict[str, str]:
+        return {"type": "bearer", "token_env": self.token_env or ""} if self.type == "bearer" else {"type": "oauth"}
+
+
+@dataclass(frozen=True)
+class MCPServerConfig:
+    name: str
+    transport: str
+    enabled: bool = True
+    url: str | None = None
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    env_passthrough: tuple[str, ...] = ()
+    auth: MCPAuth | None = None
+    auto_approve: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        body: dict[str, Any] = {"transport": self.transport, "enabled": self.enabled}
+        if self.auto_approve:
+            body["auto_approve"] = True
+        if self.transport == "streamable_http":
+            body["url"] = self.url
+            if self.auth is not None:
+                body["auth"] = self.auth.to_json()
+        else:
+            body["command"], body["args"] = self.command, list(self.args)
+            if self.env_passthrough:
+                body["env_passthrough"] = list(self.env_passthrough)
+        return body
+
+    def fingerprint(self) -> str:
+        return json.dumps(self.to_json(), sort_keys=True, ensure_ascii=False)
+
+
+@dataclass
+class MCPFile:
+    servers: dict[str, MCPServerConfig] = field(default_factory=dict)
+    invalid: dict[str, tuple[Any, str]] = field(default_factory=dict)
+    extras: dict[str, Any] = field(default_factory=dict)
+    fatal: str | None = None
+    enabled: bool = True
+
+    def to_json(self) -> dict[str, Any]:
+        servers = {n: s.to_json() for n, s in self.servers.items()}
+        for n, (raw, _) in self.invalid.items():
+            servers.setdefault(n, raw)
+        return {**self.extras, "enabled": self.enabled, "servers": servers}
+
+
+def parse_server(name: str, raw: Any) -> MCPServerConfig:
+    if not isinstance(raw, dict):
+        raise MCPConfigError(f"MCP server {name} must be an object")
+    if not valid_server_name(name):
+        raise MCPConfigError("MCP server name must start with a letter and contain only letters, digits, '_' or '-'")
+    _reject_secret_fields(name, raw)
+    if (transport := raw.get("transport")) not in {"streamable_http", "stdio"}:
+        raise MCPConfigError(f"MCP server {name} transport must be streamable_http or stdio")
+    if not isinstance(enabled := raw.get("enabled", True), bool):
+        raise MCPConfigError(f"MCP server {name} enabled must be a boolean")
+    if not isinstance(auto_approve := raw.get("auto_approve", False), bool):
+        raise MCPConfigError(f"MCP server {name} auto_approve must be a boolean")
+    if (unknown := set(raw) - _ALLOWED_SERVER_FIELDS):
+        raise MCPConfigError(f"MCP server {name} has unknown fields: {', '.join(sorted(unknown))}")
+    if transport == "streamable_http":
+        return MCPServerConfig(name=name, transport=transport, enabled=enabled, auto_approve=auto_approve, url=_http_url(name, raw.get("url")), auth=_auth(name, raw.get("auth")))
+    if raw.get("auth") is not None:
+        raise MCPConfigError(f"MCP server {name} uses stdio; pass secrets with env_passthrough instead of HTTP auth")
+    if raw.get("url"):
+        raise MCPConfigError(f"MCP server {name} uses stdio and cannot set url")
+    return MCPServerConfig(
+        name=name, transport="stdio", enabled=enabled, auto_approve=auto_approve,
+        command=_command(name, raw.get("command")), args=_args(name, raw.get("args", [])),
+        env_passthrough=_env_names(name, raw.get("env_passthrough", [])),
+    )
+
+
+def server_from_fields(
+    *, name: str, transport: str, url: str = "", command: str = "", args: list[str] | None = None,
+    env_passthrough: list[str] | None = None, auth_type: str = "none", token_env: str = "", enabled: bool = True,
+) -> MCPServerConfig:
+    body: dict[str, Any] = {"transport": transport, "enabled": enabled}
+    auth = (auth_type or "none").strip().lower()
+    if transport == "streamable_http":
+        body["url"] = url.strip()
+        if auth not in {"none", "bearer", "oauth"}:
+            raise MCPConfigError("auth_type must be none, bearer, or oauth")
+        if auth == "bearer":
+            body["auth"] = {"type": "bearer", "token_env": token_env.strip()}
+        elif auth == "oauth":
+            if token_env.strip():
+                raise MCPConfigError("OAuth does not take a token; leave token_env empty")
+            body["auth"] = {"type": "oauth"}
+    elif transport == "stdio":
+        cmd_text, argv = command.strip(), list(args or [])
+        if not argv and cmd_text:
+            try:
+                parts = shlex.split(cmd_text)
+            except ValueError as exc:
+                raise MCPConfigError(f"Cannot parse the stdio command: {exc}") from exc
+            if not parts:
+                raise MCPConfigError("stdio command is empty")
+            cmd_text, argv = parts[0], parts[1:]
+        body["command"], body["args"] = cmd_text, argv
+        if env_passthrough:
+            body["env_passthrough"] = list(env_passthrough)
+        if auth not in {"", "none"}:
+            raise MCPConfigError("stdio servers do not use HTTP auth; use env_passthrough for secrets")
+    return parse_server(name.strip(), body)
+
+
+def load_mcp_file(path: Path) -> MCPFile:
+    if not path.exists() and not path.is_symlink():
+        return MCPFile()
+    try:
+        text = read_private_text(path)
+    except OSError as exc:
+        return MCPFile(fatal=f"Cannot read MCP config: {exc.strerror or exc}")
+    except UnicodeError:
+        return MCPFile(fatal="MCP config is not valid UTF-8")
+    if not text.strip():
+        return MCPFile(fatal="MCP config is empty")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return MCPFile(fatal=f"MCP config is not valid JSON ({exc.lineno}:{exc.colno})")
+    if not isinstance(data, dict):
+        return MCPFile(fatal="MCP config must be a JSON object")
+    if not isinstance(servers_raw := data.get("servers", {}), dict):
+        return MCPFile(fatal="MCP config field servers must be an object")
+    enabled = data.get("enabled", True)
+    if not isinstance(enabled, bool):
+        return MCPFile(fatal="MCP config field enabled must be a boolean")
+    parsed, invalid = {}, {}
+    for name, raw in servers_raw.items():
+        if not isinstance(name, str):
+            return MCPFile(fatal="MCP server names must be strings")
+        try:
+            parsed[name] = parse_server(name, raw)
+        except MCPConfigError as exc:
+            invalid[name] = (raw, str(exc))
+    return MCPFile(servers=parsed, invalid=invalid, extras={k: v for k, v in data.items() if k not in {"servers", "enabled"}}, enabled=enabled)
+
+
+def dumps_mcp_file(document: MCPFile) -> str:
+    return json.dumps(document.to_json(), indent=2, ensure_ascii=False) + "\n"
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    _core_atomic_write_text(path, text, mode=0o600)
+
+
+def _reject_secret_fields(name: str, raw: dict[str, Any]) -> None:
+    if isinstance(auth := raw.get("auth"), dict) and any(k not in {"type", "token_env"} and _SECRET_FIELD.search(str(k)) for k in auth):
+        raise MCPConfigError(f"MCP server {name} keeps a secret field in auth; store only token_env")
+    if isinstance(env := raw.get("env"), dict) and env:
+        raise MCPConfigError(f"MCP server {name} must not store environment values; use env_passthrough names")
+
+
+def _http_url(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not (url := value.strip()):
+        raise MCPConfigError(f"MCP server {name} requires an http(s) url")
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        raise MCPConfigError(f"MCP server {name} has an invalid URL authority") from None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise MCPConfigError(f"MCP server {name} url must be an http or https URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise MCPConfigError(f"MCP server {name} url must not carry userinfo credentials")
+    if _URL_SECRET.search(unquote(parsed.query)) or _URL_SECRET.search(url):
+        raise MCPConfigError(f"MCP server {name} url must not carry a token or key")
+    return url
+
+
+def _auth(name: str, value: Any) -> MCPAuth | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise MCPConfigError(f"MCP server {name} auth must be an object")
+    if (kind := value.get("type")) == "bearer":
+        if not isinstance(te := value.get("token_env"), str) or not valid_env_name(te):
+            raise MCPConfigError(f"MCP server {name} token_env must be an environment variable name")
+        return MCPAuth(type="bearer", token_env=te)
+    if kind == "oauth":
+        if "token_env" in value:
+            raise MCPConfigError(f"MCP server {name} OAuth auth cannot store token_env")
+        return MCPAuth(type="oauth")
+    raise MCPConfigError(f"MCP server {name} auth type must be bearer or oauth")
+
+
+def _command(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not (cmd := value.strip()):
+        raise MCPConfigError(f"MCP server {name} requires a stdio command")
+    if any(c.isspace() for c in cmd):
+        raise MCPConfigError(f"MCP server {name} command must be one executable, with arguments in args")
+    return cmd
+
+
+def _args(name: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(i, str) for i in value):
+        raise MCPConfigError(f"MCP server {name} args must be a list of strings")
+    if any(_SECRET_ARG.match(i) for i in value):
+        raise MCPConfigError(f"MCP server {name} args must not contain credential flags; use env_passthrough")
+    return tuple(value)
+
+
+def _env_names(name: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(i, str) and valid_env_name(i) for i in value):
+        raise MCPConfigError(f"MCP server {name} env_passthrough must be a list of environment variable names")
+    return tuple(value)

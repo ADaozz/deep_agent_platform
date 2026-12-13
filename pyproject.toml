@@ -37,7 +37,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-deep-agent-core = { path = "vendor/deep_agent_core-0.4.2-py3-none-any.whl" }
+deep-agent-core = { path = "packages/deep_agent_core", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = [
@@ -58,3 +58,4 @@ markers = [
 [tool.ruff]
 target-version = "py312"
 line-length = 120
+extend-exclude = ["packages/deep_agent_core"]

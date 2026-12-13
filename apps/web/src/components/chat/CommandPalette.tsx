@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings } from "lucide-react";
+import { FileText, FolderKanban, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings } from "lucide-react";
 import React from "react";
 
 import {
@@ -24,6 +24,7 @@ export function CommandPalette({
   loading = false,
   error,
   onNewChat,
+  onNewProject,
   onOpenLibrary,
   onOpenSettings,
   onToggleTheme,
@@ -38,6 +39,7 @@ export function CommandPalette({
   loading?: boolean;
   error?: string | null;
   onNewChat: () => void;
+  onNewProject?: () => void;
   onOpenLibrary: () => void;
   onOpenSettings?: () => void;
   onToggleTheme: () => void;
@@ -67,6 +69,12 @@ export function CommandPalette({
               <MessageSquarePlus />
               新建对话
             </CommandItem>
+            {onNewProject && (
+              <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onNewProject)}>
+                <FolderKanban />
+                新建项目
+              </CommandItem>
+            )}
             <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onOpenLibrary)}>
               <FolderOpen />
               文件库

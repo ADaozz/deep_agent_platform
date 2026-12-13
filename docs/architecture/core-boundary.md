@@ -1,6 +1,6 @@
 # Agent Core 与产品边界
 
-2026-12-12 复核采用上游独立双包构建。实现与验证见[报告](../acceptance/core-extraction-report.md)。下文保留设计阶段的候选路径。
+2026-12-13 更新：平台已将 `deep-agent-core` 收编为单仓本地可编辑包 `packages/deep_agent_core/`（移除 `vendor/*.whl`），支持单仓开发、热重载与全量 CI 验证，同时保持严格的零反向依赖与产品边界（Core 不导入 `packages.*`/`apps.*` 或任何 CLI 产品层）。历史提取报告见[报告](../acceptance/core-extraction-report.md)。
 
 ## 1. 目标
 

@@ -16,11 +16,11 @@ from packages.contracts.runtime import SkillPin
 from packages.platform_core.adapters import documents
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
-from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
 from packages.platform_core.adapters.models.retrieval import QwenRetrieval
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
 from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
 from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
+from packages.platform_core.adapters.postgres.branch_convergence import PostgresBranchConvergenceRepository
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.connectors import PostgresConnectorRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
@@ -28,7 +28,6 @@ from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
 from packages.platform_core.adapters.postgres.model_configs import PostgresModelConfigRepository
-from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
 from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresArtifactRepository,
     PostgresConversationRepository,
@@ -44,6 +43,7 @@ from packages.platform_core.adapters.postgres.repositories import (
     PostgresTenantRepository,
     PostgresWorkspaceRepository,
 )
+from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
 from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
@@ -248,6 +248,8 @@ def build_container(
         connector_service=connector_service,
         resolve_context=identity.worker_context,
         project_space_resolver=knowledge.bound_project_space_ids,
+        web_search_api_key_resolver=lambda _ctx: cfg.resolved_deepseek_api_key() or None,
+        web_search_trust_env=cfg.web_search_trust_env,
         dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
         vault=vault_adapter,
         tenancy=tenancy,
@@ -266,6 +268,7 @@ def build_container(
         checkpointer_factory=_make_checkpointer,
         archive_sink_factory=lambda ctx: PostgresArchiveSink(db, ctx),
         lease_provider_factory=_make_lease_provider,
+        branch_convergences=PostgresBranchConvergenceRepository(db),
     )
 
     return PlatformContainer(

@@ -1,11 +1,13 @@
 "use client";
 
 import {
+  Building2,
   Check,
   ChevronRight,
   CircleUserRound,
   LifeBuoy,
   LogOut,
+  Plus,
   Settings,
   SlidersHorizontal,
 } from "lucide-react";
@@ -13,11 +15,13 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { SettingsTab } from "@/features/settings/SettingsModal";
-import type { AuthSession } from "@/lib/api";
+import type { AuthSession, TenantSpace } from "@/lib/api";
 
 export interface SidebarUserMenuProps {
   session: AuthSession | null;
   spaceLabel?: string;
+  onSwitchSpace?: (space: TenantSpace) => void;
+  onCreateSpace?: (name: string) => Promise<void> | void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenAbout: () => void;
   onLogout?: () => void;
@@ -33,9 +37,18 @@ function getInitials(displayName: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
+function formatSpaceDisplayName(space: TenantSpace, index: number): string {
+  if (index === 0 && (space.tenant_slug.startsWith("ws-") || space.tenant_name.endsWith("Workspace"))) {
+    return "个人空间";
+  }
+  return space.tenant_name || "工作空间";
+}
+
 export function SidebarUserMenu({
   session,
-  spaceLabel = "个人空间",
+  spaceLabel,
+  onSwitchSpace,
+  onCreateSpace,
   onOpenSettings,
   onOpenAbout,
   onLogout,
@@ -44,8 +57,19 @@ export function SidebarUserMenu({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [busyCreate, setBusyCreate] = useState(false);
   const [anchorRect, setAnchorRect] = useState<DOMRect | null>(null);
   const [narrowViewport, setNarrowViewport] = useState(false);
+
+  const spaces = session?.spaces ?? [];
+  const activeSpaceIndex = spaces.findIndex((s) => s.tenant_id === session?.tenantId);
+  const resolvedSpaceLabel =
+    spaceLabel ??
+    (activeSpaceIndex >= 0
+      ? formatSpaceDisplayName(spaces[activeSpaceIndex], activeSpaceIndex)
+      : "个人空间");
 
   const displayName = session?.displayName ?? "正在连接...";
   const initials = getInitials(session?.displayName ?? "U");
@@ -54,6 +78,8 @@ export function SidebarUserMenu({
   const closeAll = useCallback(() => {
     setOpen(false);
     setAccountOpen(false);
+    setCreatingOrg(false);
+    setNewOrgName("");
   }, []);
 
   const syncPosition = useCallback(() => {
@@ -97,6 +123,18 @@ export function SidebarUserMenu({
     };
   }, [open, closeAll, syncPosition]);
 
+  const handleCreateOrg = async () => {
+    const trimmed = newOrgName.trim();
+    if (!trimmed || !onCreateSpace || busyCreate) return;
+    setBusyCreate(true);
+    try {
+      await onCreateSpace(trimmed);
+      closeAll();
+    } finally {
+      setBusyCreate(false);
+    }
+  };
+
   const popoverStyle: React.CSSProperties | undefined = anchorRect
     ? {
         position: "fixed",
@@ -106,28 +144,113 @@ export function SidebarUserMenu({
       }
     : undefined;
 
+  const renderedSpaces: TenantSpace[] =
+    spaces.length > 0
+      ? spaces
+      : session
+        ? [
+            {
+              tenant_id: session.tenantId,
+              role: session.role || "org_admin",
+              tenant_name: "个人账户",
+              tenant_slug: "ws-personal",
+              workspace_id: session.workspaceId,
+            },
+          ]
+        : [];
+
   const accountSubmenuCard = (
     <div
       role="menu"
       aria-label="账户与空间"
       data-testid="sidebar-account-submenu"
-      className="w-60 rounded-2xl border border-neutral-200/90 bg-white p-1.5 text-neutral-800 shadow-[0_12px_36px_rgba(0,0,0,0.14)] dark:border-neutral-700/70 dark:bg-[#232323] dark:text-neutral-100 dark:shadow-[0_14px_40px_rgba(0,0,0,0.55)]"
+      className="w-64 rounded-2xl border border-neutral-200/90 bg-white p-1.5 text-neutral-800 shadow-[0_12px_36px_rgba(0,0,0,0.14)] dark:border-neutral-700/70 dark:bg-[#232323] dark:text-neutral-100 dark:shadow-[0_14px_40px_rgba(0,0,0,0.55)]"
     >
       <div className="flex items-center gap-2.5 px-2.5 py-2 text-xs text-neutral-500 dark:text-neutral-400">
         <CircleUserRound className="size-4 shrink-0" />
         <span className="truncate">{email}</span>
       </div>
-      <div
-        role="menuitemradio"
-        aria-checked="true"
-        className="flex items-center gap-2.5 rounded-xl bg-neutral-100/90 px-2.5 py-2 text-sm text-neutral-900 dark:bg-white/10 dark:text-neutral-100"
-      >
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-[#c24136] text-[10px] font-semibold text-white">
-          {initials}
-        </span>
-        <span className="flex-1 truncate font-medium">个人账户</span>
-        <Check className="size-4 shrink-0 text-neutral-600 dark:text-neutral-200" />
+
+      <div className="max-h-56 space-y-0.5 overflow-y-auto">
+        {renderedSpaces.map((sp, idx) => {
+          const isCurrent = sp.tenant_id === session?.tenantId;
+          const isPersonal = idx === 0 && (sp.tenant_slug.startsWith("ws-") || sp.tenant_name.endsWith("Workspace"));
+          const label = isPersonal ? "个人账户" : sp.tenant_name;
+          return (
+            <button
+              key={sp.tenant_id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={isCurrent}
+              data-testid={`space-option-${sp.tenant_id}`}
+              onClick={() => {
+                if (!isCurrent && onSwitchSpace) {
+                  onSwitchSpace(sp);
+                }
+                closeAll();
+              }}
+              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
+                isCurrent
+                  ? "bg-neutral-100/90 text-neutral-900 dark:bg-white/10 dark:text-neutral-100"
+                  : "text-neutral-700 hover:bg-neutral-100/70 dark:text-neutral-200 dark:hover:bg-white/10"
+              }`}
+            >
+              {isPersonal ? (
+                <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-[#c24136] text-[10px] font-semibold text-white">
+                  {initials}
+                </span>
+              ) : (
+                <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-neutral-700 text-white dark:bg-neutral-600">
+                  <Building2 className="size-3.5" />
+                </span>
+              )}
+              <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+              {isCurrent && <Check className="size-4 shrink-0 text-neutral-600 dark:text-neutral-200" />}
+            </button>
+          );
+        })}
       </div>
+
+      {onCreateSpace && (
+        <>
+          <div className="my-1.5 border-t border-neutral-200/80 dark:border-white/10" />
+          {!creatingOrg ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setCreatingOrg(true)}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-neutral-700 transition-colors hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-white/10"
+            >
+              <Plus className="size-4 shrink-0" />
+              <span>新建组织空间</span>
+            </button>
+          ) : (
+            <form
+              className="flex items-center gap-1.5 px-1 py-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreateOrg();
+              }}
+            >
+              <input
+                type="text"
+                autoFocus
+                value={newOrgName}
+                onChange={(e) => setNewOrgName(e.target.value)}
+                placeholder="输入组织名称"
+                className="min-w-0 flex-1 rounded-lg border border-neutral-300 bg-transparent px-2 py-1 text-xs outline-none focus:border-neutral-500 dark:border-neutral-600"
+              />
+              <button
+                type="submit"
+                disabled={!newOrgName.trim() || busyCreate}
+                className="rounded-lg bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40 dark:bg-neutral-100 dark:text-neutral-900"
+              >
+                创建
+              </button>
+            </form>
+          )}
+        </>
+      )}
     </div>
   );
 
@@ -147,7 +270,7 @@ export function SidebarUserMenu({
             if (!narrowViewport) setAccountOpen(true);
           }}
           onMouseLeave={() => {
-            if (!narrowViewport) setAccountOpen(false);
+            if (!narrowViewport && !creatingOrg) setAccountOpen(false);
           }}
         >
           <button
@@ -170,7 +293,7 @@ export function SidebarUserMenu({
                 {displayName}
               </span>
               <span className="mt-0.5 block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
-                {spaceLabel}
+                {resolvedSpaceLabel}
               </span>
             </span>
             <ChevronRight className="size-4 shrink-0 text-neutral-400" />
@@ -182,16 +305,7 @@ export function SidebarUserMenu({
         </div>
 
         {accountOpen && narrowViewport && (
-          <div className="mt-1 rounded-xl bg-neutral-100/70 p-2 text-xs dark:bg-white/5">
-            <div className="flex items-center gap-2 text-neutral-500 dark:text-neutral-400">
-              <CircleUserRound className="size-3.5 shrink-0" />
-              <span className="truncate">{email}</span>
-            </div>
-            <div className="mt-1.5 flex items-center gap-2 font-medium text-neutral-800 dark:text-neutral-100">
-              <span>个人账户</span>
-              <Check className="ml-auto size-3.5" />
-            </div>
-          </div>
+          <div className="mt-1">{accountSubmenuCard}</div>
         )}
 
         <div className="my-1.5 border-t border-neutral-200/80 dark:border-white/10" />
@@ -280,7 +394,7 @@ export function SidebarUserMenu({
             {displayName}
           </span>
           <span className="mt-0.5 block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
-            {spaceLabel}
+            {resolvedSpaceLabel}
           </span>
         </span>
       </button>

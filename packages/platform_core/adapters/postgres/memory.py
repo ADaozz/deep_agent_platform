@@ -247,96 +247,6 @@ class PostgresMemoryRepository:
             ).mappings().all()
         return [_to_memory_item(r) for r in rows]
 
-    def search_active_hybrid(
-        self,
-        ctx: TenantContext,
-        *,
-        include_global: bool,
-        allowed_project_ids: Sequence[str] = (),
-        query: str,
-        query_terms: Sequence[str] = (),
-        query_embedding: Sequence[float] | None = None,
-        exact: bool = False,
-        limit: int = 32,
-    ) -> list[tuple[MemoryItem, float]]:
-        """Full-corpus hybrid retrieval (pgvector cosine + SQL lexical) without the 200-item recency blind spot."""
-        scope_clauses: list[str] = []
-        base_params: dict[str, Any] = {"lim": limit}
-        if include_global:
-            scope_clauses.append("scope = 'global'")
-        proj_list = list(dict.fromkeys(p for p in allowed_project_ids if p))
-        if proj_list:
-            scope_clauses.append("(scope = 'project' AND project_id = ANY(CAST(:pids AS text[])))")
-            base_params["pids"] = proj_list
-        if not scope_clauses:
-            return []
-        where_scope = " OR ".join(scope_clauses)
-
-        candidates: dict[str, tuple[MemoryItem, float]] = {}
-        with self._db.tenant_transaction(ctx) as conn:
-            # 1. Exact / lexical full-table match across ALL active memories (never clipped to recent 200).
-            clean_q = query.strip()
-            patterns = [f"%{clean_q}%"] if clean_q else []
-            if not exact:
-                for tok in list(dict.fromkeys(t for t in query_terms if len(t.strip()) >= 2))[:10]:
-                    pat = f"%{tok.strip()}%"
-                    if pat not in patterns:
-                        patterns.append(pat)
-            if patterns:
-                lex_rows = conn.execute(
-                    text(
-                        f"SELECT {_SELECT_COLS} FROM memory.items "
-                        "WHERE status = 'active' AND (expires_at IS NULL OR expires_at > NOW()) "
-                        f"  AND ({where_scope}) "
-                        "  AND (content ILIKE ANY(CAST(:pats AS text[])) OR memory_key ILIKE ANY(CAST(:pats AS text[]))) "
-                        "ORDER BY updated_at DESC LIMIT :lim"
-                    ),
-                    {**base_params, "pats": patterns},
-                ).mappings().all()
-                for row in lex_rows:
-                    item = _to_memory_item(row)
-                    candidates[item.memory_id] = (item, 0.0)
-
-            # 2. pgvector semantic retrieval across ALL embedded active memories.
-            if query_embedding is not None and not exact:
-                emb_literal = f"[{','.join(f'{float(x):.6f}' for x in query_embedding)}]"
-                vec_rows = conn.execute(
-                    text(
-                        f"SELECT {_SELECT_COLS}, "
-                        "       GREATEST(0.0, 1.0 - (embedding <=> CAST(:qemb AS vector))) AS vec_sim "
-                        "FROM memory.items "
-                        "WHERE status = 'active' AND (expires_at IS NULL OR expires_at > NOW()) "
-                        "  AND embedding IS NOT NULL "
-                        f"  AND ({where_scope}) "
-                        "ORDER BY embedding <=> CAST(:qemb AS vector) ASC "
-                        "LIMIT :lim"
-                    ),
-                    {**base_params, "qemb": emb_literal},
-                ).mappings().all()
-                for row in vec_rows:
-                    item = _to_memory_item(row)
-                    vec_sim = float(row["vec_sim"] or 0.0)
-                    prev = candidates.get(item.memory_id)
-                    if prev is None or vec_sim > prev[1]:
-                        candidates[item.memory_id] = (item, vec_sim)
-
-            # 3. Small recent fallback so very short/broad queries still find recent items when unembedded.
-            if len(candidates) < limit:
-                rec_rows = conn.execute(
-                    text(
-                        f"SELECT {_SELECT_COLS} FROM memory.items "
-                        "WHERE status = 'active' AND (expires_at IS NULL OR expires_at > NOW()) "
-                        f"  AND ({where_scope}) "
-                        "ORDER BY updated_at DESC LIMIT :rec_lim"
-                    ),
-                    {**base_params, "rec_lim": min(limit, 50)},
-                ).mappings().all()
-                for row in rec_rows:
-                    item = _to_memory_item(row)
-                    candidates.setdefault(item.memory_id, (item, 0.0))
-
-        return list(candidates.values())
-
     def list_active_candidates(
         self,
         ctx: TenantContext,
@@ -708,4 +618,45 @@ class PostgresMemoryRepository:
                 """),
                 {"rtype": resource_type, "rid": resource_id},
             )
+            return int(res.rowcount or 0)
+
+    def revoke_for_member(
+        self,
+        target_ctx: TenantContext,
+        *,
+        project_id: str | None = None,
+    ) -> int:
+        """Revoke active memories belonging to a member removed from a project or organization."""
+        with self._db.tenant_transaction(target_ctx) as conn:
+            if project_id:
+                res = conn.execute(
+                    text(
+                        """
+                        UPDATE memory.items m
+                           SET status = 'revoked', updated_at = NOW()
+                         WHERE m.status = 'active'
+                           AND (
+                               m.project_id = :pid
+                               OR EXISTS (
+                                   SELECT 1 FROM conversation.conversations c
+                                   WHERE c.conversation_id = m.source_conversation_id
+                                     AND c.project_id = :pid
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM artifact.files f
+                                   WHERE f.project_id = :pid
+                                     AND f.file_id = ANY(m.source_file_ids)
+                               )
+                           )
+                        """
+                    ),
+                    {"pid": project_id},
+                )
+            else:
+                res = conn.execute(
+                    text(
+                        "UPDATE memory.items SET status = 'revoked', updated_at = NOW() "
+                        "WHERE status = 'active'"
+                    )
+                )
             return int(res.rowcount or 0)

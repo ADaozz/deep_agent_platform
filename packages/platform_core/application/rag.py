@@ -133,7 +133,7 @@ class HybridQA:
         self.backfill(ctx, space)
         vector = self.inference.embed([question], query=True)[0]
         channels = self.index.hybrid(ctx, space, self.generation, vector, frequencies(question))
-        hits = fuse(*channels)
+        hits = fuse(*channels)[:16]
         if not hits:
             return []
         return self._rerank(question, hits)

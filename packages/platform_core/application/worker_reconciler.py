@@ -10,11 +10,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import text
-
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
-from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.runtime_adapter.skills_mount import snapshot_lock_path
 
@@ -67,57 +64,25 @@ def cleanup_stale_snapshots(runtime_data_dir: Path, *, max_age_seconds: float = 
 
 
 def reconcile_tenant_runs(
-    db: PostgresDatabase,
+    db: Any,
     ctx: TenantContext,
     *,
     dispatch: Callable[[dict[str, str]], None],
     stale_after_seconds: int = 20,
+    run_repo: Any | None = None,
 ) -> ReconciliationReport:
     """Reconcile orphaned QUEUED/RECOVERING runs and expired-lease PREPARING/RUNNING runs for one tenant."""
     redispatched = 0
     quarantined = 0
-    run_repo = PostgresRunRepository(db)
+    if run_repo is None:
+        from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
 
-    with db.tenant_transaction(ctx) as conn:
-        orphans = conn.execute(
-            text(
-                """
-                SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
-                       (SELECT c.command_id FROM runtime.run_commands c
-                        WHERE c.run_id = r.run_id AND c.status = 'accepted'
-                          AND c.command_type IN ('approve_tool', 'reject_tool', 'decide_tools', 'continue')
-                        ORDER BY c.created_at DESC LIMIT 1) AS pending_cmd
-                FROM runtime.runs r
-                LEFT JOIN runtime.run_leases l
-                  ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
-                WHERE r.status IN ('QUEUED', 'RECOVERING')
-                  AND r.completed_at IS NULL
-                  AND r.updated_at <= NOW() - make_interval(secs => :stale)
-                  AND (l.expires_at IS NULL OR l.expires_at <= NOW())
-                ORDER BY r.updated_at ASC
-                LIMIT 20
-                """
-            ),
-            {"stale": stale_after_seconds},
-        ).mappings().all()
+        run_repo = PostgresRunRepository(db)
 
-        expired_active = conn.execute(
-            text(
-                """
-                SELECT r.run_id, r.turn_revision, r.updated_at
-                FROM runtime.runs r
-                LEFT JOIN runtime.run_leases l
-                  ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
-                WHERE r.status IN ('PREPARING', 'RUNNING')
-                  AND r.completed_at IS NULL
-                  AND r.updated_at <= NOW() - make_interval(secs => :stale)
-                  AND (l.expires_at IS NULL OR l.expires_at <= NOW())
-                ORDER BY r.updated_at ASC
-                LIMIT 20
-                """
-            ),
-            {"stale": stale_after_seconds},
-        ).mappings().all()
+    orphans, expired_active = run_repo.list_reconciliation_candidates(
+        ctx,
+        stale_after_seconds=stale_after_seconds,
+    )
 
     for row in orphans:
         ref = {

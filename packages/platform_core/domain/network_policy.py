@@ -62,6 +62,7 @@ def validate_outbound_http_url(
     *,
     purpose: str = "endpoint",
     allow_query: bool = False,
+    require_resolution: bool = False,
 ) -> str:
     """Validate an outbound http(s) URL against SSRF, cloud metadata, and private IP ranges."""
     clean = (url or "").strip()
@@ -100,17 +101,23 @@ def validate_outbound_http_url(
     # Resolve DNS to verify none of the A/AAAA records point to metadata/private/loopback ranges.
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except socket.gaierror:
+    except socket.gaierror as exc:
+        if require_resolution:
+            raise AuthorizationError(f"Outbound hostname could not be resolved safely: {host}") from exc
         # Unresolvable hostnames cannot reach internal services; allow creation for offline validation / later DNS.
         return clean
 
+    resolved_any = False
     for _family, _type, _proto, _canon, sockaddr in infos:
         addr_str = sockaddr[0]
         try:
             resolved_ip = ipaddress.ip_address(addr_str)
         except ValueError:
             continue
+        resolved_any = True
         _check_ip(resolved_ip, allow_loopback=allow_lb, allow_private=allow_priv)
+    if require_resolution and not resolved_any:
+        raise AuthorizationError(f"Outbound hostname resolved to no usable IP addresses: {host}")
     return clean
 
 

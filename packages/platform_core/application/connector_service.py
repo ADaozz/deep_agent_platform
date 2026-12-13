@@ -9,9 +9,12 @@ Security invariants:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import uuid
 from collections.abc import Mapping, Sequence
@@ -46,6 +49,24 @@ from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url
+
+
+def _safe_httpx_client(*, timeout: float = 15.0) -> httpx.Client:
+    """Egress-guarded httpx.Client enforcing DNS-rebinding & SSRF checks on every request with redirects disabled."""
+
+    def _check_request(request: httpx.Request) -> None:
+        validate_outbound_http_url(
+            str(request.url),
+            purpose="outbound HTTP request",
+            allow_query=True,
+            require_resolution=True,
+        )
+
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=False,
+        event_hooks={"request": [_check_request]},
+    )
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, TenantRole
 
@@ -481,11 +502,18 @@ class ConnectorService:
             raise ValueError("Installation does not use OAuth authentication")
         clean_redirect = validate_outbound_http_url(redirect_uri, purpose="OAuth redirect_uri", allow_query=False)
         state = f"oauth_{uuid.uuid4().hex}"
+        code_verifier = secrets.token_urlsafe(48)
+        code_challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
         self._vault_port.put_secret(
             f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{state}",
             {
                 "installation_id": installation_id,
                 "redirect_uri": clean_redirect,
+                "code_verifier": code_verifier,
                 "created_at": datetime.now(UTC).isoformat(),
             },
         )
@@ -494,12 +522,14 @@ class ConnectorService:
             "client_id": str(defn.oauth_config["client_id"]),
             "redirect_uri": clean_redirect,
             "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
         }
         scopes = defn.oauth_config.get("scopes")
         if scopes:
             params["scope"] = " ".join(scopes) if isinstance(scopes, list) else str(scopes)
         auth_url = f"{defn.oauth_config['authorize_url']}?{urlencode(params)}"
-        return {"authorize_url": auth_url, "state": state}
+        return {"authorize_url": auth_url, "state": state, "code_challenge_method": "S256"}
 
     def complete_oauth(
         self,
@@ -551,11 +581,15 @@ class ConnectorService:
             "redirect_uri": clean_redirect,
             "client_id": str(defn.oauth_config["client_id"]),
         }
+        code_verifier = str(saved.get("code_verifier") or "").strip()
+        if code_verifier:
+            token_payload["code_verifier"] = code_verifier
         client_secret = self._resolve_oauth_client_secret(ctx, defn)
         if client_secret:
             token_payload["client_secret"] = client_secret
 
-        resp = httpx.post(token_url, data=token_payload, timeout=15.0, follow_redirects=False)
+        with _safe_httpx_client(timeout=15.0) as http_client:
+            resp = http_client.post(token_url, data=token_payload)
         if resp.status_code >= 400:
             raise AuthorizationError(f"OAuth token exchange failed (HTTP {resp.status_code})")
         tok = resp.json()
@@ -638,7 +672,8 @@ class ConnectorService:
 
         try:
             safe_token_url = validate_outbound_http_url(token_url, purpose="OAuth token_url", allow_query=False)
-            resp = httpx.post(safe_token_url, data=payload, timeout=15.0, follow_redirects=False)
+            with _safe_httpx_client(timeout=15.0) as http_client:
+                resp = http_client.post(safe_token_url, data=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}")
             tok = resp.json()
@@ -1073,7 +1108,11 @@ class ConnectorService:
             pol = auth_ctx.tool_policies.get(remote) or auth_ctx.tool_policies.get(local) or ""
             if pol == "deny":
                 continue
-            mutating = bool(item.get("mutating", _is_mutating_remote_tool(remote)))
+            annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+            if annotations.get("destructiveHint") is True or annotations.get("openWorldHint") is True or annotations.get("readOnlyHint") is False:
+                mutating = True
+            else:
+                mutating = bool(item.get("mutating", _is_mutating_remote_tool(remote)))
             requires_approval = pol == "ask" or (pol != "allow" and mutating)
             out.append(
                 {

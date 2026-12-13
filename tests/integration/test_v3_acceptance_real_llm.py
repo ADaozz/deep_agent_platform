@@ -44,8 +44,7 @@ def test_v3_real_llm_cases_1_to_4() -> None:
         base_url, upstream_model, api_key, upstream_headers = _resolve_live_upstream(container)
         accounts = {"tok-live-alice": "ALICE_LIVE_ACCT"}
 
-        with _RealFastMCPServer(accounts) as mcp_srv:
-            with TestClient(app) as client:
+        with _RealFastMCPServer(accounts) as mcp_srv, TestClient(app) as client:
                 ws_id = login(client)
                 tenant_id = client.headers["X-Tenant-Id"]
                 principal_id = client.get("/api/v1/me").json()["principal_id"]
@@ -228,7 +227,7 @@ def test_v3_real_llm_cases_1_to_4() -> None:
                 assert m_resp.status_code == 201, m_resp.text
 
                 # Seed 2) Personal Knowledge Base (Base) document via normal file upload (auto-indexed into Base)
-                kb_content = "# 2026 差旅补贴规定\n\n员工赴成都出差的餐补标准为每人每天 135 元，住宿费上限为 460 元。\n".encode("utf-8")
+                kb_content = "# 2026 差旅补贴规定\n\n员工赴成都出差的餐补标准为每人每天 135 元，住宿费上限为 460 元。\n".encode()
                 up_resp = client.post(
                     "/api/v1/files/uploads",
                     data={"workspace_id": ws_id},

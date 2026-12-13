@@ -16,6 +16,7 @@ import {
   AttachmentMedia,
   AttachmentTitle,
 } from "@/components/ui/attachment";
+import { Switch } from "@/components/ui/switch";
 import { AlertCircle, BookOpen, Brain, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, ShieldCheck, Upload, X } from "lucide-react";
 import React, { useRef, useState } from "react";
 
@@ -156,7 +157,7 @@ export function AttachmentMenuButton({
       {open && (
         <div
           role="menu"
-          className="absolute bottom-10 left-0 z-30 w-44 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-lg dark:border-neutral-800 dark:bg-neutral-900"
+          className="absolute bottom-10 left-0 z-30 w-52 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-lg dark:border-neutral-800 dark:bg-neutral-900"
         >
           <button
             type="button"
@@ -186,32 +187,38 @@ export function AttachmentMenuButton({
             <div className="my-1 border-t border-border/70" />
           )}
           {onToggleGlobalMemory && typeof globalMemoryEnabled === "boolean" && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                onToggleGlobalMemory(!globalMemoryEnabled);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted"
+            <div
+              role="menuitemcheckbox"
+              aria-checked={globalMemoryEnabled}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-800 hover:bg-muted dark:text-neutral-100"
             >
-              <Brain className="size-3.5" />
-              {globalMemoryEnabled ? "本次关闭记忆" : "本次开启记忆"}
-            </button>
+              <span className="inline-flex items-center gap-2">
+                <Brain className="size-3.5 text-muted-foreground" />
+                <span>长期记忆</span>
+              </span>
+              <Switch
+                aria-label="长期记忆开关"
+                checked={globalMemoryEnabled}
+                onCheckedChange={(checked) => onToggleGlobalMemory(Boolean(checked))}
+              />
+            </div>
           )}
           {onTogglePermissionMode && permissionMode && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                onTogglePermissionMode(permissionMode === "ask" ? "allow" : "ask");
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted"
+            <div
+              role="menuitemcheckbox"
+              aria-checked={permissionMode === "ask"}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-neutral-800 hover:bg-muted dark:text-neutral-100"
             >
-              <ShieldCheck className="size-3.5" />
-              {permissionMode === "ask" ? "本次免逐项审批" : "恢复审批询问"}
-            </button>
+              <span className="inline-flex items-center gap-2">
+                <ShieldCheck className="size-3.5 text-muted-foreground" />
+                <span>执行前审批</span>
+              </span>
+              <Switch
+                aria-label="执行前审批开关"
+                checked={permissionMode === "ask"}
+                onCheckedChange={(checked) => onTogglePermissionMode(checked ? "ask" : "allow")}
+              />
+            </div>
           )}
         </div>
       )}

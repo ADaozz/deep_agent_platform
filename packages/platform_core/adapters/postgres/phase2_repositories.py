@@ -283,10 +283,30 @@ class PostgresConversationRepository:
                     for key, row in locked.items()
                 ):
                     raise RunConflictError("Branch changed, compare again")
-                if conn.execute(text("""
-                    SELECT 1 FROM runtime.runs WHERE branch_id = ANY(:ids)
-                    AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
-                """), {"ids": list(heads)}).first():
+                if message.run_id:
+                    active_conflict = conn.execute(
+                        text(
+                            """
+                            SELECT 1 FROM runtime.runs
+                            WHERE branch_id = ANY(:ids)
+                              AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                              AND NOT (branch_id = :target_bid AND run_id = :self_rid)
+                            """
+                        ),
+                        {"ids": list(heads), "self_rid": message.run_id, "target_bid": message.branch_id},
+                    ).first()
+                else:
+                    active_conflict = conn.execute(
+                        text(
+                            """
+                            SELECT 1 FROM runtime.runs
+                            WHERE branch_id = ANY(:ids)
+                              AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                            """
+                        ),
+                        {"ids": list(heads)},
+                    ).first()
+                if active_conflict:
                     raise RunConflictError("Wait for active runs before referencing branches")
             row = conn.execute(
                 text(
@@ -465,6 +485,60 @@ class PostgresRunRepository:
                   OR (status IN ('QUEUED','RECOVERING') AND updated_at=CAST(:rev AS timestamptz)))
             """), {"run": run_id, "owner": ctx.principal_id, "rev": revision})
             return int(res.rowcount or 0) == 1
+
+    def list_reconciliation_candidates(
+        self,
+        ctx: TenantContext,
+        *,
+        stale_after_seconds: int = 20,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """List orphaned queued/recovering runs and expired-lease preparing/running runs under tenant RLS."""
+        with self._db.tenant_transaction(ctx) as conn:
+            orphans = [
+                dict(row)
+                for row in conn.execute(
+                    text(
+                        """
+                        SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
+                               (SELECT c.command_id FROM runtime.run_commands c
+                                WHERE c.run_id = r.run_id AND c.status = 'accepted'
+                                  AND c.command_type IN ('approve_tool', 'reject_tool', 'decide_tools', 'continue')
+                                ORDER BY c.created_at DESC LIMIT 1) AS pending_cmd
+                        FROM runtime.runs r
+                        LEFT JOIN runtime.run_leases l
+                          ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
+                        WHERE r.status IN ('QUEUED', 'RECOVERING')
+                          AND r.completed_at IS NULL
+                          AND r.updated_at <= NOW() - make_interval(secs => :stale)
+                          AND (l.expires_at IS NULL OR l.expires_at <= NOW())
+                        ORDER BY r.updated_at ASC
+                        LIMIT 20
+                        """
+                    ),
+                    {"stale": stale_after_seconds},
+                ).mappings()
+            ]
+            expired_active = [
+                dict(row)
+                for row in conn.execute(
+                    text(
+                        """
+                        SELECT r.run_id, r.turn_revision, r.updated_at
+                        FROM runtime.runs r
+                        LEFT JOIN runtime.run_leases l
+                          ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
+                        WHERE r.status IN ('PREPARING', 'RUNNING')
+                          AND r.completed_at IS NULL
+                          AND r.updated_at <= NOW() - make_interval(secs => :stale)
+                          AND (l.expires_at IS NULL OR l.expires_at <= NOW())
+                        ORDER BY r.updated_at ASC
+                        LIMIT 20
+                        """
+                    ),
+                    {"stale": stale_after_seconds},
+                ).mappings()
+            ]
+        return orphans, expired_active
 
     def controls(self, ctx: TenantContext, run_id: str) -> list[RunCommand]:
         with self._db.tenant_transaction(ctx) as conn:
@@ -867,6 +941,18 @@ class PostgresFileRepository:
                 params,
             ).mappings().all()
         return [self._to_file(r) for r in rows]
+
+    def list_project_file_ids(self, ctx: TenantContext, project_id: str, *, limit: int = 30) -> list[str]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT file_id FROM artifact.files "
+                    "WHERE project_id = :pid AND status = 'ready' "
+                    "ORDER BY created_at DESC LIMIT :lim"
+                ),
+                {"pid": project_id, "lim": limit},
+            ).scalars().all()
+        return [str(r) for r in rows]
 
     def mark_deleted(self, ctx: TenantContext, file_id: str) -> bool:
         with self._db.tenant_transaction(ctx) as conn:

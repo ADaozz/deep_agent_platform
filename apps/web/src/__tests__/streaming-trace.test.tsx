@@ -117,7 +117,9 @@ describe("RunTrace nested thinking & empty suppression", () => {
     });
 
     const outerTrigger = screen.getByRole("button", { name: /执行过程/ });
-    expect(screen.queryByText("正在思考")).not.toBeInTheDocument();
+    // Collapsed state shows latest summary live underneath, while detailed thinking body stays hidden.
+    expect(screen.getByTestId("run-trace-latest-summary")).toHaveTextContent("正在思考");
+    expect(screen.queryByText("步骤1：核对杭州住宿标准")).not.toBeInTheDocument();
 
     await user.click(outerTrigger);
     const thinkingLabel = screen.getByText("正在思考");
@@ -143,7 +145,8 @@ describe("RunTrace nested thinking & empty suppression", () => {
       wrapper: makeWrapper(),
     });
 
-    const outer = screen.getByRole("button", { name: /执行过程 · 2 步/ });
+    const outer = screen.getByRole("button", { name: /执行过程/ });
+    expect(screen.queryByTestId("run-trace-latest-summary")).not.toBeInTheDocument();
     await user.click(outer);
     expect(screen.getByText("思考过程")).toBeInTheDocument();
     expect(screen.getByText("正在检索相关资料")).toBeInTheDocument();

@@ -133,8 +133,27 @@ class TenancyService:
         )
         return created, personal_ws
 
+    def get_tenant(self, ctx: TenantContext) -> Tenant | None:
+        return self._tenants.get_tenant(ctx)
+
     def list_members(self, ctx: TenantContext) -> list[Membership]:
         return self._tenants.list_members(ctx)
+
+    def remove_member(self, ctx: TenantContext, *, target_principal_id: str) -> bool:
+        require_org_admin(ctx, action="membership.remove")
+        members = self._tenants.list_members(ctx)
+        admins = [m for m in members if m.role is TenantRole.ORG_ADMIN]
+        if len(admins) <= 1 and any(m.principal_id == target_principal_id for m in admins):
+            raise ValueError("Cannot remove the last organization admin")
+        removed = self._tenants.remove_membership(ctx, target_principal_id)  # type: ignore[attr-defined]
+        if removed:
+            self._audit(
+                ctx,
+                action="membership.remove",
+                resource_type="membership",
+                resource_id=f"{ctx.tenant_id}:{target_principal_id}",
+            )
+        return removed
 
     def create_team_workspace(self, ctx: TenantContext, *, name: str) -> Workspace:
         require_org_admin(ctx, action="workspace.create_team")
@@ -186,10 +205,77 @@ class TenancyService:
         self._audit(ctx, action="project.create", resource_type="project", resource_id=created.project_id)
         return created
 
-    def list_projects(self, ctx: TenantContext, *, workspace_id: str | None = None) -> list[Project]:
+    def list_projects(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str | None = None,
+        include_archived: bool = False,
+    ) -> list[Project]:
         if workspace_id is not None:
             self.get_workspace(ctx, workspace_id)
-        return self._projects.list_projects(ctx, workspace_id=workspace_id)
+        all_projects = self._projects.list_projects(ctx, workspace_id=workspace_id, include_archived=include_archived)  # type: ignore[call-arg]
+        if ctx.role is TenantRole.ORG_ADMIN:
+            return all_projects
+        visible: list[Project] = []
+        for proj in all_projects:
+            if self._projects.get_project_member(ctx, proj.project_id, ctx.principal_id) is not None:
+                visible.append(proj)
+        return visible
+
+    def update_project(
+        self,
+        ctx: TenantContext,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        archived: bool | None = None,
+    ) -> Project:
+        self.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        clean_name = name.strip() if name is not None else None
+        if clean_name is not None and not clean_name:
+            raise ValueError("Project name cannot be empty")
+        updated = self._projects.update_project(  # type: ignore[attr-defined]
+            ctx,
+            project_id,
+            name=clean_name,
+            description=description.strip() if description is not None else None,
+            archived=archived,
+        )
+        if updated is None:
+            raise ResourceNotFoundError(f"Project '{project_id}' not found")
+        self._audit(
+            ctx,
+            action="project.archive" if archived is True else "project.update",
+            resource_type="project",
+            resource_id=project_id,
+            metadata={"archived": archived} if archived is not None else {},
+        )
+        return updated
+
+    def list_project_members(self, ctx: TenantContext, project_id: str) -> list[ProjectMember]:
+        self.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)
+        return self._projects.list_project_members(ctx, project_id)  # type: ignore[attr-defined]
+
+    def remove_project_member(
+        self,
+        ctx: TenantContext,
+        *,
+        project_id: str,
+        target_principal_id: str,
+    ) -> bool:
+        self.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        removed = self._projects.remove_project_member(ctx, project_id, target_principal_id)  # type: ignore[attr-defined]
+        if removed:
+            self._audit(
+                ctx,
+                action="project.remove_member",
+                resource_type="project",
+                resource_id=project_id,
+                metadata={"target_principal_id": target_principal_id},
+            )
+        return removed
 
     def require_project_access(
         self,
@@ -202,7 +288,7 @@ class TenancyService:
         if project is None:
             raise ResourceNotFoundError(f"Project '{project_id}' not found")
         ws = self.get_workspace(ctx, project.workspace_id)
-        authorize_workspace_access(ctx, ws, write=minimum_role is not ProjectRole.VIEWER)
+        authorize_workspace_access(ctx, ws, write=False)
         member = self._projects.get_project_member(ctx, project.project_id, ctx.principal_id)
         authorize_project_action(
             ctx,

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deep-agent-core"
+version = "0.4.2"
+description = "Shared agent runtime"
+requires-python = ">=3.12,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+  "ripgrep-bin>=15.2.0,<16",
+  "imageio-ffmpeg>=0.5.1,<1",
+  "deepagents==0.7.35",
+  "langchain[mcp]>=1.4.9,<2.0",
+  "langchain-core>=1.7.7,<2.0",
+  "langchain-openai>=1.7.4,<1.8.0",
+  "langgraph>=1.2.20,<2.0",
+  "httpx[socks]>=0.27,<1",
+  "cryptography>=43,<51",
+  "py-key-value-aio[filetree]>=0.4.4,<0.5",
+  "pyyaml>=6.0,<7.0",
+  "langgraph-prebuilt>=1.1.1,<2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["agent"]

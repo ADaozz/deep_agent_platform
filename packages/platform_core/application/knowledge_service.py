@@ -108,7 +108,9 @@ class KnowledgeService:
 
     def index_file(self, ctx, file_id):
         item = self.files.get_file(ctx, file_id)
-        if item.owner_principal_id != ctx.principal_id or item.source not in {"upload", "knowledge"}:
+        if item.source not in {"upload", "knowledge"}:
+            raise ResourceNotFoundError("File not found")
+        if item.source == "upload" and item.owner_principal_id != ctx.principal_id:
             raise ResourceNotFoundError("File not found")
         if Path(item.filename).suffix.lower() not in self.formats:
             self.index.progress(ctx, item, "unsupported", 0)
@@ -129,7 +131,7 @@ class KnowledgeService:
 
     def index_documents(self, ctx, space):
         skipped = []
-        deadline = monotonic() + 12
+        deadline = monotonic() + 30
         for doc in self.index.documents(ctx, space):
             if doc["indexed"]:
                 continue
