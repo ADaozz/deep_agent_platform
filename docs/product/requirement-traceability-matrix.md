@@ -1,6 +1,6 @@
 # 需求追踪矩阵 — V1.0
 
-- 基线：`deep_agent_platform@659997d` + P0-2（`0018_global_memory_and_archives`），`deep-agent-core@0.4.2`
+- 基线：`deep_agent_platform` V3.0 Capability Center（`0019_capability_center`），`deep-agent-core@0.4.2`
 - 日期：2026-12-13
 - 状态定义：
   - **VERIFIED**：本轮真实运行通过，有命令/结果。
@@ -15,11 +15,11 @@
 
 | 状态 | 数量 |
 |---|---:|
-| VERIFIED | 33 |
+| VERIFIED | 43 |
 | IMPLEMENTED | 8 |
-| PARTIAL | 17 |
+| PARTIAL | 12 |
 | PLANNED | 0 |
-| MISSING | 16 |
+| MISSING | 11 |
 | BROKEN | 0 |
 | **合计** | **74** |
 
@@ -59,7 +59,7 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传；全局长期记忆与压缩归档已接入独立动态能力 | `file_service.py`、`memory_service.py` | `test_knowledge.py`、`test_global_memory_and_archives.py` | 普通上传命中、专用上传排除，记忆与文件 RAG 解耦通过 | PARTIAL | 历史全量对话跨会话全文索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传；全局长期记忆、混合检索、压缩归档与 Conversation Index MVP 均已接入 | `file_service.py`、`memory_service.py`、`adapters/postgres/memory.py` | `test_knowledge.py`、`test_global_memory_and_archives.py`、`test_v3_wrapup.py` | 普通上传命中、混合向量记忆与跨会话对话检索均通过 | VERIFIED | — | 文件版本、ACL | [Capability Center 验收](../acceptance/capability-center-report.md) |
 | KNOW-02 | 自定义知识空间 | 私人知识库、专用上传、批量引入/移除与项目显式绑定（`0017`） | `KnowledgePanel.tsx`、`knowledge.py`、`0017` | `test_knowledge.py`、`test_project_knowledge_binding.py` | 桌面/窄屏及项目绑定范围隔离实测通过 | PARTIAL | 组织共享知识库与项目绑定前端页 | 文件版本、ACL | [Dynamic Agent 验收](../acceptance/dynamic-agent-report.md) |
 | KNOW-03 | Docling 结构化解析 | Docling Markdown、Office、PDF 与纯文本解析 | `adapters/documents.py` | `test_knowledge.py` | DOCX、XLSX、Markdown、TXT 实测 | PARTIAL | PDF、PPTX 真实样例及 OCR | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-04 | 关键词+向量混合检索 | Qwen3 语义向量、SQL BM25、RRF、精排 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 扩大题库并评估分阶段召回 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
@@ -82,13 +82,13 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| CAP-01 | Skill Registry/上传/启用 | builtin skills + 快照；无 registry | `skills_mount.py`、`skills/builtin` | 契约 RO 挂载 | RO 挂载通过；无上传 | PARTIAL | 注册表、ZIP/Git 导入、扫描 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-02 | 不可变 Skill Version | 内置包 SHA256 清单及快照复核 | skills_mount.py、0009 | test_skill_boundary、test_worker_restart | 跨进程版本漂移拒绝 | PARTIAL | 用户上传审核与历史包仓库 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-03 | Skill Builder | 无 | — | 无 | 未实现 | MISSING | 测试/发布/回滚 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-04 | Connectors（MCP/OAuth/API） | 仅 Core MCPManager；平台无领域 | `agent/mcp/*` | 无 | 未实现 | MISSING | Definition/Installation/Connection/Grant | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-05 | Credential Vault | OpenBao + grant/reveal/revoke | `vault_service.py`、`v1.py` | Gate 1 | 通过（默认拒绝 REVEAL） | VERIFIED | 模型/MCP SecretBroker 接入 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-06 | Capability Manifest | Tool/Skill/Connector/Credential 四类独立契约 + `CapabilityDiscoveryService` 与按需授权 | `contracts/capabilities.py`、`dynamic_capabilities.py` | `test_dynamic_capabilities.py`、`test_dynamic_capabilities_contract.py` | 动态 RAG 能力发现、版本记录与实时撤权通过 | PARTIAL | 接入 MCP Connector 与用户 Skill 发现 | 身份、Vault | Gate 5 不共享个人凭证 |
-| CAP-07 | 组织、个人、项目模型 | DAP_MODELS + OpenBao | catalog_factory.py | test_model_catalog_factory | 默认优先级和未授权选择通过 | PARTIAL | 自助管理与逐次撤销 | 身份、Vault | Gate 5 不共享个人凭证 |
+| CAP-01 | Skill Registry/上传/启用 | `agentskills.io` 注册表、个人/组织发布、ZIP/Git 固定版本导入、项目绑定、启停删与 Bubblewrap 沙箱测试 | `skill_service.py`、`adapters/postgres/skills.py`、`SkillsPanel.tsx` | `test_skill_center.py`、`test_v3_acceptance_real_llm.py`、`capability-center.test.tsx` | 真实上传/ZIP/Git 导入、沙箱只读校验与真实模型按需读取通过 | VERIFIED | — | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| CAP-02 | 不可变 Skill Version | 每版本 `.tar.gz` 不可变归档入 S3 + SHA256 校验 + 项目锁历史版 | `skill_service.py`、`skills_mount.py`、`0019` | `test_skill_center.py`、`test_skill_boundary`、`test_worker_restart` | 缓存清空后仍可重装历史版本，跨进程漂移拒绝通过 | VERIFIED | — | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| CAP-03 | Skill Builder | 无（V3.0 明确延后） | — | 无 | 未实现 | MISSING | 下一阶段按需规划 | 身份、Vault | Gate 5 不共享个人凭证 |
+| CAP-04 | Connectors（MCP/OAuth/API） | 四实体领域（Definition/Installation/Connection/Grant）、Streamable HTTP + 隔离 stdio、OAuth 自动刷新、动态 MCP 注入与审批 | `connector_service.py`、`agent_connectors.py`、`ConnectorsPanel.tsx`、`0019` | `test_connector_center_and_dynamic_mcp.py`、`test_v3_acceptance_real_llm.py` | 真实 FastMCP 动态发现、OAuth 刷新、双用户隔离、撤销 fail-closed 与重启恢复通过 | VERIFIED | 前端 OAuth 回调页 | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| CAP-05 | Credential Vault | OpenBao + 绑定校验 + 密钥轮换 + 授权/撤销 + Use/Reveal 严格分离 | `vault_service.py`、`v1.py`、`CredentialsPanel.tsx`、`0019` | Gate 1 + `test_models_and_credentials.py` + `capability-center.test.tsx` | 轮换、绑定、默认拒绝 REVEAL 与模型/MCP 运行时消费通过 | VERIFIED | — | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| CAP-06 | Capability Manifest | Tool/Skill/Connector/Credential 四类独立契约 + `CapabilityDiscoveryService`（RAG/Memory/MCP 统一动态发现） | `contracts/capabilities.py`、`dynamic_capabilities.py`、`agent_connectors.py` | `test_dynamic_capabilities.py`、`test_connector_center_and_dynamic_mcp.py`、`test_v3_acceptance_real_llm.py` | 单一 Agent 同时组合 RAG+Memory+MCP+Skill 真实模型实测通过 | VERIFIED | — | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| CAP-07 | 组织、个人、项目模型 | 在线 `model_configs`（RLS）+ OpenBao 凭证 + 连通测试 + `DAP_MODELS` 兜底 | `model_catalog_service.py`、`adapters/postgres/model_configs.py`、`ModelsPanel.tsx` | `test_models_and_credentials.py`、`test_v3_acceptance_real_llm.py` | 在线新增模型、绑定凭证、实测连通与真实对话通过 | VERIFIED | — | 身份、Vault | [Capability Center 验收](../acceptance/capability-center-report.md) |
 | CAP-08 | Skill 与呈现解耦 | 通用消息、文件和成果 | apps/web/src、event_projector.py | test_skill_boundary | 包名、路径守卫及通用 Office 交付 | IMPLEMENTED | 继续审查新增包的专用协议 | 通用 Artifact 契约 | 增删 Skill 不改变 UI，界面不读取包或挂载路径 |
 
 ## 7. 可视化工作流
@@ -129,10 +129,10 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| OPS-01 | API 与 Agent Worker 分离 | 独立进程执行 | apps/agent_worker/main.py | test_worker_restart | 提交后关闭 API 及执行中强杀 API 均通过 | PARTIAL | 派发故障对账 | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
-| OPS-02 | Temporal 外层编排 | 外层 AgentTurn 和隔离 Activity | temporal_dispatch.py | test_worker_restart | 独立 Temporal 服务执行通过 | PARTIAL | 派发故障对账 | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
-| OPS-03 | Execution Lease/Fencing | 单调租约和轮次、心跳 | leases.py、0008 | test_worker_restart | 同分支冲突拒绝 | PARTIAL | 全写路径 fencing | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
-| OPS-04 | 崩溃恢复 | 超时隔离 CLEANUP_PENDING | phase2_repositories.py | test_worker_restart | 强杀独立 Worker 后未重放、竞争返回 409 | PARTIAL | 外部副作用核对及清理 | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
+| OPS-01 | API 与 Agent Worker 分离 | 独立进程执行 + 对账与快照清理 | `apps/agent_worker/main.py`、`worker_reconciler.py` | `test_worker_restart`、`test_v3_wrapup.py` | 提交后关闭 API、强杀 API 及过期任务对账均通过 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| OPS-02 | Temporal 外层编排 | 外层 AgentTurn、隔离 Activity 与未派发重派对账 | `temporal_dispatch.py`、`worker_reconciler.py` | `test_worker_restart`、`test_v3_wrapup.py` | 独立 Temporal 执行与未派发重派实测通过 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| OPS-03 | Execution Lease/Fencing | 单调租约、心跳与关键写路径 `fencing_token` 强校验 | `leases.py`、`phase2_repositories.py`、`agent_run_service.py`、`0019` | `test_worker_restart`、`test_v3_wrapup.py` | 同分支冲突拒绝、陈旧 token 写状态/消息均被拒绝 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| OPS-04 | 崩溃恢复 | 超时隔离 `CLEANUP_PENDING`、快照定时清理、动态能力与预算持久化恢复 | `phase2_repositories.py`、`worker_reconciler.py`、`agent_connectors.py` | `test_worker_restart`、`test_v3_wrapup.py`、`test_connector_center_and_dynamic_mcp.py` | 强杀不重放、重启后预算不重置、外部写操作审批防盲目重试通过 | VERIFIED | PTY 后台进程恢复 | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
 | OPS-05 | 部署 | 原生 systemd 模板 + API/Web 手动 | `infrastructure/systemd/native` | 健康探针 | 五服务运行 | PARTIAL | Agent/Workflow/Knowledge Worker 单元 | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
 | OPS-06 | 可观测性 | structlog 基础 | `apps/api` | 无 | 未接 OTel | PARTIAL | traces/metrics/usage | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
 
@@ -149,4 +149,4 @@
 
 ## 12. 证据索引
 
-见[Dynamic Agent 与流式验收](../acceptance/dynamic-agent-report.md)、[跨压缩召回与全局记忆验收](../acceptance/memory-recall-benchmark.md)、[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。R3 独立 Worker 收尾、图谱收束、能力中心、工作流、群组及生产验收尚未完成。
+见[Capability Center V3.0 验收](../acceptance/capability-center-report.md)、[Dynamic Agent 与流式验收](../acceptance/dynamic-agent-report.md)、[跨压缩召回与全局记忆验收](../acceptance/memory-recall-benchmark.md)、[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。组织项目管理前端、完整分支收束、可视化工作流、群组协作及生产验收为下一阶段重点。

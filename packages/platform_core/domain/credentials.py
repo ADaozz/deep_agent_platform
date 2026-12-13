@@ -45,8 +45,11 @@ class CredentialMetadata:
     scope: CredentialScope
     vault_path: str
     project_id: str | None = None
+    version: int = 1
+    rotated_at: datetime | None = None
     revoked_at: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
     def is_revoked(self) -> bool:

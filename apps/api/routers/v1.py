@@ -51,6 +51,10 @@ class GrantCredentialRequest(BaseModel):
     permissions: list[CredentialPermission]
 
 
+class RotateCredentialRequest(BaseModel):
+    secret_payload: dict[str, str]
+
+
 @router.get("/health")
 def health(container: ContainerDep) -> dict[str, object]:
     with container.db.unscoped_transaction() as conn:
@@ -276,10 +280,63 @@ def list_credentials(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[st
             "name": c.name,
             "credential_type": c.credential_type.value,
             "scope": c.scope.value,
+            "project_id": c.project_id,
+            "version": c.version,
+            "rotated_at": c.rotated_at.isoformat() if c.rotated_at else None,
             "revoked": c.is_revoked,
+            "created_at": c.created_at.isoformat(),
         }
         for c in container.vault_service.list_credentials(ctx)
     ]
+
+
+@router.get("/credentials/{credential_id}/grants")
+def list_credential_grants(
+    credential_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "grant_id": g.grant_id,
+            "credential_id": g.credential_id,
+            "grantee_principal_id": g.grantee_principal_id,
+            "permissions": sorted(p.value for p in g.permissions),
+            "created_at": g.created_at.isoformat(),
+        }
+        for g in container.vault_service.list_grants(ctx, credential_id)
+    ]
+
+
+@router.delete("/credentials/{credential_id}/grants/{grantee_principal_id}", status_code=204)
+def revoke_credential_grant(
+    credential_id: str,
+    grantee_principal_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> Response:
+    if not container.vault_service.revoke_grant(ctx, credential_id, grantee_principal_id):
+        raise HTTPException(status_code=404, detail="Grant not found")
+    return Response(status_code=204)
+
+
+@router.post("/credentials/{credential_id}/rotate")
+def rotate_credential(
+    credential_id: str,
+    body: RotateCredentialRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    rotated = container.vault_service.rotate_credential(
+        ctx,
+        credential_id,
+        secret_payload=body.secret_payload,
+    )
+    return {
+        "credential_id": rotated.credential_id,
+        "version": rotated.version,
+        "rotated_at": rotated.rotated_at.isoformat() if rotated.rotated_at else None,
+    }
 
 
 @router.post("/credentials/{credential_id}/grants", status_code=201)

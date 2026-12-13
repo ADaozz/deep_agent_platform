@@ -1,9 +1,13 @@
 "use client";
 
-import { Brain, RotateCcw, Settings, SlidersHorizontal } from "lucide-react";
+import { Boxes, Brain, Cpu, KeyRound, Plug, RotateCcw, Settings, SlidersHorizontal } from "lucide-react";
 import React, { useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
+import { ConnectorsPanel } from "@/features/capabilities/ConnectorsPanel";
+import { CredentialsPanel } from "@/features/capabilities/CredentialsPanel";
+import { ModelsPanel } from "@/features/capabilities/ModelsPanel";
+import { SkillsPanel } from "@/features/capabilities/SkillsPanel";
 import { MemoryManager } from "@/features/memory/MemoryModal";
 import type { AuthSession } from "@/lib/api";
 import {
@@ -16,7 +20,16 @@ import {
 import { useOptionalTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
-type SettingsTab = "defaults" | "memory";
+export type SettingsTab = "defaults" | "memory" | "models" | "credentials" | "skills" | "connectors";
+
+const TABS: Array<{ id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: "defaults", label: "默认设置", icon: SlidersHorizontal },
+  { id: "memory", label: "长期记忆", icon: Brain },
+  { id: "models", label: "模型服务", icon: Cpu },
+  { id: "credentials", label: "凭证管理", icon: KeyRound },
+  { id: "skills", label: "技能中心", icon: Boxes },
+  { id: "connectors", label: "连接器", icon: Plug },
+];
 
 export function SettingsModal({
   session,
@@ -51,47 +64,35 @@ export function SettingsModal({
     <div className="space-y-4" data-testid="settings-modal">
       <div className="flex items-center gap-2 pr-8">
         <Settings className="size-4 text-muted-foreground" />
-        <h2 className="text-base font-semibold">设置</h2>
+        <h2 className="text-base font-semibold">设置与能力中心</h2>
       </div>
 
       <div
         role="tablist"
         aria-label="设置分组"
-        className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1 text-xs font-medium"
+        className="grid grid-cols-3 gap-1 rounded-xl bg-muted p-1 text-xs font-medium sm:grid-cols-6"
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "defaults"}
-          onClick={() => setTab("defaults")}
-          className={cn(
-            "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors",
-            tab === "defaults"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <SlidersHorizontal className="size-3.5" />
-          默认设置
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "memory"}
-          onClick={() => setTab("memory")}
-          className={cn(
-            "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors",
-            tab === "memory"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <Brain className="size-3.5" />
-          长期记忆
-        </button>
+        {TABS.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            onClick={() => setTab(id)}
+            className={cn(
+              "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 whitespace-nowrap transition-colors",
+              tab === id
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Icon className="size-3.5 shrink-0" />
+            <span>{label}</span>
+          </button>
+        ))}
       </div>
 
-      {tab === "defaults" ? (
+      {tab === "defaults" && (
         <div role="tabpanel" className="space-y-3">
           <div className="flex items-center justify-between gap-4 rounded-xl border border-border/80 px-3.5 py-3">
             <div className="min-w-0">
@@ -201,13 +202,39 @@ export function SettingsModal({
             </button>
           </div>
         </div>
-      ) : (
+      )}
+
+      {tab === "memory" && (
         <div role="tabpanel">
           {session ? (
             <MemoryManager session={session} />
           ) : (
-            <p className="py-8 text-center text-xs text-muted-foreground">正在连接工作空间…</p>
+            <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>
           )}
+        </div>
+      )}
+
+      {tab === "models" && (
+        <div role="tabpanel">
+          <ModelsPanel session={session} />
+        </div>
+      )}
+
+      {tab === "credentials" && (
+        <div role="tabpanel">
+          <CredentialsPanel session={session} />
+        </div>
+      )}
+
+      {tab === "skills" && (
+        <div role="tabpanel">
+          <SkillsPanel session={session} />
+        </div>
+      )}
+
+      {tab === "connectors" && (
+        <div role="tabpanel">
+          <ConnectorsPanel session={session} />
         </div>
       )}
     </div>

@@ -185,6 +185,47 @@ def search_memories(
     ]
 
 
+@router.get("/conversations/search")
+def search_conversation_index(
+    q: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    project_id: str | None = None,
+    exclude_conversation_id: str | None = None,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    policy = MemoryPolicy(
+        global_read=True,
+        global_write=False,
+        archive_recall=False,
+        project_memory=True,
+        base_library_search=True,
+    )
+    hits = container.memory_service.search_conversations(
+        ctx,
+        query=q,
+        policy=policy,
+        project_id=project_id,
+        exclude_conversation_id=exclude_conversation_id,
+        limit=min(max(limit, 1), 20),
+    )
+    return [
+        {
+            "key": h.key,
+            "node_id": h.record_id,
+            "conversation_id": h.conversation_id,
+            "branch_id": h.branch_id,
+            "project_id": h.project_id,
+            "title": h.memory_key,
+            "role": h.kind.removeprefix("conversation_"),
+            "content": h.content,
+            "score": h.score,
+            "created_at": h.updated_at.isoformat(),
+        }
+        for h in hits
+    ]
+
+
 @router.post("/revoke")
 def propagate_revocation(
     body: PropagateRevocationRequest,

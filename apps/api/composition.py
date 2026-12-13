@@ -22,10 +22,13 @@ from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
 from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
 from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
+from packages.platform_core.adapters.postgres.connectors import PostgresConnectorRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
 from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
+from packages.platform_core.adapters.postgres.model_configs import PostgresModelConfigRepository
+from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
 from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresArtifactRepository,
     PostgresConversationRepository,
@@ -48,11 +51,14 @@ from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.cache_service import TenantCacheService
+from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.identity_service import IdentityService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
+from packages.platform_core.application.model_catalog_service import ModelCatalogService
 from packages.platform_core.application.rag import HybridQA
+from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.storage_service import TenantStorageService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
@@ -85,6 +91,9 @@ class PlatformContainer:
     tenancy_service: TenancyService
     storage_service: TenantStorageService
     vault_service: CredentialVaultService
+    model_catalog_service: ModelCatalogService
+    skill_service: SkillService
+    connector_service: ConnectorService
     cache_service: TenantCacheService
     file_service: LibraryFileService
     knowledge_service: KnowledgeService
@@ -104,6 +113,7 @@ def build_container(
     settings: PlatformSettings | None = None,
     *,
     model_factory: ModelFactoryPort | None = None,
+    allow_stdio_mcp: bool = False,
 ) -> PlatformContainer:
     cfg = settings or PlatformSettings()
     db = PostgresDatabase(cfg.pg_app_url)
@@ -191,16 +201,51 @@ def build_container(
 
     tenancy = TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits)
     identity = IdentityService(token_verifier=verifier, principals=principals, tenants=tenants)
-    factory = model_factory or DeepAgentModelFactory(cfg.models, vault_adapter)
+    vault_service = CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits)
+    model_catalog_service = ModelCatalogService(
+        repo=PostgresModelConfigRepository(db),
+        vault_service=vault_service,
+        vault_port=vault_adapter,
+        static_models=cfg.models,
+        tenancy=tenancy,
+        audits=audits,
+    )
+    factory = model_factory or model_catalog_service
     index = KnowledgeIndex(db)
-    qa = HybridQA(index,QwenRetrieval(cfg.retrieval_port),factory,cfg.knowledge_model_id,
+    retrieval_client = QwenRetrieval(cfg.retrieval_port)
+    qa = HybridQA(index,retrieval_client,factory,cfg.knowledge_model_id,
                   cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
     knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa, tenancy=tenancy)
     memory_repo = PostgresMemoryRepository(db)
-    memory_service = MemoryService(db=db, repo=memory_repo, tenancy=tenancy, audits=audits)
+    memory_service = MemoryService(
+        db=db,
+        repo=memory_repo,
+        tenancy=tenancy,
+        audits=audits,
+        embedder=lambda texts, is_query: retrieval_client.embed(texts, query=is_query),
+    )
+    builtin_skills = discover_builtin_skills(Path(cfg.builtin_skills_dir).resolve())
+    skill_service = SkillService(
+        repo=PostgresSkillRepository(db),
+        storage=s3_adapter,
+        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
+        builtin_skills=builtin_skills,
+        tenancy=tenancy,
+        audits=audits,
+    )
+    connector_service = ConnectorService(
+        repo=PostgresConnectorRepository(db),
+        vault_service=vault_service,
+        vault_port=vault_adapter,
+        tenancy=tenancy,
+        audits=audits,
+        allow_stdio_exec=allow_stdio_mcp,
+    )
     agent_run_service = AgentRunService(
         knowledge=knowledge,
         memory_service=memory_service,
+        skill_service=skill_service,
+        connector_service=connector_service,
         resolve_context=identity.worker_context,
         project_space_resolver=knowledge.bound_project_space_ids,
         dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
@@ -215,7 +260,7 @@ def build_container(
         event_bus=event_bus,
         model_factory=factory,
         runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
-        builtin_skills=discover_builtin_skills(Path(cfg.builtin_skills_dir).resolve()),
+        builtin_skills=builtin_skills,
         sandbox_toolchain_mounts=toolchain_mounts,
         sandbox_env_set=sandbox_env,
         checkpointer_factory=_make_checkpointer,
@@ -235,7 +280,10 @@ def build_container(
         identity_service=identity,
         tenancy_service=tenancy,
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
-        vault_service=CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits),
+        vault_service=vault_service,
+        model_catalog_service=model_catalog_service,
+        skill_service=skill_service,
+        connector_service=connector_service,
         cache_service=TenantCacheService(cache=redis_adapter),
         knowledge_service=knowledge,
         memory_service=memory_service,

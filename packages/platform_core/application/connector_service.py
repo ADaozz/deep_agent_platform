@@ -1,0 +1,1037 @@
+"""Connector Center application service: MCP Definitions, Installations, Connections, OAuth Refresh, and Grants.
+
+Reuses deep-agent-core `agent.mcp.adapter` for MCP protocol transport, tool adaptation, and secret redaction.
+Security invariants:
+- Untrusted stdio MCP MUST NEVER run in the shared FastAPI API process (`allow_stdio_exec=False`).
+- Revoked or expired personal connections MUST fail closed and NEVER fall back to an organization service credential.
+- Secrets live only in OpenBao; no plaintext secrets are stored in PostgreSQL or returned to clients.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlparse
+
+import httpx
+from agent.mcp.adapter import LoadedServer, SyncAsyncBridge, _http_client, _load, close_client
+from agent.mcp.config import MCPServerConfig
+from agent.mcp.contracts import external_tool_name, valid_server_name
+from agent.redaction import SecretRef
+
+from packages.platform_core.adapters.postgres.connectors import (
+    ConnectionStatus,
+    ConnectorAuthMode,
+    ConnectorAuthType,
+    ConnectorConnection,
+    ConnectorDefinition,
+    ConnectorGrant,
+    ConnectorInstallation,
+    ConnectorScope,
+    ConnectorTransport,
+    PostgresConnectorRepository,
+)
+from packages.platform_core.application.tenancy_service import TenancyService
+from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.domain.credentials import CredentialScope, CredentialType
+from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
+from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, TenantRole
+
+logger = logging.getLogger(__name__)
+
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MUTATING_HINT_RE = re.compile(
+    r"(?i)(^|_|-)(create|update|delete|remove|write|post|put|patch|send|submit|approve|merge|close|trigger|deploy|execute|run|set|add|revoke|publish)(_|-|$)"
+)
+_URL_SECRET_RE = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
+
+
+def _is_mutating_remote_tool(remote_name: str, annotations: Any = None) -> bool:
+    if annotations is not None:
+        read_only = getattr(annotations, "readOnlyHint", None)
+        if read_only is True:
+            return False
+        if read_only is False:
+            return True
+        destructive = getattr(annotations, "destructiveHint", None)
+        if destructive is True:
+            return True
+    return bool(_MUTATING_HINT_RE.search(remote_name))
+
+
+@dataclass(frozen=True)
+class AuthorizedConnectorContext:
+    """Live-verified authorization decision for a single user/project/installation."""
+
+    definition: ConnectorDefinition
+    installation: ConnectorInstallation
+    connection: ConnectorConnection | None
+    allowed_remote_tools: tuple[str, ...] | None  # None means all non-denied tools
+    tool_policies: dict[str, str]
+    max_calls_per_run: int
+    credential_id: str | None
+
+
+@dataclass
+class ActiveMCPSession:
+    """Open Core MCP client & bridge handle that MUST be closed when the run finishes."""
+
+    installation_id: str
+    slug: str
+    bridge: SyncAsyncBridge
+    loaded: LoadedServer
+    _closed: bool = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.bridge.call(close_client(self.loaded.client), timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("MCP client close ignored: %s", exc)
+        try:
+            self.bridge.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("MCP bridge shutdown ignored: %s", exc)
+
+
+class ConnectorService:
+    """Manages Connector Definitions, Installations, Connections (with OAuth refresh), Grants, and Core MCP sessions."""
+
+    def __init__(
+        self,
+        *,
+        repo: PostgresConnectorRepository,
+        vault_service: CredentialVaultService,
+        vault_port: CredentialVaultPort,
+        tenancy: TenancyService | None = None,
+        audits: AuditRepository | None = None,
+        allow_stdio_exec: bool = False,
+        connect_timeout: float = 15.0,
+        call_timeout: float = 30.0,
+    ) -> None:
+        self._repo = repo
+        self._vault_service = vault_service
+        self._vault_port = vault_port
+        self._tenancy = tenancy
+        self._audits = audits
+        self._allow_stdio_exec = allow_stdio_exec
+        self._connect_timeout = connect_timeout
+        self._call_timeout = call_timeout
+
+    def _audit(
+        self,
+        ctx: TenantContext,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        outcome: AuditOutcome = AuditOutcome.ALLOW,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._audits is None:
+            return
+        self._audits.append(
+            ctx,
+            AuditEvent(
+                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
+                tenant_id=ctx.tenant_id,
+                principal_id=ctx.principal_id,
+                action=action,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                outcome=outcome,
+                metadata=dict(metadata or {}),
+            ),
+        )
+
+    @staticmethod
+    def _require_org_admin(ctx: TenantContext, message: str) -> None:
+        if ctx.role is not TenantRole.ORG_ADMIN:
+            raise AuthorizationError(message)
+
+    # ------------------------------------------------------------------
+    # 1. Definitions
+    # ------------------------------------------------------------------
+
+    def create_definition(
+        self,
+        ctx: TenantContext,
+        *,
+        scope: ConnectorScope,
+        slug: str,
+        display_name: str,
+        description: str = "",
+        transport: ConnectorTransport = ConnectorTransport.STREAMABLE_HTTP,
+        endpoint_url: str | None = None,
+        stdio_command: str | None = None,
+        stdio_args: Sequence[str] = (),
+        stdio_env_allowlist: Sequence[str] = (),
+        auth_type: ConnectorAuthType = ConnectorAuthType.NONE,
+        api_key_header: str = "X-API-Key",
+        oauth_config: Mapping[str, Any] | None = None,
+    ) -> ConnectorDefinition:
+        if scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can create organization connectors")
+        clean_slug = slug.strip()
+        if not valid_server_name(clean_slug):
+            raise ValueError("Connector slug must start with a letter and contain only letters, digits, '_' or '-' (no '__')")
+        clean_name = display_name.strip()
+        if not clean_name:
+            raise ValueError("Display name is required")
+
+        clean_url: str | None = None
+        clean_cmd: str | None = None
+        clean_args: list[str] = []
+        clean_env: list[str] = []
+        if transport is ConnectorTransport.STREAMABLE_HTTP:
+            clean_url = (endpoint_url or "").strip()
+            parsed = urlparse(clean_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("streamable_http connector requires a valid http(s) endpoint_url")
+            if _URL_SECRET_RE.search(parsed.query or ""):
+                raise ValueError("Do not embed secrets in endpoint_url query parameters; bind a credential instead")
+        else:
+            clean_cmd = (stdio_command or "").strip()
+            if not clean_cmd or any(c in clean_cmd for c in "\r\n;&|`$"):
+                raise ValueError("stdio connector requires a clean executable command")
+            clean_args = [str(a) for a in stdio_args]
+            for env_name in stdio_env_allowlist:
+                if not _ENV_NAME_RE.fullmatch(env_name):
+                    raise ValueError(f"Invalid stdio env variable name: {env_name!r}")
+                clean_env.append(env_name)
+
+        clean_header = (api_key_header or "X-API-Key").strip()
+        if not _HEADER_NAME_RE.fullmatch(clean_header):
+            raise ValueError("Invalid API key header name")
+
+        oauth_cfg = dict(oauth_config or {})
+        if auth_type is ConnectorAuthType.OAUTH:
+            for req in ("authorize_url", "token_url", "client_id"):
+                if not str(oauth_cfg.get(req) or "").strip():
+                    raise ValueError(f"OAuth connector requires oauth_config.{req}")
+
+        created = self._repo.create_definition(
+            ctx,
+            scope=scope,
+            slug=clean_slug,
+            display_name=clean_name,
+            description=description.strip(),
+            transport=transport,
+            endpoint_url=clean_url,
+            stdio_command=clean_cmd,
+            stdio_args=clean_args,
+            stdio_env_allowlist=clean_env,
+            auth_type=auth_type,
+            api_key_header=clean_header,
+            oauth_config=oauth_cfg,
+        )
+        self._audit(ctx, "connector.definition.create", "connector_definition", created.definition_id, metadata={"slug": clean_slug, "transport": transport.value})
+        return created
+
+    def list_definitions(self, ctx: TenantContext) -> list[ConnectorDefinition]:
+        return self._repo.list_definitions(ctx)
+
+    def delete_definition(self, ctx: TenantContext, definition_id: str) -> bool:
+        existing = self._repo.get_definition(ctx, definition_id)
+        if existing is None:
+            return False
+        if existing.scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can delete organization connectors")
+        elif existing.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot delete another user's connector definition")
+        deleted = self._repo.delete_definition(ctx, definition_id)
+        if deleted:
+            self._audit(ctx, "connector.definition.delete", "connector_definition", definition_id)
+        return deleted
+
+    # ------------------------------------------------------------------
+    # 2. Installations
+    # ------------------------------------------------------------------
+
+    def create_installation(
+        self,
+        ctx: TenantContext,
+        *,
+        definition_id: str,
+        scope: ConnectorScope,
+        project_id: str | None = None,
+        auth_mode: ConnectorAuthMode | None = None,
+        service_credential_id: str | None = None,
+    ) -> ConnectorInstallation:
+        defn = self._repo.get_definition(ctx, definition_id)
+        if defn is None:
+            raise ResourceNotFoundError(f"Connector definition '{definition_id}' not found")
+        if scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can install organization connectors")
+            if defn.scope is ConnectorScope.PERSONAL:
+                raise AuthorizationError("Cannot install a personal connector definition at organization scope")
+        if project_id and self._tenancy is not None:
+            self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+
+        if auth_mode is None:
+            if defn.auth_type is ConnectorAuthType.NONE:
+                eff_mode = ConnectorAuthMode.NONE
+            elif scope is ConnectorScope.PERSONAL:
+                eff_mode = ConnectorAuthMode.MEMBER_OAUTH if defn.auth_type is ConnectorAuthType.OAUTH else ConnectorAuthMode.PERSONAL_SECRET
+            elif service_credential_id:
+                eff_mode = ConnectorAuthMode.ORG_SERVICE_IDENTITY
+            else:
+                eff_mode = ConnectorAuthMode.MEMBER_OAUTH if defn.auth_type is ConnectorAuthType.OAUTH else ConnectorAuthMode.MEMBER_PERSONAL
+        else:
+            eff_mode = auth_mode
+
+        if eff_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
+            self._require_org_admin(ctx, "Only organization admins can configure organization service identity")
+            if not service_credential_id:
+                raise ValueError("org_service_identity requires service_credential_id")
+            self._vault_service.authorize_binding(ctx, service_credential_id)
+        elif service_credential_id:
+            # Never store a service credential on member-auth installations (defense in depth against fallback).
+            raise ValueError("service_credential_id is only permitted for auth_mode=org_service_identity")
+
+        inst = self._repo.create_installation(
+            ctx,
+            definition_id=definition_id,
+            scope=scope,
+            project_id=project_id,
+            auth_mode=eff_mode,
+            service_credential_id=service_credential_id if eff_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY else None,
+        )
+        self._audit(
+            ctx,
+            "connector.installation.create",
+            "connector_installation",
+            inst.installation_id,
+            metadata={"definition_id": definition_id, "scope": scope.value, "auth_mode": eff_mode.value},
+        )
+        return inst
+
+    def list_installations(self, ctx: TenantContext) -> list[dict[str, Any]]:
+        defs = {d.definition_id: d for d in self._repo.list_definitions(ctx)}
+        conns = {c.installation_id: c for c in self._repo.list_connections(ctx) if c.principal_id == ctx.principal_id}
+        out: list[dict[str, Any]] = []
+        for inst in self._repo.list_installations(ctx):
+            defn = defs.get(inst.definition_id)
+            if defn is None:
+                continue
+            my_conn = conns.get(inst.installation_id)
+            out.append(
+                {
+                    "installation": inst,
+                    "definition": defn,
+                    "my_connection": my_conn,
+                }
+            )
+        return out
+
+    def update_installation(
+        self,
+        ctx: TenantContext,
+        installation_id: str,
+        *,
+        enabled: bool | None = None,
+    ) -> ConnectorInstallation:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        if inst.scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can modify organization installations")
+        elif inst.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot modify another user's installation")
+        updated = self._repo.update_installation(ctx, installation_id, enabled=enabled)
+        assert updated is not None
+        self._audit(ctx, "connector.installation.update", "connector_installation", installation_id, metadata={"enabled": updated.enabled})
+        return updated
+
+    def revoke_installation(self, ctx: TenantContext, installation_id: str) -> bool:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None:
+            return False
+        if inst.scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can revoke organization installations")
+        elif inst.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot revoke another user's installation")
+        revoked = self._repo.revoke_installation(ctx, installation_id)
+        if revoked:
+            self._audit(ctx, "connector.installation.revoke", "connector_installation", installation_id)
+        return revoked
+
+    # ------------------------------------------------------------------
+    # 3. Connections & OAuth Authorization / Token Refresh
+    # ------------------------------------------------------------------
+
+    def connect_personal(
+        self,
+        ctx: TenantContext,
+        *,
+        installation_id: str,
+        credential_id: str | None = None,
+        secret_payload: Mapping[str, Any] | None = None,
+        account_label: str | None = None,
+        scopes: Sequence[str] = (),
+        token_expires_at: datetime | None = None,
+    ) -> ConnectorConnection:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        defn = self._repo.get_definition(ctx, inst.definition_id)
+        if defn is None:
+            raise ResourceNotFoundError("Connector definition unavailable")
+        if inst.scope is ConnectorScope.PERSONAL and inst.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot connect to another user's personal installation")
+
+        bound_cred_id = credential_id
+        if bound_cred_id:
+            self._vault_service.authorize_binding(ctx, bound_cred_id)
+        elif secret_payload:
+            ctype = (
+                CredentialType.OAUTH_TOKEN
+                if defn.auth_type is ConnectorAuthType.OAUTH
+                else CredentialType.API_KEY
+            )
+            created_cred = self._vault_service.create_credential(
+                ctx,
+                name=f"connector:{defn.slug}:{ctx.principal_id[:10]}",
+                credential_type=ctype,
+                scope=CredentialScope.PERSONAL,
+                secret_payload=dict(secret_payload),
+            )
+            bound_cred_id = created_cred.credential_id
+        elif defn.auth_type is not ConnectorAuthType.NONE:
+            raise ValueError("Provide either credential_id or secret_payload for authenticated connectors")
+
+        conn = self._repo.upsert_connection(
+            ctx,
+            installation_id=installation_id,
+            credential_id=bound_cred_id,
+            status=ConnectionStatus.ACTIVE,
+            account_label=account_label,
+            scopes=scopes,
+            token_expires_at=token_expires_at,
+        )
+        self._audit(
+            ctx,
+            "connector.connection.upsert",
+            "connector_connection",
+            conn.connection_id,
+            metadata={"installation_id": installation_id, "account_label": account_label},
+        )
+        return conn
+
+    def list_connections(self, ctx: TenantContext, *, installation_id: str | None = None) -> list[ConnectorConnection]:
+        return self._repo.list_connections(ctx, installation_id=installation_id)
+
+    def revoke_connection(self, ctx: TenantContext, connection_id: str) -> bool:
+        existing = self._repo.get_connection(ctx, connection_id)
+        if existing is None:
+            return False
+        if existing.principal_id != ctx.principal_id and ctx.role is not TenantRole.ORG_ADMIN:
+            raise AuthorizationError("Cannot revoke another user's connector connection")
+        revoked = self._repo.revoke_connection(ctx, connection_id)
+        if revoked:
+            self._audit(ctx, "connector.connection.revoke", "connector_connection", connection_id, metadata={"installation_id": existing.installation_id})
+        return revoked
+
+    def start_oauth(
+        self,
+        ctx: TenantContext,
+        *,
+        installation_id: str,
+        redirect_uri: str,
+    ) -> dict[str, str]:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        defn = self._repo.get_definition(ctx, inst.definition_id)
+        if defn is None or defn.auth_type is not ConnectorAuthType.OAUTH:
+            raise ValueError("Installation does not use OAuth authentication")
+        state = f"oauth_{uuid.uuid4().hex}"
+        self._vault_port.put_secret(
+            f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{state}",
+            {"installation_id": installation_id, "redirect_uri": redirect_uri},
+        )
+        params = {
+            "response_type": "code",
+            "client_id": str(defn.oauth_config["client_id"]),
+            "redirect_uri": redirect_uri,
+            "state": state,
+        }
+        scopes = defn.oauth_config.get("scopes")
+        if scopes:
+            params["scope"] = " ".join(scopes) if isinstance(scopes, list) else str(scopes)
+        auth_url = f"{defn.oauth_config['authorize_url']}?{urlencode(params)}"
+        return {"authorize_url": auth_url, "state": state}
+
+    def complete_oauth(
+        self,
+        ctx: TenantContext,
+        *,
+        installation_id: str,
+        code: str,
+        redirect_uri: str,
+        state: str | None = None,
+        account_label: str | None = None,
+    ) -> ConnectorConnection:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        defn = self._repo.get_definition(ctx, inst.definition_id)
+        if defn is None or defn.auth_type is not ConnectorAuthType.OAUTH:
+            raise ValueError("Installation does not use OAuth authentication")
+
+        if state:
+            state_path = f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{state}"
+            saved = self._vault_port.get_secret(state_path)
+            if saved is None or saved.get("installation_id") != installation_id:
+                raise AuthorizationError("Invalid or expired OAuth state")
+            self._vault_port.delete_secret(state_path)
+
+        token_payload: dict[str, str] = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": str(defn.oauth_config["client_id"]),
+        }
+        client_secret = self._resolve_oauth_client_secret(ctx, defn)
+        if client_secret:
+            token_payload["client_secret"] = client_secret
+
+        resp = httpx.post(str(defn.oauth_config["token_url"]), data=token_payload, timeout=15.0)
+        if resp.status_code >= 400:
+            raise AuthorizationError(f"OAuth token exchange failed (HTTP {resp.status_code})")
+        tok = resp.json()
+        access_token = str(tok.get("access_token") or "").strip()
+        if not access_token:
+            raise AuthorizationError("OAuth token endpoint did not return access_token")
+        expires_in = tok.get("expires_in")
+        expires_at = (
+            datetime.now(UTC) + timedelta(seconds=int(expires_in))
+            if isinstance(expires_in, (int, float))
+            else None
+        )
+        scopes = tuple(str(tok.get("scope") or "").split())
+        secret_body: dict[str, Any] = {
+            "access_token": access_token,
+            "token_type": str(tok.get("token_type") or "Bearer"),
+        }
+        if tok.get("refresh_token"):
+            secret_body["refresh_token"] = str(tok["refresh_token"])
+        if expires_at is not None:
+            secret_body["expires_at"] = expires_at.isoformat()
+
+        conn = self.connect_personal(
+            ctx,
+            installation_id=installation_id,
+            secret_payload=secret_body,
+            account_label=account_label or str(tok.get("account_label") or ""),
+            scopes=scopes,
+            token_expires_at=expires_at,
+        )
+        self._audit(ctx, "connector.oauth.connected", "connector_connection", conn.connection_id, metadata={"installation_id": installation_id})
+        return conn
+
+    def _resolve_oauth_client_secret(self, ctx: TenantContext, defn: ConnectorDefinition) -> str | None:
+        cred_id = defn.oauth_config.get("client_secret_credential_id")
+        if not cred_id:
+            return None
+        try:
+            secret = self._vault_service.resolve_for_runtime_use(ctx, str(cred_id))
+        except Exception:  # noqa: BLE001
+            return None
+        val = secret.get("client_secret") or secret.get("secret") or secret.get("api_key")
+        return str(val) if val else None
+
+    def _refresh_oauth_if_needed(
+        self,
+        ctx: TenantContext,
+        defn: ConnectorDefinition,
+        conn: ConnectorConnection,
+        secret: dict[str, Any],
+    ) -> dict[str, Any]:
+        exp = conn.token_expires_at
+        if exp is None and isinstance(secret.get("expires_at"), str):
+            try:
+                exp = datetime.fromisoformat(secret["expires_at"])
+            except ValueError:
+                exp = None
+        if exp is None:
+            return secret
+        now = datetime.now(UTC)
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        if exp > now + timedelta(seconds=30):
+            return secret
+
+        refresh_token = str(secret.get("refresh_token") or "").strip()
+        token_url = str(defn.oauth_config.get("token_url") or "").strip()
+        if not refresh_token or not token_url or not conn.credential_id:
+            self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+            raise AuthorizationError("OAuth token expired and cannot be refreshed; reconnect required")
+
+        payload: dict[str, str] = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": str(defn.oauth_config.get("client_id") or ""),
+        }
+        client_secret = self._resolve_oauth_client_secret(ctx, defn)
+        if client_secret:
+            payload["client_secret"] = client_secret
+
+        try:
+            resp = httpx.post(token_url, data=payload, timeout=15.0)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            tok = resp.json()
+            new_access = str(tok.get("access_token") or "").strip()
+            if not new_access:
+                raise RuntimeError("Missing access_token in refresh response")
+        except Exception as exc:
+            self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+            self._audit(
+                ctx,
+                "connector.oauth.refresh",
+                "connector_connection",
+                conn.connection_id,
+                outcome=AuditOutcome.DENY,
+                metadata={"error": str(exc)[:160]},
+            )
+            raise AuthorizationError("OAuth token refresh failed; reconnect required") from exc
+
+        expires_in = tok.get("expires_in")
+        new_exp = (
+            datetime.now(UTC) + timedelta(seconds=int(expires_in))
+            if isinstance(expires_in, (int, float))
+            else None
+        )
+        rotated_secret = {
+            **secret,
+            "access_token": new_access,
+            "refresh_token": str(tok.get("refresh_token") or refresh_token),
+            "token_type": str(tok.get("token_type") or secret.get("token_type") or "Bearer"),
+        }
+        if new_exp is not None:
+            rotated_secret["expires_at"] = new_exp.isoformat()
+        self._vault_service.rotate_credential(
+            ctx,
+            conn.credential_id,
+            secret_payload={k: str(v) for k, v in rotated_secret.items()},
+        )
+        self._repo.update_connection_status(
+            ctx,
+            conn.connection_id,
+            status=ConnectionStatus.ACTIVE,
+            token_expires_at=new_exp,
+        )
+        self._audit(ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id, metadata={"installation_id": conn.installation_id})
+        return rotated_secret
+
+    # ------------------------------------------------------------------
+    # 4. Grants
+    # ------------------------------------------------------------------
+
+    def create_grant(
+        self,
+        ctx: TenantContext,
+        *,
+        installation_id: str,
+        principal_id: str | None = None,
+        project_id: str | None = None,
+        allowed_tools: Sequence[str] = (),
+        tool_policies: Mapping[str, str] | None = None,
+        max_calls_per_run: int = 12,
+    ) -> ConnectorGrant:
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        if inst.scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can manage grants on organization connectors")
+        elif inst.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot manage grants on another user's installation")
+        if project_id and self._tenancy is not None:
+            self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        clean_policies: dict[str, str] = {}
+        for k, v in (tool_policies or {}).items():
+            if v not in {"allow", "ask", "deny"}:
+                raise ValueError(f"Invalid tool policy for {k!r}: {v!r}")
+            clean_policies[str(k)] = v
+        if max_calls_per_run < 1 or max_calls_per_run > 200:
+            raise ValueError("max_calls_per_run must be between 1 and 200")
+        grant = self._repo.create_grant(
+            ctx,
+            installation_id=installation_id,
+            principal_id=principal_id,
+            project_id=project_id,
+            allowed_tools=allowed_tools,
+            tool_policies=clean_policies,
+            max_calls_per_run=max_calls_per_run,
+        )
+        self._audit(ctx, "connector.grant.create", "connector_grant", grant.grant_id, metadata={"installation_id": installation_id, "principal_id": principal_id})
+        return grant
+
+    def list_grants(self, ctx: TenantContext, *, installation_id: str | None = None) -> list[ConnectorGrant]:
+        return self._repo.list_grants(ctx, installation_id=installation_id)
+
+    def revoke_grant(self, ctx: TenantContext, grant_id: str) -> bool:
+        grant = self._repo.get_grant(ctx, grant_id)
+        if grant is None:
+            return False
+        inst = self._repo.get_installation(ctx, grant.installation_id)
+        if inst is None:
+            return False
+        if inst.scope is ConnectorScope.ORGANIZATION:
+            self._require_org_admin(ctx, "Only organization admins can revoke grants on organization connectors")
+        elif inst.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Cannot revoke grant on another user's installation")
+        revoked = self._repo.revoke_grant(ctx, grant_id)
+        if revoked:
+            self._audit(ctx, "connector.grant.revoke", "connector_grant", grant_id, metadata={"installation_id": grant.installation_id})
+        return revoked
+
+    # ------------------------------------------------------------------
+    # 5. Live Runtime Authorization (Strict Fail-Closed, No Fallback)
+    # ------------------------------------------------------------------
+
+    def authorize_runtime(
+        self,
+        ctx: TenantContext,
+        installation_id: str,
+        *,
+        project_id: str | None = None,
+    ) -> AuthorizedConnectorContext | None:
+        """Return live authorization context, or None if unauthorized/revoked/disconnected."""
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or not inst.enabled or inst.revoked_at is not None:
+            return None
+        defn = self._repo.get_definition(ctx, inst.definition_id)
+        if defn is None or not defn.enabled or defn.deleted_at is not None:
+            return None
+
+        # Installation scope & project check
+        if inst.scope is ConnectorScope.PERSONAL and inst.owner_principal_id != ctx.principal_id:
+            return None
+        if inst.project_id is not None and inst.project_id != project_id:
+            return None
+        if inst.project_id is not None and self._tenancy is not None:
+            try:
+                self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.VIEWER)
+            except (AuthorizationError, ResourceNotFoundError):
+                return None
+
+        # Resolve grants: if ANY grants (active or revoked) exist for this installation,
+        # require an active matching grant so revoking a grant immediately blocks execution!
+        all_grants = self._repo.list_grants(ctx, installation_id=installation_id, include_revoked=True)
+        allowed_tools: tuple[str, ...] | None = None
+        tool_policies: dict[str, str] = {}
+        max_calls = 12
+
+        if all_grants:
+            matching = [
+                g
+                for g in all_grants
+                if g.enabled
+                and g.revoked_at is None
+                and (g.principal_id is None or g.principal_id == ctx.principal_id)
+                and (g.project_id is None or g.project_id == project_id)
+            ]
+            if not matching:
+                return None
+            # Prefer user-specific + project-specific grant
+            matching.sort(key=lambda g: (g.principal_id is not None, g.project_id is not None), reverse=True)
+            chosen = matching[0]
+            allowed_tools = chosen.allowed_tools if chosen.allowed_tools else None
+            tool_policies = dict(chosen.tool_policies)
+            max_calls = chosen.max_calls_per_run
+
+        # Resolve credential STRICTLY by auth_mode — NEVER fallback from personal auth to org service identity!
+        connection: ConnectorConnection | None = None
+        credential_id: str | None = None
+        if inst.auth_mode is ConnectorAuthMode.NONE:
+            if defn.auth_type is not ConnectorAuthType.NONE:
+                return None
+        elif inst.auth_mode in {
+            ConnectorAuthMode.PERSONAL_SECRET,
+            ConnectorAuthMode.MEMBER_PERSONAL,
+            ConnectorAuthMode.MEMBER_OAUTH,
+        }:
+            connection = self._repo.get_user_connection(ctx, installation_id)
+            if (
+                connection is None
+                or connection.revoked_at is not None
+                or connection.status is not ConnectionStatus.ACTIVE
+            ):
+                # CRITICAL INVARIANT: Fail closed! NEVER fall back to service_credential_id!
+                return None
+            credential_id = connection.credential_id
+            if defn.auth_type is not ConnectorAuthType.NONE and not credential_id:
+                return None
+        elif inst.auth_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
+            if not inst.service_credential_id:
+                return None
+            credential_id = inst.service_credential_id
+        else:
+            return None
+
+        return AuthorizedConnectorContext(
+            definition=defn,
+            installation=inst,
+            connection=connection,
+            allowed_remote_tools=allowed_tools,
+            tool_policies=tool_policies,
+            max_calls_per_run=max_calls,
+            credential_id=credential_id,
+        )
+
+    def _resolve_secret_material(
+        self,
+        ctx: TenantContext,
+        auth_ctx: AuthorizedConnectorContext,
+    ) -> tuple[dict[str, Any], list[SecretRef]]:
+        if not auth_ctx.credential_id:
+            return {}, []
+        if auth_ctx.installation.auth_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
+            meta = self._vault_service.get_credential(ctx, auth_ctx.credential_id)
+            if meta.is_revoked or meta.tenant_id != ctx.tenant_id or meta.scope is not CredentialScope.ORGANIZATION:
+                raise AuthorizationError("Organization service credential is revoked or invalid")
+            raw = self._vault_port.get_secret(meta.vault_path)
+            if raw is None:
+                raise AuthorizationError("Organization service credential secret missing in OpenBao")
+            secret = {str(k): str(v) for k, v in raw.items()}
+            self._audit(ctx, "connector.service_credential.use", "credential", meta.credential_id, metadata={"installation_id": auth_ctx.installation.installation_id})
+        else:
+            secret = self._vault_service.resolve_for_runtime_use(ctx, auth_ctx.credential_id)
+        if auth_ctx.definition.auth_type is ConnectorAuthType.OAUTH and auth_ctx.connection is not None:
+            secret = self._refresh_oauth_if_needed(ctx, auth_ctx.definition, auth_ctx.connection, secret)
+        refs: list[SecretRef] = []
+        for k, v in secret.items():
+            if isinstance(v, str) and len(v) >= 4:
+                refs.append(SecretRef(name=f"connector.{auth_ctx.definition.slug}.{k}", value=v))
+        return secret, refs
+
+    def _build_mcp_transport(
+        self,
+        defn: ConnectorDefinition,
+        secret: Mapping[str, Any],
+    ) -> tuple[MCPServerConfig, Any]:
+        if defn.transport is ConnectorTransport.STDIO:
+            if not self._allow_stdio_exec:
+                raise AuthorizationError(
+                    "Untrusted stdio MCP servers cannot run inside the shared API process; run via isolated worker sandbox"
+                )
+            bwrap = shutil.which("bwrap")
+            if not bwrap:
+                raise AuthorizationError("Bubblewrap (bwrap) is required for isolated stdio MCP execution")
+            from fastmcp.client.transports import StdioTransport
+
+            env_map: dict[str, str] = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+            for name in defn.stdio_env_allowlist:
+                val = secret.get(name)
+                if val is None:
+                    raise AuthorizationError(f"Missing required credential value '{name}' for stdio MCP")
+                env_map[name] = str(val)
+            bwrap_args: list[str] = [
+                "--die-with-parent",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--ro-bind", "/usr", "/usr",
+                "--ro-bind", "/bin", "/bin",
+                "--ro-bind", "/lib", "/lib",
+                "--tmpfs", "/tmp",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--clearenv",
+            ]
+            if Path("/lib64").exists():
+                bwrap_args.extend(["--ro-bind", "/lib64", "/lib64"])
+            for k, v in env_map.items():
+                bwrap_args.extend(["--setenv", k, v])
+            bwrap_args.extend(["--", defn.stdio_command or "", *defn.stdio_args])
+            server_cfg = MCPServerConfig(
+                name=defn.slug,
+                transport="stdio",
+                command=bwrap,
+                args=tuple(bwrap_args),
+            )
+            transport = StdioTransport(command=bwrap, args=bwrap_args, env={}, keep_alive=True, log_file=Path(os.devnull))
+            return server_cfg, transport
+
+        from fastmcp.client.auth import BearerAuth
+        from fastmcp.client.transports import StreamableHttpTransport
+
+        headers: dict[str, str] = {}
+        auth: Any = None
+        if defn.auth_type is ConnectorAuthType.API_KEY:
+            key = str(secret.get("api_key") or secret.get("key") or secret.get("token") or "").strip()
+            if not key:
+                raise AuthorizationError("Missing api_key in bound credential")
+            headers[defn.api_key_header or "X-API-Key"] = key
+        elif defn.auth_type is ConnectorAuthType.BEARER:
+            tok = str(secret.get("token") or secret.get("bearer_token") or secret.get("api_key") or "").strip()
+            if not tok:
+                raise AuthorizationError("Missing bearer token in bound credential")
+            auth = BearerAuth(tok)
+        elif defn.auth_type is ConnectorAuthType.OAUTH:
+            tok = str(secret.get("access_token") or "").strip()
+            if not tok:
+                raise AuthorizationError("Missing OAuth access_token in bound credential")
+            auth = BearerAuth(tok)
+
+        server_cfg = MCPServerConfig(
+            name=defn.slug,
+            transport="streamable_http",
+            url=defn.endpoint_url,
+        )
+        transport = StreamableHttpTransport(
+            defn.endpoint_url or "",
+            headers=headers or None,
+            auth=auth,
+            httpx_client_factory=partial(_http_client, trust_env=False, http_proxy_mode="inherit"),
+        )
+        return server_cfg, transport
+
+    # ------------------------------------------------------------------
+    # 6. Core MCP Session Open & Connection Test / Tool Discovery
+    # ------------------------------------------------------------------
+
+    def open_mcp_session(
+        self,
+        ctx: TenantContext,
+        auth_ctx: AuthorizedConnectorContext,
+    ) -> ActiveMCPSession:
+        """Open a live MCP session reusing deep-agent-core `agent.mcp.adapter._load`."""
+        secret, secret_refs = self._resolve_secret_material(ctx, auth_ctx)
+        server_cfg, transport = self._build_mcp_transport(auth_ctx.definition, secret)
+        bridge = SyncAsyncBridge()
+        try:
+            loaded = bridge.call(
+                _load(server_cfg, transport, bridge, self._call_timeout, secret_refs),
+                timeout=self._connect_timeout,
+            )
+            if auth_ctx.connection is not None:
+                self._repo.update_connection_status(
+                    ctx,
+                    auth_ctx.connection.connection_id,
+                    status=ConnectionStatus.ACTIVE,
+                    touch_used=True,
+                )
+            return ActiveMCPSession(
+                installation_id=auth_ctx.installation.installation_id,
+                slug=auth_ctx.definition.slug,
+                bridge=bridge,
+                loaded=loaded,
+            )
+        except BaseException:
+            bridge.shutdown()
+            raise
+
+    def test_installation(
+        self,
+        ctx: TenantContext,
+        installation_id: str,
+        *,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Connect to the MCP server, discover tools, cache metadata on installation, and close."""
+        inst = self._repo.get_installation(ctx, installation_id)
+        if inst is None or inst.revoked_at is not None:
+            raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
+        defn = self._repo.get_definition(ctx, inst.definition_id)
+        if defn is None:
+            raise ResourceNotFoundError("Connector definition not found")
+        if defn.transport is ConnectorTransport.STDIO and not self._allow_stdio_exec:
+            raise AuthorizationError(
+                "Untrusted stdio MCP cannot be executed inside the shared API process"
+            )
+
+        auth_ctx = self.authorize_runtime(ctx, installation_id, project_id=project_id or inst.project_id)
+        if auth_ctx is None:
+            raise AuthorizationError("Connector is not authorized or user has not connected an account")
+
+        try:
+            session = self.open_mcp_session(ctx, auth_ctx)
+            try:
+                discovered: list[dict[str, Any]] = []
+                for tool in session.loaded.tools:
+                    remote_name = str(getattr(tool, "mcp_remote_name", "") or tool.name)
+                    discovered.append(
+                        {
+                            "name": tool.name,
+                            "remote_name": remote_name,
+                            "description": (tool.description or "")[:240],
+                            "mutating": _is_mutating_remote_tool(remote_name),
+                        }
+                    )
+            finally:
+                session.close()
+        except AuthorizationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - record remote test failure cleanly
+            err = str(exc)[:240]
+            self._repo.record_test_result(ctx, installation_id, status="error", error=err)
+            self._audit(ctx, "connector.test", "connector_installation", installation_id, outcome=AuditOutcome.DENY, metadata={"error": err})
+            return {"ok": False, "installation_id": installation_id, "error": err, "tools": []}
+
+        self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
+        self._audit(ctx, "connector.test", "connector_installation", installation_id, metadata={"tool_count": len(discovered)})
+        return {
+            "ok": True,
+            "installation_id": installation_id,
+            "slug": defn.slug,
+            "tool_count": len(discovered),
+            "tools": discovered,
+        }
+
+    def list_runtime_installations(
+        self,
+        ctx: TenantContext,
+        *,
+        project_id: str | None = None,
+    ) -> list[AuthorizedConnectorContext]:
+        """Return all installations currently live-authorized for this user & project (zero network I/O)."""
+        out: list[AuthorizedConnectorContext] = []
+        for inst in self._repo.list_installations(ctx):
+            auth_ctx = self.authorize_runtime(ctx, inst.installation_id, project_id=project_id)
+            if auth_ctx is not None:
+                out.append(auth_ctx)
+        return out
+
+    @staticmethod
+    def filter_tools_for_auth(auth_ctx: AuthorizedConnectorContext) -> list[dict[str, Any]]:
+        """Filter cached tool descriptors against grant allowed_tools & tool_policies."""
+        allowed_set = set(auth_ctx.allowed_remote_tools) if auth_ctx.allowed_remote_tools is not None else None
+        out: list[dict[str, Any]] = []
+        for item in auth_ctx.installation.cached_tools:
+            remote = str(item.get("remote_name") or item.get("name") or "")
+            local = str(item.get("name") or external_tool_name(auth_ctx.definition.slug, remote))
+            if not remote:
+                continue
+            if allowed_set is not None and remote not in allowed_set and local not in allowed_set:
+                continue
+            pol = auth_ctx.tool_policies.get(remote) or auth_ctx.tool_policies.get(local) or ""
+            if pol == "deny":
+                continue
+            mutating = bool(item.get("mutating", _is_mutating_remote_tool(remote)))
+            requires_approval = pol == "ask" or (pol != "allow" and mutating)
+            out.append(
+                {
+                    "name": local,
+                    "remote_name": remote,
+                    "description": str(item.get("description") or ""),
+                    "mutating": mutating,
+                    "requires_approval": requires_approval,
+                }
+            )
+        return out

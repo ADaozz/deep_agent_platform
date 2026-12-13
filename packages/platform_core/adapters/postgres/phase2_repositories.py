@@ -240,7 +240,13 @@ class PostgresConversationRepository:
             ).mappings().all()
         return [self._to_branch(r) for r in rows]
 
-    def append_message(self, ctx: TenantContext, message: MessageNode) -> MessageNode:
+    def append_message(
+        self,
+        ctx: TenantContext,
+        message: MessageNode,
+        *,
+        expected_fencing_token: int | None = None,
+    ) -> MessageNode:
         att_json = json.dumps(
             [
                 {
@@ -254,6 +260,16 @@ class PostgresConversationRepository:
             ensure_ascii=False,
         )
         with self._db.tenant_transaction(ctx) as conn:
+            if expected_fencing_token is not None and message.run_id:
+                fenced = conn.execute(
+                    text(
+                        "SELECT 1 FROM runtime.runs "
+                        "WHERE run_id = :rid AND fencing_token = :ftok AND completed_at IS NULL"
+                    ),
+                    {"rid": message.run_id, "ftok": expected_fencing_token},
+                ).first()
+                if fenced is None:
+                    raise RunConflictError("Stale worker fencing token rejected for assistant message")
             if message.source_heads:
                 heads = {**message.source_heads, message.branch_id: message.parent_node_id}
                 locked = {key: _lock_branch(conn, key) for key in sorted(heads)}
@@ -438,16 +454,17 @@ class PostgresRunRepository:
             """), {"run": run_id, "cmd": command_id}).mappings().one()
             return self._to_cmd(row)
 
-    def quarantine(self, ctx: TenantContext, run_id: str, revision: str) -> None:
+    def quarantine(self, ctx: TenantContext, run_id: str, revision: str) -> bool:
         # A disconnected worker might still own live processes. Retain the branch reservation.
         with self._db.tenant_transaction(ctx) as conn:
-            conn.execute(text("""
+            res = conn.execute(text("""
                 UPDATE runtime.runs SET status='CLEANUP_PENDING', updated_at=NOW(),
                     error_message='执行连接中断，等待核实运行状态'
                 WHERE run_id=:run AND principal_id=:owner AND completed_at IS NULL
-                AND ((status IN ('PREPARING','RUNNING') AND turn_revision=CAST(:rev AS timestamptz))
+                AND ((status IN ('PREPARING','RUNNING') AND COALESCE(turn_revision, updated_at)=CAST(:rev AS timestamptz))
                   OR (status IN ('QUEUED','RECOVERING') AND updated_at=CAST(:rev AS timestamptz)))
             """), {"run": run_id, "owner": ctx.principal_id, "rev": revision})
+            return int(res.rowcount or 0) == 1
 
     def controls(self, ctx: TenantContext, run_id: str) -> list[RunCommand]:
         with self._db.tenant_transaction(ctx) as conn:
@@ -537,6 +554,8 @@ class PostgresRunRepository:
         started: bool = False,
         completed: bool = False,
         expected: RunRecord | None = None,
+        fencing_token: int | None = None,
+        claim_fencing_token: int | None = None,
     ) -> RunRecord | None:
         pending_json = (
             json.dumps(dict(pending_interaction), ensure_ascii=False, default=str)
@@ -550,6 +569,10 @@ class PostgresRunRepository:
                     UPDATE runtime.runs
                     SET status = :status,
                         turn_revision = CASE WHEN :started THEN updated_at ELSE turn_revision END,
+                        fencing_token = CASE
+                            WHEN CAST(:claim_ftok AS bigint) IS NOT NULL THEN CAST(:claim_ftok AS bigint)
+                            ELSE fencing_token
+                        END,
                         output_text = COALESCE(:out, output_text),
                         error_message = :err,
                         pending_interaction = CAST(:pending AS jsonb),
@@ -559,6 +582,8 @@ class PostgresRunRepository:
                     WHERE run_id = :rid AND completed_at IS NULL AND status <> 'CLEANUP_PENDING'
                       AND (CAST(:previous AS text) IS NULL OR
                            (status = :previous AND updated_at = :revision))
+                      AND (CAST(:claim_ftok AS bigint) IS NULL OR fencing_token <= CAST(:claim_ftok AS bigint))
+                      AND (CAST(:ftok AS bigint) IS NULL OR fencing_token = CAST(:ftok AS bigint))
                     RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
                               runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text,
                               output_text, error_message, pending_interaction,
@@ -575,9 +600,42 @@ class PostgresRunRepository:
                     "completed": completed,
                     "previous": expected.status.value if expected else None,
                     "revision": expected.updated_at if expected else None,
+                    "ftok": fencing_token,
+                    "claim_ftok": claim_fencing_token,
                 },
             ).mappings().first()
         return self._to_run(row) if row else None
+
+    def get_connector_calls(self, ctx: TenantContext, run_id: str) -> dict[str, int]:
+        with self._db.tenant_transaction(ctx) as conn:
+            raw = conn.execute(
+                text("SELECT connector_calls FROM runtime.runs WHERE run_id = :rid"),
+                {"rid": run_id},
+            ).scalar()
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): int(v) for k, v in raw.items() if isinstance(v, int)}
+
+    def increment_connector_call(self, ctx: TenantContext, run_id: str, capability_id: str, *, limit: int) -> tuple[bool, int]:
+        """Atomically consume 1 call from persisted per-run connector budget (survives worker restart)."""
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text("SELECT connector_calls FROM runtime.runs WHERE run_id = :rid FOR UPDATE"),
+                {"rid": run_id},
+            ).first()
+            if row is None:
+                return False, 0
+            counts = dict(row[0] or {}) if isinstance(row[0], dict) else {}
+            used = int(counts.get(capability_id, 0))
+            if used >= limit:
+                return False, 0
+            used += 1
+            counts[capability_id] = used
+            conn.execute(
+                text("UPDATE runtime.runs SET connector_calls = CAST(:counts AS jsonb) WHERE run_id = :rid"),
+                {"rid": run_id, "counts": json.dumps(counts)},
+            )
+            return True, max(0, limit - used)
 
     def append_event(self, ctx: TenantContext, event: PresentationEvent) -> None:
         with self._db.tenant_transaction(ctx) as conn:

@@ -86,6 +86,11 @@ def approval_summary(call: Mapping[str, Any]) -> str:
         return "删除工作区文件"
     if name == "start_task":
         return "委派子任务"
+    if isinstance(name, str) and name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3 and parts[1]:
+            return f"调用外部连接器 {parts[1]}"
+        return "调用外部服务"
     if name != "execute":
         return "调用外部工具"
 
@@ -320,6 +325,11 @@ class PresentationProjector:
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     {"summary": "正在委派子任务执行", "phase": "subagents", "active": True},
                 )
+            if tool_name.startswith("mcp__"):
+                return self._emit(
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    {"summary": "正在调用外部服务", "phase": "connector", "active": True},
+                )
             return self._emit(
                 PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                 {"summary": "正在处理任务步骤", "phase": "working", "active": True},
@@ -388,6 +398,11 @@ class PresentationProjector:
                 return self._emit(
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     {"summary": f"已完成 {self._search_count} 次资料检索", "phase": "searching", "active": False},
+                )
+            if tool_name.startswith("mcp__"):
+                return self._emit(
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    {"summary": "已获取外部服务响应", "phase": "connector", "active": False},
                 )
             if tool_name == "execute":
                 return self._emit(

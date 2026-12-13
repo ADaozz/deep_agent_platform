@@ -275,7 +275,7 @@ class PlatformRunnerFactory:
                 backend_selection=backend_selection,
                 sandbox_config=sandbox_cfg,
                 mcp=mcp_manager,
-                permission_mode=scope.permission_mode,
+                permission_mode=None if interrupt_on is not None else scope.permission_mode,
                 thread_id=scope.runtime_thread_id,
             )
 

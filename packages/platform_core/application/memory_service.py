@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -41,15 +41,19 @@ _DENY_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_PREF_RE = re.compile(
-    r"^(?:请?记住|以后默认|长期偏好|个人偏好|我的偏好|remember|preference)\s*[:：]?\s*(?P<body>.{4,320})$",
+    r"^(?:请?记住|以后(?:默认|都|请|统一)?|今后(?:默认|请)?|长期偏好|个人偏好|我的偏好|我习惯|默认使用|remember|preference|always use)\s*[:：，,]?\s*(?P<body>.{4,320})$",
     re.IGNORECASE,
 )
 _EXPLICIT_CONSTRAINT_RE = re.compile(
-    r"^(?:约束|强制约束|规则|constraint|must rule)\s*[:：]\s*(?P<body>.{4,320})$",
+    r"^(?:约束|强制约束|规则|硬性要求|必须遵守|禁止|constraint|must rule)\s*[:：，,]?\s*(?P<body>.{4,320})$",
     re.IGNORECASE,
 )
 _EXPLICIT_DECISION_RE = re.compile(
-    r"^(?:决策|最终决策|决定|decision)\s*[:：]\s*(?P<body>.{4,320})$",
+    r"^(?:决策|最终决策|我们(?:最终)?决定|架构决定|技术选型决定|决定|decision|we decided)\s*[:：，,]?\s*(?P<body>.{4,320})$",
+    re.IGNORECASE,
+)
+_NL_DENY_RE = re.compile(
+    r"^(?:不要再记住|忘掉|忘记|删掉|删除|作废|取消|不再适用|撤销|forget|delete|remove)\s*(?:之前(?:的)?|刚才(?:那条)?|原(?:来的)?)?(?:偏好|决策|约束|记忆|规则)?\s*[:：，,]?\s*(?P<target>.{3,200})$",
     re.IGNORECASE,
 )
 _CODE_TOKEN_RE = re.compile(r"\b[A-Z]{1,8}[-_]\d{1,6}(?:[-_][A-Z0-9]{1,8})?\b")
@@ -72,8 +76,32 @@ def _stable_key(prefix: str, text_value: str) -> str:
     return f"{prefix}_{digest}"
 
 
+def _line_is_tombstoned(line: str, tombstoned_keys: set[str], tombstoned_texts: set[str]) -> bool:
+    clean = " ".join(line.strip().split()).casefold()
+    if not clean:
+        return False
+    upper = line.upper()
+    if any(tk and tk in upper for tk in tombstoned_keys):
+        return True
+    for ttext in tombstoned_texts:
+        if ttext in clean or (len(clean) >= 12 and clean in ttext):
+            return True
+    return False
+
+
+def _scrub_archive_text(summary: str, tombstoned_keys: set[str], tombstoned_texts: set[str]) -> str:
+    if not summary.strip() or (not tombstoned_keys and not tombstoned_texts):
+        return summary
+    kept: list[str] = []
+    for raw_line in summary.splitlines():
+        if _line_is_tombstoned(raw_line, tombstoned_keys, tombstoned_texts):
+            continue
+        kept.append(raw_line)
+    return "\n".join(kept).strip()
+
+
 def extract_memory_operations(text_value: str) -> tuple[list[tuple[MemoryKind, str, str]], list[str]]:
-    """Deterministically extract chronological (kind, memory_key, content) upserts and denied keys (latest wins)."""
+    """Deterministically extract chronological (kind, memory_key, content) upserts and denied keys/phrases (latest wins)."""
     upserts_by_key: dict[str, tuple[MemoryKind, str, str]] = {}
     denials_set: dict[str, None] = {}
 
@@ -88,6 +116,16 @@ def extract_memory_operations(text_value: str) -> tuple[list[tuple[MemoryKind, s
             if tag:
                 upserts_by_key.pop(tag, None)
                 denials_set[tag] = None
+            continue
+
+        nl_deny = _NL_DENY_RE.match(line)
+        if nl_deny:
+            target = nl_deny.group("target").strip().rstrip("。！？.!?")
+            if len(target) >= 3:
+                for k, (_kind, _mk, body) in list(upserts_by_key.items()):
+                    if target.casefold() in body.casefold():
+                        upserts_by_key.pop(k, None)
+                denials_set[f"NL:{target}"] = None
             continue
 
         tag_match = _TAGGED_ITEM_RE.search(line)
@@ -154,11 +192,24 @@ class MemoryService:
         repo: PostgresMemoryRepository,
         tenancy: TenancyService | None = None,
         audits: AuditRepository | None = None,
+        embedder: Callable[[Sequence[str], bool], Sequence[Sequence[float]]] | None = None,
     ) -> None:
         self._db = db
         self._repo = repo
         self._tenancy = tenancy
         self._audits = audits
+        self._embedder = embedder
+
+    def _embed_one(self, text_value: str, *, query: bool = False) -> list[float] | None:
+        if self._embedder is None or not text_value.strip():
+            return None
+        try:
+            vectors = self._embedder([text_value.strip()], query)
+            if vectors and len(vectors[0]) == 1024:
+                return [float(x) for x in vectors[0]]
+        except Exception:  # noqa: BLE001 - graceful fallback to lexical search when retrieval sidecar is offline
+            return None
+        return None
 
     def _audit(
         self,
@@ -216,6 +267,7 @@ class MemoryService:
                 raise ValueError("Project memory requires project_id")
             if self._tenancy is not None:
                 self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        emb = self._embed_one(f"{memory_key}\n{content}", query=False)
         item, outcome = self._repo.upsert_memory(
             ctx,
             scope=scope,
@@ -230,6 +282,7 @@ class MemoryService:
             source_archive_id=source_archive_id,
             source_file_ids=source_file_ids,
             expires_at=expires_at,
+            embedding=emb,
         )
         self._audit(
             ctx,
@@ -291,6 +344,7 @@ class MemoryService:
             raise ResourceNotFoundError(f"Memory '{memory_id}' not found")
         if current.scope is MemoryScope.PROJECT and current.project_id and self._tenancy is not None:
             self._tenancy.require_project_access(ctx, current.project_id, minimum_role=ProjectRole.EDITOR)
+        emb = self._embed_one(f"{current.memory_key}\n{content}", query=False)
         updated = self._repo.edit_memory(
             ctx,
             memory_id,
@@ -298,6 +352,7 @@ class MemoryService:
             kind=kind,
             expires_at=expires_at,
             update_expires=update_expires,
+            embedding=emb,
         )
         self._audit(ctx, action="memory.edit", resource_id=updated.memory_id, metadata={"version": updated.version})
         return updated
@@ -361,6 +416,42 @@ class MemoryService:
         )
         return {"revoked_memories": revoked_memories, "revoked_archives": revoked_archives}
 
+    def _apply_denial(
+        self,
+        ctx: TenantContext,
+        denied_spec: str,
+        *,
+        use_project: bool,
+        project_id: str | None,
+    ) -> None:
+        if denied_spec.startswith("NL:"):
+            phrase = denied_spec[3:].strip()
+            if not phrase:
+                return
+            q_terms = terms(phrase)
+            matches = self._repo.search_active_hybrid(
+                ctx,
+                include_global=True,
+                allowed_project_ids=(project_id,) if (use_project and project_id) else (),
+                query=phrase,
+                query_terms=tuple(q_terms),
+                query_embedding=self._embed_one(phrase, query=True),
+                limit=10,
+            )
+            for item, vec_sim in matches:
+                lex = _score_candidate(phrase, q_terms, set(), key=item.memory_key, body=item.content, exact=False)
+                if phrase.casefold() in item.content.casefold() or lex >= 2.0 or vec_sim >= 0.72:
+                    self._repo.delete_memory(ctx, item.memory_id)
+            return
+        self._repo.deny_by_key(ctx, scope=MemoryScope.GLOBAL, memory_key=denied_spec)
+        if use_project and project_id:
+            self._repo.deny_by_key(
+                ctx,
+                scope=MemoryScope.PROJECT,
+                memory_key=denied_spec,
+                project_id=project_id,
+            )
+
     def extract_from_turn(
         self,
         ctx: TenantContext,
@@ -384,15 +475,8 @@ class MemoryService:
             and policy.project_memory
             and self._authorize_project(ctx, conversation.project_id, write=True)
         )
-        for denied_key in denials:
-            self._repo.deny_by_key(ctx, scope=MemoryScope.GLOBAL, memory_key=denied_key)
-            if use_project and conversation.project_id:
-                self._repo.deny_by_key(
-                    ctx,
-                    scope=MemoryScope.PROJECT,
-                    memory_key=denied_key,
-                    project_id=conversation.project_id,
-                )
+        for denied_spec in denials:
+            self._apply_denial(ctx, denied_spec, use_project=use_project, project_id=conversation.project_id)
 
         saved: list[MemoryItem] = []
         for kind, key, content in upserts:
@@ -413,6 +497,7 @@ class MemoryService:
                 source_branch_id=branch_id,
                 source_run_id=run_id,
                 source_file_ids=source_file_ids,
+                embedding=self._embed_one(f"{key}\n{content}", query=False),
             )
             saved.append(item)
         return saved
@@ -433,10 +518,8 @@ class MemoryService:
         use_project = bool(
             project_id and policy.project_memory and self._authorize_project(ctx, project_id, write=True)
         )
-        for denied_key in denials:
-            self._repo.deny_by_key(ctx, scope=MemoryScope.GLOBAL, memory_key=denied_key)
-            if use_project and project_id:
-                self._repo.deny_by_key(ctx, scope=MemoryScope.PROJECT, memory_key=denied_key, project_id=project_id)
+        for denied_spec in denials:
+            self._apply_denial(ctx, denied_spec, use_project=use_project, project_id=project_id)
 
         saved: list[MemoryItem] = []
         for kind, key, content in upserts:
@@ -456,6 +539,7 @@ class MemoryService:
                 source_conversation_id=record.conversation_id,
                 source_branch_id=record.branch_id,
                 source_archive_id=record.archive_id,
+                embedding=self._embed_one(f"{key}\n{content}", query=False),
             )
             saved.append(item)
         return saved
@@ -483,6 +567,72 @@ class MemoryService:
             limit=limit,
         )
 
+    def search_conversations(
+        self,
+        ctx: TenantContext,
+        *,
+        query: str,
+        policy: MemoryPolicy,
+        project_id: str | None = None,
+        exclude_conversation_id: str | None = None,
+        limit: int = 6,
+    ) -> list[MemoryRecallEntry]:
+        """Minimal viable Conversation Index over authorized past conversations."""
+        clean_query = query.strip()
+        if not clean_query or not policy.global_read:
+            return []
+        allowed_projects: tuple[str, ...] = ()
+        if project_id and policy.project_memory and self._authorize_project(ctx, project_id, write=False):
+            allowed_projects = (project_id,)
+        q_terms = terms(clean_query)
+        code_tokens = set(_CODE_TOKEN_RE.findall(clean_query.upper()))
+        rows = self._repo.search_conversations(
+            ctx,
+            query=clean_query,
+            query_terms=tuple(q_terms),
+            include_global=bool(policy.global_read),
+            allowed_project_ids=allowed_projects,
+            exclude_conversation_id=exclude_conversation_id,
+            limit=limit,
+        )
+        tombstoned_keys, tombstoned_texts = self._repo.list_tombstoned_records(ctx)
+        scored: list[tuple[float, dict[str, Any], str]] = []
+        for row in rows:
+            body = _scrub_archive_text(str(row["content"] or ""), tombstoned_keys, tombstoned_texts)
+            if not body:
+                continue
+            score = _score_candidate(
+                clean_query,
+                q_terms,
+                code_tokens,
+                key=str(row["conversation_title"] or ""),
+                body=body,
+                exact=False,
+            )
+            if score > 0:
+                scored.append((score, row, body))
+        scored.sort(key=lambda item: -item[0])
+        hits: list[MemoryRecallEntry] = []
+        for idx, (score, row, body) in enumerate(scored[:limit], 1):
+            hits.append(
+                MemoryRecallEntry(
+                    key=f"H{idx}",
+                    source_type="conversation",
+                    record_id=str(row["node_id"]),
+                    scope="project" if row["project_id"] else "global",
+                    kind=f"conversation_{row['role']}",
+                    memory_key=str(row["conversation_title"] or row["conversation_id"])[:120],
+                    content=body[:1200],
+                    version=1,
+                    score=round(score, 4),
+                    conversation_id=str(row["conversation_id"]),
+                    branch_id=str(row["branch_id"]),
+                    project_id=row["project_id"],
+                    updated_at=row["created_at"],
+                )
+            )
+        return hits
+
     def recall(
         self,
         ctx: TenantContext,
@@ -491,34 +641,39 @@ class MemoryService:
         policy: MemoryPolicy,
         branch_id: str | None = None,
         project_id: str | None = None,
+        exclude_conversation_id: str | None = None,
         include_archives: bool = True,
+        include_conversations: bool = True,
         exact: bool = False,
         limit: int = 8,
     ) -> list[MemoryRecallEntry]:
-        """Search authorized long-term memories and compaction archives without leaking revoked/expired/isolated data."""
+        """Hybrid semantic (pgvector) + lexical recall over memories, scrubbed archives, and Conversation Index."""
         clean_query = query.strip()
         if not clean_query:
             return []
 
         q_terms = terms(clean_query)
         code_tokens = set(_CODE_TOKEN_RE.findall(clean_query.upper()))
+        q_embedding = None if exact else self._embed_one(clean_query, query=True)
 
         allowed_projects: tuple[str, ...] = ()
         if project_id and policy.project_memory and self._authorize_project(ctx, project_id, write=False):
             allowed_projects = (project_id,)
 
         scored_memories: list[tuple[float, MemoryItem]] = []
-        active_memory_keys: set[str] = set()
         if policy.global_read or allowed_projects:
-            # Project-only conversations still respect global_read=False by excluding scope='global'.
-            candidates = self._repo.list_active_candidates(
+            hybrid_rows = self._repo.search_active_hybrid(
                 ctx,
                 include_global=bool(policy.global_read),
                 allowed_project_ids=allowed_projects if (policy.global_read or policy.project_memory) else (),
+                query=clean_query,
+                query_terms=tuple(q_terms),
+                query_embedding=q_embedding,
+                exact=exact,
+                limit=max(limit * 4, 32),
             )
-            for item in candidates:
-                active_memory_keys.add(item.memory_key.upper())
-                score = _score_candidate(
+            for item, vec_sim in hybrid_rows:
+                lex_score = _score_candidate(
                     clean_query,
                     q_terms,
                     code_tokens,
@@ -526,15 +681,18 @@ class MemoryService:
                     body=item.content,
                     exact=exact,
                 )
-                if score > 0:
+                vec_score = (vec_sim * 4.5) if (not exact and vec_sim >= 0.42) else 0.0
+                fused = lex_score + vec_score
+                if fused > 0:
                     key_exact_boost = 1.0 if item.memory_key.casefold() == clean_query.casefold() else 0.35
-                    scored_memories.append((score + key_exact_boost + min(item.version, 20) * 0.02, item))
+                    scored_memories.append((fused + key_exact_boost + min(item.version, 20) * 0.02, item))
 
-        tombstoned_keys = self._repo.list_tombstoned_keys(ctx)
-        # Prevent stale zombie recall from historical archives if the query directly targets a deleted/revoked key.
+        tombstoned_keys, tombstoned_texts = self._repo.list_tombstoned_records(ctx)
+        query_norm = " ".join(clean_query.split()).casefold()
         query_targets_tombstone = (
             clean_query.upper() in tombstoned_keys
             or (bool(code_tokens) and code_tokens.issubset(tombstoned_keys))
+            or any(query_norm and len(query_norm) >= 6 and query_norm in tt for tt in tombstoned_texts)
         )
 
         scored_archives: list[tuple[float, ArchiveSummaryEntry, str]] = []
@@ -548,15 +706,16 @@ class MemoryService:
             )
             for arch in archives:
                 filtered_constraints = [
-                    c for c in arch.constraints if not any(tk in c.upper() for tk in tombstoned_keys)
+                    c for c in arch.constraints if not _line_is_tombstoned(c, tombstoned_keys, tombstoned_texts)
                 ]
                 filtered_decisions = [
-                    d for d in arch.decisions if not any(tk in d.upper() for tk in tombstoned_keys)
+                    d for d in arch.decisions if not _line_is_tombstoned(d, tombstoned_keys, tombstoned_texts)
                 ]
+                scrubbed_summary = _scrub_archive_text(arch.summary_text, tombstoned_keys, tombstoned_texts)
                 body_parts = [
                     *(f"约束: {c}" for c in filtered_constraints),
                     *(f"决策: {d}" for d in filtered_decisions),
-                    arch.summary_text,
+                    scrubbed_summary,
                 ]
                 combined = "\n".join(part for part in body_parts if part.strip())
                 if not combined:
@@ -570,21 +729,32 @@ class MemoryService:
                     exact=exact,
                 )
                 if score > 0:
-                    # Prefer current-branch archives slightly among archives, while keeping active versioned memories above stale snapshots.
                     if branch_id and arch.branch_id == branch_id:
                         score += 0.15
                     scored_archives.append((score, arch, combined))
 
-        # Merge and format top hits with distinct M1.. and A1.. keys.
+        conv_hits: list[MemoryRecallEntry] = []
+        if include_conversations and policy.global_read and not exact and not query_targets_tombstone:
+            conv_hits = self.search_conversations(
+                ctx,
+                query=clean_query,
+                policy=policy,
+                project_id=project_id,
+                exclude_conversation_id=exclude_conversation_id,
+                limit=max(2, limit // 2),
+            )
+
         combined_ranked: list[tuple[float, str, Any]] = [
             *((score, "memory", item) for score, item in scored_memories),
             *((score, "archive", (arch, text_body)) for score, arch, text_body in scored_archives),
+            *((hit.score * 0.75, "conversation", hit) for hit in conv_hits),
         ]
         combined_ranked.sort(key=lambda entry: -entry[0])
 
         results: list[MemoryRecallEntry] = []
         m_idx = 0
         a_idx = 0
+        h_idx = 0
         for score, kind, payload in combined_ranked[:limit]:
             if kind == "memory":
                 item = payload
@@ -607,7 +777,7 @@ class MemoryService:
                         updated_at=item.updated_at,
                     )
                 )
-            else:
+            elif kind == "archive":
                 arch, text_body = payload
                 a_idx += 1
                 results.append(
@@ -626,6 +796,26 @@ class MemoryService:
                         project_id=arch.project_id,
                         checkpoint_ref=arch.checkpoint_ref,
                         updated_at=arch.created_at,
+                    )
+                )
+            else:
+                h_idx += 1
+                hit = payload
+                results.append(
+                    MemoryRecallEntry(
+                        key=f"H{h_idx}",
+                        source_type="conversation",
+                        record_id=hit.record_id,
+                        scope=hit.scope,
+                        kind=hit.kind,
+                        memory_key=hit.memory_key,
+                        content=hit.content,
+                        version=1,
+                        score=round(score, 4),
+                        conversation_id=hit.conversation_id,
+                        branch_id=hit.branch_id,
+                        project_id=hit.project_id,
+                        updated_at=hit.updated_at,
                     )
                 )
         return results

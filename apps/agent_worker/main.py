@@ -1,6 +1,7 @@
 """Dedicated Temporal activity host for scoped Agent turns."""
 import asyncio
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
@@ -13,10 +14,11 @@ from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
 from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
 from packages.platform_core.adapters.temporal_dispatch import AgentTurn
+from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots
 
 
 async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
-    container = build_container(settings, model_factory=model_factory)
+    container = build_container(settings, model_factory=model_factory, allow_stdio_mcp=True)
     service = container.agent_run_service
 
     @activity.defn(name="quarantine_agent_turn")
@@ -71,12 +73,27 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
         finally:
             stop.set()
 
+    runtime_dir = Path(settings.runtime_data_dir).resolve()
+    cleanup_stale_snapshots(runtime_dir, max_age_seconds=3600.0)
+
+    async def _periodic_cleanup(stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=600.0)
+            except TimeoutError:
+                await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
+
+    stop_cleanup = asyncio.Event()
+    cleanup_task = asyncio.create_task(_periodic_cleanup(stop_cleanup))
     try:
         client = await Client.connect(settings.temporal_target)
         worker = Worker(client, task_queue=settings.agent_queue, workflows=[AgentTurn],
                         activities=[execute, quarantine], max_concurrent_activities=8)
         await worker.run()
     finally:
+        stop_cleanup.set()
+        cleanup_task.cancel()
+        cleanup_stale_snapshots(runtime_dir, max_age_seconds=0.0)
         container.close()
 
 

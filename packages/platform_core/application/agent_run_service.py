@@ -28,15 +28,21 @@ from packages.contracts.runtime import (
     RuntimeScope,
     SkillPin,
 )
+from packages.platform_core.application.agent_connectors import (
+    ConnectorCapabilityProvider,
+    build_connector_providers,
+)
 from packages.platform_core.application.agent_knowledge import (
     KnowledgeRagCapabilityProvider,
     resolve_knowledge_scope,
 )
 from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
+from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
@@ -309,6 +315,8 @@ class AgentRunService:
         runtime_data_dir: Path,
         knowledge: KnowledgeService | None = None,
         memory_service: MemoryService | None = None,
+        skill_service: SkillService | None = None,
+        connector_service: ConnectorService | None = None,
         resolve_context: Callable[[str, str], TenantContext] | None = None,
         project_space_resolver: Callable[[TenantContext, str], Sequence[str]] | None = None,
         extra_capability_providers: (
@@ -326,6 +334,8 @@ class AgentRunService:
     ) -> None:
         self._knowledge = knowledge
         self._memory = memory_service
+        self._skill_service = skill_service
+        self._connector_service = connector_service
         self._resolve_context = resolve_context
         self._project_space_resolver = project_space_resolver
         self._extra_capability_providers = extra_capability_providers
@@ -671,6 +681,11 @@ class AgentRunService:
                 raise ValueError("Knowledge access not configured")
             if knowledge_space_id != "base":
                 self._knowledge.index.require_space(ctx, knowledge_space_id)
+        skill_versions = (
+            self._skill_service.resolve_active_skill_pins(ctx, project_id=conv.project_id)
+            if self._skill_service is not None
+            else {pin.skill_id: pin.version for pin in self._builtin_skills}
+        )
         run_id = f"run_{uuid.uuid4().hex[:20]}"
         run = RunRecord(
             run_id=run_id,
@@ -684,7 +699,7 @@ class AgentRunService:
             permission_mode=effective_perm,
             reasoning_effort=effective_effort,
             knowledge_space_id=knowledge_space_id,
-            skill_versions={pin.skill_id: pin.version for pin in self._builtin_skills},
+            skill_versions=skill_versions,
             prompt_text=clean_prompt,
         )
         created_run = self._runs.create_run(ctx, run)
@@ -961,6 +976,7 @@ class AgentRunService:
             initial_sequence=initial_seq,
         )
         runner: ScopedAgentRunner | None = None
+        connector_providers: list[ConnectorCapabilityProvider] = []
         try:
             if self._runs.update_run_state(
                 ctx, run.run_id, status=PlatformRunStatus.PREPARING, started=True, expected=run,
@@ -973,11 +989,14 @@ class AgentRunService:
             if conv.owner_principal_id != ctx.principal_id or branch.runtime_thread_id != run.runtime_thread_id:
                 raise AuthorizationError("Invalid execution scope")
             sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
-            pins = tuple(
-                pin for pin in self._builtin_skills if run.skill_versions.get(pin.skill_id) == pin.version
-            )
-            if len(pins) != len(run.skill_versions):
-                raise AuthorizationError("Pinned skill version unavailable")
+            if self._skill_service is not None:
+                pins = self._skill_service.materialize_pinned_skills(ctx, run.skill_versions)
+            else:
+                pins = tuple(
+                    pin for pin in self._builtin_skills if run.skill_versions.get(pin.skill_id) == pin.version
+                )
+                if len(pins) != len(run.skill_versions):
+                    raise AuthorizationError("Pinned skill version unavailable")
             if run.status is PlatformRunStatus.QUEUED:
                 message = self._runs.input_message(ctx, run.run_id)
                 prompt = run.prompt_text
@@ -1046,19 +1065,26 @@ class AgentRunService:
                         project_space_resolver=self._project_space_resolver,
                     )
                 )
-            if self._memory and self._resolve_context:
-
-                def _resolve_live_memory_policy(live_ctx: TenantContext) -> tuple[MemoryPolicy, str | None]:
-                    live_conv = self._conversations.get_conversation(live_ctx, conv.conversation_id)
-                    if live_conv is None:
-                        return MemoryPolicy(global_read=False, global_write=False, archive_recall=False, project_memory=False), None
-                    eff = (
-                        self._memory_policy_resolver(live_ctx, live_conv)
-                        if self._memory_policy_resolver
-                        else live_conv.memory_policy
+            def _resolve_live_memory_policy(live_ctx: TenantContext) -> tuple[MemoryPolicy, str | None]:
+                live_conv = self._conversations.get_conversation(live_ctx, conv.conversation_id)
+                if live_conv is None:
+                    return (
+                        MemoryPolicy(
+                            global_read=False,
+                            global_write=False,
+                            archive_recall=False,
+                            project_memory=False,
+                        ),
+                        None,
                     )
-                    return eff, live_conv.project_id
+                eff = (
+                    self._memory_policy_resolver(live_ctx, live_conv)
+                    if self._memory_policy_resolver
+                    else live_conv.memory_policy
+                )
+                return eff, live_conv.project_id
 
+            if self._memory and self._resolve_context:
                 providers.append(
                     MemoryCapabilityProvider(
                         memory_service=self._memory,
@@ -1066,12 +1092,34 @@ class AgentRunService:
                         resolve_live_policy=_resolve_live_memory_policy,
                     )
                 )
+            if self._connector_service and self._resolve_context:
+                connector_providers = build_connector_providers(
+                    service=self._connector_service,
+                    ctx=ctx,
+                    project_id=conv.project_id,
+                    resolve_context=self._resolve_context,
+                    runs=self._runs,
+                    audits=self._audits,
+                )
+                providers.extend(connector_providers)
             if self._extra_capability_providers is not None:
                 providers.extend(self._extra_capability_providers(ctx, run, scope))
 
             extra_middleware = (
                 [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
             )
+            connector_approval_tools = [
+                t for cp in connector_providers for t in cp.approval_tool_names
+            ]
+            interrupt_on_override: dict[str, Any] | None = None
+            if connector_approval_tools and scope.permission_mode == "ask":
+                from agent.mcp.contracts import host_interrupt_on
+                from agent.runtime.permissions import PermissionMode, interrupt_on_for_mode
+
+                interrupt_on_override = {
+                    **(interrupt_on_for_mode(PermissionMode.ASK) or {}),
+                    **host_interrupt_on(connector_approval_tools),
+                }
             archive_sink = None
             if self._archive_sink_factory:
                 archive_sink = self._archive_sink_factory(ctx)
@@ -1079,11 +1127,15 @@ class AgentRunService:
                     archive_sink._project_id = conv.project_id
                 if self._memory is not None and hasattr(archive_sink, "_on_archive_written"):
                     mem_svc = self._memory
-                    archive_sink._on_archive_written = lambda rec: mem_svc.extract_from_archive(
-                        ctx, record=rec, policy=memory_policy, project_id=conv.project_id
-                    )
+
+                    def _on_archive_committed(rec: Any) -> None:
+                        live_pol, live_proj = _resolve_live_memory_policy(ctx)
+                        mem_svc.extract_from_archive(ctx, record=rec, policy=live_pol, project_id=live_proj)
+
+                    archive_sink._on_archive_written = _on_archive_committed
             runner = factory.create_runner(
                 extra_middleware=extra_middleware,
+                interrupt_on=interrupt_on_override,
                 instructions=model.settings.agent_instructions if model.settings else None,
                 scope=scope,
                 model=model.client,
@@ -1100,7 +1152,17 @@ class AgentRunService:
                     raise RunConflictError("Fork head changed")
                 runner.seed_history([(m.node_id, m.role, m.content) for m in history[:-1]])
             baseline_hashes = snapshot_workspace_files_hashes(sandbox_root)
-            self._runs.update_run_state(ctx, run.run_id, status=PlatformRunStatus.RUNNING)
+            fencing_token = int(getattr(runner.lease, "fencing_token", 0) or 0) or None
+            if (
+                self._runs.update_run_state(
+                    ctx,
+                    run.run_id,
+                    status=PlatformRunStatus.RUNNING,
+                    claim_fencing_token=fencing_token,
+                )
+                is None
+            ):
+                raise RuntimeError("Execution ownership lost (fencing token rejected)")
             with monitor(runner):
                 result = action(runner)
             if not runner.lease.heartbeat():
@@ -1158,7 +1220,8 @@ class AgentRunService:
 
             if final_status is PlatformRunStatus.COMPLETED and (result.output or captured):
                 source = self._runs.input_message(ctx, run.run_id)
-                if self._memory is not None and memory_policy.global_write:
+                live_mem_policy, live_proj_id = _resolve_live_memory_policy(ctx)
+                if self._memory is not None and live_mem_policy.global_write:
                     source_files = [a.file_id for a in source.attachments]
                     if self._knowledge is not None:
                         allowed = self.resolve_run_knowledge_spaces(ctx, run)
@@ -1169,7 +1232,7 @@ class AgentRunService:
                     try:
                         self._memory.extract_from_turn(
                             ctx,
-                            conversation=replace(conv, memory_policy=memory_policy),
+                            conversation=replace(conv, project_id=live_proj_id, memory_policy=live_mem_policy),
                             branch_id=branch.branch_id,
                             run_id=run.run_id,
                             user_prompt=source.content,
@@ -1191,26 +1254,32 @@ class AgentRunService:
                     content=result.output or "已生成产物文件。",
                     run_id=run.run_id,
                 )
-                self._conversations.append_message(ctx, assistant_msg)
+                self._conversations.append_message(ctx, assistant_msg, expected_fencing_token=fencing_token)
 
             # Publish the terminal/interrupt boundary event before exposing the terminal status.
             # Otherwise an SSE reconnect can observe WAITING_APPROVAL/COMPLETED while the event
             # row is still uncommitted, return without a boundary event, and leave the UI active.
             sink.flush_terminal(extra_payload=pending_interaction)
-            self._runs.update_run_state(
-                ctx,
-                run.run_id,
-                status=final_status,
-                output_text=result.output or "",
-                error_message=RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else None,
-                pending_interaction=pending_interaction,
-                completed=terminal,
-            )
+            if (
+                self._runs.update_run_state(
+                    ctx,
+                    run.run_id,
+                    status=final_status,
+                    output_text=result.output or "",
+                    error_message=RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else None,
+                    pending_interaction=pending_interaction,
+                    completed=terminal,
+                    fencing_token=fencing_token,
+                )
+                is None
+            ):
+                raise RuntimeError("Execution ownership lost before commit (fencing token rejected)")
 
             if command_id is not None:
                 self._runs.mark_command_processed(ctx, command_id, status="processed")
         except Exception as exc:  # noqa: BLE001 - sanitize all worker failures at this boundary
             logger.error("agent_run.failed", run_id=run.run_id, error_type=type(exc).__name__)
+            active_ftok = int(getattr(runner.lease, "fencing_token", 0) or 0) or None if runner is not None else None
             sink.emit_custom(
                 PresentationEventType.RUN_COMPLETED,
                 {"status": PlatformRunStatus.FAILED.value, "output": "", "error": RUN_FAILURE_MESSAGE},
@@ -1221,10 +1290,16 @@ class AgentRunService:
                 status=PlatformRunStatus.FAILED,
                 error_message=RUN_FAILURE_MESSAGE,
                 completed=True,
+                fencing_token=active_ftok,
             )
             if command_id is not None:
                 self._runs.mark_command_processed(ctx, command_id, status="failed")
         finally:
+            for cp in connector_providers:
+                try:
+                    cp.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("agent_run.connector_close_failed", run_id=run.run_id, error_type=type(exc).__name__)
             if runner is not None:
                 try:
                     runner.close()

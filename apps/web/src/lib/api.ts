@@ -748,3 +748,310 @@ export function knowledgeApi(session: AuthSession) {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Capability Center APIs (Models, Credentials, Skills, Connectors)
+// ---------------------------------------------------------------------------
+
+export interface ModelConfigItem {
+  config_id: string;
+  scope: "personal" | "organization" | "project";
+  project_id: string | null;
+  model_id: string;
+  display_name: string;
+  provider: string;
+  model_name: string;
+  api_format: "chat_completions" | "responses";
+  base_url: string;
+  credential_id: string | null;
+  context_window: number;
+  input_modalities: string[];
+  reasoning_efforts: string[];
+  is_default: boolean;
+  enabled: boolean;
+  last_test_status: string | null;
+  last_tested_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function modelConfigsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/model-configs`;
+  return {
+    list: (projectId?: string) =>
+      jsonRequest<ModelConfigItem[]>(projectId ? `${root}?project_id=${encodeURIComponent(projectId)}` : root, { headers }),
+    create: (body: {
+      scope?: "personal" | "organization" | "project";
+      project_id?: string | null;
+      model_id: string;
+      display_name: string;
+      provider?: string;
+      model_name: string;
+      api_format?: "chat_completions" | "responses";
+      base_url: string;
+      credential_id?: string | null;
+      context_window?: number;
+      input_modalities?: string[];
+      reasoning_efforts?: string[];
+      is_default?: boolean;
+      enabled?: boolean;
+    }) =>
+      jsonRequest<ModelConfigItem>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    update: (configId: string, body: Partial<ModelConfigItem>) =>
+      jsonRequest<ModelConfigItem>(`${root}/${configId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    remove: (configId: string) =>
+      jsonRequest<void>(`${root}/${configId}`, { method: "DELETE", headers }),
+    test: (configId: string) =>
+      jsonRequest<{ ok: boolean; latency_ms?: number; error?: string; status?: string }>(`${root}/${configId}/test`, {
+        method: "POST",
+        headers,
+      }),
+  };
+}
+
+export interface CredentialItem {
+  credential_id: string;
+  name: string;
+  credential_type: "api_key" | "oauth_token" | "service_account" | "webhook_secret";
+  scope: "personal" | "organization" | "project";
+  project_id: string | null;
+  is_revoked: boolean;
+  version?: number;
+  rotated_at?: string | null;
+  created_at?: string;
+}
+
+export function credentialsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/credentials`;
+  return {
+    list: () => jsonRequest<CredentialItem[]>(root, { headers }),
+    create: (body: {
+      name: string;
+      credential_type: CredentialItem["credential_type"];
+      scope: CredentialItem["scope"];
+      secret_payload: Record<string, string>;
+      project_id?: string | null;
+    }) =>
+      jsonRequest<CredentialItem>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    rotate: (credentialId: string, secretPayload: Record<string, string>) =>
+      jsonRequest<CredentialItem>(`${root}/${credentialId}/rotate`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ secret_payload: secretPayload }),
+      }),
+    revoke: (credentialId: string) =>
+      jsonRequest<void>(`${root}/${credentialId}`, { method: "DELETE", headers }),
+  };
+}
+
+export interface SkillItem {
+  skill_id: string;
+  scope: "builtin" | "personal" | "organization";
+  slug: string;
+  name: string;
+  description: string;
+  license?: string | null;
+  compatibility?: string | null;
+  allowed_tools: string[];
+  active_version: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SkillVersionItem {
+  skill_id: string;
+  version_sha256: string;
+  scope: string;
+  source_type: string;
+  source_ref: string | null;
+  size_bytes: number;
+  file_list: string[];
+  created_at: string;
+}
+
+export function skillsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/skills`;
+  return {
+    list: () => jsonRequest<SkillItem[]>(root, { headers }),
+    upload: (body: { scope: "personal" | "organization"; files: Record<string, string>; source_ref?: string }) =>
+      jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    importZip: (file: File, scope: "personal" | "organization") => {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("scope", scope);
+      return jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(`${root}/import/zip`, {
+        method: "POST",
+        headers,
+        body: form,
+      });
+    },
+    importGit: (body: { scope: "personal" | "organization"; repo_url: string; ref: string; subpath?: string }) =>
+      jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(`${root}/import/git`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    versions: (skillId: string) => jsonRequest<SkillVersionItem[]>(`${root}/${skillId}/versions`, { headers }),
+    update: (skillId: string, body: { enabled?: boolean; active_version?: string }) =>
+      jsonRequest<SkillItem>(`${root}/${skillId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    remove: (skillId: string) => jsonRequest<void>(`${root}/${skillId}`, { method: "DELETE", headers }),
+    test: (skillId: string, versionSha256?: string) =>
+      jsonRequest<{ ok: boolean; readable: boolean; read_only_enforced: boolean; mount_path: string }>(
+        `${root}/${skillId}/test`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ version_sha256: versionSha256 ?? null }),
+        },
+      ),
+  };
+}
+
+export interface ConnectorDefinitionItem {
+  definition_id: string;
+  scope: "personal" | "organization";
+  slug: string;
+  display_name: string;
+  description: string;
+  transport: "streamable_http" | "stdio";
+  endpoint_url: string | null;
+  stdio_command: string | null;
+  stdio_args: string[];
+  stdio_env_allowlist: string[];
+  auth_type: "none" | "api_key" | "bearer" | "oauth";
+  api_key_header: string;
+  oauth_config: Record<string, unknown>;
+  enabled: boolean;
+}
+
+export interface ConnectorInstallationItem {
+  installation_id: string;
+  definition_id: string;
+  scope: "personal" | "organization";
+  project_id: string | null;
+  auth_mode: "none" | "personal_secret" | "member_personal" | "member_oauth" | "org_service_identity";
+  service_credential_id: string | null;
+  enabled: boolean;
+  revoked_at: string | null;
+  cached_tools: Array<{ name: string; remote_name: string; description?: string; mutating?: boolean }>;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  last_test_error: string | null;
+}
+
+export interface ConnectorConnectionItem {
+  connection_id: string;
+  installation_id: string;
+  principal_id: string;
+  credential_id: string | null;
+  status: "active" | "expired" | "revoked" | "error";
+  account_label: string | null;
+  scopes: string[];
+  token_expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ConnectorBundleItem {
+  installation: ConnectorInstallationItem;
+  definition: ConnectorDefinitionItem;
+  my_connection: ConnectorConnectionItem | null;
+}
+
+export function connectorsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/connectors`;
+  return {
+    listInstallations: () => jsonRequest<ConnectorBundleItem[]>(`${root}/installations`, { headers }),
+    createDefinition: (body: {
+      scope: "personal" | "organization";
+      slug: string;
+      display_name: string;
+      description?: string;
+      transport: "streamable_http" | "stdio";
+      endpoint_url?: string | null;
+      stdio_command?: string | null;
+      stdio_args?: string[];
+      stdio_env_allowlist?: string[];
+      auth_type: "none" | "api_key" | "bearer" | "oauth";
+      api_key_header?: string;
+      oauth_config?: Record<string, unknown>;
+    }) =>
+      jsonRequest<ConnectorDefinitionItem>(`${root}/definitions`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    createInstallation: (body: {
+      definition_id: string;
+      scope: "personal" | "organization";
+      project_id?: string | null;
+      auth_mode?: ConnectorInstallationItem["auth_mode"];
+      service_credential_id?: string | null;
+    }) =>
+      jsonRequest<ConnectorInstallationItem>(`${root}/installations`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    updateInstallation: (installationId: string, body: { enabled?: boolean }) =>
+      jsonRequest<ConnectorInstallationItem>(`${root}/installations/${installationId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    revokeInstallation: (installationId: string) =>
+      jsonRequest<void>(`${root}/installations/${installationId}`, { method: "DELETE", headers }),
+    testInstallation: (installationId: string) =>
+      jsonRequest<{ ok: boolean; tool_count?: number; error?: string; tools: ConnectorInstallationItem["cached_tools"] }>(
+        `${root}/installations/${installationId}/test`,
+        { method: "POST", headers },
+      ),
+    connectPersonal: (
+      installationId: string,
+      body: { credential_id?: string | null; secret_payload?: Record<string, string>; account_label?: string },
+    ) =>
+      jsonRequest<ConnectorConnectionItem>(`${root}/installations/${installationId}/connect`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    revokeConnection: (connectionId: string) =>
+      jsonRequest<void>(`${root}/connections/${connectionId}`, { method: "DELETE", headers }),
+    createGrant: (body: {
+      installation_id: string;
+      principal_id?: string | null;
+      allowed_tools?: string[];
+      tool_policies?: Record<string, "allow" | "ask" | "deny">;
+      max_calls_per_run?: number;
+    }) =>
+      jsonRequest<{ grant_id: string }>(`${root}/grants`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+  };
+}

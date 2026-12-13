@@ -445,18 +445,22 @@ class PostgresCredentialRepository:
     def __init__(self, db: PostgresDatabase) -> None:
         self._db = db
 
+    _CRED_COLS = (
+        "credential_id, tenant_id, owner_principal_id, name, "
+        "credential_type, scope, vault_path, project_id, version, rotated_at, revoked_at, created_at, updated_at"
+    )
+
     def create_credential(self, ctx: TenantContext, metadata: CredentialMetadata) -> CredentialMetadata:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(
-                    """
+                    f"""
                     INSERT INTO capability.credentials (
                         credential_id, tenant_id, owner_principal_id, name,
                         credential_type, scope, vault_path, project_id
                     )
                     VALUES (:cid, :tid, :owner, :name, :ctype, :scope, :vpath, :pid)
-                    RETURNING credential_id, tenant_id, owner_principal_id, name,
-                              credential_type, scope, vault_path, project_id, revoked_at, created_at
+                    RETURNING {self._CRED_COLS}
                     """
                 ),
                 {
@@ -475,11 +479,7 @@ class PostgresCredentialRepository:
     def get_credential(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata | None:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
-                text(
-                    "SELECT credential_id, tenant_id, owner_principal_id, name, "
-                    "credential_type, scope, vault_path, project_id, revoked_at, created_at "
-                    "FROM capability.credentials WHERE credential_id = :cid"
-                ),
+                text(f"SELECT {self._CRED_COLS} FROM capability.credentials WHERE credential_id = :cid"),
                 {"cid": credential_id},
             ).mappings().first()
         return self._to_entity(row) if row else None
@@ -487,29 +487,50 @@ class PostgresCredentialRepository:
     def list_credentials(self, ctx: TenantContext) -> list[CredentialMetadata]:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
-                text(
-                    "SELECT credential_id, tenant_id, owner_principal_id, name, "
-                    "credential_type, scope, vault_path, project_id, revoked_at, created_at "
-                    "FROM capability.credentials ORDER BY created_at"
-                )
+                text(f"SELECT {self._CRED_COLS} FROM capability.credentials ORDER BY created_at DESC")
             ).mappings().all()
         return [self._to_entity(r) for r in rows]
 
-    def revoke_credential(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata | None:
+    def mark_rotated(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata | None:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(
-                    """
+                    f"""
                     UPDATE capability.credentials
-                    SET revoked_at = NOW()
-                    WHERE credential_id = :cid
-                    RETURNING credential_id, tenant_id, owner_principal_id, name,
-                              credential_type, scope, vault_path, project_id, revoked_at, created_at
+                    SET version = version + 1, rotated_at = NOW(), updated_at = NOW()
+                    WHERE credential_id = :cid AND revoked_at IS NULL
+                    RETURNING {self._CRED_COLS}
                     """
                 ),
                 {"cid": credential_id},
             ).mappings().first()
         return self._to_entity(row) if row else None
+
+    def revoke_credential(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata | None:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    f"""
+                    UPDATE capability.credentials
+                    SET revoked_at = NOW(), updated_at = NOW()
+                    WHERE credential_id = :cid
+                    RETURNING {self._CRED_COLS}
+                    """
+                ),
+                {"cid": credential_id},
+            ).mappings().first()
+        return self._to_entity(row) if row else None
+
+    def delete_grant(self, ctx: TenantContext, credential_id: str, grantee_principal_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text(
+                    "DELETE FROM capability.credential_grants "
+                    "WHERE credential_id = :cid AND grantee_principal_id = :grantee"
+                ),
+                {"cid": credential_id, "grantee": grantee_principal_id},
+            )
+            return int(res.rowcount or 0) > 0
 
     def upsert_grant(self, ctx: TenantContext, grant: CredentialGrant) -> CredentialGrant:
         with self._db.tenant_transaction(ctx) as conn:
@@ -574,8 +595,11 @@ class PostgresCredentialRepository:
             scope=CredentialScope(row["scope"]),
             vault_path=row["vault_path"],
             project_id=row["project_id"],
+            version=int(row.get("version", 1)),
+            rotated_at=row.get("rotated_at"),
             revoked_at=row["revoked_at"],
             created_at=row["created_at"],
+            updated_at=row.get("updated_at") or row["created_at"],
         )
 
 

@@ -186,6 +186,7 @@ class MemoryCapabilityProvider:
                 policy=live_policy,
                 branch_id=scope.branch_id,
                 project_id=live_project_id,
+                exclude_conversation_id=scope.conversation_id,
                 include_archives=include_archives,
                 exact=exact,
                 limit=8,

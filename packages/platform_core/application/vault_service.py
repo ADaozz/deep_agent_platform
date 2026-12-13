@@ -142,6 +142,72 @@ class CredentialVaultService:
     def list_credentials(self, ctx: TenantContext) -> list[CredentialMetadata]:
         return self._credentials.list_credentials(ctx)
 
+    def get_credential(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata:
+        meta = self._credentials.get_credential(ctx, credential_id)
+        if meta is None:
+            raise ResourceNotFoundError(f"Credential '{credential_id}' not found")
+        return meta
+
+    def list_grants(self, ctx: TenantContext, credential_id: str) -> list[CredentialGrant]:
+        meta = self.get_credential(ctx, credential_id)
+        grants = self._credentials.list_grants(ctx, credential_id)
+        authorize_credential_permission(ctx, meta, CredentialPermission.MANAGE, grants)
+        return grants
+
+    def revoke_grant(self, ctx: TenantContext, credential_id: str, grantee_principal_id: str) -> bool:
+        meta = self.get_credential(ctx, credential_id)
+        grants = self._credentials.list_grants(ctx, credential_id)
+        authorize_credential_permission(ctx, meta, CredentialPermission.MANAGE, grants)
+        deleted = self._credentials.delete_grant(ctx, credential_id, grantee_principal_id)  # type: ignore[attr-defined]
+        if deleted:
+            self._audit(
+                ctx,
+                action="credential.grant_revoke",
+                credential_id=credential_id,
+                outcome=AuditOutcome.ALLOW,
+                metadata={"grantee": grantee_principal_id},
+            )
+        return deleted
+
+    def authorize_binding(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata:
+        """Verify caller can bind a credential to a model or connector (requires BIND or USE)."""
+        meta = self.get_credential(ctx, credential_id)
+        if meta.is_revoked:
+            raise AuthorizationError("Cannot bind a revoked credential")
+        grants = self._credentials.list_grants(ctx, credential_id)
+        try:
+            authorize_credential_permission(ctx, meta, CredentialPermission.BIND, grants)
+        except AuthorizationError:
+            authorize_credential_permission(ctx, meta, CredentialPermission.USE, grants)
+        return meta
+
+    def rotate_credential(
+        self,
+        ctx: TenantContext,
+        credential_id: str,
+        *,
+        secret_payload: Mapping[str, str],
+    ) -> CredentialMetadata:
+        """Rotate encrypted secret payload in OpenBao without exposing plaintext."""
+        if not secret_payload:
+            raise ValueError("Credential secret_payload must not be empty")
+        meta = self.get_credential(ctx, credential_id)
+        if meta.is_revoked:
+            raise AuthorizationError("Cannot rotate a revoked credential")
+        grants = self._credentials.list_grants(ctx, credential_id)
+        authorize_credential_permission(ctx, meta, CredentialPermission.MANAGE, grants)
+        self._vault.put_secret(meta.vault_path, dict(secret_payload))
+        rotated = self._credentials.mark_rotated(ctx, credential_id)  # type: ignore[attr-defined]
+        assert rotated is not None
+        self._audit(
+            ctx,
+            action="credential.rotate",
+            credential_id=credential_id,
+            outcome=AuditOutcome.ALLOW,
+            metadata={"version": rotated.version},
+        )
+        return rotated
+
     def resolve_for_runtime_use(self, ctx: TenantContext, credential_id: str) -> dict[str, str]:
         """Internal runtime SecretBroker resolution (requires USE; never exposed to HTTP clients)."""
         meta = self._credentials.get_credential(ctx, credential_id)

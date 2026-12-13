@@ -183,15 +183,19 @@ export function WorkspaceApp() {
 
   const openSettings = useCallback(() => {
     setNavOpen(false);
-    void modal.open(SettingsModal, {
-      session,
-      onSettingsChange: (next: UserSettings) => {
-        if (!useWorkspaceStore.getState().activeConversationId) {
-          setDraftGlobalMemory(next.defaultGlobalMemory);
-          setPermissionMode(next.defaultPermissionMode);
-        }
+    void modal.open(
+      SettingsModal,
+      {
+        session,
+        onSettingsChange: (next: UserSettings) => {
+          if (!useWorkspaceStore.getState().activeConversationId) {
+            setDraftGlobalMemory(next.defaultGlobalMemory);
+            setPermissionMode(next.defaultPermissionMode);
+          }
+        },
       },
-    });
+      { wide: true },
+    );
   }, [modal, session, setPermissionMode]);
   const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
     (activeBranchId && runs[activeBranchId]) || emptyRun;
