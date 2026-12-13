@@ -1,6 +1,6 @@
 "use client";
 
-import { Boxes, Brain, Cpu, KeyRound, Plug, RotateCcw, Settings, SlidersHorizontal } from "lucide-react";
+import { Boxes, Brain, Cpu, KeyRound, Plug, RotateCcw, Settings, Shield, SlidersHorizontal, Sparkles } from "lucide-react";
 import React, { useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
@@ -20,27 +20,33 @@ import {
 import { useOptionalTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
-export type SettingsTab = "defaults" | "memory" | "models" | "credentials" | "skills" | "connectors";
+export type SettingsTab = "defaults" | "memory" | "extensions" | "advanced";
+export type ExtensionsSubTab = "skills" | "connectors";
+export type AdvancedSubTab = "models" | "credentials";
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: "defaults", label: "默认设置", icon: SlidersHorizontal },
-  { id: "memory", label: "长期记忆", icon: Brain },
-  { id: "models", label: "模型服务", icon: Cpu },
-  { id: "credentials", label: "凭证管理", icon: KeyRound },
-  { id: "skills", label: "技能中心", icon: Boxes },
-  { id: "connectors", label: "连接器", icon: Plug },
+  { id: "defaults", label: "通用", icon: SlidersHorizontal },
+  { id: "memory", label: "记忆", icon: Brain },
+  { id: "extensions", label: "扩展能力", icon: Sparkles },
+  { id: "advanced", label: "高级与管理", icon: Shield },
 ];
 
 export function SettingsModal({
   session,
   initialTab = "defaults",
+  initialExtensionsTab = "skills",
+  initialAdvancedTab = "models",
   onSettingsChange,
 }: {
   session: AuthSession | null;
   initialTab?: SettingsTab;
+  initialExtensionsTab?: ExtensionsSubTab;
+  initialAdvancedTab?: AdvancedSubTab;
   onSettingsChange?: (settings: UserSettings) => void;
 } & ModalComponentProps<void>) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [extTab, setExtTab] = useState<ExtensionsSubTab>(initialExtensionsTab);
+  const [advTab, setAdvTab] = useState<AdvancedSubTab>(initialAdvancedTab);
   const [settings, setSettings] = useState<UserSettings>(() => loadUserSettings());
   const themeCtx = useOptionalTheme();
 
@@ -64,13 +70,13 @@ export function SettingsModal({
     <div className="space-y-4" data-testid="settings-modal">
       <div className="flex items-center gap-2 pr-8">
         <Settings className="size-4 text-muted-foreground" />
-        <h2 className="text-base font-semibold">设置与能力中心</h2>
+        <h2 className="text-base font-semibold">设置</h2>
       </div>
 
       <div
         role="tablist"
         aria-label="设置分组"
-        className="grid grid-cols-3 gap-1 rounded-xl bg-muted p-1 text-xs font-medium sm:grid-cols-6"
+        className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1 text-xs font-medium sm:grid-cols-4"
       >
         {TABS.map(({ id, label, icon: Icon }) => (
           <button
@@ -80,7 +86,7 @@ export function SettingsModal({
             aria-selected={tab === id}
             onClick={() => setTab(id)}
             className={cn(
-              "inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 whitespace-nowrap transition-colors",
+              "inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 whitespace-nowrap transition-colors",
               tab === id
                 ? "bg-background text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
@@ -214,27 +220,67 @@ export function SettingsModal({
         </div>
       )}
 
-      {tab === "models" && (
-        <div role="tabpanel">
-          <ModelsPanel session={session} />
+      {tab === "extensions" && (
+        <div role="tabpanel" className="space-y-3">
+          <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+            <button
+              type="button"
+              aria-pressed={extTab === "skills"}
+              onClick={() => setExtTab("skills")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
+                extTab === "skills" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Boxes className="size-3.5" />
+              技能
+            </button>
+            <button
+              type="button"
+              aria-pressed={extTab === "connectors"}
+              onClick={() => setExtTab("connectors")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
+                extTab === "connectors" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Plug className="size-3.5" />
+              连接的服务
+            </button>
+          </div>
+          {extTab === "skills" ? <SkillsPanel session={session} /> : <ConnectorsPanel session={session} />}
         </div>
       )}
 
-      {tab === "credentials" && (
-        <div role="tabpanel">
-          <CredentialsPanel session={session} />
-        </div>
-      )}
-
-      {tab === "skills" && (
-        <div role="tabpanel">
-          <SkillsPanel session={session} />
-        </div>
-      )}
-
-      {tab === "connectors" && (
-        <div role="tabpanel">
-          <ConnectorsPanel session={session} />
+      {tab === "advanced" && (
+        <div role="tabpanel" className="space-y-3">
+          <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+            <button
+              type="button"
+              aria-pressed={advTab === "models"}
+              onClick={() => setAdvTab("models")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
+                advTab === "models" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Cpu className="size-3.5" />
+              模型服务
+            </button>
+            <button
+              type="button"
+              aria-pressed={advTab === "credentials"}
+              onClick={() => setAdvTab("credentials")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
+                advTab === "credentials" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <KeyRound className="size-3.5" />
+              凭证保险库
+            </button>
+          </div>
+          {advTab === "models" ? <ModelsPanel session={session} /> : <CredentialsPanel session={session} />}
         </div>
       )}
     </div>

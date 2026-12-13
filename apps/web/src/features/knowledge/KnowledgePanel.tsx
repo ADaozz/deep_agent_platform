@@ -1,58 +1,46 @@
 "use client";
 
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowUp, BookOpen, FolderOpen, Loader2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { BookOpen, FolderOpen, MessageSquare, X } from "lucide-react";
+import { useState } from "react";
 
-import { CitationFooterBar } from "@/components/citation/CitationFooterBar";
-import { InlineCitationPill } from "@/components/citation/InlineCitationPill";
-import { type CitationRef, assignAnswerCitationNumbers, evidenceToCitationRef } from "@/components/citation/types";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SelectMenu } from "@/components/ui/select-menu";
-import { StreamingResponse } from "@/components/ui/streaming-response";
-import { type AuthSession, knowledgeApi } from "@/lib/api";
-import { useWorkspaceStore } from "@/lib/store";
+import { type AuthSession, type KnowledgeSpace, knowledgeApi } from "@/lib/api";
 
-export function KnowledgePanel({ session, refresh, version }: { version: string; session: AuthSession; refresh: () => void }) {
+export function KnowledgePanel({
+  session,
+  refresh,
+  version,
+  onAskInChat,
+}: {
+  version: string;
+  session: AuthSession;
+  refresh: () => void;
+  onAskInChat?: (space: KnowledgeSpace | null) => void;
+}) {
   const api = knowledgeApi(session);
   const modal = useModalHost();
-  const setInspectedCitation = useWorkspaceStore((s) => s.setInspectedCitation);
   const scope = ["knowledge", session.tenantId, session.principalId];
   const [space, setSpace] = useState("base");
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
-  const [question, setQuestion] = useState("");
   const spaces = useQuery({ queryKey: scope, queryFn: api.spaces });
   const documents = useQuery({
-    queryKey: [...scope, space, version], queryFn: () => api.documents(space),
-    refetchInterval: query => query.state.data?.some(d =>
-      !d.indexed && (d.state === "parsing" || (d.state === "pending" && query.state.dataUpdateCount < 4))
-    ) ? 2000 : false,
+    queryKey: [...scope, space, version],
+    queryFn: () => api.documents(space),
+    refetchInterval: (query) =>
+      query.state.data?.some(
+        (d) => !d.indexed && (d.state === "parsing" || (d.state === "pending" && query.state.dataUpdateCount < 4)),
+      )
+        ? 2000
+        : false,
   });
-  const answer = useMutation({ mutationFn: async () => ({ ...await api.ask(space, question.trim()), version }) });
-  const result = answer.data?.version === version ? answer.data : undefined;
-  const { citationMap, citationList } = useMemo(() => {
-    const rawMap = new Map<string, CitationRef>();
-    const raw = result?.citations ?? [];
-    const ans = result?.answer ?? "";
-    const extra: CitationRef[] = [];
-    raw.forEach((hit, idx) => {
-      const numKey = String(idx + 1);
-      const kKey = `K${idx + 1}`;
-      const ref = evidenceToCitationRef(hit, numKey);
-      rawMap.set(numKey, ref);
-      rawMap.set(kKey, ref);
-      extra.push(ref);
-    });
-    const { citationMap: numberedMap, orderedCitations } = assignAnswerCitationNumbers(ans, rawMap, extra);
-    return { citationMap: numberedMap, citationList: orderedCitations };
-  }, [result]);
   const busy = useMutation({
     mutationFn: async (action: () => Promise<void>) => {
-      answer.reset();
       await action();
     },
     onSettled: () => {
@@ -60,130 +48,164 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
       void documents.refetch();
     },
   });
-  const pending = busy.isPending || answer.isPending;
+  const pending = busy.isPending;
+  const activeSpaceObj = spaces.data?.find((s) => s.space_id === space) ?? null;
+
   return (
     <div className="mb-5 space-y-3 rounded-2xl border p-3 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <SelectMenu
-          ariaLabel="检索范围"
-          value={space}
-          disabled={pending}
-          onChange={(nextSpace) => {
-            setSpace(nextSpace);
-            answer.reset();
-            busy.reset();
-          }}
-          options={[
-            { value: "base", label: "个人文件库", icon: <FolderOpen className="size-3.5" /> },
-            ...(spaces.data ?? []).map((s) => ({
-              value: s.space_id,
-              label: s.name,
-              icon: <BookOpen className="size-3.5" />,
-            })),
-          ]}
-        />
-        <Button size="sm" variant="ghost" disabled={pending} onClick={() => setCreating(!creating)}>
-          {creating ? "取消" : "新建知识库"}
-        </Button>
-        {space !== "base" && <>
-          <Button size="sm" variant="ghost" disabled={pending} onClick={() => busy.mutate(async () => {
-            const files = await modal.open(LibraryPickerModal, { session });
-            for (const file of files ?? []) await api.include(space, file.file_id);
-          })}>从文件库添加</Button>
-          <label className="cursor-pointer text-xs font-medium">仅上传到此知识库
-            <input type="file" className="sr-only" disabled={pending} accept=".docx,.xlsx,.pdf,.md,.txt,.pptx"
-              onChange={e => {
-                const file = e.target.files?.[0];
-                e.target.value = "";
-                if (file) busy.mutate(async () => { await api.upload(space, file); refresh(); });
-              }} />
-          </label>
-        </>}
-      </div>
-      {creating && <form className="flex gap-2" onSubmit={e => {
-        e.preventDefault();
-        busy.mutate(async () => {
-          const created = await api.create(name.trim());
-          setSpace(created.space_id);
-          setCreating(false);
-          setName("");
-        });
-      }}>
-        <Input aria-label="知识库名称" placeholder="知识库名称" maxLength={80} value={name} onChange={e => setName(e.target.value)} />
-        <Button size="sm" type="submit" disabled={pending || !name.trim()}>创建</Button>
-      </form>}
-      {space !== "base" && documents.data && <div className="flex max-h-32 flex-wrap gap-1 overflow-auto text-xs text-muted-foreground">
-        {!documents.data.length && "尚未添加资料"}
-        {documents.data.map(file => <span key={file.file_id} className="flex max-w-full items-center gap-1 rounded-lg bg-muted px-2">
-          <span className="truncate">{file.filename}</span>
-          <Button type="button" size="icon" className="size-7" variant="ghost" disabled={pending}
-            aria-label={"从知识库移除 " + file.filename} onClick={() => busy.mutate(() => api.remove(space, file.file_id))}>
-            <X />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <SelectMenu
+            ariaLabel="检索范围"
+            value={space}
+            disabled={pending}
+            onChange={(nextSpace) => {
+              setSpace(nextSpace);
+              busy.reset();
+            }}
+            options={[
+              { value: "base", label: "默认资料库（自动检索）", icon: <FolderOpen className="size-3.5" /> },
+              ...(spaces.data ?? []).map((s) => ({
+                value: s.space_id,
+                label: s.name,
+                icon: <BookOpen className="size-3.5" />,
+              })),
+            ]}
+          />
+          <Button size="sm" variant="ghost" disabled={pending} onClick={() => setCreating(!creating)}>
+            {creating ? "取消" : "新建资料集"}
           </Button>
-        </span>)}
-      </div>}
-      {documents.data?.filter(d => !d.indexed && d.state !== "pending").map(d => (
-        <div key={d.file_id} className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="truncate">{d.filename}</span>
-          {d.state === "parsing" ? <span className="shrink-0">正在解析 · {d.chunks} 段</span>
-            : d.state === "unsupported" ? <span className="shrink-0">暂不支持此格式</span>
-            : <>
-              <span className="shrink-0">{d.state === "interrupted" ? "处理已中断" : "无法读取文档内容"}</span>
-              <Button size="sm" variant="ghost" disabled={pending}
-                onClick={() => busy.mutate(async () => { await api.retry(space, d.file_id); })}>重试</Button>
-            </>}
+          {space !== "base" && (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending}
+                onClick={() =>
+                  busy.mutate(async () => {
+                    const files = await modal.open(LibraryPickerModal, { session });
+                    for (const file of files ?? []) await api.include(space, file.file_id);
+                  })
+                }
+              >
+                从已有资料添加
+              </Button>
+              <label className="cursor-pointer rounded-lg px-2 py-1 text-xs font-medium hover:bg-muted">
+                上传到此资料集
+                <input
+                  type="file"
+                  className="sr-only"
+                  disabled={pending}
+                  accept=".docx,.xlsx,.pdf,.md,.txt,.pptx"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file)
+                      busy.mutate(async () => {
+                        await api.upload(space, file);
+                        refresh();
+                      });
+                  }}
+                />
+              </label>
+            </>
+          )}
         </div>
-      ))}
-      <form className="flex gap-2" onSubmit={e => {
-        e.preventDefault();
-        if (!pending && question.trim()) { answer.mutate(); }
-      }}>
-        <Input aria-label="资料提问" placeholder="向资料提问" value={question} maxLength={512} disabled={pending}
-          onChange={e => { setQuestion(e.target.value); answer.reset(); }} />
-        <Button size="icon" className="size-8 rounded-full" aria-label="查找答案" type="submit" disabled={pending || !question.trim()}>
-          {pending ? <Loader2 className="animate-spin" /> : <ArrowUp />}
-        </Button>
-      </form>
-      <div aria-live="polite" className="space-y-2">
-        {result?.generated && (
-          <div className="space-y-1.5 px-1">
-            <StreamingResponse
-              text={result.answer}
-              status="done"
-              actions={false}
-              citations={citationMap}
-              onSelectCitation={(c) => setInspectedCitation(c, citationList)}
-              className="text-sm leading-relaxed"
-            />
-            <CitationFooterBar
-              citations={citationList}
-              onSelect={(c) => setInspectedCitation(c, citationList)}
-            />
-          </div>
+        {onAskInChat && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onAskInChat(space === "base" ? null : activeSpaceObj)}
+            className="gap-1.5 text-xs"
+          >
+            <MessageSquare className="size-3.5" />
+            {space === "base" ? "去对话中提问" : "基于此资料集提问"}
+          </Button>
         )}
-        {result && !result.generated && result.citations.length > 0 && (
-          <div className="space-y-2 px-1">
-            {result.citations.map((hit, index) => {
-              const ref = citationList[index];
-              return (
-                <p key={hit.source_id} className="whitespace-pre-wrap break-words leading-relaxed">
-                  {hit.text}{" "}
-                  {ref && (
-                    <InlineCitationPill
-                      citations={[ref]}
-                      onSelect={(c) => setInspectedCitation(c, citationList)}
-                    />
-                  )}
-                </p>
-              );
-            })}
-          </div>
-        )}
-        {result && !result.generated && !result.citations.length && <p>{result.answer}</p>}
-        {!!result?.skipped.length && <p className="break-all text-xs text-muted-foreground">未检索以下文件　{result.skipped.join("、")}</p>}
-        {(busy.isError || spaces.isError || documents.isError || answer.isError) &&
-          <p role="alert" className="text-destructive">操作失败，请检查资料权限或重试。</p>}
       </div>
+
+      {creating && (
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            busy.mutate(async () => {
+              const created = await api.create(name.trim());
+              setSpace(created.space_id);
+              setCreating(false);
+              setName("");
+            });
+          }}
+        >
+          <Input
+            aria-label="资料集名称"
+            placeholder="输入专题资料集名称"
+            maxLength={80}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <Button size="sm" type="submit" disabled={pending || !name.trim()}>
+            创建
+          </Button>
+        </form>
+      )}
+
+      {space !== "base" && documents.data && (
+        <div className="flex max-h-32 flex-wrap gap-1 overflow-auto text-xs text-muted-foreground">
+          {!documents.data.length && "尚未添加资料"}
+          {documents.data.map((file) => (
+            <span key={file.file_id} className="flex max-w-full items-center gap-1 rounded-lg bg-muted px-2">
+              <span className="truncate">{file.filename}</span>
+              <Button
+                type="button"
+                size="icon"
+                className="size-7"
+                variant="ghost"
+                disabled={pending}
+                aria-label={"从资料集移除 " + file.filename}
+                onClick={() => busy.mutate(() => api.remove(space, file.file_id))}
+              >
+                <X />
+              </Button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {documents.data
+        ?.filter((d) => !d.indexed && d.state !== "pending")
+        .map((d) => (
+          <div key={d.file_id} className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="truncate">{d.filename}</span>
+            {d.state === "parsing" ? (
+              <span className="shrink-0">正在解析...</span>
+            ) : d.state === "unsupported" ? (
+              <span className="shrink-0">暂不支持此格式</span>
+            ) : (
+              <>
+                <span className="shrink-0">{d.state === "interrupted" ? "处理已中断" : "解析失败"}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={pending}
+                  onClick={() =>
+                    busy.mutate(async () => {
+                      await api.retry(space, d.file_id);
+                    })
+                  }
+                >
+                  重试
+                </Button>
+              </>
+            )}
+          </div>
+        ))}
+
+      {(busy.isError || spaces.isError || documents.isError) && (
+        <p role="alert" className="text-destructive">
+          操作失败，请检查资料权限或重试。
+        </p>
+      )}
     </div>
   );
 }

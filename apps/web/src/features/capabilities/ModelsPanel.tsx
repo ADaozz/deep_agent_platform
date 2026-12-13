@@ -1,15 +1,25 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Cpu, Loader2, Play, Plus, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, ChevronDown, Cpu, Loader2, Play, Plus, Trash2, XCircle } from "lucide-react";
 import React, { useState } from "react";
 
 import { SelectMenu } from "@/components/ui/select-menu";
 import { type AuthSession, credentialsApi, modelConfigsApi } from "@/lib/api";
 
+function autoModelId(displayName: string, modelName: string): string {
+  const base = (modelName || displayName)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return `custom/${base || `model-${Date.now().toString(36)}`}`;
+}
+
 export function ModelsPanel({ session }: { session: AuthSession | null }) {
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [scope, setScope] = useState<"personal" | "organization">("personal");
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -45,10 +55,11 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
     setBusy(true);
     setFeedback(null);
     try {
+      const resolvedModelId = modelId.trim() || autoModelId(displayName.trim(), modelName.trim());
       let boundCredId: string | null = credentialId || null;
       if (!boundCredId && inlineApiKey.trim()) {
         const createdCred = await credentialsApi(session).create({
-          name: `模型密钥 · ${displayName.trim() || modelId.trim()}`,
+          name: `模型密钥 · ${displayName.trim() || modelName.trim()}`,
           credential_type: "api_key",
           scope,
           secret_payload: { api_key: inlineApiKey.trim() },
@@ -58,8 +69,8 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
       }
       await modelConfigsApi(session).create({
         scope,
-        model_id: modelId.trim(),
-        display_name: displayName.trim(),
+        model_id: resolvedModelId,
+        display_name: displayName.trim() || modelName.trim(),
         model_name: modelName.trim(),
         base_url: baseUrl.trim(),
         api_format: apiFormat,
@@ -68,6 +79,7 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
         is_default: isDefault,
       });
       setCreating(false);
+      setShowAdvanced(false);
       setModelId("");
       setDisplayName("");
       setModelName("");
@@ -77,9 +89,9 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
       setIsDefault(false);
       await refetch();
       await queryClient.invalidateQueries({ queryKey: ["models"] });
-      setFeedback("已新增模型服务");
+      setFeedback("已添加模型服务");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "新增失败");
+      setFeedback(err instanceof Error ? err.message : "添加失败");
     } finally {
       setBusy(false);
     }
@@ -113,14 +125,14 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
   return (
     <div className="space-y-3" data-testid="models-panel">
       <div className="flex items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">OpenAI-compatible 在线模型服务（优先于环境变量配置）</div>
+        <div className="text-xs text-muted-foreground">添加自定义模型服务，密钥自动加密托管</div>
         <button
           type="button"
           onClick={() => setCreating((v) => !v)}
           className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
         >
           <Plus className="size-3.5" />
-          {creating ? "取消" : "新增模型"}
+          {creating ? "取消" : "添加模型"}
         </button>
       </div>
 
@@ -137,81 +149,87 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
               required
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="显示名称（如 DeepSeek V3）"
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
-            <input
-              required
-              value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
-              placeholder="模型标识（如 custom/deepseek-v3）"
+              placeholder="模型名称（如 DeepSeek V3）"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
             />
             <input
               required
               value={modelName}
               onChange={(e) => setModelName(e.target.value)}
-              placeholder="上游模型名（如 deepseek-chat）"
+              placeholder="接口模型名（如 deepseek-chat）"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
             />
             <input
               required
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="API Endpoint（如 https://api.openai.com/v1）"
+              placeholder="服务地址（如 https://api.openai.com/v1）"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <SelectMenu
-              ariaLabel="作用域"
-              value={scope}
-              onChange={(v) => setScope(v as "personal" | "organization")}
-              options={[
-                { value: "personal", label: "个人" },
-                { value: "organization", label: "组织共享" },
-              ]}
-            />
-            <SelectMenu
-              ariaLabel="接口协议"
-              value={apiFormat}
-              onChange={(v) => setApiFormat(v as "chat_completions" | "responses")}
-              options={[
-                { value: "chat_completions", label: "Chat Completions" },
-                { value: "responses", label: "Responses API" },
-              ]}
             />
             <input
-              type="number"
-              min={0}
-              value={contextWindow}
-              onChange={(e) => setContextWindow(e.target.value)}
-              placeholder="上下文长度"
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              type="password"
+              value={inlineApiKey}
+              onChange={(e) => setInlineApiKey(e.target.value)}
+              placeholder="API Key（加密存储，不展示明文）"
+              disabled={!!credentialId}
+              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
             />
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <SelectMenu
-              ariaLabel="绑定凭证"
-              value={credentialId}
-              onChange={setCredentialId}
-              options={[
-                { value: "", label: "不绑定 / 直接录入密钥" },
-                ...activeCreds.map((c) => ({ value: c.credential_id, label: c.name })),
-              ]}
-            />
-            {!credentialId && (
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            <ChevronDown className={`size-3 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
+            高级参数
+          </button>
+
+          {showAdvanced && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <SelectMenu
+                ariaLabel="作用域"
+                value={scope}
+                onChange={(v) => setScope(v as "personal" | "organization")}
+                options={[
+                  { value: "personal", label: "仅本人使用" },
+                  { value: "organization", label: "组织共享" },
+                ]}
+              />
+              <SelectMenu
+                ariaLabel="绑定已有凭证"
+                value={credentialId}
+                onChange={setCredentialId}
+                options={[
+                  { value: "", label: "使用上方录入的密钥" },
+                  ...activeCreds.map((c) => ({ value: c.credential_id, label: c.name })),
+                ]}
+              />
+              <SelectMenu
+                ariaLabel="接口协议"
+                value={apiFormat}
+                onChange={(v) => setApiFormat(v as "chat_completions" | "responses")}
+                options={[
+                  { value: "chat_completions", label: "Chat Completions" },
+                  { value: "responses", label: "Responses API" },
+                ]}
+              />
               <input
-                type="password"
-                value={inlineApiKey}
-                onChange={(e) => setInlineApiKey(e.target.value)}
-                placeholder="API Key（加密存入 OpenBao）"
+                type="number"
+                min={0}
+                value={contextWindow}
+                onChange={(e) => setContextWindow(e.target.value)}
+                placeholder="上下文长度（默认 128000）"
                 className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
               />
-            )}
-          </div>
+              <input
+                value={modelId}
+                onChange={(e) => setModelId(e.target.value)}
+                placeholder="自定义标识（留空自动生成）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring sm:col-span-2"
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-between pt-1">
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
@@ -234,7 +252,7 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
         <div className="py-6 text-center text-xs text-muted-foreground">加载中...</div>
       ) : configs.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-          暂无在线模型配置（当前使用部署默认模型）
+          暂无自定义模型（当前使用系统默认模型）
         </div>
       ) : (
         <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
@@ -256,9 +274,7 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
                   {cfg.last_test_status === "ok" && <CheckCircle2 className="size-3.5 text-emerald-500" />}
                   {cfg.last_test_status === "error" && <XCircle className="size-3.5 text-destructive" />}
                 </div>
-                <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                  {cfg.model_id} · {cfg.model_name} · {cfg.base_url}
-                </div>
+                <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{cfg.model_name}</div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <button

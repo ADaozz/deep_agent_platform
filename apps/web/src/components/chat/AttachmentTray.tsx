@@ -16,7 +16,7 @@ import {
   AttachmentMedia,
   AttachmentTitle,
 } from "@/components/ui/attachment";
-import { BookOpen, AlertCircle, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, Upload, X } from "lucide-react";
+import { AlertCircle, BookOpen, Brain, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, ShieldCheck, Upload, X } from "lucide-react";
 import React, { useRef, useState } from "react";
 
 import type { ComposerAttachment } from "@/lib/store";
@@ -108,11 +108,19 @@ export function AttachmentMenuButton({
   onSelectLocalFiles,
   onOpenLibrary,
   onOpenKnowledge,
+  globalMemoryEnabled,
+  onToggleGlobalMemory,
+  permissionMode,
+  onTogglePermissionMode,
   disabled = false,
 }: {
   onSelectLocalFiles: (files: FileList | File[]) => void;
   onOpenLibrary: () => void;
   onOpenKnowledge?: () => void;
+  globalMemoryEnabled?: boolean;
+  onToggleGlobalMemory?: (next: boolean) => void;
+  permissionMode?: "ask" | "allow";
+  onTogglePermissionMode?: (next: "ask" | "allow") => void;
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -174,6 +182,37 @@ export function AttachmentMenuButton({
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted">
             <BookOpen className="size-3.5" /> 限定知识来源
           </button>}
+          {(onToggleGlobalMemory || onTogglePermissionMode) && (
+            <div className="my-1 border-t border-border/70" />
+          )}
+          {onToggleGlobalMemory && typeof globalMemoryEnabled === "boolean" && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onToggleGlobalMemory(!globalMemoryEnabled);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted"
+            >
+              <Brain className="size-3.5" />
+              {globalMemoryEnabled ? "本次关闭记忆" : "本次开启记忆"}
+            </button>
+          )}
+          {onTogglePermissionMode && permissionMode && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onTogglePermissionMode(permissionMode === "ask" ? "allow" : "ask");
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium hover:bg-muted"
+            >
+              <ShieldCheck className="size-3.5" />
+              {permissionMode === "ask" ? "本次免逐项审批" : "恢复审批询问"}
+            </button>
+          )}
         </div>
       )}
     </div>

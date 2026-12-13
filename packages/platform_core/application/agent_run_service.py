@@ -578,7 +578,7 @@ class AgentRunService:
             raise AuthorizationError("Cannot fork this conversation")
         branch = Branch(
             branch_id=f"br_{uuid.uuid4().hex[:20]}", conversation_id=conv.conversation_id,
-            tenant_id=ctx.tenant_id, name=name.strip() or f"分支 {len(branches)}",
+            tenant_id=ctx.tenant_id, name=name.strip() or "新分支",
             runtime_thread_id=f"th_{uuid.uuid4().hex[:20]}", parent_branch_id=branch_id,
             fork_from_node_id=node_id, head_node_id=node_id,
         )
@@ -717,9 +717,11 @@ class AgentRunService:
                 sandbox_workspace_root=sandbox_root,
             )
 
-            # Auto-title new conversations from the first user prompt.
+            # Auto-title new conversations and newly forked branches from the first user prompt.
             if conv.title == "New Conversation" and clean_prompt:
                 self._conversations.update_conversation_title(ctx, conv.conversation_id, clean_prompt[:48])
+            if not branch.is_default and branch.name == "新分支" and clean_prompt:
+                self._conversations.update_branch(ctx, branch.branch_id, name=clean_prompt[:32], archived=None)
 
             previous = self._conversations.list_messages(ctx, branch_id, limit=1)
             snapshot = dict(previous[0].file_snapshot or {}) if previous else {}

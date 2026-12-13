@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Link2, Loader2, Play, Plug, Plus, Trash2, Unplug, XCircle } from "lucide-react";
+import { CheckCircle2, ChevronDown, Link2, Loader2, Play, Plug, Plus, Trash2, Unplug, XCircle } from "lucide-react";
 import React, { useState } from "react";
 
 import { SelectMenu } from "@/components/ui/select-menu";
@@ -13,8 +13,20 @@ import {
   connectorsApi,
 } from "@/lib/api";
 
+function autoSlug(displayName: string): string {
+  const cleaned = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/__+/g, "_")
+    .replace(/^[^a-z]+/, "")
+    .slice(0, 24);
+  if (cleaned && /^[a-z][a-z0-9_-]{0,31}$/.test(cleaned)) return cleaned;
+  return `svc_${Date.now().toString(36).slice(-6)}`;
+}
+
 export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
   const [creating, setCreating] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [scope, setScope] = useState<"personal" | "organization">("personal");
   const [slug, setSlug] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -23,7 +35,6 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
   const [endpointUrl, setEndpointUrl] = useState("");
   const [stdioCommand, setStdioCommand] = useState("");
   const [authType, setAuthType] = useState<ConnectorDefinitionItem["auth_type"]>("bearer");
-  const [authMode, setAuthMode] = useState<ConnectorInstallationItem["auth_mode"]>("personal_secret");
   const [initialToken, setInitialToken] = useState("");
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectToken, setConnectToken] = useState("");
@@ -47,7 +58,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
     try {
       const def = await connectorsApi(session).createDefinition({
         scope,
-        slug: slug.trim(),
+        slug: slug.trim() || autoSlug(displayName.trim()),
         display_name: displayName.trim(),
         description: description.trim(),
         transport,
@@ -56,7 +67,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
         auth_type: authType,
       });
       const effectiveMode: ConnectorInstallationItem["auth_mode"] =
-        authType === "none" ? "none" : scope === "organization" ? "member_personal" : authMode;
+        authType === "none" ? "none" : scope === "organization" ? "member_personal" : "personal_secret";
       const inst = await connectorsApi(session).createInstallation({
         definition_id: def.definition_id,
         scope,
@@ -69,7 +80,20 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
           account_label: "个人账户",
         });
       }
+      // Auto-test HTTP connectors right after save so tools are discovered immediately (saves manual clicks).
+      let testSummary = "已连接服务，任务需要时会自动按需调用";
+      if (transport === "streamable_http" && (authType === "none" || initialToken.trim())) {
+        try {
+          const t = await connectorsApi(session).testInstallation(inst.installation_id);
+          if (t.ok) {
+            testSummary = `已连接服务，发现 ${t.tool_count ?? t.tools.length} 项可用能力`;
+          }
+        } catch {
+          testSummary = "已保存服务（暂未连通，稍后可点击测试）";
+        }
+      }
       setCreating(false);
+      setShowAdvanced(false);
       setSlug("");
       setDisplayName("");
       setDescription("");
@@ -77,9 +101,9 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
       setStdioCommand("");
       setInitialToken("");
       await refetch();
-      setFeedback("已创建连接器（将在任务需要时由 Agent 动态按需加载）");
+      setFeedback(testSummary);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "创建失败");
+      setFeedback(err instanceof Error ? err.message : "添加失败");
     } finally {
       setBusy(false);
     }
@@ -99,7 +123,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
       setConnectToken("");
       setAccountLabel("");
       await refetch();
-      setFeedback("个人账户已连接");
+      setFeedback("账户已连接");
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "连接失败");
     } finally {
@@ -114,7 +138,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
       const res = await connectorsApi(session).testInstallation(installationId);
       await refetch();
       setFeedback(
-        res.ok ? `连接正常，已发现 ${res.tool_count ?? res.tools.length} 个工具` : `测试失败：${res.error || "连接异常"}`,
+        res.ok ? `连接正常，可用 ${res.tool_count ?? res.tools.length} 项能力` : `连接异常：${res.error || "请检查配置"}`,
       );
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "测试失败");
@@ -128,9 +152,9 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
     try {
       await connectorsApi(session).revokeConnection(connectionId);
       await refetch();
-      setFeedback("已撤销个人连接");
+      setFeedback("已断开个人连接");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "撤销失败");
+      setFeedback(err instanceof Error ? err.message : "断开失败");
     }
   };
 
@@ -140,21 +164,21 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
       await connectorsApi(session).revokeInstallation(installationId);
       await refetch();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "撤销失败");
+      setFeedback(err instanceof Error ? err.message : "移除失败");
     }
   };
 
   return (
     <div className="space-y-3" data-testid="connectors-panel">
       <div className="flex items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">通用 MCP 连接器，默认不注入工具，按任务动态发现加载</div>
+        <div className="text-xs text-muted-foreground">连接外部服务后，助手仅在任务需要时按需调用</div>
         <button
           type="button"
           onClick={() => setCreating((v) => !v)}
           className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
         >
           <Plus className="size-3.5" />
-          {creating ? "取消" : "新增连接器"}
+          {creating ? "取消" : "添加服务"}
         </button>
       </div>
 
@@ -171,102 +195,105 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
               required
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="连接器名称（如 GitHub MCP）"
+              placeholder="服务名称（如 GitHub、工单系统）"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
             />
-            <input
-              required
-              value={slug}
-              onChange={(e) => setSlug(e.target.value)}
-              placeholder="标识 Slug（字母开头，如 github）"
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
+            {transport === "streamable_http" ? (
+              <input
+                required
+                value={endpointUrl}
+                onChange={(e) => setEndpointUrl(e.target.value)}
+                placeholder="服务地址（https://...）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              />
+            ) : (
+              <input
+                required
+                value={stdioCommand}
+                onChange={(e) => setStdioCommand(e.target.value)}
+                placeholder="可执行命令（仅隔离 Worker 沙箱运行）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              />
+            )}
           </div>
           <input
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            placeholder="能力说明（用于 Agent 按需发现，如：查询工单与仓库 Issue）"
+            placeholder="用途说明（可选，帮助助手识别何时调用，如：查询工单与 Issue）"
             className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
           />
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <SelectMenu
-              ariaLabel="作用域"
-              value={scope}
-              onChange={(v) => setScope(v as "personal" | "organization")}
-              options={[
-                { value: "personal", label: "个人" },
-                { value: "organization", label: "组织安装" },
-              ]}
-            />
-            <SelectMenu
-              ariaLabel="传输协议"
-              value={transport}
-              onChange={(v) => setTransport(v as ConnectorDefinitionItem["transport"])}
-              options={[
-                { value: "streamable_http", label: "Streamable HTTP" },
-                { value: "stdio", label: "受控 Stdio" },
-              ]}
-            />
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <SelectMenu
               ariaLabel="认证方式"
               value={authType}
               onChange={(v) => setAuthType(v as ConnectorDefinitionItem["auth_type"])}
               options={[
-                { value: "none", label: "无认证" },
-                { value: "bearer", label: "Bearer Token" },
+                { value: "bearer", label: "访问令牌（Token）" },
                 { value: "api_key", label: "API Key" },
-                { value: "oauth", label: "OAuth 2.0" },
+                { value: "none", label: "无需认证" },
+                { value: "oauth", label: "OAuth 授权" },
               ]}
             />
-          </div>
-          {transport === "streamable_http" ? (
-            <input
-              required
-              value={endpointUrl}
-              onChange={(e) => setEndpointUrl(e.target.value)}
-              placeholder="MCP Server URL（如 https://mcp.example.com/mcp）"
-              className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
-          ) : (
-            <input
-              required
-              value={stdioCommand}
-              onChange={(e) => setStdioCommand(e.target.value)}
-              placeholder="可执行命令（仅隔离 Worker 沙箱执行）"
-              className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
-          )}
-          {authType !== "none" && authType !== "oauth" && (
-            <div className="flex items-center gap-2">
+            {authType !== "none" && authType !== "oauth" && (
               <input
                 type="password"
                 value={initialToken}
                 onChange={(e) => setInitialToken(e.target.value)}
-                placeholder="个人 Token / API Key（可选，存入 OpenBao）"
-                className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                placeholder="密钥 / Token（加密存储）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
               />
-              <button
-                type="submit"
-                disabled={busy}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
-              >
-                {busy && <Loader2 className="size-3.5 animate-spin" />}
-                保存
-              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            <ChevronDown className={`size-3 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
+            高级连接设置
+          </button>
+
+          {showAdvanced && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <SelectMenu
+                ariaLabel="作用域"
+                value={scope}
+                onChange={(v) => setScope(v as "personal" | "organization")}
+                options={[
+                  { value: "personal", label: "仅本人" },
+                  { value: "organization", label: "组织安装" },
+                ]}
+              />
+              <SelectMenu
+                ariaLabel="连接协议"
+                value={transport}
+                onChange={(v) => setTransport(v as ConnectorDefinitionItem["transport"])}
+                options={[
+                  { value: "streamable_http", label: "远程 HTTP MCP" },
+                  { value: "stdio", label: "受控本地 Stdio" },
+                ]}
+              />
+              <input
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="自定义标识（留空自动生成）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              />
             </div>
           )}
-          {(authType === "none" || authType === "oauth") && (
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={busy}
-                className="inline-flex items-center gap-1 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
-              >
-                {busy && <Loader2 className="size-3.5 animate-spin" />}
-                保存
-              </button>
-            </div>
-          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={busy}
+              className="inline-flex items-center gap-1 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
+            >
+              {busy && <Loader2 className="size-3.5 animate-spin" />}
+              保存并连接
+            </button>
+          </div>
         </form>
       )}
 
@@ -274,7 +301,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
         <div className="py-6 text-center text-xs text-muted-foreground">加载中...</div>
       ) : bundles.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-          暂无已安装连接器
+          暂未连接外部服务
         </div>
       ) : (
         <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
@@ -291,20 +318,22 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                       <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                         {inst.scope === "organization" ? "组织" : "个人"}
                       </span>
-                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {defn.transport === "stdio" ? "stdio" : "HTTP"}
-                      </span>
                       {connected && (
                         <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
                           已连接{conn.account_label ? ` · ${conn.account_label}` : ""}
+                        </span>
+                      )}
+                      {conn && (conn.status === "expired" || conn.status === "error") && (
+                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                          需重新授权
                         </span>
                       )}
                       {inst.last_test_status === "ok" && <CheckCircle2 className="size-3.5 text-emerald-500" />}
                       {inst.last_test_status === "error" && <XCircle className="size-3.5 text-destructive" />}
                     </div>
                     <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                      {defn.slug} · {defn.endpoint_url || defn.stdio_command}
-                      {inst.cached_tools.length > 0 && ` · ${inst.cached_tools.length} 个工具`}
+                      {defn.description || "外部扩展服务"}
+                      {inst.cached_tools.length > 0 && ` · ${inst.cached_tools.length} 项能力`}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
@@ -315,7 +344,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                         className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted"
                       >
                         <Link2 className="size-3" />
-                        授权
+                        连接账户
                       </button>
                     )}
                     {connected && (
@@ -343,7 +372,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                     </button>
                     <button
                       type="button"
-                      aria-label={`撤销 ${defn.display_name}`}
+                      aria-label={`移除 ${defn.display_name}`}
                       onClick={() => void handleRevokeInstall(inst.installation_id)}
                       className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
                     >
@@ -374,14 +403,14 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                     <input
                       value={accountLabel}
                       onChange={(e) => setAccountLabel(e.target.value)}
-                      placeholder="账户标识（如 alice@corp）"
+                      placeholder="账户备注（如 alice@corp）"
                       className="w-36 rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:ring-1 focus:ring-ring"
                     />
                     <input
                       type="password"
                       value={connectToken}
                       onChange={(e) => setConnectToken(e.target.value)}
-                      placeholder="输入个人 Token / API Key"
+                      placeholder="输入个人访问令牌 / API Key"
                       className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:ring-1 focus:ring-ring"
                     />
                     <button

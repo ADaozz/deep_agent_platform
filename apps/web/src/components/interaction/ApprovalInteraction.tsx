@@ -40,7 +40,14 @@ function summaryFor(call: PendingToolCall): string {
 }
 
 function isHighRisk(call: PendingToolCall): boolean {
-  return DESTRUCTIVE.test(`${call.name} ${call.description ?? ""}`);
+  // Strictly obey server-trusted risk_level when provided; fail closed if omitted.
+  if (call.risk_level === "high") return true;
+  if (call.risk_level === "standard") return false;
+  return (
+    call.name.startsWith("mcp__") ||
+    call.name === "execute" ||
+    DESTRUCTIVE.test(`${call.name} ${call.description ?? ""}`)
+  );
 }
 
 function ToolIcon({ name }: { name: string }) {
@@ -82,7 +89,7 @@ export function ApprovalInteraction({
   };
 
   const requestApprove = async (call?: PendingToolCall) => {
-    if (call && !isHighRisk(call) && call.name !== "execute") {
+    if (call && !isHighRisk(call)) {
       decide(call.tool_call_id, "approve");
       return;
     }

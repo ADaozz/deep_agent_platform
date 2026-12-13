@@ -165,28 +165,29 @@ describe("Capability Center tabs inside SettingsModal", () => {
 
     renderWithQuery(<SettingsModal session={SESSION} resolve={() => {}} dismiss={() => {}} />);
 
-    // 1. Models tab
-    fireEvent.click(screen.getByRole("tab", { name: "模型服务" }));
+    // 1. Extensions tab -> Skills (hides sha256 by default, reveals in 详情)
+    fireEvent.click(screen.getByRole("tab", { name: "扩展能力" }));
+    await waitFor(() => expect(screen.getByText("release-notes")).toBeInTheDocument());
+    expect(screen.queryByText(/sha256:/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "详情 release-notes" }));
+    fireEvent.click(screen.getByRole("button", { name: "沙箱校验" }));
+    await waitFor(() => expect(screen.getByText(/沙箱只读校验通过/)).toBeInTheDocument());
+
+    // 2. Extensions -> Connectors sub-tab (shows read-only & approval-required tools cleanly)
+    fireEvent.click(screen.getByRole("button", { name: "连接的服务" }));
+    await waitFor(() => expect(screen.getByText("TicketOps MCP")).toBeInTheDocument());
+    expect(screen.getByText("lookup_ticket")).toBeInTheDocument();
+    expect(screen.getByText("create_ticket · 需审批")).toBeInTheDocument();
+
+    // 3. Advanced & Admin tab -> Models & Credentials
+    fireEvent.click(screen.getByRole("tab", { name: "高级与管理" }));
     await waitFor(() => expect(screen.getByText("DeepSeek Online")).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "测试" }));
     await waitFor(() => expect(screen.getByText(/连通正常/)).toBeInTheDocument());
 
-    // 2. Credentials tab (zero plaintext)
-    fireEvent.click(screen.getByRole("tab", { name: "凭证管理" }));
+    fireEvent.click(screen.getByRole("button", { name: "凭证保险库" }));
     await waitFor(() => expect(screen.getByText("个人 OpenAI 密钥")).toBeInTheDocument());
     expect(screen.getByText(/v2/)).toBeInTheDocument();
-
-    // 3. Skills tab + sandbox test
-    fireEvent.click(screen.getByRole("tab", { name: "技能中心" }));
-    await waitFor(() => expect(screen.getByText("release-notes")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "沙箱测试" }));
-    await waitFor(() => expect(screen.getByText(/只读保护已生效/)).toBeInTheDocument());
-
-    // 4. Connectors tab (shows read-only & approval-required tools cleanly)
-    fireEvent.click(screen.getByRole("tab", { name: "连接器" }));
-    await waitFor(() => expect(screen.getByText("TicketOps MCP")).toBeInTheDocument());
-    expect(screen.getByText("lookup_ticket")).toBeInTheDocument();
-    expect(screen.getByText("create_ticket · 需审批")).toBeInTheDocument();
 
     expect(fetchMock).toHaveBeenCalled();
   });

@@ -88,6 +88,32 @@ export interface PendingToolCall {
   tool_call_id: string;
   name: string;
   description: string;
+  risk_level?: "standard" | "high";
+}
+
+export interface AttentionItem {
+  item_id: string;
+  kind: "approval" | "human_input" | "run_failed" | "connector_auth";
+  summary: string;
+  conversation_id?: string;
+  conversation_title?: string;
+  branch_id?: string;
+  branch_name?: string;
+  run_id?: string;
+  installation_id?: string;
+  dismissible: boolean;
+  updated_at: string;
+}
+
+export async function fetchAttention(session: AuthSession): Promise<AttentionItem[]> {
+  return jsonRequest<AttentionItem[]>(`${API_BASE}/attention`, { headers: authHeaders(session) });
+}
+
+export async function dismissAttention(session: AuthSession, itemId: string): Promise<void> {
+  await jsonRequest<void>(`${API_BASE}/attention/${encodeURIComponent(itemId)}/dismiss`, {
+    method: "POST",
+    headers: authHeaders(session),
+  });
 }
 
 export interface HumanInputOption {

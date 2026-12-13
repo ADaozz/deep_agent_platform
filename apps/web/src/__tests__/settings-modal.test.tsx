@@ -108,8 +108,8 @@ describe("SettingsModal defaults and embedded Long-Term Memory", () => {
     expect(loadUserSettings()).toEqual(DEFAULT_USER_SETTINGS);
     expect(memorySwitch).toHaveAttribute("aria-checked", "true");
 
-    // Switch to 长期记忆 tab inside Settings.
-    await user.click(screen.getByRole("tab", { name: "长期记忆" }));
+    // Switch to 记忆 tab inside Settings.
+    await user.click(screen.getByRole("tab", { name: "记忆" }));
     await waitFor(() => expect(screen.getByText("默认使用简洁中文回复")).toBeInTheDocument());
 
     await user.click(screen.getByRole("button", { name: "删除记忆" }));

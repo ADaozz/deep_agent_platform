@@ -24,7 +24,8 @@ import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDraw
 import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
-import { SettingsModal } from "@/features/settings/SettingsModal";
+import { AttentionPopover } from "@/features/attention/AttentionPopover";
+import { SettingsModal, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
@@ -55,6 +56,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   type ArtifactItem,
+  type AttentionItem,
   type ConversationItem,
   type HumanInputPrompt,
   type LibraryFile,
@@ -63,7 +65,9 @@ import {
   bootstrapDevSession,
   createConversation,
   deleteLibraryFile,
+  dismissAttention,
   fetchArtifacts,
+  fetchAttention,
   fetchBranchRuns,
   fetchConversations,
   fetchLibraryFiles,
@@ -168,26 +172,35 @@ export function WorkspaceApp() {
     if (choice) setKnowledge({ ...choice, scope: draftScope });
   };
 
+  const [savedDefaults, setSavedDefaults] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
+  const restoringHistoryRef = useRef(false);
+  const urlInitializedRef = useRef(false);
+
   useEffect(() => {
     const saved = loadUserSettings();
+    setSavedDefaults(saved);
     setDraftGlobalMemory(saved.defaultGlobalMemory);
     setPermissionMode(saved.defaultPermissionMode);
   }, [setPermissionMode]);
 
   const startNewConversation = useCallback(() => {
     const saved = loadUserSettings();
+    setSavedDefaults(saved);
     setDraftGlobalMemory(saved.defaultGlobalMemory);
     setPermissionMode(saved.defaultPermissionMode);
     setActiveConversation(null, null);
   }, [setActiveConversation, setPermissionMode]);
 
-  const openSettings = useCallback(() => {
+  const openSettings = useCallback((opts?: { initialTab?: SettingsTab; initialExtensionsTab?: ExtensionsSubTab }) => {
     setNavOpen(false);
     void modal.open(
       SettingsModal,
       {
         session,
+        initialTab: opts?.initialTab,
+        initialExtensionsTab: opts?.initialExtensionsTab,
         onSettingsChange: (next: UserSettings) => {
+          setSavedDefaults(next);
           if (!useWorkspaceStore.getState().activeConversationId) {
             setDraftGlobalMemory(next.defaultGlobalMemory);
             setPermissionMode(next.defaultPermissionMode);
@@ -197,6 +210,101 @@ export function WorkspaceApp() {
       { wide: true },
     );
   }, [modal, session, setPermissionMode]);
+
+  // Unified persisted L3 Needs-Attention queue (cross-conversation, branch & connector auth).
+  const { data: attentionItems = [], refetch: refetchAttention } = useQuery({
+    queryKey: ["attention", session?.tenantId],
+    queryFn: () => fetchAttention(session!),
+    enabled: !!session,
+    refetchInterval: 15000,
+  });
+
+  const handleSelectAttention = useCallback(
+    (item: AttentionItem) => {
+      setNavOpen(false);
+      if (item.kind === "connector_auth") {
+        openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" });
+        return;
+      }
+      if (item.conversation_id && item.branch_id) {
+        setActiveView("chat");
+        setActiveConversation(item.conversation_id, item.branch_id);
+      }
+    },
+    [openSettings, setActiveConversation, setActiveView],
+  );
+
+  const handleDismissAttention = useCallback(
+    async (itemId: string) => {
+      if (!session) return;
+      try {
+        await dismissAttention(session, itemId);
+        await refetchAttention();
+      } catch {
+        // Ignore transient network errors on dismiss.
+      }
+    },
+    [refetchAttention, session],
+  );
+
+  // Single-route deep linking, refresh recovery, and browser Back/Forward history sync.
+  useEffect(() => {
+    if (!session || urlInitializedRef.current) return;
+    urlInitializedRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const viewParam = params.get("view");
+    const convParam = params.get("conv");
+    const branchParam = params.get("branch");
+    restoringHistoryRef.current = true;
+    if (viewParam === "library") {
+      setActiveView("library");
+    } else if (convParam && branchParam) {
+      setActiveView("chat");
+      setActiveConversation(convParam, branchParam);
+    }
+    queueMicrotask(() => {
+      restoringHistoryRef.current = false;
+    });
+  }, [session, setActiveConversation, setActiveView]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const viewParam = params.get("view");
+      const convParam = params.get("conv");
+      const branchParam = params.get("branch");
+      restoringHistoryRef.current = true;
+      if (viewParam === "library") {
+        setActiveView("library");
+      } else if (convParam && branchParam) {
+        setActiveView("chat");
+        setActiveConversation(convParam, branchParam);
+      } else {
+        setActiveView("chat");
+        setActiveConversation(null, null);
+      }
+      queueMicrotask(() => {
+        restoringHistoryRef.current = false;
+      });
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [setActiveConversation, setActiveView]);
+
+  useEffect(() => {
+    if (!urlInitializedRef.current || restoringHistoryRef.current) return;
+    const params = new URLSearchParams();
+    if (activeView === "library") {
+      params.set("view", "library");
+    } else if (activeConversationId && activeBranchId) {
+      params.set("conv", activeConversationId);
+      params.set("branch", activeBranchId);
+    }
+    const nextSearch = params.toString() ? `?${params.toString()}` : "";
+    if (window.location.search !== nextSearch) {
+      window.history.pushState(null, "", `${window.location.pathname}${nextSearch}`);
+    }
+  }, [activeBranchId, activeConversationId, activeView]);
   const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
     (activeBranchId && runs[activeBranchId]) || emptyRun;
   const setRunStatus = useCallback((activeRunStatus: string, pendingInteraction: PendingInteraction | null) => {
@@ -211,10 +319,8 @@ export function WorkspaceApp() {
 
   async function fork(node: string) {
     if (!session || !activeConversationId || !activeBranchId) return;
-    const name = await modal.open(BranchNameDialog, { action: "创建分支", initialName: `分支 ${branches.length || 1}` });
-    if (!name) return;
     try {
-      const created = await forkBranch(session, activeBranchId, node, name);
+      const created = await forkBranch(session, activeBranchId, node, "");
       await queryClient.invalidateQueries({ queryKey: ["branches", activeConversationId] });
       if (useWorkspaceStore.getState().activeBranchId === activeBranchId) {
         setActiveConversation(activeConversationId, created.branch_id);
@@ -669,6 +775,7 @@ export function WorkspaceApp() {
         setInteractionReceipt(
           [approved && `已允许 ${approved} 项操作`, rejected && `已拒绝 ${rejected} 项操作`].filter(Boolean).join("，"),
         );
+        void queryClient.invalidateQueries({ queryKey: ["attention"] });
         subscribeToRun(activeRunId, activeBranchId, activeConversationId);
       } catch {
         setInteractionError("提交失败，请检查当前任务状态。");
@@ -700,6 +807,7 @@ export function WorkspaceApp() {
         await submitHumanInput(session, activeRunId, values, secrets);
         setRunStatus("RUNNING", null);
         setInteractionReceipt(Object.keys(secrets).length > 0 ? "已安全提交信息" : "已提交补充信息");
+        void queryClient.invalidateQueries({ queryKey: ["attention"] });
         subscribeToRun(activeRunId, activeBranchId, activeConversationId);
       } catch {
         setInteractionError("提交失败，请检查当前任务状态。");
@@ -818,9 +926,15 @@ export function WorkspaceApp() {
                 : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
             }`}
           >
-            <FolderOpen className="size-4" /> 文件库
+            <FolderOpen className="size-4" /> 资料
           </button>
         </nav>
+
+        <AttentionPopover
+          items={attentionItems}
+          onSelect={handleSelectAttention}
+          onDismiss={(id) => void handleDismissAttention(id)}
+        />
 
         <div className="mt-4 flex-1 overflow-y-auto px-2.5">
           <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">最近对话</div>
@@ -860,7 +974,7 @@ export function WorkspaceApp() {
             <button
               type="button"
               aria-label="设置"
-              onClick={openSettings}
+              onClick={() => openSettings()}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-200/60 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:hover:text-white"
             >
               <Settings className="size-4" />
@@ -915,7 +1029,7 @@ export function WorkspaceApp() {
         {activeView === "library" ? (
           <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
-              <h1 className="text-lg font-semibold">文件库</h1>
+              <h1 className="text-lg font-semibold">资料</h1>
               <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900">
                 上传文件
                 <input
@@ -937,8 +1051,22 @@ export function WorkspaceApp() {
                 />
               </label>
             </div>
-            {session && <KnowledgePanel key={[session.tenantId, session.principalId].join(":")}
-              version={libraryFiles.map(f => f.file_id).join(":")} session={session} refresh={() => void refetchLibrary()} />}
+            {session && (
+              <KnowledgePanel
+                key={[session.tenantId, session.principalId].join(":")}
+                version={libraryFiles.map((f) => f.file_id).join(":")}
+                session={session}
+                refresh={() => void refetchLibrary()}
+                onAskInChat={(sp) => {
+                  setActiveView("chat");
+                  if (sp) {
+                    setKnowledge({ ...sp, scope: draftScope });
+                  } else {
+                    setKnowledge(null);
+                  }
+                }}
+              />
+            )}
             {uploadFailures > 0 && <p role="alert" className="mb-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
             {deleteFailed && <p role="alert" className="mb-2 text-sm text-destructive">文件删除失败，请重试。</p>}
             <div className="divide-y divide-neutral-200 rounded-2xl border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
@@ -1172,10 +1300,54 @@ export function WorkspaceApp() {
                 )}
                 {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
-                {selectedSpace && <div className="mb-2 flex w-fit max-w-full items-center rounded-full border px-3 text-xs">
-                  <button type="button" className="truncate py-2" onClick={() => void pickKnowledge()}>知识来源 · {selectedSpace.name}</button>
-                  <button type="button" aria-label="清除知识来源限定" className="ml-2 p-1" onClick={() => setKnowledge(null)}>×</button>
-                </div>}
+                {(selectedSpace ||
+                  globalMemoryEnabled !== savedDefaults.defaultGlobalMemory ||
+                  permissionMode !== savedDefaults.defaultPermissionMode) && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="composer-deviation-pills">
+                    {selectedSpace && (
+                      <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
+                        <button type="button" className="truncate py-1.5" onClick={() => void pickKnowledge()}>
+                          知识来源 · {selectedSpace.name}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="清除知识来源限定"
+                          className="ml-1.5 p-1 text-muted-foreground hover:text-foreground"
+                          onClick={() => setKnowledge(null)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
+                    {globalMemoryEnabled !== savedDefaults.defaultGlobalMemory && (
+                      <div className="flex w-fit items-center rounded-full border border-border bg-background/80 px-3 py-1.5 text-xs">
+                        <span>{globalMemoryEnabled ? "本次开启记忆" : "本次不启用记忆"}</span>
+                        <button
+                          type="button"
+                          aria-label="恢复默认记忆设置"
+                          disabled={updatingMemoryPolicy}
+                          className="ml-1.5 text-muted-foreground hover:text-foreground"
+                          onClick={() => void handleToggleGlobalMemory(savedDefaults.defaultGlobalMemory)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
+                    {permissionMode !== savedDefaults.defaultPermissionMode && (
+                      <div className="flex w-fit items-center rounded-full border border-border bg-background/80 px-3 py-1.5 text-xs">
+                        <span>{permissionMode === "allow" ? "本次免逐项审批" : "本次审批询问"}</span>
+                        <button
+                          type="button"
+                          aria-label="恢复默认审批设置"
+                          className="ml-1.5 text-muted-foreground hover:text-foreground"
+                          onClick={() => setPermissionMode(savedDefaults.defaultPermissionMode)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <PromptBox
                   disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
                   className="mx-auto"
@@ -1209,33 +1381,13 @@ export function WorkspaceApp() {
                         onSelectLocalFiles={handleFilesSelected}
                         onOpenLibrary={() => void handleOpenLibraryPicker()}
                         onOpenKnowledge={() => void pickKnowledge()}
+                        globalMemoryEnabled={globalMemoryEnabled}
+                        onToggleGlobalMemory={(next) => void handleToggleGlobalMemory(next)}
+                        permissionMode={permissionMode}
+                        onTogglePermissionMode={setPermissionMode}
                         disabled={!session}
                       />
                       <ModelPicker models={pickerModels} value={selectedModelId} onChange={setSelectedModelId} />
-                      <Toggle
-                        variant="outline"
-                        size="sm"
-                        pressed={permissionMode === "ask"}
-                        onPressedChange={(pressed) => setPermissionMode(pressed ? "ask" : "allow")}
-                        className="shrink-0 rounded-full px-2 text-xs"
-                        title={permissionMode === "ask" ? "执行审批：询问" : "执行审批：允许（allow，不逐项确认）"}
-                        aria-label={permissionMode === "ask" ? "执行审批，当前询问" : "执行审批，当前允许"}
-                      >
-                        <span className="approval-label">审批</span>{permissionMode === "ask" ? "询问" : "允许"}
-                      </Toggle>
-                      <Toggle
-                        variant="outline"
-                        size="sm"
-                        disabled={!session || updatingMemoryPolicy}
-                        pressed={globalMemoryEnabled}
-                        onPressedChange={(pressed) => void handleToggleGlobalMemory(pressed)}
-                        className="shrink-0 rounded-full px-2 text-xs"
-                        title={globalMemoryEnabled ? "全局记忆：已开启" : "全局记忆：已关闭（不影响文件知识库检索）"}
-                        aria-label={globalMemoryEnabled ? "全局记忆，当前开启" : "全局记忆，当前关闭"}
-                      >
-                        <Brain className="size-3.5" />
-                        <span className="memory-label">{globalMemoryEnabled ? "记忆开" : "记忆关"}</span>
-                      </Toggle>
                     </div>
                   }
                 />
@@ -1274,7 +1426,7 @@ export function WorkspaceApp() {
         error={conversationsError ? "无法加载对话" : null}
         onNewChat={startNewConversation}
         onOpenLibrary={() => setActiveView("library")}
-        onOpenSettings={openSettings}
+        onOpenSettings={() => openSettings()}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         onAbout={() => void modal.open(AboutModal, {})}
         onSelectConversation={(conversation: ConversationItem) =>
