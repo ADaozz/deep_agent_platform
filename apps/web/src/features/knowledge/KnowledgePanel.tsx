@@ -4,8 +4,9 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, Loader2, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { CitationFooterBar } from "@/components/citation/CitationFooterBar";
 import { InlineCitationPill } from "@/components/citation/InlineCitationPill";
-import { type CitationRef, evidenceToCitationRef } from "@/components/citation/types";
+import { type CitationRef, assignAnswerCitationNumbers, evidenceToCitationRef } from "@/components/citation/types";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { Button } from "@/components/ui/button";
@@ -32,27 +33,21 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
   });
   const answer = useMutation({ mutationFn: async () => ({ ...await api.ask(space, question.trim()), version }) });
   const result = answer.data?.version === version ? answer.data : undefined;
-  const { citationMap, citationList, unreferencedCitations } = useMemo(() => {
-    const map = new Map<string, CitationRef>();
-    const list: CitationRef[] = [];
+  const { citationMap, citationList } = useMemo(() => {
+    const rawMap = new Map<string, CitationRef>();
     const raw = result?.citations ?? [];
     const ans = result?.answer ?? "";
-    const unref: CitationRef[] = [];
+    const extra: CitationRef[] = [];
     raw.forEach((hit, idx) => {
       const numKey = String(idx + 1);
       const kKey = `K${idx + 1}`;
       const ref = evidenceToCitationRef(hit, numKey);
-      map.set(numKey, ref);
-      map.set(kKey, ref);
-      list.push(ref);
-      const citedInline =
-        ans.includes(`[${numKey}]`) ||
-        ans.includes(`【${numKey}】`) ||
-        ans.includes(`[${kKey}]`) ||
-        ans.includes(`【${kKey}】`);
-      if (!citedInline) unref.push(ref);
+      rawMap.set(numKey, ref);
+      rawMap.set(kKey, ref);
+      extra.push(ref);
     });
-    return { citationMap: map, citationList: list, unreferencedCitations: unref };
+    const { citationMap: numberedMap, orderedCitations } = assignAnswerCitationNumbers(ans, rawMap, extra);
+    return { citationMap: numberedMap, citationList: orderedCitations };
   }, [result]);
   const busy = useMutation({
     mutationFn: async (action: () => Promise<void>) => {
@@ -141,7 +136,7 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
       </form>
       <div aria-live="polite" className="space-y-2">
         {result?.generated && (
-          <div className="space-y-2 px-1">
+          <div className="space-y-1.5 px-1">
             <StreamingResponse
               text={result.answer}
               status="done"
@@ -150,17 +145,10 @@ export function KnowledgePanel({ session, refresh, version }: { version: string;
               onSelectCitation={(c) => setInspectedCitation(c, citationList)}
               className="text-sm leading-relaxed"
             />
-            {unreferencedCitations.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                {unreferencedCitations.map((ref) => (
-                  <InlineCitationPill
-                    key={ref.id}
-                    citations={[ref]}
-                    onSelect={(c) => setInspectedCitation(c, citationList)}
-                  />
-                ))}
-              </div>
-            )}
+            <CitationFooterBar
+              citations={citationList}
+              onSelect={(c) => setInspectedCitation(c, citationList)}
+            />
           </div>
         )}
         {result && !result.generated && result.citations.length > 0 && (

@@ -270,7 +270,9 @@ export function CitationPreviewDrawer({
             <div className="truncate text-sm font-medium text-neutral-900 dark:text-neutral-100">
               {citation.sourceName}
             </div>
-            <div className="truncate text-[11px] text-muted-foreground">{citation.title}</div>
+            <div className="truncate text-[11px] text-muted-foreground">
+              {typeof citation.index === "number" ? `${citation.index} · ${citation.title}` : citation.title}
+            </div>
           </div>
         </div>
 
@@ -332,7 +334,11 @@ export function CitationPreviewDrawer({
               const base = sameFile ? sib.title : `${sib.label} · ${sib.title}`;
               const count = (seen.get(base) ?? 0) + 1;
               seen.set(base, count);
-              const chipText = (titleCounts.get(base) ?? 0) > 1 ? `${base} (${count})` : base;
+              const indexedBase = typeof sib.index === "number" ? `${sib.index} · ${base}` : base;
+              const chipText =
+                typeof sib.index !== "number" && (titleCounts.get(base) ?? 0) > 1
+                  ? `${base} (${count})`
+                  : indexedBase;
               return (
                 <button
                   key={`${sib.id}-${sib.sourceName}-${idx}`}

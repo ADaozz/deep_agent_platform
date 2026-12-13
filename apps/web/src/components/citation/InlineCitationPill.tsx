@@ -7,49 +7,63 @@ import { createPortal } from "react-dom";
 import type { CitationRef } from "@/components/citation/types";
 import { cn } from "@/lib/utils";
 
-function SourceBadgeIcon({ citation, size = "sm" }: { citation: CitationRef; size?: "sm" | "md" }) {
+function badgeTone(citation: CitationRef): string {
+  if (citation.kind === "web") {
+    return "bg-sky-500/15 text-sky-600 dark:bg-sky-400/20 dark:text-sky-300";
+  }
+  if (citation.kind === "memory") {
+    return "bg-violet-500/15 text-violet-600 dark:bg-violet-400/20 dark:text-violet-300";
+  }
+  const lower = citation.sourceName.toLowerCase();
+  if (lower.endsWith(".pdf")) {
+    return "bg-rose-500/15 text-rose-600 dark:bg-rose-400/20 dark:text-rose-300";
+  }
+  if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv")) {
+    return "bg-emerald-500/15 text-emerald-600 dark:bg-emerald-400/20 dark:text-emerald-300";
+  }
+  if (lower.endsWith(".pptx") || lower.endsWith(".ppt")) {
+    return "bg-amber-500/15 text-amber-600 dark:bg-amber-400/20 dark:text-amber-300";
+  }
+  return "bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300";
+}
+
+export function SourceBadgeIcon({ citation, size = "sm" }: { citation: CitationRef; size?: "sm" | "md" }) {
   const box = size === "sm" ? "size-3.5" : "size-5";
   const glyph = size === "sm" ? "size-2.5" : "size-3";
+  const tone = badgeTone(citation);
 
   if (citation.kind === "web") {
     return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-sky-500/15 text-sky-600 dark:bg-sky-400/20 dark:text-sky-300", box)}>
+      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
         <Globe className={glyph} />
       </span>
     );
   }
   if (citation.kind === "memory") {
     return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-violet-500/15 text-violet-600 dark:bg-violet-400/20 dark:text-violet-300", box)}>
+      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
         <Brain className={glyph} />
       </span>
     );
   }
 
   const lower = citation.sourceName.toLowerCase();
-  if (lower.endsWith(".pdf")) {
-    return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-rose-500/15 text-rose-600 dark:bg-rose-400/20 dark:text-rose-300", box)}>
-        <FileText className={glyph} />
-      </span>
-    );
-  }
   if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv")) {
     return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:bg-emerald-400/20 dark:text-emerald-300", box)}>
+      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
         <FileSpreadsheet className={glyph} />
       </span>
     );
   }
   if (lower.endsWith(".pptx") || lower.endsWith(".ppt")) {
     return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:bg-amber-400/20 dark:text-amber-300", box)}>
+      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
         <Presentation className={glyph} />
       </span>
     );
   }
   return (
-    <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-blue-600 dark:bg-blue-400/20 dark:text-blue-300", box)}>
+    <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
       <FileText className={glyph} />
     </span>
   );
@@ -58,10 +72,12 @@ function SourceBadgeIcon({ citation, size = "sm" }: { citation: CitationRef; siz
 export function InlineCitationPill({
   citations,
   onSelect,
+  variant = "inline",
   className,
 }: {
   citations: CitationRef[];
   onSelect?: (citation: CitationRef) => void;
+  variant?: "inline" | "source";
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -101,13 +117,16 @@ export function InlineCitationPill({
   };
 
   const extraCount = citations.length - 1;
+  const isSourcePill = variant === "source";
+  const showNumberBadge = !isSourcePill && typeof primary.index === "number";
 
   return (
     <span className="inline-flex align-baseline">
       <button
         ref={triggerRef}
         type="button"
-        data-slot="inline-citation-pill"
+        data-slot={isSourcePill ? "citation-source-pill" : "inline-citation-pill"}
+        data-citation-index={primary.index}
         aria-label={`查看来源 ${primary.sourceName}`}
         onMouseEnter={cancelClose}
         onMouseLeave={scheduleClose}
@@ -120,13 +139,30 @@ export function InlineCitationPill({
           onSelect?.(current);
         }}
         className={cn(
-          "mx-0.5 inline-flex max-w-[176px] cursor-pointer items-center gap-1 rounded-full border border-black/[0.06] bg-neutral-200/75 px-2 py-0.5 align-[0.06em] text-[11px] font-medium leading-4 text-neutral-700 transition-colors hover:bg-neutral-300/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:border-white/[0.08] dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-700/95",
+          "inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.06] bg-neutral-200/75 px-2 py-0.5 text-[11px] font-medium leading-4 text-neutral-700 transition-colors hover:bg-neutral-300/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:border-white/[0.08] dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-700/95",
+          isSourcePill ? "max-w-[200px]" : "mx-0.5 max-w-[186px] align-[0.06em]",
           className,
         )}
       >
-        <SourceBadgeIcon citation={primary} size="sm" />
-        <span className="truncate">{primary.label}</span>
-        {extraCount > 0 && <span className="shrink-0 opacity-70">+{extraCount}</span>}
+        {showNumberBadge ? (
+          <span
+            data-slot="citation-index"
+            className={cn(
+              "inline-flex size-3.5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold tabular-nums leading-none",
+              badgeTone(primary),
+            )}
+          >
+            {primary.index}
+          </span>
+        ) : (
+          <SourceBadgeIcon citation={primary} size="sm" />
+        )}
+        <span className="truncate">{isSourcePill ? primary.sourceName : primary.label}</span>
+        {extraCount > 0 && (
+          <span className="shrink-0 tabular-nums opacity-70">
+            {isSourcePill ? `${citations.length}处` : `+${extraCount}`}
+          </span>
+        )}
       </button>
 
       {open &&
@@ -193,7 +229,14 @@ export function InlineCitationPill({
               }}
               className="block w-full space-y-1.5 rounded-xl text-left outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              <div className="truncate text-[13px] font-semibold text-foreground">{current.title}</div>
+              <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-foreground">
+                {typeof current.index === "number" && (
+                  <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-semibold tabular-nums text-muted-foreground">
+                    {current.index}
+                  </span>
+                )}
+                <span className="truncate">{current.title}</span>
+              </div>
               <p className="line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                 {current.snippet}
               </p>

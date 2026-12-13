@@ -3,8 +3,13 @@ import userEvent from "@testing-library/user-event";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CitationFooterBar } from "@/components/citation/CitationFooterBar";
 import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDrawer";
-import { type CitationRef, evidenceToCitationRef } from "@/components/citation/types";
+import {
+  type CitationRef,
+  assignAnswerCitationNumbers,
+  evidenceToCitationRef,
+} from "@/components/citation/types";
 import {
   findRawMatchRange,
   locateTextCitationPage,
@@ -289,5 +294,97 @@ describe("Citation highlight matching helpers", () => {
     );
     expect(pages.length).toBeGreaterThanOrEqual(3);
     expect(locateTextCitationPage(pages, "Line 120: body content", "第2章 · 行 120")).toBe(3);
+  });
+
+  it("numbers citations independently per answer in appearance order without leaking across answers", () => {
+    const mk = (key: string, file: string, loc: string, text: string) =>
+      evidenceToCitationRef({ file_id: `f_${file}`, filename: file, location: loc, text, key }, key);
+
+    // Answer 1 cites K2 first, then K1, then reuses K2.
+    const raw1 = new Map<string, CitationRef>([
+      ["K1", mk("K1", "policy.docx", "段落 1", "第一段")],
+      ["K2", mk("K2", "policy.docx", "段落 2", "第二段")],
+    ]);
+    const ans1 = assignAnswerCitationNumbers("先看结论 [K2]，再看背景 [K1]，再次确认 [K2]。", raw1);
+    expect(ans1.citationMap.get("K2")?.index).toBe(1);
+    expect(ans1.citationMap.get("K1")?.index).toBe(2);
+    expect(ans1.orderedCitations.map((c) => [c.index, c.id])).toEqual([
+      [1, "K2"],
+      [2, "K1"],
+    ]);
+
+    // Answer 2 independently restarts numbering at 1, 2 (never 3, 4).
+    const raw2 = new Map<string, CitationRef>([
+      ["K1", mk("K1", "budget.pdf", "第 3 页", "预算上限")],
+      ["K3", mk("K3", "manual.docx", "段落 8", "例外审批")],
+    ]);
+    const ans2 = assignAnswerCitationNumbers("独立回答先引 [K3]，后引 [K1]。", raw2);
+    expect(ans2.citationMap.get("K3")?.index).toBe(1);
+    expect(ans2.citationMap.get("K1")?.index).toBe(2);
+    expect(ans2.orderedCitations.map((c) => [c.index, c.id])).toEqual([
+      [1, "K3"],
+      [2, "K1"],
+    ]);
+    // Answer 1's citations remain untouched.
+    expect(ans1.citationMap.get("K2")?.index).toBe(1);
+  });
+});
+
+describe("Inline numbering badges and compact paper-style CitationFooterBar", () => {
+  it("renders per-answer index badges on inline pills and collapses multiple cited files with ··· +N in footer", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+
+    const raw = new Map<string, CitationRef>([
+      ["K1", evidenceToCitationRef({ file_id: "f1", filename: "差旅制度.docx", location: "段落 2", text: "杭州480", key: "K1" }, "K1")],
+      ["K2", evidenceToCitationRef({ file_id: "f1", filename: "差旅制度.docx", location: "段落 5", text: "旺季620", key: "K2" }, "K2")],
+      ["K3", evidenceToCitationRef({ file_id: "f2", filename: "财务规范.pdf", location: "第 3 页", text: "15日内报销", key: "K3" }, "K3")],
+      ["K4", evidenceToCitationRef({ file_id: "f3", filename: "预算表.xlsx", location: "总表!A2:B2", text: "预算总额", key: "K4" }, "K4")],
+      ["K5", evidenceToCitationRef({ file_id: "f4", filename: "审批手册.md", location: "行 12", text: "总监签批", key: "K5" }, "K5")],
+    ]);
+    const { citationMap, orderedCitations } = assignAnswerCitationNumbers(
+      "标准见 [K2]，基础条款见 [K1]，财务见 [K3]，预算见 [K4]，审批见 [K5]。",
+      raw,
+    );
+
+    const { container } = render(
+      <div>
+        <StreamingResponse
+          text="标准见 [K2]，基础条款见 [K1]，财务见 [K3]，预算见 [K4]，审批见 [K5]。"
+          status="done"
+          actions={false}
+          citations={citationMap}
+          onSelectCitation={onSelect}
+        />
+        <CitationFooterBar citations={orderedCitations} onSelect={onSelect} />
+      </div>,
+    );
+
+    // Inline pills carry per-answer sequence badges 1, 2, 3, 4, 5 in reading order.
+    const indexBadges = Array.from(container.querySelectorAll('[data-slot="citation-index"]')).map(
+      (el) => el.textContent,
+    );
+    expect(indexBadges).toEqual(["1", "2", "3", "4", "5"]);
+
+    // Footer groups K2 + K1 into a single 差旅制度.docx bubble (2处), shows 2 files + ··· +2 pill.
+    const footer = container.querySelector('[data-slot="citation-footer-bar"]')!;
+    expect(footer).toHaveTextContent("差旅制度.docx");
+    expect(footer).toHaveTextContent("2处");
+    expect(footer).toHaveTextContent("财务规范.pdf");
+    expect(footer).not.toHaveTextContent("预算表.xlsx");
+    expect(footer).not.toHaveTextContent("审批手册.md");
+
+    const moreBtn = screen.getByRole("button", { name: "展开其余 2 个引用来源" });
+    expect(moreBtn).toHaveTextContent("··· +2");
+
+    // Clicking ··· +2 reveals the remaining cited files inline.
+    await user.click(moreBtn);
+    expect(footer).toHaveTextContent("预算表.xlsx");
+    expect(footer).toHaveTextContent("审批手册.md");
+    expect(screen.getByRole("button", { name: "收起" })).toBeInTheDocument();
+
+    // Clicking a footer file bubble invokes onSelect with that file's citation.
+    await user.click(footer.querySelector('[aria-label="查看来源 预算表.xlsx"]')!);
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ sourceName: "预算表.xlsx", index: 4 }));
   });
 });
