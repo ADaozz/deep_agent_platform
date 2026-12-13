@@ -21,10 +21,12 @@ export function SpreadsheetDocumentViewer({
   data,
   highlightText,
   location,
+  jumpNonce = 0,
 }: {
   data: SpreadsheetPreview;
   highlightText?: string;
   location?: string;
+  jumpNonce?: number;
 }) {
   const target = useMemo(() => parseSpreadsheetTarget(location), [location]);
   const initialSheetIdx = useMemo(() => {
@@ -46,7 +48,7 @@ export function SpreadsheetDocumentViewer({
 
   useEffect(() => {
     setSheetIdx(initialSheetIdx);
-  }, [initialSheetIdx]);
+  }, [initialSheetIdx, jumpNonce]);
 
   const sheet = data.sheets[sheetIdx] ?? data.sheets[0];
   const matchedRowIndex = useMemo(() => {
@@ -61,8 +63,10 @@ export function SpreadsheetDocumentViewer({
   }, [sheet, target, highlightText]);
 
   useEffect(() => {
-    highlightedRowRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [sheetIdx, matchedRowIndex]);
+    requestAnimationFrame(() => {
+      highlightedRowRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    });
+  }, [sheetIdx, matchedRowIndex, jumpNonce]);
 
   if (!sheet) {
     return <div className="p-6 text-center text-sm text-muted-foreground">空工作簿</div>;

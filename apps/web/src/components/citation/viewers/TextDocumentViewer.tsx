@@ -1,54 +1,128 @@
 "use client";
 
-import { LocateFixed } from "lucide-react";
-import React, { useEffect, useMemo, useRef } from "react";
+import { ChevronLeft, ChevronRight, LocateFixed } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
-import { findRawMatchRange } from "@/components/citation/viewers/highlightMatch";
+import {
+  findRawMatchRange,
+  locateTextCitationPage,
+  paginateTextDocument,
+} from "@/components/citation/viewers/highlightMatch";
 
 export function TextDocumentViewer({
   text,
   highlightText,
+  location,
+  jumpNonce = 0,
 }: {
   text: string;
   highlightText?: string;
+  location?: string;
+  jumpNonce?: number;
 }) {
+  const scrollWrapRef = useRef<HTMLDivElement>(null);
   const markRef = useRef<HTMLElement>(null);
-  const match = useMemo(() => findRawMatchRange(text, highlightText), [text, highlightText]);
 
+  const pages = useMemo(() => paginateTextDocument(text), [text]);
+  const targetPage = useMemo(
+    () => locateTextCitationPage(pages, highlightText, location),
+    [pages, highlightText, location],
+  );
+  const [currentPage, setCurrentPage] = useState<number>(targetPage);
+
+  // Immediately jump to the cited page whenever citation / top tab changes.
   useEffect(() => {
-    markRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [match]);
+    setCurrentPage(targetPage);
+  }, [targetPage, highlightText, location, jumpNonce]);
+
+  const activePage = pages[currentPage - 1] ?? pages[0];
+  const match = useMemo(
+    () => (currentPage === targetPage ? findRawMatchRange(activePage.text, highlightText) : null),
+    [activePage.text, currentPage, targetPage, highlightText],
+  );
+
+  // Scroll highlighted excerpt into center of view whenever active page or tab changes.
+  useEffect(() => {
+    if (currentPage === targetPage && markRef.current) {
+      requestAnimationFrame(() => {
+        markRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      });
+    } else if (scrollWrapRef.current) {
+      scrollWrapRef.current.scrollTop = 0;
+    }
+  }, [currentPage, targetPage, match, jumpNonce]);
+
+  const goPage = (next: number) => {
+    const clamped = Math.min(pages.length, Math.max(1, next));
+    setCurrentPage(clamped);
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {match && (
-        <div className="flex items-center justify-end border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
+      <div className="flex items-center justify-between border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => markRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" })}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] hover:bg-muted hover:text-foreground"
+            aria-label="上一页"
+            disabled={currentPage <= 1}
+            onClick={() => goPage(currentPage - 1)}
+            className="rounded p-1 hover:bg-muted hover:text-foreground disabled:opacity-35"
           >
-            <LocateFixed className="size-3" /> 定位引用处
+            <ChevronLeft className="size-3.5" />
+          </button>
+          <span className="tabular-nums">
+            第 {currentPage} / {pages.length} 页
+          </span>
+          <span className="ml-1 hidden text-[11px] text-muted-foreground/80 sm:inline tabular-nums">
+            (行 {activePage.startLine}–{activePage.endLine})
+          </span>
+          <button
+            type="button"
+            aria-label="下一页"
+            disabled={currentPage >= pages.length}
+            onClick={() => goPage(currentPage + 1)}
+            className="rounded p-1 hover:bg-muted hover:text-foreground disabled:opacity-35"
+          >
+            <ChevronRight className="size-3.5" />
           </button>
         </div>
-      )}
-      <div className="flex-1 overflow-auto bg-neutral-50/70 p-4 dark:bg-neutral-900/40">
-        <div className="mx-auto rounded-xl border border-border/70 bg-white p-5 text-[13px] leading-7 text-neutral-800 shadow-xs dark:bg-neutral-950 dark:text-neutral-200">
+
+        {highlightText && (
+          <button
+            type="button"
+            onClick={() => {
+              setCurrentPage(targetPage);
+              requestAnimationFrame(() => {
+                markRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+              });
+            }}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] hover:bg-muted hover:text-foreground"
+          >
+            <LocateFixed className="size-3" /> 跳转引用（第 {targetPage} 页）
+          </button>
+        )}
+      </div>
+
+      <div ref={scrollWrapRef} className="flex-1 overflow-auto bg-neutral-100/70 p-4 dark:bg-neutral-900/50">
+        <div
+          data-text-page={currentPage}
+          className="mx-auto min-h-[min(760px,72vh)] max-w-[760px] rounded-lg border border-black/10 bg-white px-7 py-8 text-[13px] leading-7 text-neutral-900 shadow-sm dark:border-white/15"
+        >
           <div className="whitespace-pre-wrap break-words font-sans">
             {match ? (
               <>
-                {text.slice(0, match[0])}
+                {activePage.text.slice(0, match[0])}
                 <mark
                   ref={markRef}
                   data-citation-highlight="true"
-                  className="rounded-xs bg-amber-300/50 px-0.5 text-inherit ring-1 ring-amber-500/70 dark:bg-amber-400/35"
+                  className="rounded-xs bg-amber-300/55 px-0.5 text-inherit ring-1 ring-amber-500/80"
                 >
-                  {text.slice(match[0], match[1])}
+                  {activePage.text.slice(match[0], match[1])}
                 </mark>
-                {text.slice(match[1])}
+                {activePage.text.slice(match[1])}
               </>
             ) : (
-              text
+              activePage.text
             )}
           </div>
         </div>

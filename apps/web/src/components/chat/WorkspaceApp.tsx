@@ -1255,6 +1255,7 @@ export function WorkspaceApp() {
           session={session}
           citation={inspectedCitation.active}
           siblings={inspectedCitation.siblings}
+          jumpNonce={inspectedCitation.nonce}
           onSelectSibling={(next) => setInspectedCitation(next, inspectedCitation.siblings)}
           onClose={() => setInspectedCitation(null)}
         />

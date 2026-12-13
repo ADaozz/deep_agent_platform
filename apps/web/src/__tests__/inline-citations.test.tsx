@@ -7,9 +7,13 @@ import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDraw
 import { type CitationRef, evidenceToCitationRef } from "@/components/citation/types";
 import {
   findRawMatchRange,
+  locateTextCitationPage,
+  paginateTextDocument,
   parseSpreadsheetTarget,
+  parseTargetLine,
   parseTargetPage,
   parseTargetParagraph,
+  parseTargetTableRow,
 } from "@/components/citation/viewers/highlightMatch";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import type { AuthSession } from "@/lib/api";
@@ -184,10 +188,86 @@ describe("Unified inline citation pills, hover card, and direct original preview
     expect(row?.textContent).toContain("480");
     expect(screen.queryByText("原文定位")).not.toBeInTheDocument();
   });
+
+  it("jumps directly to the cited page and switches highlight when clicking top sibling tabs without refetching", async () => {
+    const user = userEvent.setup();
+    const lines: string[] = [];
+    for (let i = 1; i <= 180; i += 1) {
+      if (i === 10) {
+        lines.push("[G-001-010] 第一章总则：北岬站点正式口径以唯一提交事件为准（口令 ORCHID-91）。");
+      } else if (i === 145) {
+        lines.push("[G-003-145] 第三章复核条款：跨窗口汇总前必须核对隔离批次恢复记录（规则 REV-309）。");
+      } else {
+        lines.push(`第 ${i} 行普通正文记录，用于验证多页原件完整展示与跳页高亮。`);
+      }
+    }
+    const fullDoc = lines.join("\n");
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(fullDoc, {
+        status: 200,
+        headers: { "content-type": "text/markdown; charset=utf-8" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const refPage1 = evidenceToCitationRef(
+      {
+        file_id: "file_long_md",
+        filename: "观测纪事.md",
+        location: "第一章 · 行 10",
+        text: "[G-001-010] 第一章总则：北岬站点正式口径以唯一提交事件为准（口令 ORCHID-91）。",
+        key: "K1",
+      },
+      "K1",
+    );
+    const refPage3 = evidenceToCitationRef(
+      {
+        file_id: "file_long_md",
+        filename: "观测纪事.md",
+        location: "第三章 · 行 145",
+        text: "[G-003-145] 第三章复核条款：跨窗口汇总前必须核对隔离批次恢复记录（规则 REV-309）。",
+        key: "K2",
+      },
+      "K2",
+    );
+
+    function StatefulDrawer() {
+      const [active, setActive] = React.useState<CitationRef>(refPage1);
+      return (
+        <CitationPreviewDrawer
+          session={SESSION}
+          citation={active}
+          siblings={[refPage1, refPage3]}
+          onSelectSibling={setActive}
+          onClose={() => {}}
+        />
+      );
+    }
+
+    const { container } = render(<StatefulDrawer />);
+
+    // Initially opens on Page 1 with the Page 1 cited clause highlighted.
+    await waitFor(() => expect(container.querySelector('[data-citation-highlight="true"]')).not.toBeNull());
+    expect(container.querySelector('[data-text-page="1"]')).not.toBeNull();
+    expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("ORCHID-91");
+
+    // Click the second top tab -> jumps straight to Page 3 and highlights REV-309 without re-fetching!
+    await user.click(screen.getByRole("tab", { name: "第三章 · 行 145" }));
+    await waitFor(() => expect(container.querySelector('[data-text-page="3"]')).not.toBeNull());
+    expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("REV-309");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Click the first top tab again -> jumps straight back to Page 1 and highlights ORCHID-91.
+    await user.click(screen.getByRole("tab", { name: "第一章 · 行 10" }));
+    await waitFor(() => expect(container.querySelector('[data-text-page="1"]')).not.toBeNull());
+    expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("ORCHID-91");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("Citation highlight matching helpers", () => {
-  it("matches full clause across whitespace differences and parses page/paragraph/sheet targets", () => {
+  it("matches full clause across whitespace differences and parses page/paragraph/line/table/sheet targets", () => {
     const text = "前言。\n第三条 住宿标准：员工赴杭州出差的住宿费上限为每人每晚 480 元（规则编号 TRV-HZ-01）。\n尾部。";
     const range = findRawMatchRange(
       text,
@@ -199,6 +279,15 @@ describe("Citation highlight matching helpers", () => {
     expect(parseTargetPage("第 4 页")).toBe(4);
     expect(parseTargetPage("幻灯片 2")).toBe(2);
     expect(parseTargetParagraph("段落 3")).toBe(3);
+    expect(parseTargetTableRow("表 2 · 行 5")).toEqual({ table: 2, row: 5 });
+    expect(parseTargetLine("第005章 · 行 1234")).toBe(1234);
+    expect(parseTargetLine("表 2 · 行 5")).toBeNull();
     expect(parseSpreadsheetTarget("预算表!B12:E12")).toEqual({ sheet: "预算表", row: 12 });
+
+    const pages = paginateTextDocument(
+      Array.from({ length: 130 }, (_, idx) => `Line ${idx + 1}: body content`).join("\n"),
+    );
+    expect(pages.length).toBeGreaterThanOrEqual(3);
+    expect(locateTextCitationPage(pages, "Line 120: body content", "第2章 · 行 120")).toBe(3);
   });
 });

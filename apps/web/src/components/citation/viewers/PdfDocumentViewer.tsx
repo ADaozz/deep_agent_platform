@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, Loader2, LocateFixed } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { buildSearchNeedles, parseTargetPage } from "@/components/citation/viewers/highlightMatch";
 
@@ -12,16 +12,56 @@ interface HighlightRect {
   height: number;
 }
 
-interface PageRenderInfo {
+interface PageTextIndex {
   pageNumber: number;
   width: number;
   height: number;
-  highlights: HighlightRect[];
+  transform: number[];
+  items: Array<{ str: string; transform: number[]; width: number; height: number }>;
+  norm: string;
+  charToItem: number[];
+}
+
+function computePageHighlights(
+  page: PageTextIndex,
+  needles: string[],
+  utilTransform: (m1: number[], m2: number[]) => number[],
+): HighlightRect[] {
+  const matchedItemIndexes = new Set<number>();
+  for (const needle of needles) {
+    const pos = page.norm.indexOf(needle);
+    if (pos !== -1) {
+      for (let c = pos; c < pos + needle.length && c < page.charToItem.length; c += 1) {
+        matchedItemIndexes.add(page.charToItem[c]);
+      }
+      break;
+    }
+  }
+  if (matchedItemIndexes.size === 0) return [];
+
+  const highlights: HighlightRect[] = [];
+  for (const itemIdx of matchedItemIndexes) {
+    const it = page.items[itemIdx];
+    const tx = utilTransform(page.transform, it.transform);
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(it.height) || 12;
+    const width = Math.max(8, it.width || 0);
+    const left = Math.max(0, tx[4] - 2);
+    const top = Math.max(0, tx[5] - fontHeight);
+    highlights.push({
+      left: left / page.width,
+      top: top / page.height,
+      width: Math.min(page.width - left, width + 4) / page.width,
+      height: Math.min(page.height - top, fontHeight * 1.25) / page.height,
+    });
+  }
+  return highlights;
 }
 
 function PdfPageCanvas({
   pdfDoc,
   pageNumber,
+  pageWidth,
+  pageHeight,
   containerWidth,
   highlights,
   isTarget,
@@ -29,26 +69,52 @@ function PdfPageCanvas({
 }: {
   pdfDoc: any;
   pageNumber: number;
+  pageWidth: number;
+  pageHeight: number;
   containerWidth: number;
   highlights: HighlightRect[];
   isTarget: boolean;
   registerRef: (el: HTMLDivElement | null) => void;
 }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [dims, setDims] = useState<{ width: number; height: number } | null>(null);
+  const [visible, setVisible] = useState(isTarget);
+
+  const cssWidth = Math.max(280, Math.min(containerWidth - 24, 760));
+  const cssHeight = Math.round(cssWidth * (pageHeight / pageWidth));
 
   useEffect(() => {
+    if (isTarget) setVisible(true);
+  }, [isTarget]);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+        }
+      },
+      { rootMargin: "900px 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
     let cancelled = false;
     let renderTask: any = null;
 
     async function draw() {
       const page = await pdfDoc.getPage(pageNumber);
       if (cancelled) return;
-      const baseViewport = page.getViewport({ scale: 1 });
-      const targetCssWidth = Math.max(280, Math.min(containerWidth - 16, 760));
-      const scale = targetCssWidth / baseViewport.width;
+      const scale = cssWidth / pageWidth;
       const viewport = page.getViewport({ scale });
-      setDims({ width: viewport.width, height: viewport.height });
 
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -75,32 +141,34 @@ function PdfPageCanvas({
       cancelled = true;
       renderTask?.cancel?.();
     };
-  }, [pdfDoc, pageNumber, containerWidth]);
+  }, [pdfDoc, pageNumber, pageWidth, cssWidth, visible]);
 
   return (
     <div
-      ref={registerRef}
+      ref={(el) => {
+        wrapRef.current = el;
+        registerRef(el);
+      }}
       data-pdf-page={pageNumber}
       data-target-page={isTarget || undefined}
       className="relative mx-auto overflow-hidden rounded-lg border border-black/10 bg-white shadow-sm dark:border-white/15"
-      style={dims ? { width: dims.width, height: dims.height } : undefined}
+      style={{ width: cssWidth, height: cssHeight }}
     >
       <canvas ref={canvasRef} className="block" />
-      {dims &&
-        highlights.map((rect, idx) => (
-          <div
-            key={idx}
-            data-citation-highlight="true"
-            style={{
-              position: "absolute",
-              left: `${rect.left * 100}%`,
-              top: `${rect.top * 100}%`,
-              width: `${rect.width * 100}%`,
-              height: `${rect.height * 100}%`,
-            }}
-            className="pointer-events-none rounded-[3px] bg-amber-300/45 ring-1 ring-amber-500/75"
-          />
-        ))}
+      {highlights.map((rect, idx) => (
+        <div
+          key={idx}
+          data-citation-highlight="true"
+          style={{
+            position: "absolute",
+            left: `${rect.left * 100}%`,
+            top: `${rect.top * 100}%`,
+            width: `${rect.width * 100}%`,
+            height: `${rect.height * 100}%`,
+          }}
+          className="pointer-events-none rounded-[3px] bg-amber-300/50 ring-1 ring-amber-500/80"
+        />
+      ))}
     </div>
   );
 }
@@ -110,18 +178,20 @@ export function PdfDocumentViewer({
   filename,
   highlightText,
   location,
+  jumpNonce = 0,
 }: {
   data: ArrayBuffer;
   filename: string;
   highlightText?: string;
   location?: string;
+  jumpNonce?: number;
 }) {
   const scrollWrapRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const [containerWidth, setContainerWidth] = useState(460);
+  const utilTransformRef = useRef<((m1: number[], m2: number[]) => number[]) | null>(null);
+  const [containerWidth, setContainerWidth] = useState(500);
   const [pdfDoc, setPdfDoc] = useState<any>(null);
-  const [pages, setPages] = useState<PageRenderInfo[]>([]);
-  const [targetPage, setTargetPage] = useState<number>(1);
+  const [pageIndex, setPageIndex] = useState<PageTextIndex[]>([]);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -138,6 +208,7 @@ export function PdfDocumentViewer({
     return () => ro.disconnect();
   }, []);
 
+  // Effect 1: Load and index PDF pages ONCE per ArrayBuffer (zero reload when clicking top tabs).
   useEffect(() => {
     let active = true;
     let loadedDoc: any = null;
@@ -148,6 +219,8 @@ export function PdfDocumentViewer({
       try {
         const pdfjsLib = await import("pdfjs-dist");
         pdfjsLib.GlobalWorkerOptions.workerSrc = "/api/pdfjs/build/pdf.worker.min.mjs";
+        utilTransformRef.current = pdfjsLib.Util.transform;
+
         const loadingTask = pdfjsLib.getDocument({
           data: new Uint8Array(data.slice(0)),
           cMapUrl: "/api/pdfjs/cmaps/",
@@ -160,22 +233,25 @@ export function PdfDocumentViewer({
           return;
         }
 
-        const needles = buildSearchNeedles(highlightText);
-        const locationPage = parseTargetPage(location);
-        const pageInfos: PageRenderInfo[] = [];
-        let bestPage: number | null = null;
-
+        const indexed: PageTextIndex[] = [];
         for (let p = 1; p <= loadedDoc.numPages; p += 1) {
           const page = await loadedDoc.getPage(p);
           if (!active) return;
           const viewport = page.getViewport({ scale: 1 });
           const textContent = await page.getTextContent();
-          const items = (textContent.items as any[]).filter((it) => typeof it?.str === "string" && it.str.length > 0);
+          const items = (textContent.items as any[])
+            .filter((it) => typeof it?.str === "string" && it.str.length > 0)
+            .map((it) => ({
+              str: it.str as string,
+              transform: it.transform as number[],
+              width: Number(it.width || 0),
+              height: Number(it.height || 0),
+            }));
 
           let norm = "";
           const charToItem: number[] = [];
           items.forEach((it, idx) => {
-            for (const ch of it.str as string) {
+            for (const ch of it.str) {
               if (!/\s/.test(ch)) {
                 norm += ch.toLowerCase();
                 charToItem.push(idx);
@@ -183,51 +259,20 @@ export function PdfDocumentViewer({
             }
           });
 
-          const matchedItemIndexes = new Set<number>();
-          for (const needle of needles) {
-            const pos = norm.indexOf(needle);
-            if (pos !== -1) {
-              for (let c = pos; c < pos + needle.length && c < charToItem.length; c += 1) {
-                matchedItemIndexes.add(charToItem[c]);
-              }
-              if (bestPage === null) bestPage = p;
-              break;
-            }
-          }
-
-          const highlights: HighlightRect[] = [];
-          for (const itemIdx of matchedItemIndexes) {
-            const it = items[itemIdx];
-            const tx = pdfjsLib.Util.transform(viewport.transform, it.transform);
-            const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(it.height) || 12;
-            const width = Math.max(8, (it.width || 0) * viewport.scale);
-            const left = Math.max(0, tx[4] - 2);
-            const top = Math.max(0, tx[5] - fontHeight);
-            highlights.push({
-              left: left / viewport.width,
-              top: top / viewport.height,
-              width: Math.min(viewport.width - left, width + 4) / viewport.width,
-              height: Math.min(viewport.height - top, fontHeight * 1.25) / viewport.height,
-            });
-          }
-
-          pageInfos.push({
+          indexed.push({
             pageNumber: p,
             width: viewport.width,
             height: viewport.height,
-            highlights,
+            transform: viewport.transform,
+            items,
+            norm,
+            charToItem,
           });
         }
 
-        const resolvedTarget = Math.min(
-          loadedDoc.numPages,
-          Math.max(1, bestPage ?? locationPage ?? 1),
-        );
         if (active) {
           setPdfDoc(loadedDoc);
-          setPages(pageInfos);
-          setTargetPage(resolvedTarget);
-          setCurrentPage(resolvedTarget);
+          setPageIndex(indexed);
           setLoading(false);
         }
       } catch {
@@ -243,23 +288,82 @@ export function PdfDocumentViewer({
       active = false;
       void loadedDoc?.destroy?.();
     };
-  }, [data, highlightText, location]);
+  }, [data]);
 
-  const scrollToPage = (pageNum: number) => {
-    const clamped = Math.min(pages.length || 1, Math.max(1, pageNum));
-    setCurrentPage(clamped);
-    const node = pageRefs.current.get(clamped);
-    if (!node) return;
-    const hl = node.querySelector('[data-citation-highlight="true"]');
-    (hl ?? node).scrollIntoView?.({ block: "center", behavior: "smooth" });
-  };
+  // Pure in-memory target page & highlight calculation: checks locationPage first, then scans all pages.
+  const { targetPage, highlightsByPage } = useMemo(() => {
+    const map = new Map<number, HighlightRect[]>();
+    if (!pageIndex.length || !utilTransformRef.current) {
+      return { targetPage: 1, highlightsByPage: map };
+    }
+    const needles = buildSearchNeedles(highlightText);
+    const locationPage = parseTargetPage(location);
+    const clampedLocation =
+      locationPage && locationPage <= pageIndex.length ? locationPage : null;
 
+    let matchedPage: number | null = null;
+    if (needles.length > 0) {
+      // Check cited page first so duplicate text on earlier pages never hijacks a specific page citation.
+      if (clampedLocation !== null) {
+        const rects = computePageHighlights(pageIndex[clampedLocation - 1], needles, utilTransformRef.current);
+        if (rects.length > 0) {
+          map.set(clampedLocation, rects);
+          matchedPage = clampedLocation;
+        }
+      }
+      if (matchedPage === null) {
+        for (const info of pageIndex) {
+          if (info.pageNumber === clampedLocation) continue;
+          const rects = computePageHighlights(info, needles, utilTransformRef.current);
+          if (rects.length > 0) {
+            map.set(info.pageNumber, rects);
+            matchedPage = info.pageNumber;
+            break;
+          }
+        }
+      }
+    }
+
+    const resolvedTarget = Math.min(pageIndex.length, Math.max(1, matchedPage ?? clampedLocation ?? 1));
+    return { targetPage: resolvedTarget, highlightsByPage: map };
+  }, [pageIndex, highlightText, location]);
+
+  const scrollToPage = useCallback(
+    (pageNum: number) => {
+      const clamped = Math.min(pageIndex.length || 1, Math.max(1, pageNum));
+      setCurrentPage(clamped);
+      const node = pageRefs.current.get(clamped);
+      if (!node) return;
+      const hl = node.querySelector('[data-citation-highlight="true"]');
+      (hl ?? node).scrollIntoView?.({ block: "center", behavior: "smooth" });
+    },
+    [pageIndex.length],
+  );
+
+  // Instantaneously jump to targetPage & highlight whenever citation / top tab changes.
   useEffect(() => {
-    if (loading || pages.length === 0) return;
-    const timer = window.setTimeout(() => scrollToPage(targetPage), 120);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, targetPage, pages.length]);
+    if (loading || pageIndex.length === 0) return;
+    setCurrentPage(targetPage);
+    const id = requestAnimationFrame(() => scrollToPage(targetPage));
+    return () => cancelAnimationFrame(id);
+  }, [loading, pageIndex.length, targetPage, highlightText, location, jumpNonce, scrollToPage]);
+
+  const handleScroll = useCallback(() => {
+    const scroller = scrollWrapRef.current;
+    if (!scroller || pageIndex.length <= 1) return;
+    const mid = scroller.getBoundingClientRect().top + scroller.clientHeight / 2;
+    let best = 1;
+    let bestDist = Infinity;
+    for (const [pageNum, el] of pageRefs.current.entries()) {
+      const r = el.getBoundingClientRect();
+      const dist = Math.abs(r.top + r.height / 2 - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = pageNum;
+      }
+    }
+    setCurrentPage((prev) => (prev === best ? prev : best));
+  }, [pageIndex.length]);
 
   if (loading) {
     return (
@@ -291,12 +395,12 @@ export function PdfDocumentViewer({
             <ChevronLeft className="size-3.5" />
           </button>
           <span className="tabular-nums">
-            第 {currentPage} / {pages.length} 页
+            第 {currentPage} / {pageIndex.length} 页
           </span>
           <button
             type="button"
             aria-label="下一页"
-            disabled={currentPage >= pages.length}
+            disabled={currentPage >= pageIndex.length}
             onClick={() => scrollToPage(currentPage + 1)}
             className="rounded p-1 hover:bg-muted hover:text-foreground disabled:opacity-35"
           >
@@ -314,14 +418,20 @@ export function PdfDocumentViewer({
         )}
       </div>
 
-      <div ref={scrollWrapRef} className="flex-1 space-y-4 overflow-auto bg-neutral-100/70 p-3 dark:bg-neutral-900/50">
-        {pages.map((info) => (
+      <div
+        ref={scrollWrapRef}
+        onScroll={handleScroll}
+        className="flex-1 space-y-4 overflow-auto bg-neutral-100/70 p-3 dark:bg-neutral-900/50"
+      >
+        {pageIndex.map((info) => (
           <PdfPageCanvas
             key={info.pageNumber}
             pdfDoc={pdfDoc}
             pageNumber={info.pageNumber}
+            pageWidth={info.width}
+            pageHeight={info.height}
             containerWidth={containerWidth}
-            highlights={info.highlights}
+            highlights={highlightsByPage.get(info.pageNumber) ?? []}
             isTarget={info.pageNumber === targetPage}
             registerRef={(el) => {
               if (el) pageRefs.current.set(info.pageNumber, el);

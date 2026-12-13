@@ -53,7 +53,7 @@ interface WorkspaceState {
 
   // Optional Right Inspector (closed by default per Attention Management spec)
   inspectedArtifact: ArtifactItem | null;
-  inspectedCitation: { active: CitationRef; siblings: CitationRef[] } | null;
+  inspectedCitation: { active: CitationRef; siblings: CitationRef[]; nonce: number } | null;
 
   setSession: (session: AuthSession) => void;
   setActiveView: (view: "chat" | "library") => void;
@@ -140,8 +140,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   setInspectedArtifact: (inspectedArtifact) =>
     set({ inspectedArtifact, ...(inspectedArtifact ? { inspectedCitation: null } : {}) }),
   setInspectedCitation: (active, siblings = []) =>
-    set({
-      inspectedCitation: active ? { active, siblings: siblings.length ? siblings : [active] } : null,
+    set((state) => ({
+      inspectedCitation: active
+        ? {
+            active,
+            siblings: siblings.length ? siblings : [active],
+            nonce: (state.inspectedCitation?.nonce ?? 0) + 1,
+          }
+        : null,
       ...(active ? { inspectedArtifact: null } : {}),
-    }),
+    })),
 }));

@@ -95,19 +95,23 @@ export function CitationPreviewDrawer({
   session,
   citation,
   siblings = [],
+  jumpNonce = 0,
   onSelectSibling,
   onClose,
 }: {
   session: AuthSession;
   citation: CitationRef;
   siblings?: CitationRef[];
+  jumpNonce?: number;
   onSelectSibling?: (next: CitationRef) => void;
   onClose: () => void;
 }) {
   const [loaded, setLoaded] = useState<{ fileId: string; payload: LoadedOriginal } | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [localJumpNonce, setLocalJumpNonce] = useState(0);
   const objectUrlRef = useRef<string | null>(null);
+  const effectiveJumpNonce = jumpNonce + localJumpNonce;
 
   useEffect(() => {
     if (citation.kind !== "file" || !citation.fileId) {
@@ -308,19 +312,40 @@ export function CitationPreviewDrawer({
 
       {siblings.length > 1 && (() => {
         const sameFile = siblings.every((s) => s.sourceName === siblings[0].sourceName);
+        const titleCounts = new Map<string, number>();
+        siblings.forEach((s) => {
+          const base = sameFile ? s.title : `${s.label} · ${s.title}`;
+          titleCounts.set(base, (titleCounts.get(base) ?? 0) + 1);
+        });
+        const seen = new Map<string, number>();
         return (
-          <div className="flex flex-wrap items-center gap-1 border-b border-neutral-200/70 px-4 py-2 dark:border-neutral-800/70">
-            {siblings.map((sib) => {
-              const selected = sib.id === citation.id && sib.sourceName === citation.sourceName;
-              const chipText = sameFile ? sib.title : `${sib.label} · ${sib.title}`;
+          <div
+            role="tablist"
+            aria-label="引用位置切换"
+            className="flex flex-wrap items-center gap-1 border-b border-neutral-200/70 px-4 py-2 dark:border-neutral-800/70"
+          >
+            {siblings.map((sib, idx) => {
+              const selected =
+                sib.id === citation.id &&
+                sib.sourceName === citation.sourceName &&
+                sib.location === citation.location;
+              const base = sameFile ? sib.title : `${sib.label} · ${sib.title}`;
+              const count = (seen.get(base) ?? 0) + 1;
+              seen.set(base, count);
+              const chipText = (titleCounts.get(base) ?? 0) > 1 ? `${base} (${count})` : base;
               return (
                 <button
-                  key={`${sib.id}-${sib.title}`}
+                  key={`${sib.id}-${sib.sourceName}-${idx}`}
                   type="button"
+                  role="tab"
+                  aria-selected={selected}
                   title={`${sib.sourceName} · ${sib.title}`}
-                  onClick={() => onSelectSibling?.(sib)}
+                  onClick={() => {
+                    setLocalJumpNonce((n) => n + 1);
+                    onSelectSibling?.(sib);
+                  }}
                   className={cn(
-                    "max-w-[180px] truncate rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                    "max-w-[200px] truncate rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
                     selected
                       ? "bg-foreground text-background"
                       : "bg-muted text-muted-foreground hover:text-foreground",
@@ -394,6 +419,7 @@ export function CitationPreviewDrawer({
             filename={citation.sourceName}
             highlightText={citation.snippet}
             location={citation.location}
+            jumpNonce={effectiveJumpNonce}
           />
         ) : payload.kind === "pdf" ? (
           <PdfDocumentViewer
@@ -401,12 +427,14 @@ export function CitationPreviewDrawer({
             filename={citation.sourceName}
             highlightText={citation.snippet}
             location={citation.location}
+            jumpNonce={effectiveJumpNonce}
           />
         ) : payload.kind === "spreadsheet" ? (
           <SpreadsheetDocumentViewer
             data={payload.data}
             highlightText={citation.snippet}
             location={citation.location}
+            jumpNonce={effectiveJumpNonce}
           />
         ) : payload.kind === "image" ? (
           <div className="flex-1 overflow-auto p-4">
@@ -419,7 +447,12 @@ export function CitationPreviewDrawer({
             />
           </div>
         ) : (
-          <TextDocumentViewer text={payload.text} highlightText={citation.snippet} />
+          <TextDocumentViewer
+            text={payload.text}
+            highlightText={citation.snippet}
+            location={citation.location}
+            jumpNonce={effectiveJumpNonce}
+          />
         )}
       </div>
     </aside>
