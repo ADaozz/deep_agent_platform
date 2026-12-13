@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
-from packages.contracts.runtime import PlatformRunStatus
+from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
 from packages.platform_core.application.agent_run_service import serialize_presentation_event
 from packages.platform_core.domain.conversations import GraphNode, RunCommandType
 from packages.runtime_adapter.event_projector import project_run_trace
@@ -41,12 +41,39 @@ class DevTokenRequest(BaseModel):
     display_name: str = Field(default="Developer", min_length=1)
 
 
+class MemoryPolicyPayload(BaseModel):
+    global_read: bool = True
+    global_write: bool = True
+    archive_recall: bool = True
+    project_memory: bool = True
+
+    def to_policy(self) -> MemoryPolicy:
+        return MemoryPolicy(
+            global_read=self.global_read,
+            global_write=self.global_write,
+            archive_recall=self.archive_recall,
+            project_memory=self.project_memory,
+            base_library_search=True,
+        )
+
+
+def _serialize_memory_policy(policy: MemoryPolicy) -> dict[str, bool]:
+    return {
+        "global_read": policy.global_read,
+        "global_write": policy.global_write,
+        "archive_recall": policy.archive_recall,
+        "project_memory": policy.project_memory,
+        "base_library_search": policy.base_library_search,
+    }
+
+
 class CreateConversationRequest(BaseModel):
     workspace_id: str = Field(min_length=1)
     title: str = "New Conversation"
     model_id: str = "default"
     permission_mode: str = "ask"
     project_id: str | None = None
+    memory_policy: MemoryPolicyPayload | None = None
 
 
 class CompareRequest(BaseModel):
@@ -241,14 +268,17 @@ def create_conversation(
         model_id=body.model_id,
         permission_mode=body.permission_mode,
         project_id=body.project_id,
+        memory_policy=body.memory_policy.to_policy() if body.memory_policy else None,
     )
     return {
         "conversation_id": conv.conversation_id,
         "workspace_id": conv.workspace_id,
+        "project_id": conv.project_id,
         "title": conv.title,
         "default_branch_id": conv.default_branch_id,
         "model_id": conv.model_id,
         "permission_mode": conv.permission_mode,
+        "memory_policy": _serialize_memory_policy(conv.memory_policy),
         "branch": {
             "branch_id": branch.branch_id,
             "name": branch.name,
@@ -270,10 +300,12 @@ def list_conversations(
         {
             "conversation_id": c.conversation_id,
             "workspace_id": c.workspace_id,
+            "project_id": c.project_id,
             "title": c.title,
             "default_branch_id": c.default_branch_id,
             "model_id": c.model_id,
             "permission_mode": c.permission_mode,
+            "memory_policy": _serialize_memory_policy(c.memory_policy),
             "updated_at": c.updated_at.isoformat(),
         }
         for c in convs
@@ -286,10 +318,12 @@ def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: Contain
     return {
         "conversation_id": conv.conversation_id,
         "workspace_id": conv.workspace_id,
+        "project_id": conv.project_id,
         "title": conv.title,
         "default_branch_id": conv.default_branch_id,
         "model_id": conv.model_id,
         "permission_mode": conv.permission_mode,
+        "memory_policy": _serialize_memory_policy(conv.memory_policy),
         "branches": [
             {
                 "branch_id": b.branch_id,
@@ -302,6 +336,20 @@ def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: Contain
             }
             for b in branches
         ],
+    }
+
+
+@router.patch("/conversations/{conversation_id}/memory-policy")
+def update_conversation_memory_policy(
+    conversation_id: str,
+    body: MemoryPolicyPayload,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    conv = container.agent_run_service.update_conversation_memory_policy(ctx, conversation_id, body.to_policy())
+    return {
+        "conversation_id": conv.conversation_id,
+        "memory_policy": _serialize_memory_policy(conv.memory_policy),
     }
 
 

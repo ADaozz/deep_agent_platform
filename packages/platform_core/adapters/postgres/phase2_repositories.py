@@ -7,7 +7,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from packages.contracts.runtime import PlatformRunStatus, PresentationEvent, PresentationEventType
+from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus, PresentationEvent, PresentationEventType
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
 from packages.platform_core.domain.conversations import (
     Artifact,
@@ -52,11 +52,15 @@ class PostgresConversationRepository:
                     """
                     INSERT INTO conversation.conversations (
                         conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,
-                        title, default_branch_id, model_id, permission_mode, status
+                        title, default_branch_id, model_id, permission_mode, status,
+                        memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled
                     )
-                    VALUES (:cid, :tid, :wid, :pid, :owner, :title, :dbid, :mid, :pmode, :status)
+                    VALUES (:cid, :tid, :wid, :pid, :owner, :title, :dbid, :mid, :pmode, :status,
+                            :mg_read, :mg_write, :m_arch, :m_proj)
                     RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,
-                              title, default_branch_id, model_id, permission_mode, status, created_at, updated_at
+                              title, default_branch_id, model_id, permission_mode, status,
+                              memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled,
+                              created_at, updated_at
                     """
                 ),
                 {
@@ -70,6 +74,10 @@ class PostgresConversationRepository:
                     "mid": conversation.model_id,
                     "pmode": conversation.permission_mode,
                     "status": conversation.status,
+                    "mg_read": conversation.memory_policy.global_read,
+                    "mg_write": conversation.memory_policy.global_write,
+                    "m_arch": conversation.memory_policy.archive_recall,
+                    "m_proj": conversation.memory_policy.project_memory,
                 },
             ).mappings().one()
             brow = self._insert_branch(conn, default_branch)
@@ -130,7 +138,9 @@ class PostgresConversationRepository:
             row = conn.execute(
                 text(
                     "SELECT conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
-                    "title, default_branch_id, model_id, permission_mode, status, created_at, updated_at "
+                    "title, default_branch_id, model_id, permission_mode, status, "
+                    "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+                    "created_at, updated_at "
                     "FROM conversation.conversations WHERE conversation_id = :cid"
                 ),
                 {"cid": conversation_id},
@@ -149,7 +159,9 @@ class PostgresConversationRepository:
                 rows = conn.execute(
                     text(
                         "SELECT conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
-                        "title, default_branch_id, model_id, permission_mode, status, created_at, updated_at "
+                        "title, default_branch_id, model_id, permission_mode, status, "
+                        "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+                        "created_at, updated_at "
                         "FROM conversation.conversations WHERE workspace_id = :wid "
                         "ORDER BY updated_at DESC LIMIT :lim"
                     ),
@@ -159,7 +171,9 @@ class PostgresConversationRepository:
                 rows = conn.execute(
                     text(
                         "SELECT conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
-                        "title, default_branch_id, model_id, permission_mode, status, created_at, updated_at "
+                        "title, default_branch_id, model_id, permission_mode, status, "
+                        "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+                        "created_at, updated_at "
                         "FROM conversation.conversations ORDER BY updated_at DESC LIMIT :lim"
                     ),
                     {"lim": limit},
@@ -175,6 +189,32 @@ class PostgresConversationRepository:
                 ),
                 {"title": title, "cid": conversation_id},
             )
+
+    def update_conversation_memory_policy(
+        self, ctx: TenantContext, conversation_id: str, policy: MemoryPolicy
+    ) -> Conversation:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    "UPDATE conversation.conversations "
+                    "SET memory_global_read = :mg_read, memory_global_write = :mg_write, "
+                    "    memory_archive_recall = :m_arch, memory_project_enabled = :m_proj, "
+                    "    updated_at = NOW() "
+                    "WHERE conversation_id = :cid "
+                    "RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
+                    "          title, default_branch_id, model_id, permission_mode, status, "
+                    "          memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+                    "          created_at, updated_at"
+                ),
+                {
+                    "cid": conversation_id,
+                    "mg_read": policy.global_read,
+                    "mg_write": policy.global_write,
+                    "m_arch": policy.archive_recall,
+                    "m_proj": policy.project_memory,
+                },
+            ).mappings().one()
+        return self._to_conv(row)
 
     def get_branch(self, ctx: TenantContext, branch_id: str) -> Branch | None:
         with self._db.tenant_transaction(ctx) as conn:
@@ -321,6 +361,13 @@ class PostgresConversationRepository:
             default_branch_id=r["default_branch_id"],
             model_id=r["model_id"],
             permission_mode=r["permission_mode"],
+            memory_policy=MemoryPolicy(
+                global_read=bool(r.get("memory_global_read", True)),
+                global_write=bool(r.get("memory_global_write", True)),
+                archive_recall=bool(r.get("memory_archive_recall", True)),
+                project_memory=bool(r.get("memory_project_enabled", True)),
+                base_library_search=True,
+            ),
             status=r["status"],
             created_at=r["created_at"],
             updated_at=r["updated_at"],

@@ -1,6 +1,6 @@
 # 需求追踪矩阵 — V1.0
 
-- 基线：`deep_agent_platform@fed639f` + P0-1（`0017_project_knowledge_spaces`），`deep-agent-core@0.4.2`
+- 基线：`deep_agent_platform@659997d` + P0-2（`0018_global_memory_and_archives`），`deep-agent-core@0.4.2`
 - 日期：2026-12-13
 - 状态定义：
   - **VERIFIED**：本轮真实运行通过，有命令/结果。
@@ -15,11 +15,11 @@
 
 | 状态 | 数量 |
 |---|---:|
-| VERIFIED | 27 |
+| VERIFIED | 33 |
 | IMPLEMENTED | 8 |
-| PARTIAL | 18 |
+| PARTIAL | 17 |
 | PLANNED | 0 |
-| MISSING | 21 |
+| MISSING | 16 |
 | BROKEN | 0 |
 | **合计** | **74** |
 
@@ -59,7 +59,7 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传 | `file_service.py` | `test_knowledge.py` | 普通上传命中，专用上传排除 | PARTIAL | 归档、长期记忆和对话索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
+| KNOW-01 | Base/Library | 个人 Base 默认检索本人普通上传；全局长期记忆与压缩归档已接入独立动态能力 | `file_service.py`、`memory_service.py` | `test_knowledge.py`、`test_global_memory_and_archives.py` | 普通上传命中、专用上传排除，记忆与文件 RAG 解耦通过 | PARTIAL | 历史全量对话跨会话全文索引 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-02 | 自定义知识空间 | 私人知识库、专用上传、批量引入/移除与项目显式绑定（`0017`） | `KnowledgePanel.tsx`、`knowledge.py`、`0017` | `test_knowledge.py`、`test_project_knowledge_binding.py` | 桌面/窄屏及项目绑定范围隔离实测通过 | PARTIAL | 组织共享知识库与项目绑定前端页 | 文件版本、ACL | [Dynamic Agent 验收](../acceptance/dynamic-agent-report.md) |
 | KNOW-03 | Docling 结构化解析 | Docling Markdown、Office、PDF 与纯文本解析 | `adapters/documents.py` | `test_knowledge.py` | DOCX、XLSX、Markdown、TXT 实测 | PARTIAL | PDF、PPTX 真实样例及 OCR | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
 | KNOW-04 | 关键词+向量混合检索 | Qwen3 语义向量、SQL BM25、RRF、精排 | `adapters/postgres/knowledge.py` | `test_knowledge.py` | 近似问题拒答、冲突原文并列 | PARTIAL | 扩大题库并评估分阶段召回 | 文件版本、ACL | [Gate 4 增量](../acceptance/knowledge-report.md) |
@@ -71,12 +71,12 @@
 
 | ID | 需求 | 当前实现 | 源码 | 现有测试 | 实际验证 | 状态 | 缺口和实施计划 | 依赖 | 阶段验收 |
 |---|---|---|---|---|---|---|---|---|---|
-| MEM-01 | 全局/项目/隔离记忆 | 仅 `MemoryPolicy` 字段 | `contracts/runtime.py` | 无 | 未实现 | MISSING | 记忆表、提炼 Worker、召回服务 | 归档与授权 | Gate 4 跨压缩与删除传播 |
-| MEM-02 | 压缩归档 | Checkpoint 投影和私有索引 | context_archive_hook.py、0005 | 契约和 Gate 1 | 两次压缩、重建、跨主体隔离通过 | PARTIAL | Web 消息映射及恢复补偿 | 归档与授权 | Gate 4 跨压缩与删除传播 |
-| MEM-03 | 跨压缩召回 | 无 | — | 无 | 未执行 | MISSING | 3/5 次压缩基准 | 归档与授权 | Gate 4 跨压缩与删除传播 |
-| MEM-04 | 记忆维护 | 无 | — | 无 | 未实现 | MISSING | 提取/去重/合并/冲突/过期/版本 | 归档与授权 | Gate 4 跨压缩与删除传播 |
-| MEM-05 | 记忆开关 | 仅数据类字段，无 UI/服务 | `contracts/runtime.py` | 无 | 未实现 | MISSING | 前后端开关与策略执行 | 归档与授权 | Gate 4 跨压缩与删除传播 |
-| MEM-06 | 删除/撤权传播 | 无 | — | 无 | 未实现 | MISSING | 引用图 + 派生记忆失效 | 归档与授权 | Gate 4 跨压缩与删除传播 |
+| MEM-01 | 全局/项目/隔离记忆 | `memory.items`（RLS）+ `MemoryService` + 动态 `search_memory` 能力 | `0018`、`domain/memory.py`、`memory_service.py`、`agent_memory.py` | `test_global_memory_and_archives.py` | 全局/项目/隔离策略及跨租户隔离、真实模型浏览器实测通过 | VERIFIED | 群组场景待 P2-2 | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
+| MEM-02 | 压缩归档 | Checkpoint 投影、结构化约束/决策提取、父链与可检索归档 | `context_archive_hook.py`、`archives.py`、`0005`、`0018` | 契约 + Gate 1 + `test_global_memory_and_archives.py` | 3x/5x 真实 Core 压缩父链、重启恢复与跨主体隔离通过 | VERIFIED | — | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
+| MEM-03 | 跨压缩召回 | 跨压缩有效约束版本化召回 + 防作废僵尸召回 | `memory_service.py`、`agent_memory.py` | `test_cross_compaction_3x_and_5x_recall_benchmark` | 3x（100% ≥95%）与 5x（100% ≥90%）压缩+重启实测通过，0 泄漏 | VERIFIED | 群组场景待 P2-2 | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
+| MEM-04 | 记忆维护 | 提取、去重、冲突升版本、过期、编辑、删除与管理弹窗 | `memory_service.py`、`routers/memory.py`、`MemoryModal.tsx` | `test_memory_service.py`、`test_global_memory_and_archives.py`、`memory-modal.test.tsx` | 集成测试与真实浏览器 CRUD（v1→v2→删除）通过 | VERIFIED | 后续可选异步 LLM 精炼器 | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
+| MEM-05 | 记忆开关 | 会话级 `MemoryPolicy` 持久化、`PATCH` API 与前端 `记忆开`/`记忆关` | `v1_agent.py`、`WorkspaceApp.tsx`、`agent_memory.py` | `test_global_memory_and_archives.py` + 真实浏览器 | 真实模型关闭记忆拦截 `search_memory` 且文件 RAG 正常命中 | VERIFIED | — | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
+| MEM-06 | 删除/撤权传播 | `memory.lineage` + 文件删除触发器 `revoke_memory_on_file_delete` + 撤权传播 API | `0018`、`adapters/postgres/memory.py`、`routers/memory.py` | `test_global_memory_and_archives.py` | 删除源文件与撤销会话后派生记忆及归档即时失效 | VERIFIED | 组织共享撤权待组织知识库 | 归档与授权 | [跨压缩与记忆验收](../acceptance/memory-recall-benchmark.md) |
 
 ## 6. 能力中心
 
@@ -149,4 +149,4 @@
 
 ## 12. 证据索引
 
-见[Dynamic Agent 与流式验收](../acceptance/dynamic-agent-report.md)、[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。R3 独立 Worker、图谱收束、全局记忆与跨压缩归档召回、能力中心、工作流、群组及生产验收尚未完成。
+见[Dynamic Agent 与流式验收](../acceptance/dynamic-agent-report.md)、[跨压缩召回与全局记忆验收](../acceptance/memory-recall-benchmark.md)、[平台分支与 Worker 验收](../acceptance/platform-branches-report.md)和[运行时验收](../acceptance/core-extraction-report.md)。范围覆盖已有平台及本轮增量。阶段验收为目标，单项状态以该行的实际验证范围为限。R3 独立 Worker 收尾、图谱收束、能力中心、工作流、群组及生产验收尚未完成。

@@ -198,6 +198,7 @@ body {
 
 @container (max-width: 24rem) {
   .approval-label { display: none; }
+  .memory-label { display: none; }
   [data-slot="model-picker"] > button { gap: 0.25rem; padding-inline: 0.25rem; }
 }
 

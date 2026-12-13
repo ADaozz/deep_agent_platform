@@ -67,6 +67,7 @@ def upload(
 @router.delete("/spaces/{space}/files/{file_id}", status_code=204)
 def remove(ctx: TenantCtxDep, container: ContainerDep, space: str, file_id: str):
     container.knowledge_service.index.remove(ctx, space, file_id)
+    container.memory_service.propagate_revocation(ctx, resource_type="file", resource_id=file_id)
 
 
 @router.get("/runs/{run_id}/sources")

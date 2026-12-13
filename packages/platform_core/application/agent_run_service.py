@@ -32,9 +32,11 @@ from packages.platform_core.application.agent_knowledge import (
     KnowledgeRagCapabilityProvider,
     resolve_knowledge_scope,
 )
+from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
+from packages.platform_core.application.memory_service import MemoryService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
@@ -306,6 +308,7 @@ class AgentRunService:
         model_factory: ModelFactoryPort,
         runtime_data_dir: Path,
         knowledge: KnowledgeService | None = None,
+        memory_service: MemoryService | None = None,
         resolve_context: Callable[[str, str], TenantContext] | None = None,
         project_space_resolver: Callable[[TenantContext, str], Sequence[str]] | None = None,
         extra_capability_providers: (
@@ -322,6 +325,7 @@ class AgentRunService:
         vault: CredentialVaultPort,
     ) -> None:
         self._knowledge = knowledge
+        self._memory = memory_service
         self._resolve_context = resolve_context
         self._project_space_resolver = project_space_resolver
         self._extra_capability_providers = extra_capability_providers
@@ -375,6 +379,7 @@ class AgentRunService:
         model_id: str = "default",
         permission_mode: str = "ask",
         project_id: str | None = None,
+        memory_policy: MemoryPolicy | None = None,
     ) -> tuple[Conversation, Branch]:
         ws = self._workspaces.get_workspace(ctx, workspace_id)
         if ws is None:
@@ -398,6 +403,7 @@ class AgentRunService:
             default_branch_id=branch_id,
             model_id=model_id,
             permission_mode=permission_mode,
+            memory_policy=memory_policy or MemoryPolicy(),
         )
         branch = Branch(
             branch_id=branch_id,
@@ -447,6 +453,36 @@ class AgentRunService:
         if conv.project_id is not None and self._tenancy.get_project(ctx, conv.project_id).workspace_id != ws.workspace_id:
             raise AuthorizationError("Project does not belong to this workspace")
         return conv, self._conversations.list_branches(ctx, conv.conversation_id)
+
+    def update_conversation_memory_policy(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        policy: MemoryPolicy,
+    ) -> Conversation:
+        conv, _ = self.get_conversation(ctx, conversation_id)
+        if conv.owner_principal_id != ctx.principal_id:
+            raise AuthorizationError("Only the conversation owner can update memory policy")
+        updated = self._conversations.update_conversation_memory_policy(ctx, conv.conversation_id, policy)
+        self._audits.append(
+            ctx,
+            AuditEvent(
+                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
+                tenant_id=ctx.tenant_id,
+                principal_id=ctx.principal_id,
+                action="conversation.update_memory_policy",
+                resource_type="conversation",
+                resource_id=conv.conversation_id,
+                outcome=AuditOutcome.ALLOW,
+                metadata={
+                    "global_read": policy.global_read,
+                    "global_write": policy.global_write,
+                    "archive_recall": policy.archive_recall,
+                    "project_memory": policy.project_memory,
+                },
+            ),
+        )
+        return updated
 
     def graph_nodes(self, ctx: TenantContext, conversation_id: str) -> list[GraphNode]:
         self.get_conversation(ctx, conversation_id)
@@ -968,7 +1004,7 @@ class AgentRunService:
                 owner_id=f"agent-worker-{run.run_id}",
             )
             memory_policy = (
-                self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else MemoryPolicy()
+                self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
             )
             scope = RuntimeScope(
                 tenant_id=ctx.tenant_id,
@@ -1010,12 +1046,42 @@ class AgentRunService:
                         project_space_resolver=self._project_space_resolver,
                     )
                 )
+            if self._memory and self._resolve_context:
+
+                def _resolve_live_memory_policy(live_ctx: TenantContext) -> tuple[MemoryPolicy, str | None]:
+                    live_conv = self._conversations.get_conversation(live_ctx, conv.conversation_id)
+                    if live_conv is None:
+                        return MemoryPolicy(global_read=False, global_write=False, archive_recall=False, project_memory=False), None
+                    eff = (
+                        self._memory_policy_resolver(live_ctx, live_conv)
+                        if self._memory_policy_resolver
+                        else live_conv.memory_policy
+                    )
+                    return eff, live_conv.project_id
+
+                providers.append(
+                    MemoryCapabilityProvider(
+                        memory_service=self._memory,
+                        resolve_context=self._resolve_context,
+                        resolve_live_policy=_resolve_live_memory_policy,
+                    )
+                )
             if self._extra_capability_providers is not None:
                 providers.extend(self._extra_capability_providers(ctx, run, scope))
 
             extra_middleware = (
                 [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
             )
+            archive_sink = None
+            if self._archive_sink_factory:
+                archive_sink = self._archive_sink_factory(ctx)
+                if hasattr(archive_sink, "_project_id"):
+                    archive_sink._project_id = conv.project_id
+                if self._memory is not None and hasattr(archive_sink, "_on_archive_written"):
+                    mem_svc = self._memory
+                    archive_sink._on_archive_written = lambda rec: mem_svc.extract_from_archive(
+                        ctx, record=rec, policy=memory_policy, project_id=conv.project_id
+                    )
             runner = factory.create_runner(
                 extra_middleware=extra_middleware,
                 instructions=model.settings.agent_instructions if model.settings else None,
@@ -1023,7 +1089,7 @@ class AgentRunService:
                 model=model.client,
                 settings=model.settings,
                 checkpointer=checkpointer,
-                archive_sink=self._archive_sink_factory(ctx) if self._archive_sink_factory else None,
+                archive_sink=archive_sink,
                 event_sink=sink,
                 extra_read_only_mounts=self._sandbox_toolchain_mounts,
                 sandbox_env_set=self._sandbox_env_set,
@@ -1092,6 +1158,25 @@ class AgentRunService:
 
             if final_status is PlatformRunStatus.COMPLETED and (result.output or captured):
                 source = self._runs.input_message(ctx, run.run_id)
+                if self._memory is not None and memory_policy.global_write:
+                    source_files = [a.file_id for a in source.attachments]
+                    if self._knowledge is not None:
+                        allowed = self.resolve_run_knowledge_spaces(ctx, run)
+                        if allowed:
+                            for hit in self._knowledge.index.sources(ctx, run.run_id, allowed_spaces=allowed):
+                                if hit.get("file_id"):
+                                    source_files.append(str(hit["file_id"]))
+                    try:
+                        self._memory.extract_from_turn(
+                            ctx,
+                            conversation=replace(conv, memory_policy=memory_policy),
+                            branch_id=branch.branch_id,
+                            run_id=run.run_id,
+                            user_prompt=source.content,
+                            source_file_ids=source_files,
+                        )
+                    except (AuthorizationError, ResourceNotFoundError, ValueError, RuntimeError) as mem_exc:
+                        logger.warning("memory.extract_turn_failed", run_id=run.run_id, error=str(mem_exc))
                 snapshot = dict(source.file_snapshot or {})
                 snapshot.update({art.relative_path: ver.file_id for art, ver in captured})
                 hashes = snapshot_workspace_files_hashes(sandbox_root)

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from packages.contracts.runtime import PlatformRunStatus
+from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
 
 
 class RunConflictError(RuntimeError):
@@ -54,6 +54,7 @@ class Conversation:
     model_id: str = "default"
     permission_mode: str = "ask"
     project_id: str | None = None
+    memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
     status: str = "active"
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))

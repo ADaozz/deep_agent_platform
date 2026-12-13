@@ -27,13 +27,42 @@ export interface LibraryFile {
   created_at: string;
 }
 
+export interface MemoryPolicyPayload {
+  global_read: boolean;
+  global_write: boolean;
+  archive_recall: boolean;
+  project_memory: boolean;
+  base_library_search?: boolean;
+}
+
+export interface MemoryItem {
+  memory_id: string;
+  scope: "global" | "project";
+  project_id: string | null;
+  kind: "preference" | "fact" | "decision" | "constraint";
+  memory_key: string;
+  content: string;
+  version: number;
+  status: "active" | "superseded" | "expired" | "deleted" | "revoked";
+  confidence: number;
+  source_conversation_id: string | null;
+  source_branch_id: string | null;
+  source_archive_id: string | null;
+  source_file_ids: string[];
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ConversationItem {
   conversation_id: string;
   workspace_id: string;
+  project_id?: string | null;
   title: string;
   default_branch_id: string;
   model_id: string;
   permission_mode: string;
+  memory_policy?: MemoryPolicyPayload;
   updated_at?: string;
 }
 
@@ -234,7 +263,7 @@ export function fetchConversations(session: AuthSession): Promise<ConversationIt
 
 export function createConversation(
   session: AuthSession,
-  params: { title?: string; model_id?: string; permission_mode?: string },
+  params: { title?: string; model_id?: string; permission_mode?: string; memory_policy?: MemoryPolicyPayload },
 ): Promise<ConversationItem> {
   return jsonRequest<ConversationItem>(`${API_BASE}/conversations`, {
     method: "POST",
@@ -244,6 +273,24 @@ export function createConversation(
       title: params.title ?? "New Conversation",
       model_id: params.model_id ?? "default",
       permission_mode: params.permission_mode ?? "ask",
+      ...(params.memory_policy ? { memory_policy: params.memory_policy } : {}),
+    }),
+  });
+}
+
+export function updateConversationMemoryPolicy(
+  session: AuthSession,
+  conversationId: string,
+  policy: MemoryPolicyPayload,
+): Promise<{ conversation_id: string; memory_policy: MemoryPolicyPayload }> {
+  return jsonRequest(`${API_BASE}/conversations/${conversationId}/memory-policy`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      global_read: policy.global_read,
+      global_write: policy.global_write,
+      archive_recall: policy.archive_recall,
+      project_memory: policy.project_memory,
     }),
   });
 }
@@ -604,6 +651,42 @@ interface Evidence {
   filename: string; location: string; text: string;
 }
 interface KnowledgeAnswer { generated?: boolean; answer: string; citations: Evidence[]; skipped: string[] }
+
+export function memoryApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = API_BASE + "/memories";
+  return {
+    list: (q = "") => {
+      const qs = new URLSearchParams();
+      if (q.trim()) qs.set("q", q.trim());
+      const suffix = qs.toString() ? `?${qs}` : "";
+      return jsonRequest<MemoryItem[]>(`${root}${suffix}`, { headers });
+    },
+    upsert: (body: {
+      scope?: "global" | "project";
+      kind: MemoryItem["kind"];
+      memory_key: string;
+      content: string;
+      project_id?: string | null;
+    }) =>
+      jsonRequest<MemoryItem & { outcome: string }>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    edit: (memoryId: string, content: string) =>
+      jsonRequest<MemoryItem>(`${root}/${memoryId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ content }),
+      }),
+    remove: (memoryId: string) =>
+      jsonRequest<void>(`${root}/${memoryId}`, {
+        method: "DELETE",
+        headers,
+      }),
+  };
+}
 
 export function knowledgeApi(session: AuthSession) {
   const headers = authHeaders(session);

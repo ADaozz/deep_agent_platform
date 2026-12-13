@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -10,6 +11,49 @@ from typing import Any
 from agent.context.manager import SUMMARIZATION_EVENT_KEY
 
 from packages.contracts.runtime import ContextArchiveRecord, ContextArchiveSink, RuntimeScope
+
+_CONSTRAINT_RE = re.compile(
+    r"(?:约束|限制|禁止|必须|规则|要求|偏好|取消|作废|废弃|constraint|must not|must|never|rule|preference|revoke|cancel|"
+    r"\[(?:c|pref|fact|rule|mem|con)[-_]\w+\]|(?:c|pref|fact|rule|mem|con)-\d+)",
+    re.IGNORECASE,
+)
+_DECISION_RE = re.compile(
+    r"(?:决策|决定|确定采用|最终方案|结论|decision|decided|agreed|\[dec[-_]\w+\]|dec-\d+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_structured_lines(texts: list[str], pattern: re.Pattern[str], *, limit: int = 24) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in texts:
+        for line in raw.splitlines():
+            cleaned = line.strip().lstrip("-*• ").strip()
+            if len(cleaned) < 4 or len(cleaned) > 400:
+                continue
+            if not pattern.search(cleaned):
+                continue
+            norm = cleaned.casefold()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(cleaned)
+            if len(out) >= limit:
+                return tuple(out)
+    return tuple(out)
+
+
+def _message_plain_text(msg: Any) -> str:
+    text_attr = getattr(msg, "text", None)
+    if isinstance(text_attr, str) and text_attr.strip():
+        return text_attr
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [str(item.get("text") or "") for item in content if isinstance(item, dict) and item.get("text")]
+        return "\n".join(parts)
+    return str(content or "")
 
 
 def sync_archives(graph: Any, saver: Any, scope: RuntimeScope, sink: ContextArchiveSink) -> None:
@@ -48,6 +92,11 @@ def sync_archives(graph: Any, saver: Any, scope: RuntimeScope, sink: ContextArch
         messages = graph.get_state(current.config).values["messages"][:cutoff]
         if len(messages) != cutoff or not messages or any(not m.id for m in messages):
             raise ValueError("Compaction evidence is incomplete")
+        summary_text = event["summary_message"].text
+        # Keep chronological order (compacted messages oldest->newest, then summary) so updates supersede older values.
+        corpus = [*(_message_plain_text(m) for m in messages), summary_text]
+        constraints = _extract_structured_lines(corpus, _CONSTRAINT_RE)
+        decisions = _extract_structured_lines(corpus, _DECISION_RE)
         pending.append(ContextArchiveRecord(
             archive_id=archive_id,
             tenant_id=scope.tenant_id,
@@ -57,7 +106,9 @@ def sync_archives(graph: Any, saver: Any, scope: RuntimeScope, sink: ContextArch
             runtime_thread_id=scope.runtime_thread_id,
             source_message_ids=tuple(m.id for m in messages),
             checkpoint_ref=ref,
-            summary=event["summary_message"].text,
+            summary=summary_text,
+            constraints=constraints,
+            decisions=decisions,
             raw_message_count=cutoff,
             created_at=datetime.fromisoformat(checkpoint["ts"]),
         ))

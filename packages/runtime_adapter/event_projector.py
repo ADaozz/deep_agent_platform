@@ -50,7 +50,8 @@ _SUPPRESSED_TOOL_NAMES = frozenset({"discover_tools"})
 _READ_TOOLS = frozenset({"read_file", "read", "ls", "glob", "grep"})
 _WRITE_TOOLS = frozenset({"write_file", "write", "edit_file", "edit"})
 _KNOWLEDGE_SEARCH_TOOLS = frozenset({"knowledge_search", "search_knowledge"})
-_SEARCH_TOOLS = frozenset({"web_search", "web_fetch"}) | _KNOWLEDGE_SEARCH_TOOLS
+_MEMORY_SEARCH_TOOLS = frozenset({"search_memory"})
+_SEARCH_TOOLS = frozenset({"web_search", "web_fetch"}) | _KNOWLEDGE_SEARCH_TOOLS | _MEMORY_SEARCH_TOOLS
 
 
 def _knowledge_evidence_count(result: Any, content: Any = None) -> int | None:
@@ -77,6 +78,8 @@ def approval_summary(call: Mapping[str, Any]) -> str:
         return "读取工作区文件"
     if name in _WRITE_TOOLS or name == "apply_patch":
         return "修改工作区文件"
+    if name in _MEMORY_SEARCH_TOOLS:
+        return "检索历史记忆与归档"
     if name in _SEARCH_TOOLS:
         return "检索相关资料"
     if name == "delete_file":
@@ -297,6 +300,11 @@ class PresentationProjector:
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     {"summary": "正在更新文件", "phase": "writing", "active": True},
                 )
+            if tool_name in _MEMORY_SEARCH_TOOLS:
+                return self._emit(
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    {"summary": "正在检索历史记忆与归档", "phase": "searching", "active": True},
+                )
             if tool_name in _SEARCH_TOOLS:
                 return self._emit(
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
@@ -344,6 +352,19 @@ class PresentationProjector:
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     {"summary": f"已更新 {self._write_count} 个文件", "phase": "writing", "active": False},
                 )
+            if tool_name in _MEMORY_SEARCH_TOOLS:
+                self._search_count += 1
+                evidence_count = _knowledge_evidence_count(result, getattr(event, "content", None))
+                if evidence_count is not None and evidence_count > 0:
+                    summary = f"已召回 {evidence_count} 条相关记忆"
+                elif evidence_count == 0:
+                    summary = "未检索到相关历史记忆"
+                else:
+                    summary = "已完成历史记忆检索"
+                return self._emit(
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    {"summary": summary, "phase": "searching", "active": False},
+                )
             if tool_name in _KNOWLEDGE_SEARCH_TOOLS:
                 self._search_count += 1
                 evidence_count = _knowledge_evidence_count(result, getattr(event, "content", None))
@@ -356,6 +377,11 @@ class PresentationProjector:
                 return self._emit(
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     {"summary": summary, "phase": "searching", "active": False},
+                )
+            if tool_name in _MEMORY_SEARCH_TOOLS:
+                return self._emit(
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    {"summary": "正在检索历史记忆与归档", "phase": "searching", "active": True},
                 )
             if tool_name in _SEARCH_TOOLS:
                 self._search_count += 1

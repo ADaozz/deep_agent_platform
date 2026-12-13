@@ -3,6 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
+  Brain,
   FileText,
   FolderOpen,
   GitBranch,
@@ -21,6 +22,7 @@ import { ArtifactInspector } from "@/components/chat/ArtifactInspector";
 import { KnowledgePicker, KnowledgeSources } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
+import { MemoryModal } from "@/features/memory/MemoryModal";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { RunTrace } from "@/components/chat/RunTrace";
@@ -70,6 +72,7 @@ import {
   streamRunPresentationEvents,
   submitApprovalDecisions,
   submitHumanInput,
+  updateConversationMemoryPolicy,
   uploadLibraryFile,
 } from "@/lib/api";
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
@@ -101,6 +104,8 @@ export function WorkspaceApp() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [sending, setSending] = useState(false);
+  const [draftGlobalMemory, setDraftGlobalMemory] = useState(true);
+  const [updatingMemoryPolicy, setUpdatingMemoryPolicy] = useState(false);
   const [promptInput, setPromptInput] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [interactionBusy, setInteractionBusy] = useState(false);
@@ -248,6 +253,39 @@ export function WorkspaceApp() {
     queryFn: () => fetchConversations(session!),
     enabled: !!session,
   });
+
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.conversation_id === activeConversationId) ?? null,
+    [conversations, activeConversationId],
+  );
+  const globalMemoryEnabled = activeConversation?.memory_policy
+    ? Boolean(activeConversation.memory_policy.global_read && activeConversation.memory_policy.archive_recall)
+    : draftGlobalMemory;
+
+  const handleToggleGlobalMemory = useCallback(
+    async (enabled: boolean) => {
+      if (!activeConversationId || !session) {
+        setDraftGlobalMemory(enabled);
+        return;
+      }
+      if (updatingMemoryPolicy) return;
+      setUpdatingMemoryPolicy(true);
+      try {
+        await updateConversationMemoryPolicy(session, activeConversationId, {
+          global_read: enabled,
+          global_write: enabled,
+          archive_recall: enabled,
+          project_memory: enabled,
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["conversations", session.tenantId, session.workspaceId],
+        });
+      } finally {
+        setUpdatingMemoryPolicy(false);
+      }
+    },
+    [activeConversationId, session, updatingMemoryPolicy, queryClient],
+  );
 
   const { data: messages = [] } = useQuery({
     queryKey: ["messages", activeBranchId],
@@ -531,6 +569,12 @@ export function WorkspaceApp() {
         const created = await createConversation(session, {
           model_id: selectedModelId,
           permission_mode: permissionMode,
+          memory_policy: {
+            global_read: draftGlobalMemory,
+            global_write: draftGlobalMemory,
+            archive_recall: draftGlobalMemory,
+            project_memory: draftGlobalMemory,
+          },
         });
         convId = created.conversation_id;
         branchId = created.default_branch_id;
@@ -562,6 +606,7 @@ export function WorkspaceApp() {
       activeBranchId,
       selectedModelId,
       permissionMode,
+      draftGlobalMemory,
       setActiveConversation,
       clearAttachments,
       beginRun,
@@ -751,6 +796,18 @@ export function WorkspaceApp() {
             }`}
           >
             <FolderOpen className="size-4" /> 文件库
+          </button>
+          <button
+            type="button"
+            disabled={!session}
+            onClick={() => {
+              if (!session) return;
+              setNavOpen(false);
+              void modal.open(MemoryModal, { session });
+            }}
+            className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-200/60 disabled:opacity-40 dark:text-neutral-300 dark:hover:bg-neutral-800"
+          >
+            <Brain className="size-4" /> 长期记忆
           </button>
         </nav>
 
@@ -1150,6 +1207,19 @@ export function WorkspaceApp() {
                         aria-label={permissionMode === "ask" ? "执行审批，当前询问" : "执行审批，当前允许"}
                       >
                         <span className="approval-label">审批</span>{permissionMode === "ask" ? "询问" : "允许"}
+                      </Toggle>
+                      <Toggle
+                        variant="outline"
+                        size="sm"
+                        disabled={!session || updatingMemoryPolicy}
+                        pressed={globalMemoryEnabled}
+                        onPressedChange={(pressed) => void handleToggleGlobalMemory(pressed)}
+                        className="shrink-0 rounded-full px-2 text-xs"
+                        title={globalMemoryEnabled ? "全局记忆：已开启" : "全局记忆：已关闭（不影响文件知识库检索）"}
+                        aria-label={globalMemoryEnabled ? "全局记忆，当前开启" : "全局记忆，当前关闭"}
+                      >
+                        <Brain className="size-3.5" />
+                        <span className="memory-label">{globalMemoryEnabled ? "记忆开" : "记忆关"}</span>
                       </Toggle>
                     </div>
                   }
