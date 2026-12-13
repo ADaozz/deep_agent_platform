@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=${1:-../deep_agent_runtime}
-rev=1780bc10a50d2b85b7cdd8aa528fda6f10cc7464
+rev=2bcc8792f7fbb1063f330c8be76c67fa10092157
 build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 git -C "$repo" archive "$rev" agent LICENSE packages/core pyproject.toml README.md | tar -x -C "$build"
 uv build "$build/packages/core" -o "$build/dist"
 uv build "$build" -o "$build/dist"
-cmp vendor/deep_agent_core-0.4.1-py3-none-any.whl "$build"/dist/deep_agent_core-*.whl
+cmp vendor/deep_agent_core-0.4.2-py3-none-any.whl "$build"/dist/deep_agent_core-*.whl
 python3 - "$build/dist" <<'PY'
 from pathlib import Path
 import sys

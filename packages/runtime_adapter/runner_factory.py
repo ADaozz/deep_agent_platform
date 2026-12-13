@@ -15,6 +15,7 @@ from agent.execution.policy import BindMount, SandboxConfig
 from agent.execution.types import SandboxUnavailableError
 from agent.runtime.contracts import RunResult
 from agent.secrets.store import SecretStore
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool
@@ -210,6 +211,7 @@ class PlatformRunnerFactory:
         model: BaseChatModel,
         checkpointer: Any | None = None,
         extra_tools: list[BaseTool] | None = None,
+        extra_middleware: Sequence[AgentMiddleware] | None = None,
         interrupt_on: dict[str, Any] | None = None,
         instructions: str | None = None,
         settings: Settings | None = None,
@@ -265,6 +267,7 @@ class PlatformRunnerFactory:
                 checkpointer=effective_saver,
                 instructions=instructions,
                 extra_tools=extra_tools,
+                extra_middleware=extra_middleware,
                 interrupt_on=interrupt_on,
                 skills=skills_arg,
                 settings=effective_settings,

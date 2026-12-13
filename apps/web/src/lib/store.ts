@@ -2,7 +2,7 @@
 
 import { create } from "zustand";
 
-import type { ArtifactItem, AuthSession, PendingInteraction } from "@/lib/api";
+import type { ArtifactItem, AuthSession, PendingInteraction, RunTraceItem } from "@/lib/api";
 
 export interface ComposerAttachment {
   localId: string;
@@ -26,7 +26,7 @@ interface BranchRun {
   activityPhase: string;
   pendingInteraction: PendingInteraction | null;
 
-  liveTrace: Array<{ sequence: number; summary: string; phase: string }>;
+  liveTrace: RunTraceItem[];
 }
 
 export const emptyRun: BranchRun = {

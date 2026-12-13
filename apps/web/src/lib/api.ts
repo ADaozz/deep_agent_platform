@@ -146,6 +146,7 @@ export interface PresentationEventEnvelope {
   run_id: string;
   event_type:
     | "MessageDelta"
+    | "ThinkingDelta"
     | "ActivitySummaryUpdated"
     | "ArtifactAvailable"
     | "ApprovalRequired"
@@ -360,41 +361,88 @@ export function fetchAuthorizedBlob(session: AuthSession, url: string): Promise<
 }
 
 export interface RunTraceStep {
+  kind: "step";
   sequence: number;
   summary: string;
   phase: string;
+  active: boolean;
 }
 
-/** Fetch only Level 1 ActivitySummary events for the on-demand Trace disclosure. */
-export async function fetchRunTrace(session: AuthSession, runId: string): Promise<RunTraceStep[]> {
-  const resp = await fetch(`${API_BASE}/runs/${runId}/events?after_sequence=0`, {
-    headers: { ...authHeaders(session), Accept: "text/event-stream" },
-  });
-  if (!resp.ok) {
-    throw new Error(`Failed to load trace (${resp.status})`);
+export interface RunTraceThinking {
+  kind: "thinking";
+  round: number;
+  sequence: number;
+  text: string;
+  active: boolean;
+}
+
+export type RunTraceItem = RunTraceStep | RunTraceThinking;
+
+/** Apply a single live PresentationEvent to the chronological RunTrace timeline. */
+export function applyPresentationEventToTrace(
+  items: RunTraceItem[],
+  evt: PresentationEventEnvelope,
+): RunTraceItem[] {
+  if (evt.event_type === "ThinkingDelta") {
+    const round = Number(evt.payload.round ?? 1) || 1;
+    const text = String(evt.payload.text ?? "");
+    const didReset = Boolean(evt.payload.reset);
+    const done = Boolean(evt.payload.done);
+    const idx = items.findIndex((item) => item.kind === "thinking" && item.round === round);
+    if (idx === -1) {
+      if (!text && !didReset) return items;
+      const created: RunTraceThinking = {
+        kind: "thinking",
+        round,
+        sequence: evt.sequence,
+        text,
+        active: !done,
+      };
+      return [...items, created].slice(-60);
+    }
+    const existing = items[idx] as RunTraceThinking;
+    const nextText = didReset ? text : existing.text + text;
+    const nextActive = done ? false : text ? true : existing.active;
+    if (nextText === existing.text && nextActive === existing.active) return items;
+    const copy = items.slice();
+    copy[idx] = { ...existing, text: nextText, active: nextActive };
+    return copy;
   }
-  const raw = await resp.text();
-  const steps: RunTraceStep[] = [];
-  for (const block of raw.split("\n\n")) {
-    const data = block
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim())
-      .join("\n");
-    if (!data) continue;
-    try {
-      const event = JSON.parse(data) as PresentationEventEnvelope;
-      if (event.event_type === "ActivitySummaryUpdated") {
-        const summary = String(event.payload.summary ?? "").trim();
-        if (summary) {
-          steps.push({ sequence: event.sequence, summary, phase: String(event.payload.phase ?? "") });
+
+  if (evt.event_type === "ActivitySummaryUpdated") {
+    const summary = String(evt.payload.summary ?? "").trim();
+    if (!summary) return items;
+    const phase = String(evt.payload.phase ?? "");
+    const active = Boolean(evt.payload.active);
+    const copy = items.map((item) => ({ ...item }));
+    if (!active) {
+      for (let i = copy.length - 1; i >= 0; i -= 1) {
+        const prev = copy[i];
+        if (prev.kind === "step" && prev.phase === phase && prev.active) {
+          prev.summary = summary;
+          prev.active = false;
+          return copy;
         }
       }
-    } catch {
-      // Ignore keepalives and non-JSON comment frames.
     }
+    const tail = copy.at(-1);
+    if (tail && tail.kind === "step" && tail.summary === summary) {
+      tail.active = active;
+      return copy;
+    }
+    copy.push({ kind: "step", sequence: evt.sequence, summary, phase, active });
+    return copy.slice(-60);
   }
-  return steps;
+
+  return items;
+}
+
+/** Fetch chronological Level-1 trace items (steps + collapsible thinking) without MessageDeltas. */
+export async function fetchRunTrace(session: AuthSession, runId: string): Promise<RunTraceItem[]> {
+  const data = await jsonRequest<{ items?: RunTraceItem[] }>(`${API_BASE}/runs/${runId}/trace`, {
+    headers: authHeaders(session),
+  });
+  return Array.isArray(data.items) ? data.items : [];
 }
 
 /** Stream SSE PresentationEvents using fetch with automatic Last-Event-ID reconnect & sequence dedup. */

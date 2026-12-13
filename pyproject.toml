@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Multi-tenant Agent-native Workspace Platform"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-  "deep-agent-core==0.4.1",
+  "deep-agent-core==0.4.2",
   "fastapi>=0.115,<1.0",
   "uvicorn[standard]>=0.32,<1.0",
   "pydantic>=2.9,<3.0",
@@ -37,7 +37,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-deep-agent-core = { path = "vendor/deep_agent_core-0.4.1-py3-none-any.whl" }
+deep-agent-core = { path = "vendor/deep_agent_core-0.4.2-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel]
 packages = [

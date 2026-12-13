@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from collections.abc import Sequence
 from itertools import batched
 
 from sqlalchemy import text
@@ -11,9 +12,17 @@ from packages.platform_core.domain.identity import ResourceNotFoundError
 _VISIBLE = """
 FROM artifact.files f JOIN identity.workspaces w USING (workspace_id,tenant_id)
 WHERE f.status='ready' AND f.owner_principal_id=:owner
-AND ((:space='base' AND f.source='upload') OR EXISTS
-    (SELECT FROM knowledge.members m WHERE m.space_id=:space AND m.file_id=f.file_id))
+AND ((:include_base AND f.source='upload') OR EXISTS
+    (SELECT FROM knowledge.members m WHERE m.space_id = ANY(CAST(:space_ids AS text[])) AND m.file_id=f.file_id))
 """
+
+
+def _scope_params(space: str | Sequence[str]) -> tuple[bool, list[str]]:
+    raw = [space] if isinstance(space, str) else list(space)
+    ordered = list(dict.fromkeys(str(item) for item in raw if item))
+    include_base = "base" in ordered
+    space_ids = [item for item in ordered if item != "base"]
+    return include_base, space_ids
 
 
 class KnowledgeIndex:
@@ -43,6 +52,12 @@ class KnowledgeIndex:
             if not conn.scalar(text("SELECT 1 FROM knowledge.spaces WHERE space_id=:id"), {"id": space}):
                 raise ResourceNotFoundError("Knowledge space not found")
 
+    def space_name(self, ctx, space: str) -> str | None:
+        if space == "base":
+            return "个人文件库（Base）"
+        with self.db.tenant_transaction(ctx) as conn:
+            return conn.scalar(text("SELECT name FROM knowledge.spaces WHERE space_id=:id"), {"id": space})
+
     def include(self, ctx, space, file_id):
         self.require_space(ctx, space)
         with self.db.tenant_transaction(ctx) as conn:
@@ -55,8 +70,9 @@ class KnowledgeIndex:
             )
 
     def documents(self, ctx, space):
-        if space != "base":
-            self.require_space(ctx, space)
+        include_base, space_ids = _scope_params(space)
+        for sid in space_ids:
+            self.require_space(ctx, sid)
         with self.db.tenant_transaction(ctx) as conn:
             return [
                 dict(r)
@@ -75,7 +91,7 @@ class KnowledgeIndex:
                         + _VISIBLE
                         + " ORDER BY f.created_at DESC"
                     ),
-                    {"owner": ctx.principal_id, "space": space},
+                    {"owner": ctx.principal_id, "include_base": include_base, "space_ids": space_ids},
                 ).mappings()
             ]
 
@@ -154,6 +170,7 @@ class KnowledgeIndex:
             return True
 
     def nearest(self, ctx, space, vector):
+        include_base, space_ids = _scope_params(space)
         with self.db.tenant_transaction(ctx) as conn:
             return [
                 dict(r)
@@ -169,7 +186,12 @@ class KnowledgeIndex:
                 ORDER BY c.embedding <=> CAST(:vector AS vector),source_id LIMIT 60
             """
                     ),
-                    {"space": space, "owner": ctx.principal_id, "vector": json.dumps(vector)},
+                    {
+                        "include_base": include_base,
+                        "space_ids": space_ids,
+                        "owner": ctx.principal_id,
+                        "vector": json.dumps(vector),
+                    },
                 ).mappings()
             ]
 
@@ -182,6 +204,7 @@ class KnowledgeIndex:
             )
 
     def missing(self, ctx, space, generation, limit=16):
+        include_base, space_ids = _scope_params(space)
         with self.db.tenant_transaction(ctx) as conn:
             return (
                 conn.execute(
@@ -198,7 +221,13 @@ class KnowledgeIndex:
             ORDER BY c.file_id,c.ordinal LIMIT :limit
             """
                     ),
-                    {"owner": ctx.principal_id, "space": space, "generation": generation, "limit": limit},
+                    {
+                        "owner": ctx.principal_id,
+                        "include_base": include_base,
+                        "space_ids": space_ids,
+                        "generation": generation,
+                        "limit": limit,
+                    },
                 )
                 .mappings()
                 .all()
@@ -229,6 +258,7 @@ class KnowledgeIndex:
             )
 
     def hybrid(self, ctx, space, generation, embedding, tokens):
+        include_base, space_ids = _scope_params(space)
         # Both candidate sets and the BM25 corpus statistics use the same authorized snapshot.
         statement = text(
             """
@@ -269,7 +299,8 @@ class KnowledgeIndex:
                 statement,
                 {
                     "owner": ctx.principal_id,
-                    "space": space,
+                    "include_base": include_base,
+                    "space_ids": space_ids,
                     "generation": generation,
                     "vector": json.dumps(embedding),
                     "tokens": sorted(tokens),
@@ -281,12 +312,18 @@ class KnowledgeIndex:
 
     def passages(self, ctx, space, *, exact="", anchor=None):
         """Use literal substring matching or read the version surrounding a previously returned hit."""
+        include_base, space_ids = _scope_params(space)
         where = (
             "c.file_id=:file AND c.version_id=:version AND abs(c.ordinal-:n)<=2"
             if anchor
             else "strpos(lower(c.body),lower(:q))>0"
         )
-        params = {"owner": ctx.principal_id, "space": space, "q": exact}
+        params = {
+            "owner": ctx.principal_id,
+            "include_base": include_base,
+            "space_ids": space_ids,
+            "q": exact,
+        }
         if anchor:
             file, version, ordinal = anchor.split("/")
             params.update(file=file, version=version, n=int(ordinal))
@@ -310,8 +347,18 @@ class KnowledgeIndex:
                 ).mappings()
             ]
 
-    def reserve_search(self, ctx, run_id, space):
+    def reserve_search(self, ctx, run_id, space=None):
         with self.db.tenant_transaction(ctx) as conn:
+            if space is None:
+                return conn.scalar(
+                    text("""
+                    UPDATE runtime.runs SET knowledge_calls=knowledge_calls+1
+                    WHERE run_id=:run AND knowledge_space_id IS NULL
+                      AND status='RUNNING' AND knowledge_calls<6
+                    RETURNING 6-knowledge_calls
+                """),
+                    {"run": run_id},
+                )
             return conn.scalar(
                 text("""
                 UPDATE runtime.runs SET knowledge_calls=knowledge_calls+1
@@ -321,6 +368,14 @@ class KnowledgeIndex:
             """),
                 {"run": run_id, "space": space},
             )
+
+    def remaining_searches(self, ctx, run_id) -> int:
+        with self.db.tenant_transaction(ctx) as conn:
+            remaining = conn.scalar(
+                text("SELECT GREATEST(0, 6 - knowledge_calls) FROM runtime.runs WHERE run_id=:run"),
+                {"run": run_id},
+            )
+        return int(remaining) if remaining is not None else 0
 
     def track(self, ctx, run_id, hits):
         with self.db.tenant_transaction(ctx) as conn:
@@ -342,8 +397,9 @@ class KnowledgeIndex:
                 {"run": run_id, "ids": json.dumps(ids)},
             )
 
-    def sources(self, ctx, run_id):
+    def sources(self, ctx, run_id, *, allowed_spaces: Sequence[str] | None = None):
         """Resolve opaque run-local keys against live ACLs, never snapshot text in the run."""
+        include_base, space_ids = _scope_params(allowed_spaces if allowed_spaces is not None else ("base",))
         with self.db.tenant_transaction(ctx) as conn:
             return [
                 dict(r)
@@ -359,17 +415,32 @@ class KnowledgeIndex:
                 JOIN artifact.files f ON f.file_id=c.file_id AND f.sha256=c.version_id AND f.status='ready'
                 JOIN identity.workspaces w ON w.workspace_id=f.workspace_id AND w.tenant_id=f.tenant_id
                 WHERE r.run_id=:run AND f.owner_principal_id=:owner
-                  AND ((r.knowledge_space_id='base' AND f.source='upload')
-                    OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id=r.knowledge_space_id
-                               AND m.file_id=c.file_id))
+                  AND (
+                    (r.knowledge_space_id IS NOT NULL AND (
+                      (r.knowledge_space_id='base' AND f.source='upload')
+                      OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id=r.knowledge_space_id
+                                 AND m.file_id=c.file_id)
+                    ))
+                    OR (r.knowledge_space_id IS NULL AND (
+                      (:include_base AND f.source='upload')
+                      OR EXISTS (SELECT FROM knowledge.members m WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
+                                 AND m.file_id=c.file_id)
+                    ))
+                  )
                 ORDER BY s.n
             """),
-                    {"run": run_id, "owner": ctx.principal_id},
+                    {
+                        "run": run_id,
+                        "owner": ctx.principal_id,
+                        "include_base": include_base,
+                        "space_ids": space_ids,
+                    },
                 ).mappings()
             ]
 
     def unembedded_candidates(self, ctx, space, terms):
         """Rank actual terms, avoiding hash collisions before semantic backfill completes."""
+        include_base, space_ids = _scope_params(space)
         with self.db.tenant_transaction(ctx) as conn:
             return [
                 dict(r)
@@ -397,6 +468,11 @@ class KnowledgeIndex:
                 ORDER BY r.score DESC,c.file_id,c.ordinal
             """
                     ),
-                    {"owner": ctx.principal_id, "space": space, "words": list(terms)[:32]},
+                    {
+                        "owner": ctx.principal_id,
+                        "include_base": include_base,
+                        "space_ids": space_ids,
+                        "words": list(terms)[:32],
+                    },
                 ).mappings()
             ]

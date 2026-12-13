@@ -353,10 +353,13 @@ def test_presentation_projector_enforces_attention_management(tmp_path: Path) ->
     scope = _make_scope(tmp_path)
     projector = PresentationProjector(scope)
 
-    # Internal noise must be suppressed.
+    # Internal noise must be suppressed; reasoning routes ONLY to THINKING_DELTA (never Level 0 MESSAGE_DELTA).
     assert projector.on_event(RunEvent(type="context_compaction")) is None
     assert projector.on_event(RunEvent(type="model_metrics", result={"tokens": 43280})) is None
-    assert projector.on_delta("thinking", "private chain of thought") is None
+    thinking_evt = projector.on_delta("thinking", "private chain of thought")
+    assert thinking_evt is not None
+    assert thinking_evt.event_type is PresentationEventType.THINKING_DELTA
+    assert all(e.event_type is not PresentationEventType.MESSAGE_DELTA for e in projector.events)
 
     # Tool events must project to clean single-line summaries without raw args/stdout.
     started = projector.on_event(

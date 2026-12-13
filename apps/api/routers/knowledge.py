@@ -72,9 +72,10 @@ def remove(ctx: TenantCtxDep, container: ContainerDep, space: str, file_id: str)
 @router.get("/runs/{run_id}/sources")
 def sources(ctx: TenantCtxDep, container: ContainerDep, run_id: str):
     run = container.agent_run_service.get_run(ctx, run_id)
-    if not run.knowledge_space_id:
+    allowed_spaces = container.agent_run_service.resolve_run_knowledge_spaces(ctx, run)
+    if not allowed_spaces:
         return []
-    return container.knowledge_service.index.sources(ctx, run_id)
+    return container.knowledge_service.index.sources(ctx, run_id, allowed_spaces=allowed_spaces)
 
 
 @router.post("/spaces/{space}/files/{file_id}/index", status_code=202)

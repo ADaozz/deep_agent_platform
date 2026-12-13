@@ -17,16 +17,21 @@ import structlog
 from agent.runtime.contracts import RunResult
 from agent.tools.human_input import validate_human_input_values
 
+from packages.contracts.capabilities import DynamicToolCapabilityProvider
 from packages.contracts.runtime import (
     RUN_FAILURE_MESSAGE,
     ContextArchiveSink,
+    MemoryPolicy,
     PlatformRunStatus,
     PresentationEvent,
     PresentationEventType,
     RuntimeScope,
     SkillPin,
 )
-from packages.platform_core.application.agent_knowledge import KNOWLEDGE_INSTRUCTIONS, knowledge_tool
+from packages.platform_core.application.agent_knowledge import (
+    KnowledgeRagCapabilityProvider,
+    resolve_knowledge_scope,
+)
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
@@ -55,13 +60,18 @@ from packages.platform_core.domain.ports import (
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext
-from packages.runtime_adapter import PlatformRunnerFactory, ScopedAgentRunner, map_run_result_status
+from packages.runtime_adapter import (
+    DynamicCapabilityMiddleware,
+    PlatformRunnerFactory,
+    ScopedAgentRunner,
+    map_run_result_status,
+)
 from packages.runtime_adapter.event_projector import approval_summary
 
 logger = structlog.get_logger(__name__)
 
-_DELTA_FLUSH_CHARS = 256
-_DELTA_FLUSH_INTERVAL_SEC = 0.15
+_DELTA_FLUSH_CHARS = 32
+_DELTA_FLUSH_INTERVAL_SEC = 0.06
 
 
 def serialize_presentation_event(event: PresentationEvent) -> str:
@@ -105,8 +115,14 @@ class _CoalescingRunEventSink:
         self._seq = initial_sequence
         self._lock = Lock()
         self._delta_buf: list[str] = []
+        self._delta_reset = False
+        self._thinking_buf: list[str] = []
+        self._thinking_round: int | None = None
+        self._thinking_reset = False
         self._deferred_terminal: PresentationEvent | None = None
-        self._last_flush = time.monotonic()
+        now = time.monotonic()
+        self._last_flush = now
+        self._last_thinking_flush = now
 
     def _persist_and_publish(self, event: PresentationEvent) -> None:
         self._seq += 1
@@ -117,30 +133,80 @@ class _CoalescingRunEventSink:
     def emit(self, event: PresentationEvent) -> None:
         with self._lock:
             if event.event_type is PresentationEventType.MESSAGE_DELTA:
+                self._flush_thinking_locked()
                 text = str(event.payload.get("text") or "")
-                if not text:
+                did_reset = bool(event.payload.get("reset", False))
+                if not text and not did_reset:
                     return
-                self._delta_buf.append(text)
+                if did_reset:
+                    self._delta_buf.clear()
+                    self._delta_reset = True
+                    if not text:
+                        self._flush_delta_locked()
+                        return
+                if text:
+                    self._delta_buf.append(text)
                 buf_len = sum(len(x) for x in self._delta_buf)
                 now = time.monotonic()
                 if buf_len >= _DELTA_FLUSH_CHARS or (now - self._last_flush) >= _DELTA_FLUSH_INTERVAL_SEC:
                     self._flush_delta_locked()
                 return
+
+            if event.event_type is PresentationEventType.THINKING_DELTA:
+                self._flush_delta_locked()
+                round_num = int(event.payload.get("round") or 1)
+                text = str(event.payload.get("text") or "")
+                did_reset = bool(event.payload.get("reset", False))
+                done = bool(event.payload.get("done", False))
+                if self._thinking_round is not None and self._thinking_round != round_num:
+                    self._flush_thinking_locked()
+                if did_reset:
+                    self._thinking_buf.clear()
+                    self._thinking_round = round_num
+                    self._thinking_reset = True
+                    if not text and not done:
+                        self._flush_thinking_locked()
+                        return
+                if text:
+                    self._thinking_round = round_num
+                    self._thinking_buf.append(text)
+                if done:
+                    self._flush_thinking_locked()
+                    self._persist_and_publish(
+                        PresentationEvent(
+                            event_id=f"evt_{uuid.uuid4().hex[:16]}",
+                            sequence=0,
+                            schema_version="1.0",
+                            tenant_id=self._ctx.tenant_id,
+                            conversation_id=self._conversation_id,
+                            branch_id=self._branch_id,
+                            run_id=self._run_id,
+                            event_type=PresentationEventType.THINKING_DELTA,
+                            payload={"text": "", "round": round_num, "done": True},
+                        )
+                    )
+                    return
+                buf_len = sum(len(x) for x in self._thinking_buf)
+                now = time.monotonic()
+                if buf_len >= _DELTA_FLUSH_CHARS or (now - self._last_thinking_flush) >= _DELTA_FLUSH_INTERVAL_SEC:
+                    self._flush_thinking_locked()
+                return
+
             # Defer terminal / interrupt boundary events until artifacts & DB state are committed.
             if event.event_type in {
                 PresentationEventType.RUN_COMPLETED,
                 PresentationEventType.APPROVAL_REQUIRED,
                 PresentationEventType.HUMAN_INPUT_REQUIRED,
             }:
-                self._flush_delta_locked()
+                self._flush_all_locked()
                 self._deferred_terminal = event
                 return
-            self._flush_delta_locked()
+            self._flush_all_locked()
             self._persist_and_publish(event)
 
     def flush_terminal(self, extra_payload: Mapping[str, Any] | None = None) -> None:
         with self._lock:
-            self._flush_delta_locked()
+            self._flush_all_locked()
             if self._deferred_terminal is not None:
                 evt = self._deferred_terminal
                 self._deferred_terminal = None
@@ -149,12 +215,46 @@ class _CoalescingRunEventSink:
                     evt = replace(evt, payload=merged)
                 self._persist_and_publish(evt)
 
+    def _flush_all_locked(self) -> None:
+        self._flush_thinking_locked()
+        self._flush_delta_locked()
+
+    def _flush_thinking_locked(self) -> None:
+        if not self._thinking_buf and not self._thinking_reset:
+            return
+        merged = "".join(self._thinking_buf)
+        round_num = self._thinking_round or 1
+        did_reset = self._thinking_reset
+        self._thinking_buf.clear()
+        self._thinking_reset = False
+        self._last_thinking_flush = time.monotonic()
+        payload: dict[str, Any] = {"text": merged, "round": round_num}
+        if did_reset:
+            payload["reset"] = True
+        evt = PresentationEvent(
+            event_id=f"evt_{uuid.uuid4().hex[:16]}",
+            sequence=0,
+            schema_version="1.0",
+            tenant_id=self._ctx.tenant_id,
+            conversation_id=self._conversation_id,
+            branch_id=self._branch_id,
+            run_id=self._run_id,
+            event_type=PresentationEventType.THINKING_DELTA,
+            payload=payload,
+        )
+        self._persist_and_publish(evt)
+
     def _flush_delta_locked(self) -> None:
-        if not self._delta_buf:
+        if not self._delta_buf and not self._delta_reset:
             return
         merged = "".join(self._delta_buf)
+        did_reset = self._delta_reset
         self._delta_buf.clear()
+        self._delta_reset = False
         self._last_flush = time.monotonic()
+        payload: dict[str, Any] = {"text": merged}
+        if did_reset:
+            payload["reset"] = True
         evt = PresentationEvent(
             event_id=f"evt_{uuid.uuid4().hex[:16]}",
             sequence=0,
@@ -164,17 +264,17 @@ class _CoalescingRunEventSink:
             branch_id=self._branch_id,
             run_id=self._run_id,
             event_type=PresentationEventType.MESSAGE_DELTA,
-            payload={"text": merged},
+            payload=payload,
         )
         self._persist_and_publish(evt)
 
     def flush(self) -> None:
         with self._lock:
-            self._flush_delta_locked()
+            self._flush_all_locked()
 
     def emit_custom(self, event_type: PresentationEventType, payload: Mapping[str, Any]) -> None:
         with self._lock:
-            self._flush_delta_locked()
+            self._flush_all_locked()
             evt = PresentationEvent(
                 event_id=f"evt_{uuid.uuid4().hex[:16]}",
                 sequence=0,
@@ -207,6 +307,11 @@ class AgentRunService:
         runtime_data_dir: Path,
         knowledge: KnowledgeService | None = None,
         resolve_context: Callable[[str, str], TenantContext] | None = None,
+        project_space_resolver: Callable[[TenantContext, str], Sequence[str]] | None = None,
+        extra_capability_providers: (
+            Callable[[TenantContext, RunRecord, RuntimeScope], Sequence[DynamicToolCapabilityProvider]] | None
+        ) = None,
+        memory_policy_resolver: Callable[[TenantContext, Conversation], MemoryPolicy] | None = None,
         builtin_skills: tuple[SkillPin, ...] = (),
         sandbox_toolchain_mounts: tuple[Any, ...] = (),
         sandbox_env_set: Mapping[str, str] | None = None,
@@ -218,6 +323,9 @@ class AgentRunService:
     ) -> None:
         self._knowledge = knowledge
         self._resolve_context = resolve_context
+        self._project_space_resolver = project_space_resolver
+        self._extra_capability_providers = extra_capability_providers
+        self._memory_policy_resolver = memory_policy_resolver
         self._tenancy = tenancy
         self._conversations = conversations
         self._runs = runs
@@ -449,6 +557,25 @@ class AgentRunService:
             raise ResourceNotFoundError(f"Run '{run_id}' not found")
         self.get_conversation(ctx, run.conversation_id)
         return run
+
+    def resolve_run_knowledge_spaces(self, ctx: TenantContext, run: RunRecord) -> tuple[str, ...]:
+        """Resolve the authorized knowledge spaces for a run (explicit constraint or default Base + project)."""
+        if not self._knowledge:
+            return ()
+        conv, _ = self.get_conversation(ctx, run.conversation_id)
+        memory_policy = self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else MemoryPolicy()
+        try:
+            resolved = resolve_knowledge_scope(
+                service=self._knowledge,
+                ctx=ctx,
+                explicit_space_id=run.knowledge_space_id,
+                memory_policy=memory_policy,
+                project_id=conv.project_id,
+                project_space_resolver=self._project_space_resolver,
+            )
+            return resolved.spaces
+        except (AuthorizationError, ResourceNotFoundError):
+            return ()
 
     def list_runs_for_branch(self, ctx: TenantContext, branch_id: str) -> list[RunRecord]:
         branch = self._conversations.get_branch(ctx, branch_id)
@@ -840,6 +967,9 @@ class AgentRunService:
                 lease_provider=lease_provider,
                 owner_id=f"agent-worker-{run.run_id}",
             )
+            memory_policy = (
+                self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else MemoryPolicy()
+            )
             scope = RuntimeScope(
                 tenant_id=ctx.tenant_id,
                 principal_id=ctx.principal_id,
@@ -852,6 +982,7 @@ class AgentRunService:
                 sandbox_mode="restricted",
                 permission_mode=run.permission_mode,
                 skill_pins=pins,
+                memory_policy=memory_policy,
             )
             model = self._models.build_model(
                 run.model_id,
@@ -862,18 +993,32 @@ class AgentRunService:
             )
             checkpointer = self._checkpointer_factory(ctx) if self._checkpointer_factory else None
 
-            tools = None
-            instructions = None
             if run.knowledge_space_id:
                 if not self._knowledge or not self._resolve_context:
                     raise AuthorizationError("Knowledge access unavailable")
                 if run.knowledge_space_id != "base":
                     self._knowledge.index.require_space(ctx, run.knowledge_space_id)
-                tools = [knowledge_tool(self._knowledge, ctx, run, self._resolve_context)]
-                instructions = "\n".join(filter(None, [model.settings.agent_instructions, KNOWLEDGE_INSTRUCTIONS]))
+
+            providers: list[DynamicToolCapabilityProvider] = []
+            if self._knowledge and self._resolve_context:
+                providers.append(
+                    KnowledgeRagCapabilityProvider(
+                        service=self._knowledge,
+                        run=run,
+                        resolve_context=self._resolve_context,
+                        project_id=conv.project_id,
+                        project_space_resolver=self._project_space_resolver,
+                    )
+                )
+            if self._extra_capability_providers is not None:
+                providers.extend(self._extra_capability_providers(ctx, run, scope))
+
+            extra_middleware = (
+                [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
+            )
             runner = factory.create_runner(
-                extra_tools=tools,
-                instructions=instructions,
+                extra_middleware=extra_middleware,
+                instructions=model.settings.agent_instructions if model.settings else None,
                 scope=scope,
                 model=model.client,
                 settings=model.settings,

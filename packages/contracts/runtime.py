@@ -46,6 +46,7 @@ class PresentationEventType(StrEnum):
     """Level 0/1 user-facing presentation events streamed over SSE."""
 
     MESSAGE_DELTA = "MessageDelta"
+    THINKING_DELTA = "ThinkingDelta"
     ACTIVITY_SUMMARY_UPDATED = "ActivitySummaryUpdated"
     ARTIFACT_AVAILABLE = "ArtifactAvailable"
     APPROVAL_REQUIRED = "ApprovalRequired"
@@ -74,6 +75,16 @@ class MemoryPolicy:
     archive_recall: bool = True
     project_memory: bool = True
     base_library_search: bool = True
+
+    @property
+    def allows_cross_session_recall(self) -> bool:
+        """Cross-session long-term memory and historical compaction archive recall."""
+        return bool(self.global_read and self.archive_recall)
+
+    @property
+    def allows_file_knowledge_search(self) -> bool:
+        """Ordinary file knowledge retrieval is strictly independent of global memory toggles."""
+        return bool(self.base_library_search)
 
 
 @dataclass(frozen=True)

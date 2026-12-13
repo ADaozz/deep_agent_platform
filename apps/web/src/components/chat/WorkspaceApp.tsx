@@ -55,6 +55,7 @@ import {
   type HumanInputPrompt,
   type LibraryFile,
   type PresentationEventEnvelope,
+  applyPresentationEventToTrace,
   bootstrapDevSession,
   createConversation,
   deleteLibraryFile,
@@ -91,10 +92,10 @@ export function WorkspaceApp() {
   const modal = useModalHost();
   const { theme, setTheme } = useTheme();
   const queryClient = useQueryClient();
-  const streams = useRef(new Map<string, AbortController>());
+  const streams = useRef(new Map<string, { runId: string; ctrl: AbortController }>());
   useEffect(() => {
     const active = streams.current;
-    return () => { active.forEach(controller => controller.abort()); active.clear(); };
+    return () => { active.forEach((entry) => entry.ctrl.abort()); active.clear(); };
   }, []);
   const lastSequencesRef = useRef<Record<string, number>>({});
   const [sendError, setSendError] = useState<string | null>(null);
@@ -298,9 +299,13 @@ export function WorkspaceApp() {
   const subscribeToRun = useCallback(
     (runId: string, branchId: string, conversationId: string) => {
       if (!session) return;
-      streams.current.get(branchId)?.abort();
+      const existing = streams.current.get(branchId);
+      if (existing && existing.runId === runId && !existing.ctrl.signal.aborted) {
+        return;
+      }
+      existing?.ctrl.abort();
       const ctrl = new AbortController();
-      streams.current.set(branchId, ctrl);
+      streams.current.set(branchId, { runId, ctrl });
       const setRunStatus = (activeRunStatus: string, pendingInteraction?: PendingInteraction | null) =>
         patchRun(branchId, runId, () => ({ activeRunStatus, pendingInteraction: pendingInteraction ?? null }));
       const handleEvent = (evt: PresentationEventEnvelope) => {
@@ -308,14 +313,36 @@ export function WorkspaceApp() {
             evt.conversation_id !== conversationId || evt.tenant_id !== session.tenantId) return;
         lastSequencesRef.current[runId] = evt.sequence;
         if (evt.event_type === "MessageDelta") {
-          patchRun(branchId, runId, current => ({ streamingText: current.streamingText + String(evt.payload.text ?? "") }));
+          const chunk = String(evt.payload.text ?? "");
+          const didReset = Boolean(evt.payload.reset);
+          patchRun(branchId, runId, (current) => ({
+            streamingText: didReset ? chunk : current.streamingText + chunk,
+            ...(chunk
+              ? {
+                  activitySummary: "正在生成回答",
+                  activityPhase: "writing",
+                }
+              : {}),
+          }));
+        } else if (evt.event_type === "ThinkingDelta") {
+          const chunk = String(evt.payload.text ?? "");
+          const done = Boolean(evt.payload.done);
+          patchRun(branchId, runId, (current) => ({
+            liveTrace: applyPresentationEventToTrace(current.liveTrace, evt),
+            ...(!done && chunk
+              ? {
+                  activitySummary: "正在思考",
+                  activityPhase: "thinking",
+                }
+              : {}),
+          }));
         } else if (evt.event_type === "ActivitySummaryUpdated") {
           const summary = String(evt.payload.summary ?? "");
           const phase = String(evt.payload.phase ?? "thinking");
           patchRun(branchId, runId, ({ liveTrace }) => ({
-            activitySummary: summary, activityPhase: phase,
-            liveTrace: !summary || liveTrace.at(-1)?.summary === summary
-              ? liveTrace : [...liveTrace, { sequence: evt.sequence, summary, phase }].slice(-50),
+            activitySummary: summary,
+            activityPhase: phase,
+            liveTrace: applyPresentationEventToTrace(liveTrace, evt),
           }));
         } else if (evt.event_type === "ArtifactAvailable") {
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
@@ -345,12 +372,23 @@ export function WorkspaceApp() {
           setRunStatus(String(evt.payload.status ?? "RUNNING"), undefined);
         } else if (evt.event_type === "RunCompleted") {
           const finalStatus = String(evt.payload.status ?? "COMPLETED");
+          const currentTrace = useWorkspaceStore.getState().runs[branchId]?.liveTrace ?? [];
+          if (currentTrace.length > 0) {
+            queryClient.setQueryData(
+              ["run-trace", runId],
+              currentTrace
+                .map((item) => ({ ...item, active: false }))
+                .filter((item) => (item.kind === "thinking" ? item.text.trim().length > 0 : item.summary.trim().length > 0)),
+            );
+          }
           setRunStatus(finalStatus, null);
-          void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
+          const refreshMessages = queryClient.refetchQueries({ queryKey: ["messages", branchId] });
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
           void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.workspaceId] });
           if (finalStatus === "COMPLETED") {
-            patchRun(branchId, runId, () => emptyRun);
+            void refreshMessages.finally(() => {
+              patchRun(branchId, runId, () => emptyRun);
+            });
           }
         }
       };
@@ -365,7 +403,7 @@ export function WorkspaceApp() {
         if (!ctrl.signal.aborted && useWorkspaceStore.getState().activeBranchId === branchId)
           setSendError("连接中断，请重新打开此分支。");
       }).finally(() => {
-        if (streams.current.get(branchId) === ctrl) streams.current.delete(branchId);
+        if (streams.current.get(branchId)?.ctrl === ctrl) streams.current.delete(branchId);
       });
     },
     [session, patchRun, queryClient],
@@ -972,7 +1010,7 @@ export function WorkspaceApp() {
                 ))}
 
                 {/* Active Run: Level 1 Single-Line AiStatus + Level 0 Streaming Response */}
-                {activeRunId && (
+                {activeRunId && !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId) && (
                   <MessageScrollerItem messageId={`active-run-${activeRunId}`}>
                   <div className="space-y-3" data-testid="active-run-surface">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1016,7 +1054,7 @@ export function WorkspaceApp() {
                     </div>
 
                     {session && !pendingInteraction && (
-                      <RunTrace session={session} runId={activeRunId} liveSteps={liveTrace} active={isRunning} />
+                      <RunTrace session={session} runId={activeRunId} liveItems={liveTrace} active={isRunning} />
                     )}
 
                     {(activeRunStatus === "WAITING_APPROVAL" || activeRunStatus === "WAITING_INPUT") && (
@@ -1063,8 +1101,8 @@ export function WorkspaceApp() {
                 {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
                 {selectedSpace && <div className="mb-2 flex w-fit max-w-full items-center rounded-full border px-3 text-xs">
-                  <button type="button" className="truncate py-2" onClick={() => void pickKnowledge()}>本次检索 · {selectedSpace.name}</button>
-                  <button type="button" aria-label="移除知识库" className="ml-2 p-1" onClick={() => setKnowledge(null)}>×</button>
+                  <button type="button" className="truncate py-2" onClick={() => void pickKnowledge()}>知识来源 · {selectedSpace.name}</button>
+                  <button type="button" aria-label="清除知识来源限定" className="ml-2 p-1" onClick={() => setKnowledge(null)}>×</button>
                 </div>}
                 <PromptBox
                   disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}

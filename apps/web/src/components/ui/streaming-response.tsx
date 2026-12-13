@@ -9,14 +9,14 @@ import { cn } from '@/lib/utils'
 export type StreamingResponseStatus = 'streaming' | 'done' | 'stopped'
 export type StreamingResponseFeedback = 'up' | 'down' | null
 
-const SPEED = 8
-const MAX_CHUNK = 3
-// a backlog this many words long doubles the pace, so a burst drains fast but never jumps
-const CATCH_UP = 16
-const SENTENCE_PAUSE_MS = 240
-const CLAUSE_PAUSE_MS = 90
-const SHARPEN_MS = 260
-const DEVELOP_MS = 520
+const SPEED = 24
+const MAX_CHUNK = 4
+// a backlog this many tokens long doubles the pace, so a burst drains fast but never jumps
+const CATCH_UP = 12
+const SENTENCE_PAUSE_MS = 80
+const CLAUSE_PAUSE_MS = 30
+const SHARPEN_MS = 220
+const DEVELOP_MS = 420
 const GLIDE_MS = 180
 const STAGGER_MS = 16
 const MAX_STAGGER_MS = 60
@@ -50,16 +50,23 @@ type Block =
     | { type: 'ul'; start: number; items: string[] }
     | { type: 'ol'; start: number; items: string[] }
     | { type: 'code'; lang: string; text: string }
+    | { type: 'table'; headers: string[]; rows: string[][] }
 
 const FENCE = /^\s*```(.*)$/
 const HEADING = /^(#{1,3})\s+(.*)$/
 const QUOTE = /^>\s?(.*)$/
 const BULLET = /^\s*[-*+]\s+(.*)$/
 const ORDERED = /^\s*(\d+)[.)]\s+(.*)$/
+const TABLE_SEP = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/
 const SAFE_HREF = /^(https?:|mailto:|\/|#)/i
 
 const startsBlock = (line: string) =>
     FENCE.test(line) || HEADING.test(line) || QUOTE.test(line) || BULLET.test(line) || ORDERED.test(line)
+
+function splitTableRow(line: string): string[] {
+    const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+    return trimmed.split('|').map((cell) => cell.trim())
+}
 
 function parseBlocks(src: string): Block[] {
     const lines = src.split('\n')
@@ -87,6 +94,17 @@ function parseBlocks(src: string): Block[] {
         if (heading) {
             blocks.push({ type: 'h', level: heading[1].length, text: heading[2] })
             i += 1
+            continue
+        }
+        if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
+            const headers = splitTableRow(line)
+            const rows: string[][] = []
+            i += 2
+            while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !startsBlock(lines[i])) {
+                rows.push(splitTableRow(lines[i]))
+                i += 1
+            }
+            blocks.push({ type: 'table', headers, rows })
             continue
         }
         const list = BULLET.test(line) ? BULLET : ORDERED.test(line) ? ORDERED : QUOTE.test(line) ? QUOTE : null
@@ -200,12 +218,19 @@ function parseInline(src: string, final: boolean): Inline[] {
     return out
 }
 
-// only whole words show while streaming, so a word never appears half-typed
-function wordEnds(text: string, final: boolean) {
+const CJK_START = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const STREAM_TOKEN =
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{1,2}[\u3001-\u303F\uFF01-\uFF1F\uFF08-\uFF09\uFF1A-\uFF1B]?|[^\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu
+const INLINE_SPLIT =
+    /(\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{1,2}[\u3001-\u303F\uFF01-\uFF1F\uFF08-\uFF09\uFF1A-\uFF1B]?)/u
+
+// Reveal complete Latin words and incremental CJK phrases so neither English nor Chinese stalls while streaming.
+export function wordEnds(text: string, final: boolean) {
     const ends: number[] = []
-    for (const match of text.matchAll(/\S+/g)) {
-        const end = match.index + match[0].length
-        if (end < text.length || final) {
+    for (const match of text.matchAll(STREAM_TOKEN)) {
+        const token = match[0]
+        const end = match.index + token.length
+        if (end < text.length || final || CJK_START.test(token)) {
             ends.push(end)
         }
     }
@@ -257,7 +282,7 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
     return nodes.flatMap((node): React.ReactNode[] => {
         const key = ctx.i
         if (node.type === 'text') {
-            return node.text.split(/(\s+)/).map((token, t) => {
+            return node.text.split(INLINE_SPLIT).map((token, t) => {
                 if (!token) {
                     return null
                 }
@@ -482,18 +507,19 @@ function StreamingResponse({
             if (!text.startsWith(seen.current)) {
                 count.current = 0
                 wait.current = 0
+                seen.current = ''
                 setRun((n) => n + 1)
             }
             if (reduced) {
                 count.current = ends.length
             }
-            // words land in uneven chunks after uneven gaps, like tokens off a real model
+            // tokens land smoothly and catch up quickly on bursts
             while (wait.current <= 0 && count.current < ends.length) {
                 const backlog = ends.length - count.current
                 const chunk = 1 + Math.floor(Math.random() * MAX_CHUNK) + Math.floor(backlog / CATCH_UP)
                 count.current = Math.min(ends.length, count.current + chunk)
                 const tail = text[ends[count.current - 1] - 1]
-                const pause = /[.!?]/.test(tail) ? SENTENCE_PAUSE_MS : /[,;:]/.test(tail) ? CLAUSE_PAUSE_MS : 0
+                const pause = /[.!?。！？]/.test(tail) ? SENTENCE_PAUSE_MS : /[,;:，；：]/.test(tail) ? CLAUSE_PAUSE_MS : 0
                 const gap = ((chunk * 1000) / Math.max(speed, 1)) * (0.5 + Math.random())
                 wait.current += (gap + pause) / (1 + backlog / CATCH_UP)
             }
@@ -677,6 +703,34 @@ function renderBlock(block: Block, ctx: Ctx, caret: boolean, final = true): Reac
                     </li>
                 ))}
             </List>
+        )
+    }
+    if (block.type === 'table') {
+        return (
+            <div className="overflow-x-auto rounded-xl border border-black/[0.08] dark:border-white/[0.1]">
+                <table className="w-full border-collapse text-left text-sm">
+                    <thead className="bg-black/[0.03] dark:bg-white/[0.04]">
+                        <tr>
+                            {block.headers.map((header, hIdx) => (
+                                <th key={hIdx} className="border-b border-black/[0.08] px-3 py-2 font-semibold dark:border-white/[0.1]">
+                                    {inline(header, false)}
+                                </th>
+                            ))}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {block.rows.map((row, rIdx) => (
+                            <tr key={rIdx} className="border-b border-black/[0.06] last:border-b-0 dark:border-white/[0.06]">
+                                {block.headers.map((_, cIdx) => (
+                                    <td key={cIdx} className="px-3 py-2 align-top">
+                                        {inline(row[cIdx] ?? '', caret && rIdx === block.rows.length - 1 && cIdx === block.headers.length - 1)}
+                                    </td>
+                                ))}
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
         )
     }
     return <p>{inline(block.text, caret)}</p>

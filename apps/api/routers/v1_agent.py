@@ -17,6 +17,7 @@ from apps.api.dependencies import ContainerDep, TenantCtxDep
 from packages.contracts.runtime import PlatformRunStatus
 from packages.platform_core.application.agent_run_service import serialize_presentation_event
 from packages.platform_core.domain.conversations import GraphNode, RunCommandType
+from packages.runtime_adapter.event_projector import project_run_trace
 
 router = APIRouter(prefix="/api/v1", tags=["v1-agent"])
 
@@ -397,6 +398,18 @@ def get_run(run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str
     return _serialize_run(container.agent_run_service.get_run(ctx, run_id))
 
 
+@router.get("/runs/{run_id}/trace")
+def get_run_trace(run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    """Return Level-1 chronological execution trace (steps + collapsible thinking rounds) without MessageDeltas."""
+    run = container.agent_run_service.get_run(ctx, run_id)
+    events = container.agent_run_service.list_run_events(ctx, run.run_id, after_sequence=0)
+    return {
+        "run_id": run.run_id,
+        "status": run.status.value,
+        "items": project_run_trace(events, is_active=run.status not in _SSE_TERMINAL_STATES),
+    }
+
+
 @router.get("/runs/{run_id}/events")
 def stream_run_events(
     run_id: str,
@@ -420,6 +433,8 @@ def stream_run_events(
         # 1. Subscribe before replaying so no live event is missed between replay and subscribe.
         sub = container.event_bus.subscribe_run(ctx.tenant_id, run.run_id, poll_timeout=0.5)
         try:
+            # Flush SSE headers immediately so proxies and browsers enter streaming mode without waiting.
+            yield ": connected\n\n"
             # 2. Replay persisted events from PostgreSQL.
             history = container.agent_run_service.list_run_events(ctx, run.run_id, after_sequence=seen_seq)
             for evt in history:

@@ -373,8 +373,8 @@ wheels = [
 
 [[package]]
 name = "deep-agent-core"
-version = "0.4.1"
-source = { path = "vendor/deep_agent_core-0.4.1-py3-none-any.whl" }
+version = "0.4.2"
+source = { path = "vendor/deep_agent_core-0.4.2-py3-none-any.whl" }
 dependencies = [
     { name = "cryptography" },
     { name = "deepagents" },
@@ -389,7 +389,7 @@ dependencies = [
     { name = "ripgrep-bin" },
 ]
 wheels = [
-    { filename = "deep_agent_core-0.4.1-py3-none-any.whl", hash = "sha256:2cd5da5ed8db0f1efc54c0606050bbfc5f99b1cf02beefaaf0fcced537ccfc9f" },
+    { filename = "deep_agent_core-0.4.2-py3-none-any.whl", hash = "sha256:024ae4e65d504e3e466ab7f8b6bbbdcd9dd7b0f14e75ec0cee4fc3a615557b85" },
 ]
 
 [package.metadata]
@@ -444,7 +444,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2.0" },
     { name = "boto3", specifier = ">=1.35,<2.0" },
-    { name = "deep-agent-core", path = "vendor/deep_agent_core-0.4.1-py3-none-any.whl" },
+    { name = "deep-agent-core", path = "vendor/deep_agent_core-0.4.2-py3-none-any.whl" },
     { name = "docling-slim", extras = ["convert-core", "format-html", "format-markdown"], specifier = ">=2.150,<3" },
     { name = "fastapi", specifier = ">=0.115,<1.0" },
     { name = "langgraph-checkpoint-postgres", specifier = ">=2.0,<4.0" },

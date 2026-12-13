@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { extractKnowledgeCitationKeys } from "@/features/knowledge/ChatKnowledge";
 import { extractWebSources } from "@/lib/citations";
 
 describe("extractWebSources (Rare UI WebSearch citations)", () => {
@@ -26,5 +27,14 @@ describe("extractWebSources (Rare UI WebSearch citations)", () => {
     expect(sources).toHaveLength(5);
     expect(sources[0].title).toBe("Source 0");
     expect(sources[4].title).toBe("Source 4");
+  });
+});
+
+describe("extractKnowledgeCitationKeys", () => {
+  it("extracts single, grouped, and full-width citation keys without false positives", () => {
+    const keys = extractKnowledgeCitationKeys(
+      "杭州住宿费上限为 480 元 [K1]，例外见 [K2, K3] 及 【K4】；普通编号 K5 不在括号内。",
+    );
+    expect(Array.from(keys).sort()).toEqual(["K1", "K2", "K3", "K4"]);
   });
 });
