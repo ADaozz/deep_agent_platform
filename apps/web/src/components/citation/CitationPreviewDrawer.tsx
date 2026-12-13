@@ -3,6 +3,7 @@
 import { Brain, Download, ExternalLink, FileText, Globe, Loader2, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
+import { SourceBadgeIcon } from "@/components/citation/InlineCitationPill";
 import type { CitationRef } from "@/components/citation/types";
 import { DocxDocumentViewer } from "@/components/citation/viewers/DocxDocumentViewer";
 import { PdfDocumentViewer } from "@/components/citation/viewers/PdfDocumentViewer";
@@ -312,58 +313,52 @@ export function CitationPreviewDrawer({
         </div>
       </div>
 
-      {siblings.length > 1 && (() => {
-        const sameFile = siblings.every((s) => s.sourceName === siblings[0].sourceName);
-        const titleCounts = new Map<string, number>();
-        siblings.forEach((s) => {
-          const base = sameFile ? s.title : `${s.label} · ${s.title}`;
-          titleCounts.set(base, (titleCounts.get(base) ?? 0) + 1);
-        });
-        const seen = new Map<string, number>();
-        return (
-          <div
-            role="tablist"
-            aria-label="引用位置切换"
-            className="flex flex-wrap items-center gap-1 border-b border-neutral-200/70 px-4 py-2 dark:border-neutral-800/70"
-          >
-            {siblings.map((sib, idx) => {
-              const selected =
-                sib.id === citation.id &&
-                sib.sourceName === citation.sourceName &&
-                sib.location === citation.location;
-              const base = sameFile ? sib.title : `${sib.label} · ${sib.title}`;
-              const count = (seen.get(base) ?? 0) + 1;
-              seen.set(base, count);
-              const indexedBase = typeof sib.index === "number" ? `${sib.index} · ${base}` : base;
-              const chipText =
-                typeof sib.index !== "number" && (titleCounts.get(base) ?? 0) > 1
-                  ? `${base} (${count})`
-                  : indexedBase;
-              return (
-                <button
-                  key={`${sib.id}-${sib.sourceName}-${idx}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  title={`${sib.sourceName} · ${sib.title}`}
-                  onClick={() => {
-                    setLocalJumpNonce((n) => n + 1);
-                    onSelectSibling?.(sib);
-                  }}
+      {siblings.length > 1 && (
+        <div
+          role="tablist"
+          aria-label="引用位置切换"
+          className="flex flex-wrap items-center gap-1.5 border-b border-neutral-200/70 px-4 py-2 dark:border-neutral-800/70"
+        >
+          {siblings.map((sib, idx) => {
+            const selected =
+              sib.id === citation.id &&
+              sib.sourceName === citation.sourceName &&
+              sib.location === citation.location;
+            const displayIndex = typeof sib.index === "number" ? sib.index : idx + 1;
+            return (
+              <button
+                key={`${sib.id}-${sib.sourceName}-${idx}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                title={`${displayIndex} · ${sib.sourceName} · ${sib.title}`}
+                onClick={() => {
+                  setLocalJumpNonce((n) => n + 1);
+                  onSelectSibling?.(sib);
+                }}
+                className={cn(
+                  "inline-flex max-w-[186px] cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                  selected
+                    ? "border-foreground bg-foreground text-background"
+                    : "border-black/[0.06] bg-neutral-200/75 text-neutral-700 hover:bg-neutral-300/85 dark:border-white/[0.08] dark:bg-neutral-800/95 dark:text-neutral-200 dark:hover:bg-neutral-700/95",
+                )}
+              >
+                <span
+                  data-slot="citation-index"
                   className={cn(
-                    "max-w-[200px] truncate rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
-                    selected
-                      ? "bg-foreground text-background"
-                      : "bg-muted text-muted-foreground hover:text-foreground",
+                    "shrink-0 text-[10px] font-semibold tabular-nums",
+                    selected ? "opacity-85" : "opacity-75",
                   )}
                 >
-                  {chipText}
-                </button>
-              );
-            })}
-          </div>
-        );
-      })()}
+                  {displayIndex}
+                </span>
+                <SourceBadgeIcon citation={sib} size="sm" />
+                <span className="truncate">{sib.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {citation.kind === "web" ? (

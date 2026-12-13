@@ -216,26 +216,32 @@ describe("Unified inline citation pills, hover card, and direct original preview
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const refPage1 = evidenceToCitationRef(
-      {
-        file_id: "file_long_md",
-        filename: "观测纪事.md",
-        location: "第一章 · 行 10",
-        text: "[G-001-010] 第一章总则：北岬站点正式口径以唯一提交事件为准（口令 ORCHID-91）。",
-        key: "K1",
-      },
-      "K1",
-    );
-    const refPage3 = evidenceToCitationRef(
-      {
-        file_id: "file_long_md",
-        filename: "观测纪事.md",
-        location: "第三章 · 行 145",
-        text: "[G-003-145] 第三章复核条款：跨窗口汇总前必须核对隔离批次恢复记录（规则 REV-309）。",
-        key: "K2",
-      },
-      "K2",
-    );
+    const refPage1: CitationRef = {
+      ...evidenceToCitationRef(
+        {
+          file_id: "file_long_md",
+          filename: "观测纪事.md",
+          location: "第一章 · 行 10",
+          text: "[G-001-010] 第一章总则：北岬站点正式口径以唯一提交事件为准（口令 ORCHID-91）。",
+          key: "K1",
+        },
+        "K1",
+      ),
+      index: 1,
+    };
+    const refPage3: CitationRef = {
+      ...evidenceToCitationRef(
+        {
+          file_id: "file_long_md",
+          filename: "观测纪事.md",
+          location: "第三章 · 行 145",
+          text: "[G-003-145] 第三章复核条款：跨窗口汇总前必须核对隔离批次恢复记录（规则 REV-309）。",
+          key: "K2",
+        },
+        "K2",
+      ),
+      index: 2,
+    };
 
     function StatefulDrawer() {
       const [active, setActive] = React.useState<CitationRef>(refPage1);
@@ -257,14 +263,18 @@ describe("Unified inline citation pills, hover card, and direct original preview
     expect(container.querySelector('[data-text-page="1"]')).not.toBeNull();
     expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("ORCHID-91");
 
-    // Click the second top tab -> jumps straight to Page 3 and highlights REV-309 without re-fetching!
-    await user.click(screen.getByRole("tab", { name: "第三章 · 行 145" }));
+    // Click the second top tab (styled identically to inline pills: "2 观测纪事") -> jumps straight to Page 3!
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs[0]).toHaveTextContent("1观测纪事");
+    expect(tabs[1]).toHaveTextContent("2观测纪事");
+    expect(tabs[0].querySelector("svg")).not.toBeNull();
+    await user.click(tabs[1]);
     await waitFor(() => expect(container.querySelector('[data-text-page="3"]')).not.toBeNull());
     expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("REV-309");
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // Click the first top tab again -> jumps straight back to Page 1 and highlights ORCHID-91.
-    await user.click(screen.getByRole("tab", { name: "第一章 · 行 10" }));
+    await user.click(tabs[0]);
     await waitFor(() => expect(container.querySelector('[data-text-page="1"]')).not.toBeNull());
     expect(container.querySelector('[data-citation-highlight="true"]')?.textContent).toContain("ORCHID-91");
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -360,11 +370,16 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
       </div>,
     );
 
-    // Inline pills carry per-answer sequence badges 1, 2, 3, 4, 5 in reading order.
-    const indexBadges = Array.from(container.querySelectorAll('[data-slot="citation-index"]')).map(
-      (el) => el.textContent,
-    );
-    expect(indexBadges).toEqual(["1", "2", "3", "4", "5"]);
+    // Inline pills carry leading per-answer sequence numbers 1..5 AND keep the file icon intact.
+    const pills = Array.from(container.querySelectorAll('[data-slot="inline-citation-pill"]'));
+    expect(pills.map((p) => p.querySelector('[data-slot="citation-index"]')?.textContent)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+    expect(pills.every((p) => p.querySelector("svg") !== null)).toBe(true);
 
     // Footer groups K2 + K1 into a single 差旅制度.docx bubble (2处), shows 2 files + ··· +2 pill.
     const footer = container.querySelector('[data-slot="citation-footer-bar"]')!;

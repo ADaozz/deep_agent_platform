@@ -144,19 +144,15 @@ export function InlineCitationPill({
           className,
         )}
       >
-        {showNumberBadge ? (
+        {showNumberBadge && (
           <span
             data-slot="citation-index"
-            className={cn(
-              "inline-flex size-3.5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold tabular-nums leading-none",
-              badgeTone(primary),
-            )}
+            className="shrink-0 text-[10px] font-semibold tabular-nums opacity-75"
           >
             {primary.index}
           </span>
-        ) : (
-          <SourceBadgeIcon citation={primary} size="sm" />
         )}
+        <SourceBadgeIcon citation={primary} size="sm" />
         <span className="truncate">{isSourcePill ? primary.sourceName : primary.label}</span>
         {extraCount > 0 && (
           <span className="shrink-0 tabular-nums opacity-70">
