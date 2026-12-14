@@ -126,6 +126,7 @@ GROUP_SAFE_MEMORY_POLICY = MemoryPolicy(
 )
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9_\u4e00-\u9fff-]+)")
+_ALL_MENTION_TOKENS = frozenset({"全体", "所有人", "全体成员", "all", "everyone", "channel", "团队", "team", "群组"})
 
 
 @dataclass(frozen=True)
@@ -272,6 +273,12 @@ def resolve_group_routing(
         seen_ids: set[str] = set()
         for token in mentions:
             t_cf = token.casefold()
+            if t_cf in _ALL_MENTION_TOKENS:
+                for agent in enabled_agents:
+                    if agent.agent_id not in seen_ids:
+                        seen_ids.add(agent.agent_id)
+                        matched_agents.append(agent)
+                continue
             for agent in enabled_agents:
                 if agent.agent_id in seen_ids:
                     continue

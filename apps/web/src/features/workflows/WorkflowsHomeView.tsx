@@ -3,12 +3,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
-  Archive,
-  ArchiveRestore,
   Clock,
   Loader2,
-  Pin,
-  PinOff,
   Plus,
   Search,
   ShieldAlert,
@@ -18,6 +14,8 @@ import {
 } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { ListPagination } from "@/components/ui/list-pagination";
+import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
 import {
   type AuthSession,
   type WorkflowDSL,
@@ -111,8 +109,14 @@ export function WorkflowsHomeView({
   );
   const [creating, setCreating] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [actionError, setActionError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const restoredScrollRef = useRef(false);
 
   const {
@@ -229,8 +233,27 @@ export function WorkflowsHomeView({
     }
   };
 
-  const handleToggleArchive = async (e: React.MouseEvent, wf: WorkflowItem) => {
-    e.stopPropagation();
+  useEffect(() => {
+    setPage(1);
+  }, [query, filter, pageSize]);
+
+  useEffect(() => {
+    if (!renamingId) return;
+    const id = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [renamingId]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredWorkflows.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const pagedWorkflows = useMemo(
+    () => filteredWorkflows.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredWorkflows, safePage, pageSize],
+  );
+
+  const handleToggleArchive = async (wf: WorkflowItem) => {
     if (mutatingId) return;
     setMutatingId(wf.workflow_id);
     setActionError(null);
@@ -247,6 +270,31 @@ export function WorkflowsHomeView({
           : err instanceof Error
             ? err.message
             : "操作失败，请稍后重试",
+      );
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const commitRename = async (wf: WorkflowItem) => {
+    const next = draftName.trim();
+    setRenamingId(null);
+    if (!next || next === wf.name) return;
+    setMutatingId(wf.workflow_id);
+    setActionError(null);
+    try {
+      await workflowsApi(session).patchDraft(wf.workflow_id, [{ op: "set_metadata", name: next }]);
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
+      ]);
+    } catch (err) {
+      setActionError(
+        isForbiddenError(err)
+          ? "仅工作流创建者或管理员可重命名该工作流。"
+          : err instanceof Error
+            ? err.message
+            : "重命名失败，请稍后重试",
       );
     } finally {
       setMutatingId(null);
@@ -409,127 +457,154 @@ export function WorkflowsHomeView({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
-              {filteredWorkflows.map((wf) => {
-                const isPinned = pinnedSet.has(wf.workflow_id);
-                const defStatus = deriveDefinitionStatus(wf);
-                const nodeCount = wf.node_count ?? (wf.draft_dsl?.nodes?.length ?? 0);
-                const scheduleBrief = formatScheduleBrief(wf);
-                const waitingCount = wf.waiting_human_count ?? 0;
-                const activeCount = wf.active_run_count ?? 0;
-                const latestRunInfo = wf.latest_run_status ? workflowStatusMeta(wf.latest_run_status) : null;
-                const latestRunTime = formatRelativeActivity(wf.latest_run_at);
+            <>
+              <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
+                {pagedWorkflows.map((wf) => {
+                  const isPinned = pinnedSet.has(wf.workflow_id);
+                  const isRenaming = renamingId === wf.workflow_id;
+                  const menuActive = openMenuId === wf.workflow_id;
+                  const defStatus = deriveDefinitionStatus(wf);
+                  const nodeCount = wf.node_count ?? (wf.draft_dsl?.nodes?.length ?? 0);
+                  const scheduleBrief = formatScheduleBrief(wf);
+                  const waitingCount = wf.waiting_human_count ?? 0;
+                  const activeCount = wf.active_run_count ?? 0;
+                  const latestRunInfo = wf.latest_run_status ? workflowStatusMeta(wf.latest_run_status) : null;
+                  const latestRunTime = formatRelativeActivity(wf.latest_run_at);
 
-                return (
-                  <div
-                    key={wf.workflow_id}
-                    data-testid={`workflow-list-item-${wf.workflow_id}`}
-                    data-definition-status={defStatus}
-                    data-schedule-status={wf.schedule_status ?? "none"}
-                    data-latest-run-status={wf.latest_run_status ?? "none"}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectWorkflow(wf.workflow_id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onSelectWorkflow(wf.workflow_id);
-                      }
-                    }}
-                    className="group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-foreground/[0.03] focus-visible:bg-foreground/[0.04] focus-visible:outline-none"
-                  >
-                    <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-foreground/[0.05] text-foreground/75">
-                      <Workflow className="size-4" />
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="truncate text-[15px] font-medium text-foreground">{wf.name}</span>
-                        {isPinned && !wf.archived && (
-                          <Pin aria-label="已置顶" className="size-3 shrink-0 text-muted-foreground/70" />
-                        )}
-                        {/* Definition status (distinct from schedule & run status) */}
-                        <span className="text-[11px] text-muted-foreground">
-                          {defStatus === "archived"
-                            ? "已归档"
-                            : defStatus === "published"
-                              ? `已发布 v${wf.latest_version_num}`
-                              : "草稿"}
-                        </span>
-                        {/* Lightweight active / waiting hint ONLY when active */}
-                        {waitingCount > 0 ? (
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400">
-                            <ShieldCheck className="size-3.5" />
-                            <span>等待人工处理</span>
-                          </span>
-                        ) : activeCount > 0 ? (
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
-                            <Loader2 className="size-3 animate-spin" />
-                            <span>执行中</span>
-                          </span>
-                        ) : null}
+                  return (
+                    <div
+                      key={wf.workflow_id}
+                      data-testid={`workflow-list-item-${wf.workflow_id}`}
+                      data-definition-status={defStatus}
+                      data-schedule-status={wf.schedule_status ?? "none"}
+                      data-latest-run-status={wf.latest_run_status ?? "none"}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (!isRenaming) onSelectWorkflow(wf.workflow_id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (isRenaming) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectWorkflow(wf.workflow_id);
+                        }
+                      }}
+                      className={`group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl focus-visible:bg-foreground/[0.04] focus-visible:outline-none ${
+                        menuActive ? "bg-foreground/[0.04]" : "hover:bg-foreground/[0.03]"
+                      }`}
+                    >
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-foreground/[0.05] text-foreground/75">
+                        <Workflow className="size-4" />
                       </div>
 
-                      <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                        {wf.description || "暂无描述"}
-                      </p>
-
-                      {/* Metadata line: Node count · Schedule/Trigger status · Latest run status & time */}
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground/80">
-                        <span>{nodeCount} 个节点</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1">
-                          {wf.schedule_status === "active" && <Clock className="size-3 text-indigo-500/80" />}
-                          {scheduleBrief}
-                        </span>
-                        {latestRunInfo && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className={latestRunInfo.tone}>
-                              最近执行：{latestRunInfo.label}
-                              {latestRunTime ? ` (${latestRunTime})` : ""}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100">
-                        {!wf.archived && (
-                          <button
-                            type="button"
-                            title={isPinned ? "取消置顶" : "置顶到侧边栏"}
-                            aria-label={isPinned ? `取消置顶 ${wf.name}` : `置顶 ${wf.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onTogglePin(wf.workflow_id);
-                            }}
-                            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                          >
-                            {isPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          title={wf.archived ? "恢复工作流" : "归档工作流"}
-                          aria-label={wf.archived ? `恢复 ${wf.name}` : `归档 ${wf.name}`}
-                          disabled={mutatingId === wf.workflow_id}
-                          onClick={(e) => void handleToggleArchive(e, wf)}
-                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
-                        >
-                          {wf.archived ? (
-                            <ArchiveRestore className="size-3.5" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          {isRenaming ? (
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              aria-label="重命名工作流"
+                              value={draftName}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setDraftName(e.target.value)}
+                              onBlur={() => void commitRename(wf)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitRename(wf);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setRenamingId(null);
+                                  setDraftName(wf.name);
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-0.5 text-[15px] font-medium text-foreground outline-none focus:border-foreground/40"
+                            />
                           ) : (
-                            <Archive className="size-3.5" />
+                            <span className="truncate text-[15px] font-medium text-foreground">{wf.name}</span>
                           )}
-                        </button>
+                          {/* Definition status (distinct from schedule & run status) */}
+                          <span className="text-[11px] text-muted-foreground">
+                            {defStatus === "archived"
+                              ? "已归档"
+                              : defStatus === "published"
+                                ? `已发布 v${wf.latest_version_num}`
+                                : "草稿"}
+                          </span>
+                          {/* Lightweight active / waiting hint ONLY when active */}
+                          {waitingCount > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                              <ShieldCheck className="size-3.5" />
+                              <span>等待人工处理</span>
+                            </span>
+                          ) : activeCount > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                              <Loader2 className="size-3 animate-spin" />
+                              <span>执行中</span>
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                          {wf.description || "暂无描述"}
+                        </p>
+
+                        {/* Metadata line: Node count · Schedule/Trigger status · Latest run status & time */}
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground/80">
+                          <span>{nodeCount} 个节点</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1">
+                            {wf.schedule_status === "active" && <Clock className="size-3 text-indigo-500/80" />}
+                            {scheduleBrief}
+                          </span>
+                          {latestRunInfo && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className={latestRunInfo.tone}>
+                                最近执行：{latestRunInfo.label}
+                                {latestRunTime ? ` (${latestRunTime})` : ""}
+                              </span>
+                            </>
+                          )}
+                        </div>
                       </div>
+
+                      {!isRenaming && (
+                        <ListRowActionMenu
+                          itemId={wf.workflow_id}
+                          itemName={wf.name}
+                          itemLabel="工作流"
+                          isPinned={isPinned}
+                          isArchived={wf.archived}
+                          disabled={mutatingId === wf.workflow_id}
+                          onTogglePin={() => onTogglePin(wf.workflow_id)}
+                          onStartRename={() => {
+                            setDraftName(wf.name);
+                            setRenamingId(wf.workflow_id);
+                          }}
+                          onToggleArchive={() => void handleToggleArchive(wf)}
+                          onMenuOpenChange={(open) => setOpenMenuId(open ? wf.workflow_id : null)}
+                        />
+                      )}
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+
+              <ListPagination
+                totalItems={filteredWorkflows.length}
+                page={safePage}
+                pageSize={pageSize}
+                onPageChange={(nextPage) => {
+                  setPage(nextPage);
+                  scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onPageSizeChange={(nextSize) => setPageSize(nextSize)}
+                testId="workflows-pagination"
+              />
+            </>
           )}
         </div>
       </div>

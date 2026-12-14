@@ -55,7 +55,7 @@ import { FitWorkflow, WorkflowOverview, type ViewportControlMode } from "./Workf
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { collectInputs } from "./WorkflowInputs";
 import { WorkflowHighlightContext, WorkflowNodeCard, type FlowNodeData } from "./WorkflowNodeCard";
-import { WorkflowNodeInspector } from "./WorkflowNodeInspector";
+import { WorkflowNodeInspector, type WorkflowInspectorSectionTab } from "./WorkflowNodeInspector";
 import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
   addStep,
@@ -113,6 +113,7 @@ interface FlowEdgeData extends Record<string, unknown> {
   branchLabel?: string;
   edgeKind?: WorkflowEdgeKind;
   maxIterations?: number;
+  flowState?: "idle" | "running" | "waiting" | "completed" | "failed" | "skipped" | "loop_back";
   highlighted?: boolean;
   dimmed?: boolean;
   readOnly?: boolean;
@@ -150,11 +151,32 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
     highlightSet && edgeData && !highlightSet.edgeIndices.has(edgeData.edgeIndex),
   );
   const isHighlighted = Boolean(edgeHighlighted || props.selected);
+  const flowState = edgeData?.flowState ?? (isLoopBack ? "loop_back" : "idle");
   const edgeStyle = {
     ...props.style,
     ...(isHighlighted ? { stroke: "#6366f1", strokeWidth: 2.25 } : {}),
     ...(edgeDimmed ? { opacity: 0.2 } : {}),
   };
+  const showFlowOverlay = !edgeDimmed && flowState !== "skipped";
+  const flowStroke = isHighlighted
+    ? "#818cf8"
+    : isLoopBack
+      ? "#a78bfa"
+      : flowState === "running"
+        ? "#818cf8"
+        : flowState === "completed"
+          ? "#34d399"
+          : flowState === "waiting"
+            ? "#fbbf24"
+            : flowState === "failed"
+              ? "#f87171"
+              : "var(--wf-edge-flow-idle)";
+  const flowSpeedClass =
+    flowState === "running" || isHighlighted
+      ? "wf-edge-flow-fast"
+      : flowState === "completed" || flowState === "waiting" || isLoopBack
+        ? "wf-edge-flow-medium"
+        : "wf-edge-flow-calm";
   // Condition CASE labels already live inside the aligned CASE rows on the card;
   // only show explicit edge pill for loop_back or when selected/hovered.
   const displayLabel = isLoopBack
@@ -176,6 +198,19 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
         markerEnd={props.markerEnd}
         interactionWidth={22}
       />
+      {showFlowOverlay && (
+        <path
+          d={edgePath}
+          fill="none"
+          data-testid={`wf-edge-flow-${edgeData?.edgeIndex ?? props.id}`}
+          className={`wf-edge-flow-overlay ${flowSpeedClass}`}
+          style={{
+            stroke: flowStroke,
+            strokeWidth: isHighlighted || flowState === "running" ? 2.5 : 2,
+            pointerEvents: "none",
+          }}
+        />
+      )}
       <EdgeLabelRenderer>
         <div
           style={{
@@ -343,6 +378,10 @@ export function WorkflowCanvasDrawer({
   const [activeTab, setActiveTab] = useState<"inspector" | "state" | "runs" | "versions" | "schedules" | null>(
     initialRunId ? "runs" : null,
   );
+  const [inspectorSectionReq, setInspectorSectionReq] = useState<{
+    tab: WorkflowInspectorSectionTab;
+    seq: number;
+  } | null>(null);
   const [newStateKey, setNewStateKey] = useState("");
   const [newStateType, setNewStateType] = useState<NonNullable<WorkflowStateFieldSpec["type"]>>("string");
   const [newStateReducer, setNewStateReducer] = useState<NonNullable<WorkflowStateFieldSpec["reducer"]>>("replace");
@@ -640,6 +679,19 @@ export function WorkflowCanvasDrawer({
       const failedFlow = srcStatus === "COMPLETED" && tgtStatus === "FAILED";
       const completedFlow = srcStatus === "COMPLETED" && tgtStatus === "COMPLETED";
       const isLoopBack = e.edge_kind === "loop_back";
+      const flowState: FlowEdgeData["flowState"] = isLoopBack
+        ? "loop_back"
+        : activeFlow
+          ? "running"
+          : waitingFlow
+            ? "waiting"
+            : failedFlow
+              ? "failed"
+              : completedFlow
+                ? "completed"
+                : tgtStatus === "SKIPPED"
+                  ? "skipped"
+                  : "idle";
       const branch =
         srcNode?.type === "condition"
           ? (branchOf(e.condition_label) ?? conditionBranchesOf(srcNode)[0]?.id ?? "true")
@@ -651,7 +703,7 @@ export function WorkflowCanvasDrawer({
         sourceHandle: branch,
         target: e.target,
         type: "workflowEdge",
-        animated: activeFlow || isLoopBack,
+        animated: false,
         label: labelText,
         data: {
           edgeIndex: idx,
@@ -659,6 +711,7 @@ export function WorkflowCanvasDrawer({
           branchLabel: labelText,
           edgeKind: e.edge_kind ?? "normal",
           maxIterations: e.max_iterations,
+          flowState,
           readOnly,
           onInsert: (edgeIndex: number) => setStepPicker({ edgeIndex }),
           onRemove: handleRemoveEdgeAt,
@@ -1526,7 +1579,7 @@ export function WorkflowCanvasDrawer({
             ref={rightInspectorRef}
             aria-label="工作流详情"
             data-wf-canvas-overlay="true"
-            className="absolute inset-y-0 right-0 z-20 flex w-[min(23rem,92%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[340px]"
+            className="absolute inset-y-0 right-0 z-20 flex w-[min(27rem,94%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[420px] @[1280px]:w-[440px]"
           >
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-2 text-sm font-medium">
               {{ inspector: "节点配置", state: "共享状态", runs: "运行历史", versions: "版本管理", schedules: "定时配置" }[activeTab]}
@@ -1684,6 +1737,7 @@ export function WorkflowCanvasDrawer({
                   nodeIssues={validationSummary.byNode.get(selectedSpec.id) ?? []}
                   selectedRunNode={selectedRunNode}
                   selectedRunId={resolvedRunId}
+                  requestedSectionTab={inspectorSectionReq}
                   onUpdateNode={updateSelectedNode}
                   onCommitDsl={commitDsl}
                   onSelectNode={handleFocusNode}
@@ -1755,6 +1809,10 @@ export function WorkflowCanvasDrawer({
                               onClick={() => {
                                 setSelectedNodeId(nr.node_id);
                                 setActiveTab("inspector");
+                                setInspectorSectionReq((prev) => ({
+                                  tab: "execution",
+                                  seq: (prev?.seq ?? 0) + 1,
+                                }));
                               }}
                               className="w-full cursor-pointer rounded-xl border border-border/70 bg-muted/20 px-2.5 py-2 text-left transition-colors hover:border-indigo-500/40 hover:bg-muted/40"
                             >

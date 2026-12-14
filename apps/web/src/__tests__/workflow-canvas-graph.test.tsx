@@ -326,8 +326,10 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       expect(savedDsls.at(-1)?.state_schema?.draft).toBeDefined();
     });
 
-    // Click condition node and add an ELIF branch
+    // Click condition node, confirm redundant ELSE info banner is removed, and add an ELIF branch
     fireEvent.click(screen.getByTestId("wf-node-gate"));
+    const condBuilder = await screen.findByTestId("workflow-condition-builder");
+    expect(condBuilder).not.toHaveTextContent("以上条件均不满足时执行默认分支");
     fireEvent.click(screen.getByRole("button", { name: /添加 ELIF 多路分支/ }));
 
     await waitFor(() => {
@@ -498,10 +500,12 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(kbBinding);
     expect(await screen.findByDisplayValue("知识检索")).toBeInTheDocument();
 
-    // Clicking LLM node opens inspector showing upstream bindings, NEXT STEP tree, and collapsible execution details
+    // Clicking LLM node opens 3-tab inspector showing upstream bindings & NEXT STEP on 基础设置,
+    // and real metrics on 执行详情 tab
     fireEvent.click(screen.getByTestId("wf-node-llm1"));
     expect(await screen.findByTestId("workflow-inspector-bindings")).toHaveTextContent("知识检索.output");
     expect(screen.getByTestId("workflow-next-step-section")).toHaveTextContent("最终输出");
+    fireEvent.click(screen.getByTestId("workflow-inspector-tab-execution"));
     expect(screen.getByTestId("workflow-node-execution-details")).toHaveTextContent("1.2k tokens · 842ms");
   });
 
@@ -659,11 +663,10 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       expect(screen.getByTestId("wf-node-metrics-parse")).toHaveTextContent("1 个文件");
     });
 
-    // Clicking output node reveals Execution Details with the HTML preview button
+    // Clicking output node and switching to 执行详情 tab reveals the HTML preview button
     fireEvent.click(screen.getByTestId("wf-node-deliver"));
-    const details = await screen.findByTestId("workflow-node-execution-details");
-    const summaryBtn = details.querySelector("summary");
-    if (summaryBtn) fireEvent.click(summaryBtn);
+    fireEvent.click(await screen.findByTestId("workflow-inspector-tab-execution"));
+    expect(await screen.findByTestId("workflow-node-execution-details")).toBeInTheDocument();
     expect(await screen.findByTestId("workflow-preview-html-btn")).toHaveTextContent("预览 HTML");
   });
 

@@ -25,7 +25,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
@@ -46,7 +46,6 @@ import {
 import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
 import {
   conditionPath,
-  Disclosure,
   fieldClass,
   MappingFields,
   Section,
@@ -54,6 +53,7 @@ import {
   TemplateField,
 } from "./WorkflowFields";
 import { InputDefinitions, reviewFields, reviewInputs } from "./WorkflowInputs";
+import { PythonCodeEditor } from "./PythonCodeEditor";
 import {
   branchOf,
   conditionBranchesOf,
@@ -626,11 +626,6 @@ function ConditionVisualEditor({
       >
         <Plus className="size-3.5" /> 添加 ELIF 多路分支
       </button>
-
-      <div className="rounded-lg bg-muted/35 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-muted-foreground">
-        <span className="mr-1.5 font-mono font-semibold text-foreground/80">ELSE</span>
-        以上条件均不满足时执行默认分支，可在下方「下一步」连接对应节点。
-      </div>
     </div>
   );
 }
@@ -671,9 +666,6 @@ function StructuredOutputSchemaEditor({
 
   return (
     <div className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-2.5" data-testid="llm-output-schema-editor">
-      <div className="text-[11px] text-muted-foreground">
-        声明结构化输出字段后，运行时自动校验 JSON，且每个字段可直接被下游条件与节点引用。
-      </div>
       {Object.entries(schema).map(([name, field]) => (
         <div
           key={name}
@@ -794,10 +786,7 @@ function LoopBackEdgeEditor({
   };
 
   return (
-    <Disclosure title={`循环回退${outgoingLoops.length ? ` (${outgoingLoops.length})` : ""}`}>
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
-        将当前节点执行结果回退至上游节点形成受控循环（如校验失败后自动定向修复），受最大轮数与停滞熔断保护。
-      </p>
+    <Section title={`循环回退${outgoingLoops.length ? ` (${outgoingLoops.length})` : ""}`}>
       {outgoingLoops.map(({ edge, idx }) => {
         const tgt = dsl.nodes.find((n) => n.id === edge.target);
         return (
@@ -919,7 +908,7 @@ function LoopBackEdgeEditor({
           </button>
         </div>
       )}
-    </Disclosure>
+    </Section>
   );
 }
 
@@ -1042,22 +1031,11 @@ const PARSE_MODE_OPTIONS: Array<{ value: NonNullable<WorkflowNodeSpec["parse_mod
 function HtmlArtifactPreviewModal({
   title,
   html,
-  dismiss,
 }: { title: string; html: string } & ModalComponentProps<void>) {
   return (
     <div className="flex h-[78vh] w-full flex-col gap-3">
-      <div className="flex items-center justify-between pr-8">
-        <div className="min-w-0">
-          <h3 className="truncate text-sm font-semibold text-foreground">{title}</h3>
-          <p className="text-[11px] text-muted-foreground">安全沙箱预览（交互式表单规则可直接在预览中校验）</p>
-        </div>
-        <button
-          type="button"
-          onClick={() => dismiss()}
-          className="rounded-lg border border-border px-2.5 py-1 text-xs hover:bg-muted"
-        >
-          关闭
-        </button>
+      <div className="min-w-0 pr-8">
+        <h3 className="truncate text-sm font-semibold text-foreground">{title}</h3>
       </div>
       <iframe
         title={title}
@@ -1100,6 +1078,14 @@ const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
 // Main Dify-style Node Inspector
 // ---------------------------------------------------------------------------
 
+export type WorkflowInspectorSectionTab = "basic" | "advanced" | "execution";
+
+const INSPECTOR_TABS: Array<{ id: WorkflowInspectorSectionTab; label: string }> = [
+  { id: "basic", label: "基础设置" },
+  { id: "advanced", label: "高级设置" },
+  { id: "execution", label: "执行详情" },
+];
+
 export function WorkflowNodeInspector({
   session,
   workflowId,
@@ -1111,6 +1097,7 @@ export function WorkflowNodeInspector({
   nodeIssues,
   selectedRunNode,
   selectedRunId,
+  requestedSectionTab,
   onUpdateNode,
   onCommitDsl,
   onSelectNode,
@@ -1131,6 +1118,7 @@ export function WorkflowNodeInspector({
   nodeIssues: LocalizedNodeIssue[];
   selectedRunNode: WorkflowNodeRunItem | null;
   selectedRunId?: string | null;
+  requestedSectionTab?: { tab: WorkflowInspectorSectionTab; seq: number } | null;
   onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
   onCommitDsl: (next: WorkflowDSL) => void;
   onSelectNode: (nodeId: string) => void;
@@ -1144,6 +1132,15 @@ export function WorkflowNodeInspector({
   const Icon = nodeTypeIcon(spec.type);
   const modal = useModalHost();
   const [customToolInput, setCustomToolInput] = useState(false);
+  const [sectionTab, setSectionTab] = useState<WorkflowInspectorSectionTab>(
+    requestedSectionTab?.tab ?? "basic",
+  );
+
+  useEffect(() => {
+    if (requestedSectionTab?.tab) {
+      setSectionTab(requestedSectionTab.tab);
+    }
+  }, [requestedSectionTab?.tab, requestedSectionTab?.seq]);
 
   const { data: models = [] } = useQuery({
     queryKey: ["workflow-inspector-models", session.tenantId],
@@ -1220,54 +1217,123 @@ export function WorkflowNodeInspector({
     [spec.type, spec.response_format, spec.output_schema, scopedVariables],
   );
 
+  const hasExecutionRecord = Boolean(
+    selectedRunNode &&
+      (selectedRunNode.status !== "PENDING" ||
+        selectedRunNode.attempt > 0 ||
+        (selectedRunNode.logs?.length ?? 0) > 0),
+  );
+  const hasAdvancedConfig = Boolean(
+    hasLoopEdges ||
+      spec.temperature != null ||
+      (spec.failure_policy && spec.failure_policy.on_error !== "fail") ||
+      Object.keys(spec.state_updates ?? {}).length > 0 ||
+      Object.keys(spec.input_mapping ?? {}).length > 0,
+  );
+  const executionDotClass = !hasExecutionRecord || !selectedRunNode
+    ? null
+    : selectedRunNode.status === "FAILED"
+      ? "bg-rose-500"
+      : selectedRunNode.status === "RUNNING"
+        ? "bg-indigo-500 animate-pulse"
+        : selectedRunNode.status === "WAITING_APPROVAL" || selectedRunNode.status === "WAITING_INPUT"
+          ? "bg-amber-500"
+          : selectedRunNode.status === "COMPLETED"
+            ? "bg-emerald-500"
+            : "bg-muted-foreground/60";
+
   return (
     <div className="space-y-4">
-      <fieldset key={spec.id} disabled={readOnly} className="min-w-0">
-        <div className="space-y-4">
-          {/* Dify-style Node Header */}
-          <div className="flex items-start gap-2.5 border-b border-border/60 pb-3">
-            <div
-              className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
-            >
-              <Icon className="size-4" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <input
-                type="text"
-                aria-label="节点名称"
-                value={spec.title ?? ""}
-                placeholder={nodeLabels[spec.type]}
-                onChange={(e) => onUpdateNode({ title: e.target.value })}
-                className="w-full rounded-md border border-transparent bg-transparent px-1 py-0.5 text-[13px] font-semibold text-foreground outline-none transition-colors hover:border-border/70 hover:bg-muted/40 focus:border-indigo-500/70 focus:bg-background"
-              />
-              <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
-                <span>{nodeLabels[spec.type]}</span>
-                <span className="opacity-40">·</span>
-                <span className="font-mono text-[10px] opacity-75">{spec.id}</span>
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {selectedRunNode?.status === "FAILED" && (
-                <button
-                  type="button"
-                  title="重试该节点"
-                  onClick={() => onResumeFailed(spec.id)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-destructive/10 px-2 py-1 text-[11px] text-destructive hover:bg-destructive/20"
-                >
-                  <RotateCcw className="size-3" /> 重试
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label="删除节点"
-                title="删除节点"
-                onClick={() => onDeleteNode(spec.id)}
-                className="rounded-lg p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-              >
-                <Trash2 className="size-3.5" />
-              </button>
+      {/* Dify-style Node Header */}
+      <div className="space-y-3 border-b border-border/60 pb-3">
+        <div className="flex items-start gap-2.5">
+          <div
+            className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
+          >
+            <Icon className="size-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <input
+              type="text"
+              aria-label="节点名称"
+              disabled={readOnly}
+              value={spec.title ?? ""}
+              placeholder={nodeLabels[spec.type]}
+              onChange={(e) => onUpdateNode({ title: e.target.value })}
+              className="w-full rounded-md border border-transparent bg-transparent px-1 py-0.5 text-[13.5px] font-semibold text-foreground outline-none transition-colors hover:border-border/70 hover:bg-muted/40 focus:border-indigo-500/70 focus:bg-background disabled:opacity-70"
+            />
+            <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+              <span>{nodeLabels[spec.type]}</span>
+              <span className="opacity-40">·</span>
+              <span className="font-mono text-[10px] opacity-75">{spec.id}</span>
             </div>
           </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {selectedRunNode?.status === "FAILED" && (
+              <button
+                type="button"
+                title="重试该节点"
+                onClick={() => onResumeFailed(spec.id)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-destructive/10 px-2 py-1 text-[11px] text-destructive hover:bg-destructive/20"
+              >
+                <RotateCcw className="size-3" /> 重试
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="删除节点"
+              title="删除节点"
+              disabled={readOnly}
+              onClick={() => onDeleteNode(spec.id)}
+              className="cursor-pointer rounded-lg p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 className="size-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Unified 3-Tab Switcher for ALL Node Types: 基础设置 / 高级设置 / 执行详情 */}
+        <div
+          role="tablist"
+          aria-label="节点配置分组"
+          data-testid="workflow-inspector-tabs"
+          className="grid grid-cols-3 gap-1 rounded-xl border border-border/65 bg-muted/40 p-1"
+        >
+          {INSPECTOR_TABS.map((tab) => {
+            const active = sectionTab === tab.id;
+            const dotClass =
+              tab.id === "basic" && errorIssues.length > 0
+                ? "bg-amber-500"
+                : tab.id === "advanced" && hasAdvancedConfig
+                  ? "bg-indigo-500"
+                  : tab.id === "execution"
+                    ? executionDotClass
+                    : null;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`workflow-inspector-tab-${tab.id}`}
+                onClick={() => setSectionTab(tab.id)}
+                className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
+                  active
+                    ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {dotClass && <span className={`size-1.5 shrink-0 rounded-full ${dotClass}`} />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {sectionTab === "basic" && (
+        <fieldset key={`${spec.id}-basic`} disabled={readOnly} className="min-w-0">
+          <div className="space-y-4">
 
           {/* Concise validation summary (no large repeated warning cards) */}
           {errorIssues.length > 0 && (
@@ -1354,9 +1420,6 @@ export function WorkflowNodeInspector({
           {/* ===================== INPUT NODE ===================== */}
           {spec.type === "input" && (
             <div className="space-y-3">
-              <p className="rounded-xl border border-border/60 bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                配置工作流启动前需要用户填写的参数，所有下游节点均可通过「插入变量」引用。
-              </p>
               <InputDefinitions
                 session={session}
                 fields={dsl.inputs ?? {}}
@@ -1422,7 +1485,6 @@ export function WorkflowNodeInspector({
                 value={spec.instruction ?? ""}
                 onChange={(instruction) => onUpdateNode({ instruction })}
                 variables={scopedVariables}
-                hint="输入 / 或点击右上角「插入变量」引用输入、共享状态及上游节点结果"
                 placeholder="例如：请根据 {{inputs.topic}} 输出结构化分析结论…"
                 error={issueByField.get("instruction")}
               />
@@ -1465,27 +1527,12 @@ export function WorkflowNodeInspector({
           {/* ===================== CODE (DETERMINISTIC PYTHON) NODE ===================== */}
           {spec.type === "code" && (
             <div className="space-y-4">
-              <p className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] px-2.5 py-2 text-[11px] leading-relaxed text-foreground/85">
-                确定性安全 Python 沙箱（零 Token 消耗）：定义{" "}
-                <code className="font-mono text-[10px]">def main(inputs, nodes, state):</code>{" "}
-                并返回字典，适合归一化、规则校验、分诊与结果编译。
-              </p>
-              <Section
-                title="Python 代码"
-                required
-                hint="允许内置标准库：json, re, math, datetime, collections, itertools, statistics"
-                error={issueByField.get("code")}
-              >
-                <textarea
-                  aria-label="Python 代码"
-                  rows={10}
-                  spellCheck={false}
+              <Section title="Python 代码" required error={issueByField.get("code")}>
+                <PythonCodeEditor
                   value={spec.code ?? ""}
-                  onChange={(e) => onUpdateNode({ code: e.target.value })}
-                  placeholder={`def main(inputs, nodes, state):\n    return {"valid": True, "output": ""}`}
-                  className={`${fieldClass} resize-y font-mono text-[11px] leading-relaxed ${
-                    issueByField.get("code") ? "border-destructive/75" : ""
-                  }`}
+                  onChange={(code) => onUpdateNode({ code })}
+                  disabled={readOnly}
+                  hasError={Boolean(issueByField.get("code"))}
                 />
               </Section>
             </div>
@@ -1501,7 +1548,6 @@ export function WorkflowNodeInspector({
                 value={spec.file_source ?? ""}
                 onChange={(file_source) => onUpdateNode({ file_source })}
                 variables={scopedVariables}
-                hint="引用「输入」节点的文件变量（如 {{inputs.template_file}}），支持 Excel / CSV / PDF / Word / PPT / Markdown / JSON"
                 placeholder="例如：{{inputs.template_file}}"
                 error={issueByField.get("file_source")}
               />
@@ -1520,7 +1566,6 @@ export function WorkflowNodeInspector({
 
               <Section
                 title="固定绑定资料库文件（可选）"
-                hint="未通过运行时输入传文件时，可直接固定解析资料库中的模板或文档"
                 actions={
                   <button
                     type="button"
@@ -1579,7 +1624,6 @@ export function WorkflowNodeInspector({
                 value={spec.query ?? ""}
                 onChange={(query) => onUpdateNode({ query })}
                 variables={scopedVariables}
-                hint="选择要用于知识检索的上游变量，或直接输入关键词"
                 placeholder="例如：{{inputs.question}}"
                 error={issueByField.get("query")}
               />
@@ -1746,7 +1790,6 @@ export function WorkflowNodeInspector({
                 value={spec.review_prompt ?? ""}
                 onChange={(review_prompt) => onUpdateNode({ review_prompt })}
                 variables={scopedVariables}
-                hint="执行到此处时流程将暂停，向审批人展示以下内容等待确认或填写表单"
                 placeholder="例如：请确认以下方案细节：\n{{nodes.gen.output}}"
               />
               <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
@@ -1804,11 +1847,10 @@ export function WorkflowNodeInspector({
                 value={spec.instruction ?? ""}
                 onChange={(instruction) => onUpdateNode({ instruction })}
                 variables={scopedVariables}
-                hint="整理上游结果，汇合多条分支后可在此同时插入两边变量"
                 placeholder="例如：结合 {{nodes.a.output}} 与 {{nodes.b.output}} 生成最终交付报告…"
               />
 
-              <Section title="输出文件名" hint="可选，留空时按工作流名称自动生成">
+              <Section title="输出文件名">
                 <input
                   type="text"
                   className={fieldClass}
@@ -1994,103 +2036,119 @@ export function WorkflowNodeInspector({
               </div>
             </div>
           )}
+          </div>
+        </fieldset>
+      )}
 
-          {/* ===================== COLLAPSIBLE ADVANCED SETTINGS ===================== */}
-          {spec.type !== "input" && (
-            <Disclosure title="高级设置" defaultOpen={hasLoopEdges}>
-              <LoopBackEdgeEditor
-                dsl={dsl}
-                spec={spec}
-                variables={scopedVariables}
-                onCommitDsl={onCommitDsl}
-              />
-              {spec.type === "llm" && (
-                <Section title="采样温度（Temperature）" hint="留空使用模型默认；0 更确定，1 更有创造性">
-                  <input
-                    type="number"
-                    min={0}
-                    max={2}
-                    step={0.1}
-                    placeholder="默认"
-                    value={spec.temperature ?? ""}
-                    onChange={(e) =>
-                      onUpdateNode({
-                        temperature: e.target.value === "" ? null : Math.max(0, Math.min(2, Number(e.target.value))),
-                      })
-                    }
-                    className={fieldClass}
-                  />
+      {/* ===================== TAB 2: ADVANCED SETTINGS ===================== */}
+      {sectionTab === "advanced" && (
+        <fieldset key={`${spec.id}-advanced`} disabled={readOnly} className="min-w-0">
+          <div className="space-y-4" data-testid="workflow-inspector-advanced-panel">
+            {spec.type === "input" ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5 text-[11px] leading-relaxed text-muted-foreground">
+                  输入节点作为工作流起点，不包含循环回退或异常失败重试策略。
+                </div>
+                <Section title="节点标识（只读）">
+                  <div className="rounded-lg border border-border/70 bg-muted/30 px-2.5 py-1.5 font-mono text-[11px] text-foreground/85">
+                    {spec.id}
+                  </div>
                 </Section>
-              )}
-              {(spec.type === "llm" || spec.type === "tool" || spec.type === "code") && (
-                <Section title="异常失败策略">
-                  <SelectMenu
-                    ariaLabel="异常失败策略"
-                    value={spec.failure_policy?.on_error ?? "fail"}
-                    onChange={(val) =>
-                      onUpdateNode({
-                        failure_policy: {
-                          on_error: val as "fail" | "skip" | "fallback",
-                          fallback_value: spec.failure_policy?.fallback_value,
-                        },
-                      })
-                    }
-                    options={FAILURE_POLICY_OPTIONS}
-                    className="h-8 w-full text-xs"
-                  />
-                  {spec.failure_policy?.on_error === "fallback" && (
+              </div>
+            ) : (
+              <>
+                <LoopBackEdgeEditor
+                  dsl={dsl}
+                  spec={spec}
+                  variables={scopedVariables}
+                  onCommitDsl={onCommitDsl}
+                />
+                {spec.type === "llm" && (
+                  <Section title="采样温度（Temperature）">
                     <input
-                      type="text"
-                      placeholder="失败时返回的兜底内容…"
-                      value={String(spec.failure_policy.fallback_value ?? "")}
+                      type="number"
+                      min={0}
+                      max={2}
+                      step={0.1}
+                      placeholder="默认"
+                      value={spec.temperature ?? ""}
                       onChange={(e) =>
                         onUpdateNode({
-                          failure_policy: { on_error: "fallback", fallback_value: e.target.value },
+                          temperature: e.target.value === "" ? null : Math.max(0, Math.min(2, Number(e.target.value))),
                         })
                       }
                       className={fieldClass}
                     />
-                  )}
-                </Section>
-              )}
-              <MappingFields
-                title="写入共享状态（State Updates）"
-                values={spec.state_updates ?? {}}
-                variables={stateWriteVariables}
-                stringsOnly
-                onChange={(nextUpdates) =>
-                  onUpdateNode({
-                    state_updates: Object.fromEntries(
-                      Object.entries(nextUpdates).map(([k, v]) => [k, String(v ?? "")]),
-                    ),
-                  })
-                }
-              />
-              {(spec.type === "llm" || spec.type === "code" || spec.type === "output" || spec.type === "merge") && (
+                  </Section>
+                )}
+                {(spec.type === "llm" || spec.type === "tool" || spec.type === "code") && (
+                  <Section title="异常失败策略">
+                    <SelectMenu
+                      ariaLabel="异常失败策略"
+                      value={spec.failure_policy?.on_error ?? "fail"}
+                      onChange={(val) =>
+                        onUpdateNode({
+                          failure_policy: {
+                            on_error: val as "fail" | "skip" | "fallback",
+                            fallback_value: spec.failure_policy?.fallback_value,
+                          },
+                        })
+                      }
+                      options={FAILURE_POLICY_OPTIONS}
+                      className="h-8 w-full text-xs"
+                    />
+                    {spec.failure_policy?.on_error === "fallback" && (
+                      <input
+                        type="text"
+                        placeholder="失败时返回的兜底内容…"
+                        value={String(spec.failure_policy.fallback_value ?? "")}
+                        onChange={(e) =>
+                          onUpdateNode({
+                            failure_policy: { on_error: "fallback", fallback_value: e.target.value },
+                          })
+                        }
+                        className={fieldClass}
+                      />
+                    )}
+                  </Section>
+                )}
                 <MappingFields
-                  title="输入变量映射"
-                  values={spec.input_mapping ?? {}}
-                  variables={scopedVariables}
+                  title="写入共享状态（State Updates）"
+                  values={spec.state_updates ?? {}}
+                  variables={stateWriteVariables}
                   stringsOnly
-                  onChange={(nextMapping) =>
+                  onChange={(nextUpdates) =>
                     onUpdateNode({
-                      input_mapping: Object.fromEntries(
-                        Object.entries(nextMapping).map(([k, v]) => [k, String(v ?? "")]),
+                      state_updates: Object.fromEntries(
+                        Object.entries(nextUpdates).map(([k, v]) => [k, String(v ?? "")]),
                       ),
                     })
                   }
                 />
-              )}
-            </Disclosure>
-          )}
-        </div>
-      </fieldset>
+                {(spec.type === "llm" || spec.type === "code" || spec.type === "output" || spec.type === "merge") && (
+                  <MappingFields
+                    title="输入变量映射"
+                    values={spec.input_mapping ?? {}}
+                    variables={scopedVariables}
+                    stringsOnly
+                    onChange={(nextMapping) =>
+                      onUpdateNode({
+                        input_mapping: Object.fromEntries(
+                          Object.entries(nextMapping).map(([k, v]) => [k, String(v ?? "")]),
+                        ),
+                      })
+                    }
+                  />
+                )}
+              </>
+            )}
+          </div>
+        </fieldset>
+      )}
 
-      {/* ===================== COLLAPSIBLE REAL EXECUTION DETAILS ===================== */}
-      {selectedRunNode &&
-        (selectedRunNode.status !== "PENDING" ||
-          selectedRunNode.attempt > 0 ||
-          (selectedRunNode.logs?.length ?? 0) > 0) && (
+      {/* ===================== TAB 3: REAL EXECUTION DETAILS ===================== */}
+      {sectionTab === "execution" &&
+        (hasExecutionRecord && selectedRunNode ? (
           <NodeExecutionDetailsSection
             session={session}
             selectedRunNode={selectedRunNode}
@@ -2098,7 +2156,14 @@ export function WorkflowNodeInspector({
             metricSummary={metricSummary}
             onDownloadFile={onDownloadFile}
           />
-        )}
+        ) : (
+          <div
+            data-testid="workflow-node-execution-details"
+            className="rounded-xl border border-dashed border-border/75 bg-muted/20 px-4 py-8 text-center text-[11.5px] leading-relaxed text-muted-foreground"
+          >
+            当前节点尚无运行记录。点击顶部「试运行」或「正式运行」后，可在此查看执行状态、耗时、运行日志与输出摘要。
+          </div>
+        ))}
     </div>
   );
 }
@@ -2184,100 +2249,95 @@ function NodeExecutionDetailsSection({
     }
   };
 
-  return (
-    <div data-testid="workflow-node-execution-details">
-      <Disclosure
-        title={`执行详情 · ${workflowStatusMeta(selectedRunNode.status).label}${
-          selectedRunNode.attempt > 1 ? ` · 第 ${selectedRunNode.attempt} 轮` : ""
-        }`}
-        defaultOpen={
-          selectedRunNode.status === "FAILED" ||
-          selectedRunNode.status === "RUNNING" ||
-          selectedRunNode.status === "WAITING_APPROVAL" ||
-          selectedRunNode.status === "WAITING_INPUT"
-        }
-      >
-        <div className="space-y-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-muted-foreground">
-            <span className="font-mono">
-              {selectedRunId ? `Run #${selectedRunId.slice(-6)}` : `Attempt #${selectedRunNode.attempt}`}
-            </span>
-            {metricSummary && <span className="tabular-nums text-foreground/90">{metricSummary}</span>}
-          </div>
+  const statusMeta = workflowStatusMeta(selectedRunNode.status);
 
-          {/* Structured telemetry grid (only real available metrics) */}
-          {selectedRunNode.metrics && (
-            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted/40 p-2 text-[10.5px]">
-              {typeof selectedRunNode.metrics.duration_ms === "number" && (
-                <div>
-                  <div className="text-[10px] text-muted-foreground">执行耗时</div>
-                  <div className="font-medium tabular-nums text-foreground">
-                    {formatDurationMs(selectedRunNode.metrics.duration_ms)}
-                  </div>
-                </div>
-              )}
-              {typeof selectedRunNode.metrics.wait_duration_ms === "number" &&
-                selectedRunNode.metrics.wait_duration_ms > 0 && (
-                  <div>
-                    <div className="text-[10px] text-muted-foreground">人工等待</div>
-                    <div className="font-medium tabular-nums text-foreground">
-                      {formatDurationMs(selectedRunNode.metrics.wait_duration_ms)}
-                    </div>
-                  </div>
-                )}
-              {typeof selectedRunNode.metrics.result_count === "number" && (
-                <div>
-                  <div className="text-[10px] text-muted-foreground">检索命中</div>
-                  <div className="font-medium tabular-nums text-foreground">
-                    {selectedRunNode.metrics.result_count} 条
-                  </div>
-                </div>
-              )}
-              {selectedRunNode.metrics.model && (
-                <div className="col-span-2">
-                  <div className="text-[10px] text-muted-foreground">实际模型</div>
-                  <div className="truncate font-mono text-foreground">{selectedRunNode.metrics.model}</div>
-                </div>
-              )}
-              {selectedRunNode.metrics.usage && (
-                <>
-                  {typeof selectedRunNode.metrics.usage.input_tokens === "number" && (
-                    <div>
-                      <div className="text-[10px] text-muted-foreground">输入 Tokens</div>
-                      <div className="font-medium tabular-nums text-foreground">
-                        {formatTokenCount(selectedRunNode.metrics.usage.input_tokens)}
-                      </div>
-                    </div>
-                  )}
-                  {typeof selectedRunNode.metrics.usage.output_tokens === "number" && (
-                    <div>
-                      <div className="text-[10px] text-muted-foreground">输出 Tokens</div>
-                      <div className="font-medium tabular-nums text-foreground">
-                        {formatTokenCount(selectedRunNode.metrics.usage.output_tokens)}
-                      </div>
-                    </div>
-                  )}
-                  {typeof selectedRunNode.metrics.usage.cached_tokens === "number" &&
-                    selectedRunNode.metrics.usage.cached_tokens > 0 && (
-                      <div>
-                        <div className="text-[10px] text-muted-foreground">缓存 Tokens</div>
-                        <div className="font-medium tabular-nums text-foreground">
-                          {formatTokenCount(selectedRunNode.metrics.usage.cached_tokens)}
-                        </div>
-                      </div>
-                    )}
-                  {typeof selectedRunNode.metrics.usage.total_tokens === "number" && (
-                    <div>
-                      <div className="text-[10px] text-muted-foreground">总 Tokens</div>
-                      <div className="font-medium tabular-nums text-foreground">
-                        {formatTokenCount(selectedRunNode.metrics.usage.total_tokens)}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
+  const m = selectedRunNode.metrics;
+  const hasDetailedMetrics = Boolean(
+    m &&
+      ((typeof m.wait_duration_ms === "number" && m.wait_duration_ms > 0) ||
+        typeof m.result_count === "number" ||
+        Boolean(m.model) ||
+        Boolean(m.usage)),
+  );
+
+  return (
+    <div data-testid="workflow-node-execution-details" className="space-y-3 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/65 bg-muted/25 px-3 py-2">
+        <div className="flex items-center gap-2">
+          <span className={`font-medium ${statusMeta.tone}`}>
+            {statusMeta.label}
+            {selectedRunNode.attempt > 1 ? ` · 第 ${selectedRunNode.attempt} 轮` : ""}
+          </span>
+          <span className="font-mono text-[10px] text-muted-foreground">
+            {selectedRunId ? `Run #${selectedRunId.slice(-6)}` : `Attempt #${selectedRunNode.attempt}`}
+          </span>
+        </div>
+        {metricSummary && <span className="tabular-nums text-[10.5px] text-foreground/90">{metricSummary}</span>}
+      </div>
+
+      {/* Extra telemetry grid only when detailed metrics beyond header duration exist */}
+      {hasDetailedMetrics && m && (
+        <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted/40 p-2 text-[10.5px]">
+          {typeof m.wait_duration_ms === "number" && m.wait_duration_ms > 0 && (
+            <div>
+              <div className="text-[10px] text-muted-foreground">人工等待</div>
+              <div className="font-medium tabular-nums text-foreground">
+                {formatDurationMs(m.wait_duration_ms)}
+              </div>
             </div>
           )}
+          {typeof m.result_count === "number" && (
+            <div>
+              <div className="text-[10px] text-muted-foreground">检索命中</div>
+              <div className="font-medium tabular-nums text-foreground">
+                {m.result_count} 条
+              </div>
+            </div>
+          )}
+          {m.model && (
+            <div className="col-span-2">
+              <div className="text-[10px] text-muted-foreground">实际模型</div>
+              <div className="truncate font-mono text-foreground">{m.model}</div>
+            </div>
+          )}
+          {m.usage && (
+            <>
+              {typeof m.usage.input_tokens === "number" && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">输入 Tokens</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {formatTokenCount(m.usage.input_tokens)}
+                  </div>
+                </div>
+              )}
+              {typeof m.usage.output_tokens === "number" && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">输出 Tokens</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {formatTokenCount(m.usage.output_tokens)}
+                  </div>
+                </div>
+              )}
+              {typeof m.usage.cached_tokens === "number" && m.usage.cached_tokens > 0 && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">缓存 Tokens</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {formatTokenCount(m.usage.cached_tokens)}
+                  </div>
+                </div>
+              )}
+              {typeof m.usage.total_tokens === "number" && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">总 Tokens</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {formatTokenCount(m.usage.total_tokens)}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
           {/* Node Execution Logs */}
           <div className="space-y-1.5" data-testid="workflow-node-logs">
@@ -2379,13 +2439,11 @@ function NodeExecutionDetailsSection({
           {selectedRunNode.output_text && (
             <div className="space-y-1">
               <div className="text-[10px] text-muted-foreground">输出摘要</div>
-              <p className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/35 p-2 font-mono text-[10.5px] text-foreground/90">
+              <p className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/35 p-2.5 font-mono text-[10.5px] text-foreground/90">
                 {selectedRunNode.output_text.slice(0, 800)}
               </p>
             </div>
           )}
-        </div>
-      </Disclosure>
     </div>
   );
 }

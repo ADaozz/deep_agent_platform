@@ -87,17 +87,21 @@ export function computeAdaptiveNodeFocusViewport(
   const minZoom = options.minZoom ?? ADAPTIVE_FOCUS_MIN_ZOOM;
   const effective = computeEffectiveCanvasRect(containerWidth, containerHeight, insets);
 
-  const padX = Math.min(48, Math.max(18, effective.width * 0.08));
-  const padY = Math.min(44, Math.max(18, effective.height * 0.08));
+  const padX = Math.min(48, Math.max(16, effective.width * 0.055));
+  const padY = Math.min(44, Math.max(16, effective.height * 0.06));
   const usableW = Math.max(120, effective.width - padX * 2);
   const usableH = Math.max(96, effective.height - padY * 2);
 
   const nw = Math.max(120, nodeRect.width);
   const nh = Math.max(64, nodeRect.height);
 
-  // Reserve space around the focused node so upstream/downstream neighbors and connecting wires stay in view.
-  const contextSpanW = Math.max(nw * 2.3, nw + 320);
-  const contextSpanH = Math.max(nh * 2.05, nh + 160);
+  // Keep focused node text crisp (~0.95x in tighter bands between AI panel and inspector)
+  // while gently expanding surrounding context when more horizontal space is available.
+  const spaciousness = Math.min(1, Math.max(0, (effective.width - 420) / 480));
+  const contextFactorW = 1.52 + spaciousness * 0.85;
+  const contextFactorH = 1.52 + spaciousness * 0.45;
+  const contextSpanW = Math.max(nw * contextFactorW, nw + 130);
+  const contextSpanH = Math.max(nh * contextFactorH, nh + 100);
 
   const fitNodeZoom = Math.min(usableW / nw, usableH / nh);
   const contextZoom = Math.min(usableW / contextSpanW, usableH / contextSpanH);

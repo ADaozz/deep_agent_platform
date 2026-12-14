@@ -401,14 +401,48 @@ describe("Workflow detail workspace", () => {
       </QueryClientProvider>,
     );
 
+    // All 3 unified tabs appear right below node header: 基础设置 / 高级设置 / 执行详情
+    expect(screen.getByTestId("workflow-inspector-tab-basic")).toHaveTextContent("基础设置");
+    expect(screen.getByTestId("workflow-inspector-tab-advanced")).toHaveTextContent("高级设置");
+    expect(screen.getByTestId("workflow-inspector-tab-execution")).toHaveTextContent("执行详情");
+
+    // Switching to 高级设置 displays advanced controls cleanly
+    fireEvent.click(screen.getByTestId("workflow-inspector-tab-advanced"));
+    expect(screen.getByTestId("workflow-inspector-advanced-panel")).toBeInTheDocument();
+
+    // Switching to 执行详情 directly renders telemetry and run logs without duplicate 执行耗时 card
+    fireEvent.click(screen.getByTestId("workflow-inspector-tab-execution"));
     const details = screen.getByTestId("workflow-node-execution-details");
     expect(details).toBeInTheDocument();
-    fireEvent.click(details.querySelector("button")!);
+    expect(details).not.toHaveTextContent("执行耗时");
     const logsBox = screen.getByTestId("workflow-node-logs");
     expect(logsBox).toHaveTextContent("运行日志");
     expect(logsBox).toHaveTextContent("开始执行节点（第 1 轮 · llm）");
     expect(logsBox).toHaveTextContent("请求模型 gpt-4o-mini（格式 text）");
     expect(logsBox).toHaveTextContent("节点执行完成（耗时 1200ms）");
+  });
+
+  it("renders PythonCodeEditor with syntax highlighting, line numbers, and .py import", async () => {
+    const { PythonCodeEditor } = await import("@/features/workflows/PythonCodeEditor");
+    const onChange = vi.fn();
+    render(
+      <PythonCodeEditor
+        value={`def main(inputs, nodes, state):\n    # check\n    return {"ok": True}`}
+        onChange={onChange}
+      />,
+    );
+
+    expect(screen.getByTestId("python-code-line-numbers")).toHaveTextContent("123");
+    expect(screen.getByTestId("python-code-highlight").querySelector("span")).toBeTruthy();
+
+    const fileInput = screen.getByTestId("code-import-py-input") as HTMLInputElement;
+    const pyFile = new File(['def main(inputs, nodes, state):\n    return {"imported": 1}\n'], "rule.py", {
+      type: "text/x-python",
+    });
+    fireEvent.change(fileInput, { target: { files: [pyFile] } });
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith('def main(inputs, nodes, state):\n    return {"imported": 1}\n');
+    });
   });
 
   it("computes adaptive node focus centered in the effective unobstructed area and capped at 1.2x zoom", async () => {

@@ -221,6 +221,16 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     fireEvent.click(row);
     expect(onSelectGroup).toHaveBeenCalledWith("grp_1");
 
+    // Unified Pin + More (...) actions and pagination footer are present
+    const moreBtn = screen.getByRole("button", { name: "更多群聊操作" });
+    fireEvent.click(moreBtn);
+    const menu = screen.getByRole("menu", { name: "群聊操作菜单" });
+    expect(menu).toHaveTextContent("取消置顶");
+    expect(menu).toHaveTextContent("重命名");
+    expect(menu).toHaveTextContent("归档");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByTestId("groups-pagination")).toHaveTextContent("共 1 项");
+
     fireEvent.click(screen.getByRole("tab", { name: /已归档/ }));
     expect(screen.getByTestId("group-list-item-grp_arch")).toBeInTheDocument();
   });
@@ -268,6 +278,15 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
 
     fireEvent.click(wf1);
     expect(onSelectWorkflow).toHaveBeenCalledWith("wf_1");
+
+    // Unified Pin + More (...) menu and pagination footer on Workflows list
+    const wfMoreBtn = screen.getByRole("button", { name: "更多工作流操作" });
+    fireEvent.click(wfMoreBtn);
+    const wfMenu = screen.getByRole("menu", { name: "工作流操作菜单" });
+    expect(wfMenu).toHaveTextContent("置顶");
+    expect(wfMenu).toHaveTextContent("重命名");
+    expect(wfMenu).toHaveTextContent("归档");
+    expect(screen.getByTestId("workflows-pagination")).toHaveTextContent("共 1 项");
   });
 
   it("keeps copy and more buttons persistently visible (not opacity-0) and portals More menu to document.body", () => {

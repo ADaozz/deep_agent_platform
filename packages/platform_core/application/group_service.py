@@ -18,6 +18,7 @@ Strictly enforces:
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -78,6 +79,9 @@ class GroupService:
         self._files = files
         self._event_bus = event_bus
         self._quota_check = quota_check
+        self._turn_lock = threading.Lock()
+        self._turn_handled_agents: dict[str, set[str]] = {}
+        self._task_turn_token: dict[str, str] = {}
 
     def _publish_group_event(self, tenant_id: str, group_id: str, event_type: str, payload: dict[str, Any]) -> None:
         if self._event_bus is None:
@@ -995,43 +999,62 @@ class GroupService:
 
         triggered_tasks: list[dict[str, Any]] = []
         agent_replies: list[dict[str, Any]] = []
+        max_turn_agents = min(6, max(1, group.max_collab_rounds, group.max_concurrency))
+        selected_agents = routing.target_agents[:max_turn_agents] if (trigger_agents and routing.target_agents) else []
 
-        if trigger_agents and routing.target_agents:
-            # Cap triggered agents to group's max_concurrency so a single message never storms the worker.
-            selected_agents = routing.target_agents[: max(1, group.max_concurrency)]
-            for agent in selected_agents:
-                task, reply_msg = self._execute_agent_for_group(
-                    ctx,
-                    group=group,
-                    agent=agent,
-                    trigger_message_id=user_node.node_id,
-                    prompt=clean_text,
-                    reply_to_node_id=user_node.node_id,
-                    quoted_node_id=reply_to_node_id,
-                    parent_task_id=None,
-                    round_count=1,
-                    delegation_depth=0,
-                    proactive=False,
-                )
-                triggered_tasks.append(
-                    {
-                        "task_id": task.task_id,
-                        "owner_agent_id": task.owner_agent_id,
-                        "status": task.status,
-                        "round_count": task.round_count,
-                        "delegation_depth": task.delegation_depth,
-                        "run_id": task.run_id,
-                        "error_message": task.error_message,
-                    }
-                )
-                if reply_msg is not None:
-                    agent_replies.append(reply_msg)
-                    self._publish_group_event(
-                        ctx.tenant_id,
-                        group_id,
-                        "message_created",
-                        {"node_id": reply_msg["node_id"], "sender_kind": "agent"},
+        if selected_agents:
+            turn_order_names = [a.name for a in selected_agents]
+            turn_token = user_node.node_id
+            with self._turn_lock:
+                self._turn_handled_agents[turn_token] = set()
+            try:
+                for idx, agent in enumerate(selected_agents, start=1):
+                    with self._turn_lock:
+                        handled = self._turn_handled_agents.get(turn_token, set())
+                        if agent.agent_id in handled:
+                            continue
+                        handled.add(agent.agent_id)
+                    task, reply_msg = self._execute_agent_for_group(
+                        ctx,
+                        group=group,
+                        agent=agent,
+                        trigger_message_id=user_node.node_id,
+                        prompt=clean_text,
+                        reply_to_node_id=user_node.node_id,
+                        quoted_node_id=reply_to_node_id,
+                        parent_task_id=None,
+                        round_count=1,
+                        delegation_depth=0,
+                        proactive=False,
+                        turn_order_names=turn_order_names,
+                        turn_index=idx,
+                        turn_token=turn_token,
                     )
+                    triggered_tasks.append(
+                        {
+                            "task_id": task.task_id,
+                            "owner_agent_id": task.owner_agent_id,
+                            "status": task.status,
+                            "round_count": task.round_count,
+                            "delegation_depth": task.delegation_depth,
+                            "run_id": task.run_id,
+                            "error_message": task.error_message,
+                        }
+                    )
+                    if reply_msg is not None:
+                        agent_replies.append(reply_msg)
+                        self._publish_group_event(
+                            ctx.tenant_id,
+                            group_id,
+                            "message_created",
+                            {"node_id": reply_msg["node_id"], "sender_kind": "agent"},
+                        )
+            finally:
+                with self._turn_lock:
+                    self._turn_handled_agents.pop(turn_token, None)
+                    stale_task_ids = [tid for tid, tok in self._task_turn_token.items() if tok == turn_token]
+                    for tid in stale_task_ids:
+                        self._task_turn_token.pop(tid, None)
 
         return {
             "message": {
@@ -1047,7 +1070,7 @@ class GroupService:
                 "mentions": user_meta.mentions,
             },
             "routing_mode": routing.mode,
-            "triggered_agent_ids": [a.agent_id for a in routing.target_agents[: max(1, group.max_concurrency)]],
+            "triggered_agent_ids": [a.agent_id for a in selected_agents],
             "tasks": triggered_tasks,
             "replies": agent_replies,
         }
@@ -1084,6 +1107,13 @@ class GroupService:
                     f"Collaboration round limit exceeded ({next_round} > {group.max_collab_rounds})"
                 )
 
+        inherited_turn_token: str | None = None
+        if parent_task_id:
+            with self._turn_lock:
+                inherited_turn_token = self._task_turn_token.get(parent_task_id)
+                if inherited_turn_token and inherited_turn_token in self._turn_handled_agents:
+                    self._turn_handled_agents[inherited_turn_token].add(target.agent_id)
+
         task, reply_msg = self._execute_agent_for_group(
             ctx,
             group=group,
@@ -1095,12 +1125,21 @@ class GroupService:
             round_count=next_round,
             delegation_depth=next_depth,
             proactive=False,
+            turn_token=inherited_turn_token,
         )
+        if reply_msg is not None:
+            self._publish_group_event(
+                ctx.tenant_id,
+                group_id,
+                "message_created",
+                {"node_id": reply_msg["node_id"], "sender_kind": "agent"},
+            )
         return {
             "task_id": task.task_id,
             "status": task.status,
             "round_count": task.round_count,
             "delegation_depth": task.delegation_depth,
+            "error_message": task.error_message,
             "reply": reply_msg,
         }
 
@@ -1140,6 +1179,12 @@ class GroupService:
                 created_at=node.created_at,
             ),
         )
+        self._publish_group_event(
+            ctx.tenant_id,
+            group_id,
+            "message_created",
+            {"node_id": node.node_id, "sender_kind": "agent", "proactive": True},
+        )
         return {
             "node_id": node.node_id,
             "content": node.content,
@@ -1162,12 +1207,27 @@ class GroupService:
         delegation_depth: int,
         proactive: bool,
         quoted_node_id: str | None = None,
+        turn_order_names: Sequence[str] = (),
+        turn_index: int = 0,
+        turn_token: str | None = None,
     ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
         if self._quota_check is not None:
             self._quota_check(ctx, "group_concurrency")
         active_count = self._repo.count_active_tasks(ctx, group.group_id)
-        if active_count >= group.max_concurrency:
-            raise RunConflictError(f"Group concurrency limit reached ({active_count}/{group.max_concurrency})")
+        waiting_ancestors = 0
+        cur_parent_id = parent_task_id
+        for _ in range(max(1, group.max_delegation_depth + 1)):
+            if not cur_parent_id:
+                break
+            parent_rec = self._repo.get_task(ctx, cur_parent_id)
+            if parent_rec is None:
+                break
+            if parent_rec.status in ("RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"):
+                waiting_ancestors += 1
+            cur_parent_id = parent_rec.parent_task_id
+        effective_active = max(0, active_count - waiting_ancestors)
+        if effective_active >= group.max_concurrency:
+            raise RunConflictError(f"Group concurrency limit reached ({effective_active}/{group.max_concurrency})")
 
         now = datetime.now(UTC)
         task = self._repo.create_task(
@@ -1191,6 +1251,9 @@ class GroupService:
                 updated_at=now,
             ),
         )
+        if turn_token:
+            with self._turn_lock:
+                self._task_turn_token[task.task_id] = turn_token
         self._publish_group_event(
             ctx.tenant_id,
             group.group_id,
@@ -1223,12 +1286,41 @@ class GroupService:
             list(dict.fromkeys([*group.connector_ids, *agent.connector_ids])),
         )
 
+        all_group_agents = self._repo.list_agents(ctx, group.group_id)
+        peer_agents = [a for a in all_group_agents if a.enabled and a.agent_id != agent.agent_id]
+        roster_section = ""
+        if peer_agents:
+            peer_desc = "；".join(
+                f"@{a.name}（{a.role_description[:48]}）" if a.role_description else f"@{a.name}"
+                for a in peer_agents[:6]
+            )
+            roster_section = f"群内其他协作成员：{peer_desc}\n"
+
+        turn_section = ""
+        if len(turn_order_names) > 1 and turn_index > 0:
+            seq_str = " → ".join(turn_order_names)
+            prev_names = list(turn_order_names[: turn_index - 1])
+            next_names = list(turn_order_names[turn_index:])
+            parts = [f"本轮依次发言顺序：{seq_str}，你是第 {turn_index}/{len(turn_order_names)} 位。"]
+            if prev_names:
+                parts.append(
+                    f"前序成员（{'、'.join(prev_names)}）已发言，请直接承接其结论，严禁复述或重做他们已完成的工作。"
+                )
+            if next_names:
+                parts.append(
+                    f"后续还有 {'、'.join(next_names)} 接力，请严格聚焦你自己的职责范围，不要越界替后续成员作答，也不要重复委派已排队的后续成员。"
+                )
+            turn_section = "协作分工要求：" + "".join(parts) + "\n"
+
         role_section = f"角色职责：{agent.role_description}\n" if agent.role_description else ""
         system_persona = (
             f"你是群组「{group.name}」中的协作成员「{agent.name}」。\n"
             f"{role_section}"
+            f"{roster_section}"
+            f"{turn_section}"
             f"群聊公共行为原则：\n{COMMON_GROUP_COLLAB_PRINCIPLE}\n"
-            "隐私约束：仅依据本群组对话及群组明确授权的组织共享资料作答，"
+            "若仅需通过表情回应或无需文字补充，直接输出 [NO_REPLY]，系统不会发送多余文本气泡。\n"
+            "隐私约束：仅依据本群组对话、同工作空间工作流及群组明确授权的组织共享资料作答，"
             "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证；"
             "群组共享范围内未找到依据时直接说明即可，无需主动展开权限边界。"
         )
@@ -1349,12 +1441,34 @@ class GroupService:
                 )
                 return paused_task, None
 
+            clean_output = (output_text or "").strip()
+            if clean_output in {"", "[NO_REPLY]", "[SILENT]", "NO_REPLY"} and not artifact_ids:
+                done_task = self._repo.update_task(
+                    ctx,
+                    task.task_id,
+                    status="COMPLETED",
+                    run_id=run_id,
+                    if_not_cancelled=True,
+                )
+                self._publish_group_event(
+                    ctx.tenant_id,
+                    group.group_id,
+                    "task_updated",
+                    {
+                        "task_id": done_task.task_id,
+                        "run_id": done_task.run_id,
+                        "status": done_task.status,
+                        "owner_agent_id": done_task.owner_agent_id,
+                    },
+                )
+                return done_task, None
+
             node = self._agent_runs.append_group_message(
                 ctx,
                 conversation_id=group.conversation_id,
                 branch_id=group.default_branch_id,
                 role="assistant",
-                content=output_text or "已完成处理。",
+                content=clean_output or "已生成交付文件。",
                 run_id=run_id,
             )
             meta = self._repo.put_message_meta(

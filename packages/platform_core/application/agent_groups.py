@@ -28,9 +28,17 @@ GROUP_CAPABILITY_VERSION = "1.0.0"
 _GROUP_KEYWORDS = (
     "群组",
     "协作",
+    "分工",
+    "交接",
+    "团队",
     "委派",
     "委托",
     "成员",
+    "下一位",
+    "依次",
+    "开发",
+    "审查",
+    "规划",
     "主动汇报",
     "表情",
     "回应",
@@ -40,11 +48,15 @@ _GROUP_KEYWORDS = (
     "group",
     "delegate",
     "collaborate",
+    "handoff",
+    "review",
+    "team",
     "agent member",
 )
 
 GROUP_INSTRUCTIONS = (
-    "你已按需加载群组协作工具：仅在需要另一位专业成员协作时调用 delegate_to_group_agent；"
+    "你已按需加载群组协作工具：仅在需要另一位专业成员协作且对方尚未在本轮排队回复时调用 delegate_to_group_agent；"
+    "被委派成员的回复会自动发送到群聊，你无需复述对方的全部内容，只需做必要衔接或简短收尾；"
     "可使用 react_to_group_message 对指定消息添加或撤销轻量级表情回应（如 👍、👀、✅、🤔），"
     "对简单确认或无需文字展开的消息优先用表情回应代替刷屏；"
     "执行中的中间进度会由活动面板自动展示，不要频繁调用 post_proactive_group_update 发送过程通知。"

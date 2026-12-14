@@ -1,0 +1,422 @@
+"""Unit tests for Group multi-agent sequential handoff, @全体 routing, silent replies,
+per-agent branch lanes, and same-workspace WorkflowCapabilityProvider tools."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from packages.contracts.runtime import RuntimeScope
+from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
+from packages.platform_core.application.group_service import GroupService
+from packages.platform_core.domain.groups import (
+    GroupAgentRecord,
+    GroupMemberRecord,
+    GroupMessageMeta,
+    GroupRecord,
+    GroupTaskRecord,
+    GroupTaskStatus,
+    resolve_group_routing,
+)
+from packages.platform_core.domain.tenancy import TenantContext, TenantRole
+from packages.platform_core.domain.workflows import WorkflowRunStatus
+
+
+def _ctx(tenant_id: str = "ten_1", principal_id: str = "usr_alice") -> TenantContext:
+    return TenantContext(tenant_id=tenant_id, principal_id=principal_id, role=TenantRole.ORG_ADMIN)
+
+
+def _agent(agent_id: str, name: str, *, role: str = "", is_default: bool = False, enabled: bool = True) -> GroupAgentRecord:
+    now = datetime.now(UTC)
+    return GroupAgentRecord(
+        agent_id=agent_id,
+        tenant_id="ten_1",
+        group_id="grp_1",
+        name=name,
+        avatar="bot",
+        role_description=role,
+        model_id="default",
+        skill_ids=[],
+        connector_ids=[],
+        knowledge_space_ids=[],
+        max_tokens=60000,
+        is_default=is_default,
+        enabled=enabled,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+class _MemGroupRepo:
+    def __init__(self, agents: list[GroupAgentRecord], *, max_concurrency: int = 2, max_collab_rounds: int = 4) -> None:
+        now = datetime.now(UTC)
+        self.group = GroupRecord(
+            group_id="grp_1",
+            tenant_id="ten_1",
+            workspace_id="ws_1",
+            conversation_id="conv_g1",
+            default_branch_id="br_g1",
+            name="研发协同群",
+            description="",
+            default_agent_id=agents[0].agent_id if agents else None,
+            knowledge_space_ids=[],
+            connector_ids=[],
+            max_collab_rounds=max_collab_rounds,
+            max_concurrency=max_concurrency,
+            max_delegation_depth=2,
+            token_budget=120000,
+            archived=False,
+            created_by="usr_alice",
+            created_at=now,
+            updated_at=now,
+        )
+        self.member = GroupMemberRecord(
+            group_id="grp_1",
+            tenant_id="ten_1",
+            principal_id="usr_alice",
+            role="owner",
+            display_name="Alice",
+            email="alice@example.com",
+            joined_at=now,
+        )
+        self.agents = {a.agent_id: a for a in agents}
+        self.tasks: dict[str, GroupTaskRecord] = {}
+        self.meta: dict[str, GroupMessageMeta] = {}
+
+    def get_group(self, _ctx: TenantContext, group_id: str) -> GroupRecord | None:
+        return self.group if group_id == self.group.group_id else None
+
+    def get_member(self, _ctx: TenantContext, group_id: str, principal_id: str) -> GroupMemberRecord | None:
+        return self.member if group_id == self.group.group_id and principal_id == "usr_alice" else None
+
+    def list_members(self, _ctx: TenantContext, _group_id: str) -> list[GroupMemberRecord]:
+        return [self.member]
+
+    def list_agents(self, _ctx: TenantContext, _group_id: str) -> list[GroupAgentRecord]:
+        return list(self.agents.values())
+
+    def get_agent(self, _ctx: TenantContext, agent_id: str) -> GroupAgentRecord | None:
+        return self.agents.get(agent_id)
+
+    def count_active_tasks(self, _ctx: TenantContext, _group_id: str) -> int:
+        return sum(1 for t in self.tasks.values() if t.status in ("RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"))
+
+    def create_task(self, _ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord:
+        self.tasks[task.task_id] = task
+        return task
+
+    def get_task(self, _ctx: TenantContext, task_id: str) -> GroupTaskRecord | None:
+        return self.tasks.get(task_id)
+
+    def update_task(
+        self,
+        _ctx: TenantContext,
+        task_id: str,
+        *,
+        status: GroupTaskStatus | None = None,
+        round_count: int | None = None,
+        run_id: str | None = None,
+        error_message: str | None = None,
+        if_not_cancelled: bool = False,
+    ) -> GroupTaskRecord:
+        cur = self.tasks[task_id]
+        if if_not_cancelled and cur.status == "CANCELLED":
+            return cur
+        updated = GroupTaskRecord(
+            task_id=cur.task_id,
+            tenant_id=cur.tenant_id,
+            group_id=cur.group_id,
+            trigger_message_id=cur.trigger_message_id,
+            initiator_principal_id=cur.initiator_principal_id,
+            owner_agent_id=cur.owner_agent_id,
+            parent_task_id=cur.parent_task_id,
+            status=status or cur.status,
+            round_count=round_count if round_count is not None else cur.round_count,
+            delegation_depth=cur.delegation_depth,
+            max_rounds=cur.max_rounds,
+            max_depth=cur.max_depth,
+            run_id=run_id if run_id is not None else cur.run_id,
+            error_message=error_message if error_message is not None else cur.error_message,
+            created_at=cur.created_at,
+            updated_at=datetime.now(UTC),
+        )
+        self.tasks[task_id] = updated
+        return updated
+
+    def list_message_meta(self, _ctx: TenantContext, _group_id: str) -> dict[str, GroupMessageMeta]:
+        return dict(self.meta)
+
+    def list_reactions(self, _ctx: TenantContext, _group_id: str) -> dict[str, list[Any]]:
+        return {}
+
+    def put_message_meta(self, _ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta:
+        self.meta[meta.node_id] = meta
+        return meta
+
+
+class _StubRuns:
+    def __init__(self) -> None:
+        self.messages: list[Any] = []
+        self.calls: list[dict[str, Any]] = []
+        self.handler: Any = None
+
+    def list_group_branch_messages(self, _ctx: TenantContext, _branch_id: str, *, limit: int = 200) -> list[Any]:
+        return self.messages[-limit:]
+
+    def append_group_message(self, _ctx: TenantContext, **kwargs: Any) -> Any:
+        nid = f"msg_{len(self.messages) + 1}"
+        node = type(
+            "Node",
+            (),
+            {
+                "node_id": nid,
+                "branch_id": kwargs["branch_id"],
+                "role": kwargs["role"],
+                "content": kwargs["content"],
+                "run_id": kwargs.get("run_id"),
+                "attachments": [],
+                "created_at": datetime.now(UTC),
+            },
+        )()
+        self.messages.append(node)
+        return node
+
+    def execute_group_agent_turn(self, ctx: TenantContext, **kwargs: Any) -> tuple[str, str, list[str], str, str | None]:
+        self.calls.append(kwargs)
+        if self.handler is not None:
+            return self.handler(ctx, **kwargs)
+        return f"reply from {kwargs['agent_id']}", f"grun_{len(self.calls)}", [], "COMPLETED", None
+
+
+class _StubEventBus:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def publish_event(self, _tenant_id: str, _channel: str, payload: str) -> None:
+        self.events.append(json.loads(payload))
+
+
+class _StubAudits:
+    def append(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+def test_broadcast_mentions_route_all_enabled_agents_in_order() -> None:
+    agents = [
+        _agent("a1", "规划师", role="拆解需求", is_default=False),
+        _agent("a2", "工程师", role="编写实现", is_default=True),
+        _agent("a3", "审查员", role="风险审查", is_default=False),
+        _agent("a4", "停用成员", role="已禁用", enabled=False),
+    ]
+    for mention in ("@全体 报一下分工", "@团队 同步进度", "@all status"):
+        decision = resolve_group_routing(mention, agents)
+        assert decision.mode == "direct_mention"
+        assert [a.agent_id for a in decision.target_agents] == ["a1", "a2", "a3"]
+
+
+def test_sequential_three_agents_turn_order_persona_and_no_double_work_on_delegation() -> None:
+    agents = [
+        _agent("a1", "规划师", role="拆解需求"),
+        _agent("a2", "工程师", role="编写实现", is_default=True),
+        _agent("a3", "审查员", role="风险审查"),
+    ]
+    repo = _MemGroupRepo(agents, max_concurrency=2, max_collab_rounds=4)
+    runs = _StubRuns()
+    bus = _StubEventBus()
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits(), event_bus=bus)
+
+    # 1) All 3 mentioned agents run sequentially even when max_concurrency=2,
+    #    and each receives roster + turn order context.
+    res = svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 依次给出方案")
+    assert [c["agent_id"] for c in runs.calls] == ["a1", "a2", "a3"]
+    assert "本轮依次发言顺序：规划师 → 工程师 → 审查员，你是第 1/3 位" in runs.calls[0]["agent_instructions"]
+    assert "群内其他协作成员：@工程师" in runs.calls[0]["agent_instructions"]
+    assert "前序成员（规划师）已发言" in runs.calls[1]["agent_instructions"]
+    assert "前序成员（规划师、工程师）已发言" in runs.calls[2]["agent_instructions"]
+    assert len(res["replies"]) == 3
+
+    # 2) If Agent 1 delegates to Agent 2 during a multi-agent turn, Agent 2 is NOT run twice,
+    #    and delegated reply is published over SSE!
+    runs.calls.clear()
+    bus.events.clear()
+
+    def _delegating_handler(ctx: TenantContext, **kwargs: Any):
+        if kwargs["agent_id"] == "a1":
+            d = svc.delegate_to_agent(
+                ctx,
+                "grp_1",
+                target_agent_id="a2",
+                instruction="由工程师先出代码",
+                parent_task_id=kwargs["parent_task_id"],
+            )
+            assert d["status"] == "COMPLETED"
+            return "规划收尾", "grun_a1", [], "COMPLETED", None
+        return f"完成 {kwargs['agent_id']}", f"grun_{kwargs['agent_id']}", [], "COMPLETED", None
+
+    runs.handler = _delegating_handler
+    svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 协作完成")
+    assert [c["agent_id"] for c in runs.calls] == ["a1", "a2", "a3"]
+    # Delegated reply by a2 emitted message_created event!
+    agent_msg_events = [e for e in bus.events if e.get("type") == "message_created" and e.get("sender_kind") == "agent"]
+    assert len(agent_msg_events) == 3
+
+
+def test_silent_no_reply_does_not_post_synthetic_placeholder() -> None:
+    agents = [_agent("a1", "工程师", is_default=True)]
+    repo = _MemGroupRepo(agents)
+    runs = _StubRuns()
+    runs.handler = lambda _ctx, **_kw: ("[NO_REPLY]", "grun_silent", [], "COMPLETED", None)
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits())
+
+    res = svc.post_message(_ctx(), "grp_1", content="好的收到")
+    assert res["tasks"][0]["status"] == "COMPLETED"
+    assert res["replies"] == []
+    # Only the user message was appended, zero synthetic "已完成处理。" bubble
+    assert len(runs.messages) == 1
+
+
+def test_workflow_capability_provider_summaries_intervention_and_workspace_isolation() -> None:
+    now = datetime.now(UTC)
+
+    class _FakeWorkflow:
+        def __init__(self, wid: str, ws: str, name: str) -> None:
+            self.workflow_id = wid
+            self.workspace_id = ws
+            self.name = name
+            self.description = "desc"
+            self.latest_version_num = 1
+            self.published_version_id = "wfv_1"
+            self.draft_dsl = {"nodes": [{"id": "n1", "type": "input"}]}
+
+    class _FakeRun:
+        def __init__(self, rid: str, wid: str, ws: str, status: WorkflowRunStatus) -> None:
+            self.workflow_run_id = rid
+            self.workflow_id = wid
+            self.workspace_id = ws
+            self.status = status
+            self.trigger_type = "manual"
+            self.error_message = "boom" if status == WorkflowRunStatus.FAILED else None
+            self.outputs = {}
+            self.started_at = now
+            self.completed_at = None
+            self.created_at = now
+
+    class _FakeWorkflowService:
+        def __init__(self) -> None:
+            self.wfs = {
+                "wf_same": _FakeWorkflow("wf_same", "ws_1", "同空间研报流"),
+                "wf_other": _FakeWorkflow("wf_other", "ws_other", "其他空间流"),
+            }
+            self.runs = {
+                "wfr_1": _FakeRun("wfr_1", "wf_same", "ws_1", WorkflowRunStatus.WAITING_INPUT),
+                "wfr_other": _FakeRun("wfr_other", "wf_other", "ws_other", WorkflowRunStatus.FAILED),
+            }
+            self.reviewed: list[tuple[str, str, bool]] = []
+            self.resumed: list[str] = []
+
+        def list_workflow_summaries(self, _ctx: TenantContext, *, workspace_id: str | None = None):
+            return [
+                {
+                    "workflow": wf,
+                    "definition_status": "published",
+                    "node_count": 1,
+                    "trigger_type": "manual",
+                    "schedule_status": "none",
+                    "cron_expr": None,
+                    "latest_run_id": "wfr_1",
+                    "latest_run_status": "WAITING_INPUT",
+                    "latest_run_at": now.isoformat(),
+                    "active_run_count": 1,
+                    "waiting_human_count": 1,
+                }
+                for wf in self.wfs.values()
+                if wf.workspace_id == workspace_id
+            ]
+
+        def get_workflow(self, _ctx: TenantContext, wid: str):
+            return self.wfs[wid]
+
+        def list_runs(self, _ctx: TenantContext, wid: str, *, limit: int = 30):
+            return [r for r in self.runs.values() if r.workflow_id == wid][:limit]
+
+        def get_run(self, _ctx: TenantContext, rid: str):
+            return self.runs[rid]
+
+        def resume_run(self, _ctx: TenantContext, rid: str, *, retry_failed: bool = True, execute_inline: bool = False):
+            del retry_failed, execute_inline
+            self.resumed.append(rid)
+            r = self.runs[rid]
+            r.status = WorkflowRunStatus.RUNNING
+            return r
+
+        def respond_human_review(
+            self,
+            _ctx: TenantContext,
+            rid: str,
+            node_id: str,
+            *,
+            approved: bool = True,
+            action: str | None = None,
+            values: dict[str, Any] | None = None,
+            comment: str = "",
+            execute_inline: bool = False,
+        ):
+            del action, values, comment, execute_inline
+            self.reviewed.append((rid, node_id, approved))
+            r = self.runs[rid]
+            r.status = WorkflowRunStatus.COMPLETED
+            return r
+
+    wf_svc = _FakeWorkflowService()
+    provider = WorkflowCapabilityProvider(
+        workflow_service=wf_svc,
+        workspace_id="ws_1",
+        project_id=None,
+        conversation_id="conv_g1",
+        branch_id="br_g1",
+        resolve_context=lambda _p, _t: _ctx(),
+        restrict_to_workspace=True,
+        attach_source_conversation=False,
+    )
+    scope = RuntimeScope(
+        tenant_id="ten_1",
+        principal_id="usr_alice",
+        workspace_id="ws_1",
+        conversation_id="conv_g1",
+        branch_id="br_g1",
+        runtime_thread_id="th_1",
+        run_id="run_1",
+        workspace_root=Path("/tmp"),
+    )
+    assert provider.pre_discovery_hint(scope) is None
+    tools = {t.name: t for t in provider.build_tools(scope, None)}  # type: ignore[arg-type]
+
+    # 1) discover_workflows returns rich status summary scoped to ws_1 only
+    disc = json.loads(tools["discover_workflows"].invoke({"query": ""}))
+    assert len(disc["workflows"]) == 1
+    assert disc["workflows"][0]["latest_run_status"] == "WAITING_INPUT"
+    assert disc["workflows"][0]["waiting_human_count"] == 1
+
+    # 2) Cross-workspace workflow inspect/run access is blocked!
+    cross = json.loads(tools["inspect_workflow"].invoke({"workflow_id": "wf_other"}))
+    assert cross["status"] == "error"
+    cross_run = json.loads(tools["resume_workflow_run"].invoke({"workflow_run_id": "wfr_other"}))
+    assert cross_run["status"] == "error"
+
+    # 3) Same-workspace list_workflow_runs, respond_workflow_human_review, resume_workflow_run work!
+    runs_resp = json.loads(tools["list_workflow_runs"].invoke({"workflow_id": "wf_same", "limit": 5}))
+    assert runs_resp["runs"][0]["workflow_run_id"] == "wfr_1"
+
+    rev_resp = json.loads(
+        tools["respond_workflow_human_review"].invoke(
+            {"workflow_run_id": "wfr_1", "node_id": "review_1", "approved": True, "comment": "通过"}
+        )
+    )
+    assert rev_resp["status"] == "COMPLETED"
+    assert wf_svc.reviewed == [("wfr_1", "review_1", True)]
+
+    res_resp = json.loads(tools["resume_workflow_run"].invoke({"workflow_run_id": "wfr_1", "retry_failed": True}))
+    assert res_resp["status"] == "RUNNING"
+    assert wf_svc.resumed == ["wfr_1"]

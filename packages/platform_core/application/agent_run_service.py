@@ -2010,7 +2010,34 @@ class AgentRunService:
         sandbox_dir = self._workspace_sandbox_root(ctx.tenant_id, f"grp_{group_id}_{agent_id}")
         agent_run_id = f"grun_{uuid.uuid4().hex[:20]}"
         branch = self._conversations.get_branch(ctx, branch_id)
+        agent_branch_id = branch_id
         db_thread_id = branch.runtime_thread_id if branch is not None else f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
+        if branch is not None and hasattr(self._conversations, "create_branch"):
+            # Isolate each persistent Group Agent onto its own execution lane branch inside the
+            # group's shared conversation so multi-agent parallel execution and nested delegation
+            # never collide on the single-active-run-per-branch unique index, while preserving
+            # single-active-run protection for 1-on-1 chats and conversation-level RLS isolation.
+            lane_branch_id = f"gbr_{agent_id}"
+            lane_branch = self._conversations.get_branch(ctx, lane_branch_id)
+            if lane_branch is None:
+                try:
+                    lane_branch = self._conversations.create_branch(
+                        ctx,
+                        Branch(
+                            branch_id=lane_branch_id,
+                            conversation_id=conversation_id,
+                            tenant_id=ctx.tenant_id,
+                            name=f"agent:{agent_id}",
+                            runtime_thread_id=f"gth_{group_id}_{agent_id}",
+                            parent_branch_id=branch_id,
+                            is_default=False,
+                        ),
+                    )
+                except Exception:  # noqa: BLE001 - concurrent first turn on same agent
+                    lane_branch = self._conversations.get_branch(ctx, lane_branch_id)
+            if lane_branch is not None:
+                agent_branch_id = lane_branch.branch_id
+                db_thread_id = lane_branch.runtime_thread_id
         runtime_thread_id = f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
 
         # Filter skills strictly: ONLY built-in skills or explicitly allowed tenant skills (NEVER personal private skills!)
@@ -2057,7 +2084,7 @@ class AgentRunService:
                     tenant_id=ctx.tenant_id,
                     principal_id=ctx.principal_id,
                     conversation_id=conversation_id,
-                    branch_id=branch_id,
+                    branch_id=agent_branch_id,
                     runtime_thread_id=db_thread_id,
                     status=PlatformRunStatus.RUNNING,
                     model_id=resolved_model_id,
@@ -2075,7 +2102,7 @@ class AgentRunService:
             ctx=ctx,
             run_id=agent_run_id,
             conversation_id=conversation_id,
-            branch_id=branch_id,
+            branch_id=agent_branch_id,
             runs=self._runs,
             event_bus=self._bus,
             initial_sequence=0,
@@ -2157,6 +2184,19 @@ class AgentRunService:
                     current_agent_id=agent_id,
                     parent_task_id=parent_task_id,
                     resolve_context=self._resolve_context,
+                )
+            )
+        if self._workflow_service is not None and self._resolve_context is not None:
+            providers.append(
+                WorkflowCapabilityProvider(
+                    workflow_service=self._workflow_service,
+                    workspace_id=workspace_id,
+                    project_id=None,
+                    conversation_id=conversation_id,
+                    branch_id=branch_id,
+                    resolve_context=self._resolve_context,
+                    restrict_to_workspace=True,
+                    attach_source_conversation=False,
                 )
             )
 

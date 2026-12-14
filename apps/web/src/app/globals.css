@@ -278,3 +278,50 @@ body {
 [data-testid="workflow-canvas-surface"] .react-flow__node.draggable.dragging {
   cursor: grabbing;
 }
+
+/* Smooth directional flow animation along workflow node edges (period = 40px) */
+:root {
+  --wf-edge-flow-idle: rgba(99, 102, 241, 0.58);
+}
+
+.dark {
+  --wf-edge-flow-idle: rgba(129, 140, 248, 0.72);
+}
+
+@keyframes wf-edge-flow-dash {
+  from {
+    stroke-dashoffset: 40;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.wf-edge-flow-overlay {
+  stroke-dasharray: 10 30;
+  stroke-linecap: round;
+  animation: wf-edge-flow-dash 2.1s linear infinite;
+}
+
+.wf-edge-flow-fast {
+  stroke-dasharray: 14 26;
+  animation-duration: 0.95s;
+  filter: drop-shadow(0 0 3px rgba(99, 102, 241, 0.55));
+}
+
+.wf-edge-flow-medium {
+  stroke-dasharray: 11 29;
+  animation-duration: 1.65s;
+}
+
+.wf-edge-flow-calm {
+  stroke-dasharray: 9 31;
+  animation-duration: 2.2s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-edge-flow-overlay {
+    animation: none;
+    opacity: 0.35;
+  }
+}

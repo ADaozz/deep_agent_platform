@@ -3,11 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
-  Archive,
-  ArchiveRestore,
   Loader2,
-  Pin,
-  PinOff,
   Plus,
   Search,
   ShieldAlert,
@@ -16,6 +12,8 @@ import {
 } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { ListPagination } from "@/components/ui/list-pagination";
+import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
 import { type AuthSession, type GroupItem, groupsApi } from "@/lib/api";
 import {
   formatRelativeActivity,
@@ -55,8 +53,14 @@ export function GroupsHomeView({
       : "all",
   );
   const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [actionError, setActionError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const restoredScrollRef = useRef(false);
 
   const {
@@ -126,8 +130,27 @@ export function GroupsHomeView({
   );
   const archivedCount = useMemo(() => groups.filter((g) => g.archived).length, [groups]);
 
-  const handleToggleArchive = async (e: React.MouseEvent, group: GroupItem) => {
-    e.stopPropagation();
+  useEffect(() => {
+    setPage(1);
+  }, [query, filter, pageSize]);
+
+  useEffect(() => {
+    if (!renamingId) return;
+    const id = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [renamingId]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredGroups.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const pagedGroups = useMemo(
+    () => filteredGroups.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredGroups, safePage, pageSize],
+  );
+
+  const handleToggleArchive = async (group: GroupItem) => {
     if (mutatingId) return;
     setMutatingId(group.group_id);
     setActionError(null);
@@ -144,6 +167,31 @@ export function GroupsHomeView({
           : err instanceof Error
             ? err.message
             : "操作失败，请稍后重试",
+      );
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const commitRename = async (group: GroupItem) => {
+    const next = draftName.trim();
+    setRenamingId(null);
+    if (!next || next === group.name) return;
+    setMutatingId(group.group_id);
+    setActionError(null);
+    try {
+      await groupsApi(session).update(group.group_id, { name: next });
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId, session.principalId] }),
+      ]);
+    } catch (err) {
+      setActionError(
+        isForbiddenError(err)
+          ? "仅群主或组织管理员可重命名该群聊。"
+          : err instanceof Error
+            ? err.message
+            : "重命名失败，请稍后重试",
       );
     } finally {
       setMutatingId(null);
@@ -301,115 +349,140 @@ export function GroupsHomeView({
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
-              {filteredGroups.map((group) => {
-                const isPinned = pinnedSet.has(group.group_id);
-                const agentCount = group.agent_count ?? 0;
-                const memberCount = group.member_count ?? 1;
-                const runningCount = group.running_agent_count ?? 0;
-                const waitingCount = group.waiting_action_count ?? 0;
-                const activityLabel = formatRelativeActivity(group.last_activity_at || group.updated_at);
-                const excerpt = group.last_message_preview
-                  ? group.last_message_sender
-                    ? `${group.last_message_sender}：${group.last_message_preview}`
-                    : group.last_message_preview
-                  : group.description || "暂无消息";
+            <>
+              <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
+                {pagedGroups.map((group) => {
+                  const isPinned = pinnedSet.has(group.group_id);
+                  const isRenaming = renamingId === group.group_id;
+                  const menuActive = openMenuId === group.group_id;
+                  const agentCount = group.agent_count ?? 0;
+                  const memberCount = group.member_count ?? 1;
+                  const runningCount = group.running_agent_count ?? 0;
+                  const waitingCount = group.waiting_action_count ?? 0;
+                  const activityLabel = formatRelativeActivity(group.last_activity_at || group.updated_at);
+                  const excerpt = group.last_message_preview
+                    ? group.last_message_sender
+                      ? `${group.last_message_sender}：${group.last_message_preview}`
+                      : group.last_message_preview
+                    : group.description || "暂无消息";
 
-                return (
-                  <div
-                    key={group.group_id}
-                    data-testid={`group-list-item-${group.group_id}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectGroup(group.group_id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onSelectGroup(group.group_id);
-                      }
-                    }}
-                    className="group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-foreground/[0.03] focus-visible:bg-foreground/[0.04] focus-visible:outline-none"
-                  >
-                    <img
-                      src="/group-dot-avatar.png"
-                      alt=""
-                      aria-hidden="true"
-                      className="size-10 shrink-0 select-none object-contain"
-                    />
+                  return (
+                    <div
+                      key={group.group_id}
+                      data-testid={`group-list-item-${group.group_id}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (!isRenaming) onSelectGroup(group.group_id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (isRenaming) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectGroup(group.group_id);
+                        }
+                      }}
+                      className={`group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl focus-visible:bg-foreground/[0.04] focus-visible:outline-none ${
+                        menuActive ? "bg-foreground/[0.04]" : "hover:bg-foreground/[0.03]"
+                      }`}
+                    >
+                      <img
+                        src="/group-dot-avatar.png"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-10 shrink-0 select-none object-contain"
+                      />
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[15px] font-medium text-foreground">
-                          {group.name}
-                        </span>
-                        {isPinned && !group.archived && (
-                          <Pin
-                            aria-label="已置顶"
-                            className="size-3 shrink-0 text-muted-foreground/70"
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          {isRenaming ? (
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              aria-label="重命名群聊"
+                              value={draftName}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setDraftName(e.target.value)}
+                              onBlur={() => void commitRename(group)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitRename(group);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setRenamingId(null);
+                                  setDraftName(group.name);
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-0.5 text-[15px] font-medium text-foreground outline-none focus:border-foreground/40"
+                            />
+                          ) : (
+                            <span className="truncate text-[15px] font-medium text-foreground">
+                              {group.name}
+                            </span>
+                          )}
+                          {runningCount > 0 && (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-sky-600 dark:text-sky-400">
+                              <Loader2 className="size-3 animate-spin" />
+                              <span>
+                                {waitingCount > 0
+                                  ? `${waitingCount} 项待确认`
+                                  : `${runningCount} 个 Agent 执行中`}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground">{excerpt}</p>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        <div className="hidden text-right sm:block">
+                          <div className="text-xs text-muted-foreground">
+                            {agentCount} Agent · {memberCount} 成员
+                          </div>
+                          {activityLabel && (
+                            <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground/65">
+                              {activityLabel}
+                            </div>
+                          )}
+                        </div>
+
+                        {!isRenaming && (
+                          <ListRowActionMenu
+                            itemId={group.group_id}
+                            itemName={group.name}
+                            itemLabel="群聊"
+                            isPinned={isPinned}
+                            isArchived={group.archived}
+                            disabled={mutatingId === group.group_id}
+                            onTogglePin={() => onTogglePin(group.group_id)}
+                            onStartRename={() => {
+                              setDraftName(group.name);
+                              setRenamingId(group.group_id);
+                            }}
+                            onToggleArchive={() => void handleToggleArchive(group)}
+                            onMenuOpenChange={(open) => setOpenMenuId(open ? group.group_id : null)}
                           />
                         )}
-                        {runningCount > 0 && (
-                          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-sky-600 dark:text-sky-400">
-                            <Loader2 className="size-3 animate-spin" />
-                            <span>
-                              {waitingCount > 0
-                                ? `${waitingCount} 项待确认`
-                                : `${runningCount} 个 Agent 执行中`}
-                            </span>
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 truncate text-xs text-muted-foreground">{excerpt}</p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-3">
-                      <div className="hidden text-right sm:block">
-                        <div className="text-xs text-muted-foreground">
-                          {agentCount} Agent · {memberCount} 成员
-                        </div>
-                        {activityLabel && (
-                          <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground/65">
-                            {activityLabel}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Lightweight hover/focus actions: Pin & Archive */}
-                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100">
-                        {!group.archived && (
-                          <button
-                            type="button"
-                            title={isPinned ? "取消置顶" : "置顶群聊"}
-                            aria-label={isPinned ? `取消置顶 ${group.name}` : `置顶 ${group.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onTogglePin(group.group_id);
-                            }}
-                            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                          >
-                            {isPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          title={group.archived ? "恢复群聊" : "归档群聊"}
-                          aria-label={group.archived ? `恢复 ${group.name}` : `归档 ${group.name}`}
-                          disabled={mutatingId === group.group_id}
-                          onClick={(e) => void handleToggleArchive(e, group)}
-                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
-                        >
-                          {group.archived ? (
-                            <ArchiveRestore className="size-3.5" />
-                          ) : (
-                            <Archive className="size-3.5" />
-                          )}
-                        </button>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+
+              <ListPagination
+                totalItems={filteredGroups.length}
+                page={safePage}
+                pageSize={pageSize}
+                onPageChange={(nextPage) => {
+                  setPage(nextPage);
+                  scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                onPageSizeChange={(nextSize) => setPageSize(nextSize)}
+                testId="groups-pagination"
+              />
+            </>
           )}
         </div>
       </div>

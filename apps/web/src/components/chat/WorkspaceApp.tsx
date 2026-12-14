@@ -28,6 +28,7 @@ import { AssistantMessageContent } from "@/components/chat/AssistantMessageConte
 import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDrawer";
 import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
+import { ListPagination } from "@/components/ui/list-pagination";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
 import { AttentionPopover } from "@/features/attention/AttentionPopover";
 import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
@@ -211,6 +212,9 @@ export function WorkspaceApp() {
   const [deleting, setDeleting] = useState(false);
   const [uploadFailures, setUploadFailures] = useState(0);
   const [deleteFailed, setDeleteFailed] = useState(false);
+  const [libraryPage, setLibraryPage] = useState(1);
+  const [libraryPageSize, setLibraryPageSize] = useState(10);
+  const libraryScrollRef = useRef<HTMLElement | null>(null);
   const [navOpen, setNavOpen] = useState(false);
   const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -1982,8 +1986,15 @@ export function WorkspaceApp() {
               setInspectedCitation(citation, siblings);
             }}
           />
-        ) : route.kind === "library" ? (
-          <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
+        ) : route.kind === "library" ? (() => {
+          const libTotalPages = Math.max(1, Math.ceil(libraryFiles.length / libraryPageSize));
+          const libSafePage = Math.min(Math.max(1, libraryPage), libTotalPages);
+          const pagedLibraryFiles = libraryFiles.slice(
+            (libSafePage - 1) * libraryPageSize,
+            libSafePage * libraryPageSize,
+          );
+          return (
+          <section ref={libraryScrollRef} className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
               <h1 className="text-lg font-semibold">资料</h1>
               <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200">
@@ -2029,7 +2040,7 @@ export function WorkspaceApp() {
               {libraryFiles.length === 0 ? (
                 <div className="py-12 text-center text-sm text-neutral-500">暂无文件</div>
               ) : (
-                libraryFiles.map((file) => (
+                pagedLibraryFiles.map((file) => (
                   <div key={file.file_id} className="flex items-center justify-between px-4 py-3 text-sm">
                     <div className="flex min-w-0 items-center gap-3">
                       <FileText className="size-4 shrink-0 text-neutral-400" />
@@ -2049,8 +2060,23 @@ export function WorkspaceApp() {
                 ))
               )}
             </div>
+            <ListPagination
+              totalItems={libraryFiles.length}
+              page={libSafePage}
+              pageSize={libraryPageSize}
+              onPageChange={(nextPage) => {
+                setLibraryPage(nextPage);
+                libraryScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              onPageSizeChange={(nextSize) => {
+                setLibraryPageSize(nextSize);
+                setLibraryPage(1);
+              }}
+              testId="library-pagination"
+            />
           </section>
-        ) : (
+          );
+        })() : (
           <>
             {session && activeConversationId && activeBranchId && (
               <BranchNavigation key={activeConversationId} session={session} conversation={activeConversationId} branches={branches} current={activeBranchId}
