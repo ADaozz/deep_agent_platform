@@ -22,6 +22,7 @@ from packages.platform_core.domain.tenancy import TenantContext
 
 WorkflowNodeType = Literal[
     "input",
+    "file_parse",
     "llm",
     "tool",
     "knowledge",
@@ -154,11 +155,14 @@ class WorkflowNodeSpec(BaseModel):
     tool_args: dict[str, Any] = Field(default_factory=dict)
     credential_slot: str | None = Field(default=None, max_length=128)
     query: str = Field(default="", max_length=1000)
+    file_source: str = Field(default="", max_length=1000)
+    file_ids: list[str] = Field(default_factory=list, max_length=10)
+    parse_mode: Literal["auto", "text", "table", "template"] = "auto"
     expression: str = Field(default="", max_length=500)
     cases: list[WorkflowConditionCase] = Field(default_factory=list, max_length=12)
     code: str = Field(default="", max_length=12000)
     code_language: Literal["python"] = "python"
-    artifact_type: Literal["text", "markdown", "json", "docx", "xlsx", "pptx"] | None = None
+    artifact_type: Literal["text", "markdown", "json", "html", "docx", "xlsx", "pptx"] | None = None
     artifact_filename: str | None = Field(default=None, max_length=180)
     review_prompt: str = Field(default="", max_length=1000)
     review_fields: list[dict[str, Any]] = Field(default_factory=list)
@@ -639,6 +643,31 @@ def validate_workflow_dsl(
                 )
             )
 
+    # Enforce strict forward connectivity from `input` entry nodes so disconnected nodes
+    # cannot silently execute without an actual incoming dataflow wire.
+    input_node_ids = [n.id for n in dsl.nodes if n.type == "input"]
+    if input_node_ids:
+        reachable: set[str] = set()
+        reach_q: deque[str] = deque(input_node_ids)
+        while reach_q:
+            cur = reach_q.popleft()
+            if cur in reachable:
+                continue
+            reachable.add(cur)
+            for nxt in adj.get(cur, ()):
+                if nxt not in reachable:
+                    reach_q.append(nxt)
+        for node in dsl.nodes:
+            if node.id not in reachable:
+                issues.append(
+                    WorkflowValidationIssue(
+                        "disconnected_node",
+                        "error",
+                        f"Node '{node.id}' is not connected to the input entry flow; connect an upstream edge before running",
+                        node.id,
+                    )
+                )
+
     # Per-node semantic, expression, template, code, budget, and capability checks.
     for node in dsl.nodes:
         if node.type == "llm" and not node.instruction.strip():
@@ -653,6 +682,15 @@ def validate_workflow_dsl(
                     issues.append(WorkflowValidationIssue("unsafe_code", "error", str(exc), node.id))
         if node.type == "knowledge" and not (node.query.strip() or node.instruction.strip()):
             issues.append(WorkflowValidationIssue("missing_query", "error", "Knowledge node requires query or instruction", node.id))
+        if node.type == "file_parse" and not (node.file_source.strip() or node.file_ids):
+            issues.append(
+                WorkflowValidationIssue(
+                    "missing_file_source",
+                    "error",
+                    "File parse node requires file_source variable or pinned file_ids",
+                    node.id,
+                )
+            )
         if node.type == "tool" and not node.tool_name:
             issues.append(WorkflowValidationIssue("missing_tool_name", "error", "Tool node requires tool_name", node.id))
         if node.type == "condition":
@@ -681,50 +719,55 @@ def validate_workflow_dsl(
                 )
             )
         # Validate {{inputs.x}} / {{nodes.y...}} / {{state.z}} references
-        texts_to_scan = [
+        upstream_texts_to_scan = [
             node.system_prompt,
             node.instruction,
             node.query,
+            node.file_source,
             node.review_prompt,
             *node.input_mapping.values(),
-            *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.state_updates.values()),
+            *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.tool_args.values()),
         ]
-        for txt in texts_to_scan:
-            for ref in _TEMPLATE_RE.findall(txt or ""):
-                parts = ref.split(".")
-                if parts[0] == "inputs" and len(parts) >= 2 and dsl.inputs and parts[1] not in dsl.inputs:
-                    issues.append(
-                        WorkflowValidationIssue(
-                            "unknown_input_ref",
-                            "warning",
-                            f"References undeclared input '{parts[1]}'",
-                            node.id,
-                        )
-                    )
-                elif parts[0] == "state" and len(parts) >= 2 and dsl.state_schema and parts[1] not in dsl.state_schema:
-                    issues.append(
-                        WorkflowValidationIssue(
-                            "unknown_state_ref",
-                            "warning",
-                            f"References undeclared state field '{parts[1]}'",
-                            node.id,
-                        )
-                    )
-                elif parts[0] == "nodes" and len(parts) >= 2:
-                    ref_nid = parts[1]
-                    if ref_nid not in node_by_id:
-                        issues.append(
-                            WorkflowValidationIssue("unknown_node_ref", "error", f"References unknown node '{ref_nid}'", node.id)
-                        )
-                    elif len(topo) == len(node_by_id) and ref_nid not in ancestors[node.id]:
+        state_update_texts = [
+            v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.state_updates.values()
+        ]
+        for allow_self, txt_list in ((False, upstream_texts_to_scan), (True, state_update_texts)):
+            for txt in txt_list:
+                for ref in _TEMPLATE_RE.findall(txt or ""):
+                    parts = ref.split(".")
+                    if parts[0] == "inputs" and len(parts) >= 2 and dsl.inputs and parts[1] not in dsl.inputs:
                         issues.append(
                             WorkflowValidationIssue(
-                                "non_ancestor_ref",
-                                "error",
-                                f"Node '{node.id}' references '{ref_nid}' which is not an upstream dependency",
+                                "unknown_input_ref",
+                                "warning",
+                                f"References undeclared input '{parts[1]}'",
                                 node.id,
                             )
                         )
+                    elif parts[0] == "state" and len(parts) >= 2 and dsl.state_schema and parts[1] not in dsl.state_schema:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unknown_state_ref",
+                                "warning",
+                                f"References undeclared state field '{parts[1]}'",
+                                node.id,
+                            )
+                        )
+                    elif parts[0] == "nodes" and len(parts) >= 2:
+                        ref_nid = parts[1]
+                        if ref_nid not in node_by_id:
+                            issues.append(
+                                WorkflowValidationIssue("unknown_node_ref", "error", f"References unknown node '{ref_nid}'", node.id)
+                            )
+                        elif len(topo) == len(node_by_id) and ref_nid not in ancestors[node.id] and not (allow_self and ref_nid == node.id):
+                            issues.append(
+                                WorkflowValidationIssue(
+                                    "non_ancestor_ref",
+                                    "error",
+                                    f"Node '{node.id}' references '{ref_nid}' which is not an upstream dependency",
+                                    node.id,
+                                )
+                            )
         # Live capability authorization checks when provided.
         if authorized_knowledge_spaces is not None:
             for sp in node.knowledge_space_ids:

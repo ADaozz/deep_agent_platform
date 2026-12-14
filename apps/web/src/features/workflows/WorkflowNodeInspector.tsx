@@ -8,10 +8,13 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  File,
   FileCode2,
   FileSpreadsheet,
   FileText,
   GitMerge,
+  Globe,
   Plus,
   Repeat,
   RotateCcw,
@@ -24,6 +27,8 @@ import {
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
 
+import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
+import { LibraryPickerModal } from "@/components/modal/Modals";
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   fetchModels,
@@ -956,6 +961,15 @@ function outputVariablesFor(spec: WorkflowNodeSpec, dsl: WorkflowDSL): Array<{ n
     base.push({ name: "data", type: "JSON", desc: "完整结构化数据" });
     return base;
   }
+  if (spec.type === "file_parse") {
+    return [
+      { name: "text", type: "文本", desc: "解析后的文档或表格 Markdown 文本" },
+      { name: "tables", type: "数组", desc: "解析出的所有表格（含 headers 与 rows）" },
+      { name: "sheets", type: "数组", desc: "工作表及模板候选字段结构" },
+      { name: "rows", type: "数组", desc: "主表结构化行数据" },
+      { name: "row_count", type: "数字", desc: "解析数据总行数" },
+    ];
+  }
   if (spec.type === "code") {
     return [
       { name: "output", type: "文本", desc: "return 字典中的 output 字段或 JSON 串" },
@@ -1009,12 +1023,51 @@ function outputVariablesFor(spec: WorkflowNodeSpec, dsl: WorkflowDSL): Array<{ n
 }
 
 const OUTPUT_FORMATS = [
+  { value: "html", label: "HTML 表单/报告", ext: ".html", Icon: Globe },
   { value: "markdown", label: "Markdown", ext: ".md", Icon: FileText },
   { value: "docx", label: "Word 文档", ext: ".docx", Icon: FileText },
   { value: "xlsx", label: "Excel 表格", ext: ".xlsx", Icon: FileSpreadsheet },
+  { value: "pptx", label: "PPT 演示", ext: ".pptx", Icon: FileText },
   { value: "json", label: "JSON 数据", ext: ".json", Icon: FileCode2 },
   { value: "text", label: "纯文本", ext: ".txt", Icon: FileText },
 ] as const;
+
+const PARSE_MODE_OPTIONS: Array<{ value: NonNullable<WorkflowNodeSpec["parse_mode"]>; label: string }> = [
+  { value: "auto", label: "自动识别（文档/表格/演示）" },
+  { value: "table", label: "表格数据（Excel / CSV）" },
+  { value: "template", label: "模板结构（含合并单元格与字段推断）" },
+  { value: "text", label: "纯文本提取" },
+];
+
+function HtmlArtifactPreviewModal({
+  title,
+  html,
+  dismiss,
+}: { title: string; html: string } & ModalComponentProps<void>) {
+  return (
+    <div className="flex h-[78vh] w-full flex-col gap-3">
+      <div className="flex items-center justify-between pr-8">
+        <div className="min-w-0">
+          <h3 className="truncate text-sm font-semibold text-foreground">{title}</h3>
+          <p className="text-[11px] text-muted-foreground">安全沙箱预览（交互式表单规则可直接在预览中校验）</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => dismiss()}
+          className="rounded-lg border border-border px-2.5 py-1 text-xs hover:bg-muted"
+        >
+          关闭
+        </button>
+      </div>
+      <iframe
+        title={title}
+        sandbox="allow-scripts"
+        srcDoc={html}
+        className="min-h-0 flex-1 rounded-xl border border-border bg-white"
+      />
+    </div>
+  );
+}
 
 const EFFORT_OPTIONS: Array<{ value: NonNullable<WorkflowNodeSpec["reasoning_effort"]>; label: string }> = [
   { value: "default", label: "默认" },
@@ -1031,6 +1084,7 @@ const FAILURE_POLICY_OPTIONS: Array<{ value: "fail" | "skip" | "fallback"; label
 
 const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
   input: "bg-sky-500 text-white",
+  file_parse: "bg-orange-500 text-white",
   llm: "bg-indigo-500 text-white",
   code: "bg-cyan-600 text-white",
   knowledge: "bg-emerald-500 text-white",
@@ -1088,6 +1142,7 @@ export function WorkflowNodeInspector({
   onDownloadFile: (fileId: string) => void;
 }) {
   const Icon = nodeTypeIcon(spec.type);
+  const modal = useModalHost();
   const [customToolInput, setCustomToolInput] = useState(false);
 
   const { data: models = [] } = useQuery({
@@ -1436,6 +1491,84 @@ export function WorkflowNodeInspector({
             </div>
           )}
 
+          {/* ===================== FILE PARSE NODE ===================== */}
+          {spec.type === "file_parse" && (
+            <div className="space-y-4">
+              <TemplateField
+                label="输入文件来源（file_id 或模板变量）"
+                required={!(spec.file_ids?.length)}
+                rows={2}
+                value={spec.file_source ?? ""}
+                onChange={(file_source) => onUpdateNode({ file_source })}
+                variables={scopedVariables}
+                hint="引用「输入」节点的文件变量（如 {{inputs.template_file}}），支持 Excel / CSV / PDF / Word / PPT / Markdown / JSON"
+                placeholder="例如：{{inputs.template_file}}"
+                error={issueByField.get("file_source")}
+              />
+
+              <Section title="解析模式">
+                <SelectMenu
+                  ariaLabel="文件解析模式"
+                  value={spec.parse_mode ?? "auto"}
+                  onChange={(v) =>
+                    onUpdateNode({ parse_mode: v as NonNullable<WorkflowNodeSpec["parse_mode"]> })
+                  }
+                  options={PARSE_MODE_OPTIONS}
+                  className="h-8 w-full text-xs"
+                />
+              </Section>
+
+              <Section
+                title="固定绑定资料库文件（可选）"
+                hint="未通过运行时输入传文件时，可直接固定解析资料库中的模板或文档"
+                actions={
+                  <button
+                    type="button"
+                    className={smallButton}
+                    onClick={async () => {
+                      const picked = await modal.open(LibraryPickerModal, { session });
+                      if (!picked?.length) return;
+                      const merged = Array.from(new Set([...(spec.file_ids ?? []), ...picked.map((f) => f.file_id)]));
+                      onUpdateNode({ file_ids: merged });
+                    }}
+                  >
+                    <Plus className="size-3.5" /> 选择文件
+                  </button>
+                }
+              >
+                {(spec.file_ids ?? []).length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-border/80 px-2.5 py-2 text-[11px] text-muted-foreground">
+                    未绑定固定文件，将解析上方变量传入的文件
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {(spec.file_ids ?? []).map((fid) => (
+                      <div
+                        key={fid}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5 font-mono">
+                          <File className="size-3 shrink-0 text-orange-500" />
+                          <span className="truncate">{fid}</span>
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`移除文件 ${fid}`}
+                          onClick={() =>
+                            onUpdateNode({ file_ids: (spec.file_ids ?? []).filter((id) => id !== fid) })
+                          }
+                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Section>
+            </div>
+          )}
+
           {/* ===================== KNOWLEDGE NODE ===================== */}
           {spec.type === "knowledge" && (
             <div className="space-y-4">
@@ -1530,7 +1663,7 @@ export function WorkflowNodeInspector({
                       }}
                       options={workflowTools.map((t) => ({
                         value: t.name,
-                        label: `${t.connector_name} · ${t.name}${t.mutating ? "（写操作）" : ""}`,
+                        label: `${t.scope === "personal" ? "[个人] " : t.scope === "organization" ? "[组织] " : ""}${t.connector_name} · ${t.name}${t.mutating ? "（写操作）" : ""}`,
                       }))}
                       className="h-8 w-full text-xs"
                     />
@@ -1769,51 +1902,48 @@ export function WorkflowNodeInspector({
             </div>
           </div>
 
-          {/* ===================== DIFY SIGNATURE: NEXT STEP TREE ===================== */}
+          {/* ===================== DIFY SIGNATURE: NEXT NODES ===================== */}
           {spec.type !== "output" && (
             <div data-testid="workflow-next-step-section" className="border-t border-border/60 pt-3">
               <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
                 <span>下一步</span>
                 <span className="text-[10px] font-normal">执行依赖流向</span>
               </div>
-              <div className="flex items-start gap-2.5">
-                <div
-                  className={`mt-1 flex size-6 shrink-0 items-center justify-center rounded-lg ${NODE_ICON_TONES[spec.type]}`}
-                >
-                  <Icon className="size-3.5" />
-                </div>
-                <div className="min-w-0 flex-1 space-y-2 border-l border-border/80 pl-3">
-                  {nextStepGroups.map((group, gIdx) => (
-                    <div
-                      key={group.branchId ?? `default-${gIdx}`}
-                      onMouseEnter={() =>
-                        group.branchId
-                          ? onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: group.branchId })
-                          : undefined
-                      }
-                      onMouseLeave={() => (group.branchId ? onHoverFocus?.(null) : undefined)}
-                      className="space-y-1"
-                    >
-                      {group.branchLabel && (
-                        <div className="flex items-center justify-between text-[10px] font-medium text-muted-foreground">
-                          <span className="font-mono">
-                            {group.isElse ? "ELSE" : gIdx === 0 ? "IF" : `ELIF ${gIdx}`}
-                            {group.branchLabel !== "IF" &&
-                            group.branchLabel !== "满足" &&
-                            group.branchLabel !== "否则"
-                              ? ` · ${group.branchLabel}`
-                              : ""}
-                          </span>
-                        </div>
-                      )}
-                      {group.targets.map((t) => {
-                        const TargetIcon = nodeTypeIcon(t.node.type);
-                        return (
+              <div className="space-y-2">
+                {nextStepGroups.map((group, gIdx) => (
+                  <div
+                    key={group.branchId ?? `default-${gIdx}`}
+                    onMouseEnter={() =>
+                      group.branchId
+                        ? onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: group.branchId })
+                        : undefined
+                    }
+                    onMouseLeave={() => (group.branchId ? onHoverFocus?.(null) : undefined)}
+                    className="space-y-1.5"
+                  >
+                    {group.branchLabel && (
+                      <div className="flex items-center justify-between text-[10px] font-medium text-muted-foreground">
+                        <span className="font-mono">
+                          {group.isElse ? "ELSE" : gIdx === 0 ? "IF" : `ELIF ${gIdx}`}
+                          {group.branchLabel !== "IF" &&
+                          group.branchLabel !== "满足" &&
+                          group.branchLabel !== "否则"
+                            ? ` · ${group.branchLabel}`
+                            : ""}
+                        </span>
+                      </div>
+                    )}
+                    {group.targets.map((t) => {
+                      const TargetIcon = nodeTypeIcon(t.node.type);
+                      return (
+                        <div
+                          key={`${t.edgeIndex}-${t.node.id}`}
+                          className="group/next flex items-center gap-1 rounded-lg border border-border/75 bg-background pr-1 transition-colors hover:border-indigo-500/50 hover:bg-muted/40"
+                        >
                           <button
-                            key={`${t.edgeIndex}-${t.node.id}`}
                             type="button"
                             onClick={() => onSelectNode(t.node.id)}
-                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/75 bg-background px-2 py-1.5 text-left text-[11px] transition-colors hover:border-indigo-500/50 hover:bg-muted/40"
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 px-2 py-1.5 text-left text-[11px]"
                           >
                             <span className="flex min-w-0 items-center gap-2">
                               <span
@@ -1829,24 +1959,38 @@ export function WorkflowNodeInspector({
                               </span>
                             )}
                           </button>
-                        );
-                      })}
-                      {!readOnly && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenStepPicker(
-                              group.branchId ? { source: spec.id, branch: group.branchId } : { source: spec.id },
-                            )
-                          }
-                          className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg border border-dashed border-border/80 py-1 text-[10.5px] text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-muted/40 hover:text-foreground"
-                        >
-                          <Plus className="size-3" /> 添加步骤
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              title={`断开与「${t.node.title || t.node.id}」的连线`}
+                              aria-label={`断开与 ${t.node.title || t.node.id} 的连线`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onCommitDsl(removeEdge(dsl, t.edgeIndex));
+                              }}
+                              className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground/70 opacity-0 transition-opacity hover:bg-destructive/12 hover:text-destructive group-hover/next:opacity-100"
+                            >
+                              <X className="size-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenStepPicker(
+                            group.branchId ? { source: spec.id, branch: group.branchId } : { source: spec.id },
+                          )
+                        }
+                        className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg border border-dashed border-border/80 py-1 text-[10.5px] text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-muted/40 hover:text-foreground"
+                      >
+                        <Plus className="size-3" /> 添加节点
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -1948,6 +2092,7 @@ export function WorkflowNodeInspector({
           selectedRunNode.attempt > 0 ||
           (selectedRunNode.logs?.length ?? 0) > 0) && (
           <NodeExecutionDetailsSection
+            session={session}
             selectedRunNode={selectedRunNode}
             selectedRunId={selectedRunId}
             metricSummary={metricSummary}
@@ -1974,18 +2119,51 @@ const LOG_LEVEL_DOT: Record<"info" | "success" | "warn" | "error", string> = {
 };
 
 function NodeExecutionDetailsSection({
+  session,
   selectedRunNode,
   selectedRunId,
   metricSummary,
   onDownloadFile,
 }: {
+  session: AuthSession;
   selectedRunNode: WorkflowNodeRunItem;
   selectedRunId?: string | null;
   metricSummary: string | null;
   onDownloadFile: (fileId: string) => void;
 }) {
+  const modal = useModalHost();
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const logs = selectedRunNode.logs ?? [];
+  const artifactType = String(selectedRunNode.output_data?.artifact_type ?? "");
+  const artifactFilename = String(selectedRunNode.output_data?.filename ?? "");
+  const isHtmlArtifact =
+    artifactType === "html" ||
+    artifactFilename.toLowerCase().endsWith(".html") ||
+    selectedRunNode.output_text.trim().slice(0, 200).toLowerCase().includes("<!doctype html");
+
+  const handlePreviewHtml = async () => {
+    setPreviewBusy(true);
+    try {
+      let htmlDoc = selectedRunNode.output_text || "";
+      if (selectedRunNode.artifact_ids.length > 0) {
+        const res = await fetch(`/api/v1/files/${selectedRunNode.artifact_ids[0]}/content`, {
+          headers: { Authorization: `Bearer ${session.token}`, "X-Tenant-Id": session.tenantId },
+        });
+        if (res.ok) {
+          htmlDoc = await res.text();
+        }
+      }
+      if (!htmlDoc.trim()) return;
+      void modal.open(
+        HtmlArtifactPreviewModal,
+        { title: artifactFilename || "HTML 可视化表单预览", html: htmlDoc },
+        { wide: true },
+      );
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const handleCopyLogs = async () => {
     if (!logs.length || typeof navigator === "undefined" || !navigator.clipboard) return;
@@ -2167,14 +2345,29 @@ function NodeExecutionDetailsSection({
             )}
           </div>
 
-          {selectedRunNode.artifact_ids.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onDownloadFile(selectedRunNode.artifact_ids[0])}
-              className="inline-flex items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
-            >
-              <Download className="size-3" /> 下载成果文件
-            </button>
+          {(selectedRunNode.artifact_ids.length > 0 || isHtmlArtifact) && (
+            <div className="flex flex-wrap items-center gap-3">
+              {selectedRunNode.artifact_ids.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onDownloadFile(selectedRunNode.artifact_ids[0])}
+                  className="inline-flex cursor-pointer items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
+                >
+                  <Download className="size-3" /> 下载成果文件
+                </button>
+              )}
+              {isHtmlArtifact && (
+                <button
+                  type="button"
+                  disabled={previewBusy}
+                  onClick={() => void handlePreviewHtml()}
+                  data-testid="workflow-preview-html-btn"
+                  className="inline-flex cursor-pointer items-center gap-1 text-teal-600 hover:underline disabled:opacity-50 dark:text-teal-400"
+                >
+                  <Eye className="size-3" /> {previewBusy ? "加载预览…" : "预览 HTML"}
+                </button>
+              )}
+            </div>
           )}
 
           {selectedRunNode.error_message && (

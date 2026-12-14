@@ -92,6 +92,16 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             await asyncio.wait([task], timeout=5)
         return await task
 
+    @activity.defn(name="fail_workflow_run")
+    async def fail_workflow_run(ref: dict[str, str]) -> None:
+        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+        await asyncio.to_thread(
+            container.workflow_service.fail_run,
+            ctx,
+            ref["workflow_run_id"],
+            str(ref.get("error_message") or "Workflow execution failed"),
+        )
+
     runtime_dir = Path(settings.runtime_data_dir).resolve()
     cleanup_stale_snapshots(runtime_dir, max_age_seconds=3600.0)
 
@@ -117,7 +127,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             client,
             task_queue=settings.agent_queue,
             workflows=[AgentTurn, WorkflowExecution],
-            activities=[execute, quarantine, plan_workflow_wave, execute_workflow_node],
+            activities=[execute, quarantine, plan_workflow_wave, execute_workflow_node, fail_workflow_run],
             max_concurrent_activities=12,
         )
         await worker.run()

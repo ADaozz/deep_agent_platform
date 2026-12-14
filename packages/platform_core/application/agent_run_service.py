@@ -1838,13 +1838,42 @@ class AgentRunService:
                     merged[key] = int(a.get(key, 0)) + int(b.get(key, 0))
             return merged or None
 
+        settings_obj = getattr(runtime_model, "settings", None)
+        profiles = tuple(getattr(settings_obj, "llm_profiles", ()) or ()) if settings_obj is not None else ()
+        profile_model_id = getattr(profiles[0], "id", None) or getattr(profiles[0], "model", None) if profiles else None
         resolved_model = (
-            getattr(runtime_model, "model_name", None)
+            profile_model_id
+            or getattr(runtime_model, "model_name", None)
             or getattr(runtime_model, "display_name", None)
             or getattr(runtime_model, "model_id", None)
             or model_id
             or "default"
         )
+
+        def _validate_schema_payload(obj: dict[str, Any]) -> list[str]:
+            errs: list[str] = []
+            for fname, fspec in (output_schema or {}).items():
+                spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
+                if fname not in obj or obj[fname] is None:
+                    if spec_dict.get("required", True):
+                        errs.append(f"缺少必填字段 '{fname}'")
+                    continue
+                val = obj[fname]
+                ftype = spec_dict.get("type", "string")
+                if ftype == "string" and not isinstance(val, str):
+                    errs.append(f"字段 '{fname}' 必须为 string")
+                elif ftype == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
+                    errs.append(f"字段 '{fname}' 必须为 number")
+                elif ftype == "boolean" and not isinstance(val, bool):
+                    errs.append(f"字段 '{fname}' 必须为 boolean")
+                elif ftype == "array" and not isinstance(val, list):
+                    errs.append(f"字段 '{fname}' 必须为 array")
+                elif ftype == "object" and not isinstance(val, dict):
+                    errs.append(f"字段 '{fname}' 必须为 object")
+                enum_vals = spec_dict.get("enum") or []
+                if enum_vals and val not in enum_vals:
+                    errs.append(f"字段 '{fname}' 值 {val!r} 不在允许集合 {enum_vals} 中")
+            return errs
 
         resp = client.invoke(messages)
         usage = _extract_usage(resp)
@@ -1856,13 +1885,14 @@ class AgentRunService:
             return text, meta_out, llm_run_id
 
         parsed = _parse_json_obj(text)
-        if parsed is None:
+        schema_errors = _validate_schema_payload(parsed) if parsed is not None else ["输出不是合法 JSON 对象"]
+        if parsed is None or schema_errors:
             repair_msgs = [
                 *messages,
                 HumanMessage(
                     content=(
-                        f"上一次输出无法解析为合法 JSON 对象：\n{text[:1500]}\n\n"
-                        "请严格仅输出符合上述字段契约的单个 JSON 对象，不要包含任何其他文字或代码块。"
+                        f"上一次输出未满足 JSON 字段契约（问题：{'; '.join(schema_errors)}）：\n{text[:1800]}\n\n"
+                        "请修复上述问题并严格仅输出一个合法 JSON 对象，不要包含任何其他文字或 Markdown 代码块。"
                     )
                 ),
             ]
@@ -1872,15 +1902,10 @@ class AgentRunService:
             parsed = _parse_json_obj(repaired_text)
             if parsed is None:
                 raise ValueError(f"LLM node '{node_id}' failed to produce valid JSON matching output_schema")
+            schema_errors = _validate_schema_payload(parsed)
+            if schema_errors:
+                raise ValueError(f"LLM node '{node_id}' JSON output failed schema validation: {'; '.join(schema_errors)}")
             text = repaired_text
-
-        missing_req: list[str] = []
-        for fname, fspec in (output_schema or {}).items():
-            spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
-            if spec_dict.get("required", True) and fname not in parsed:
-                missing_req.append(fname)
-        if missing_req:
-            raise ValueError(f"LLM node '{node_id}' JSON output missing required fields: {', '.join(missing_req)}")
 
         out_payload: dict[str, Any] = {**parsed, "_model": str(resolved_model)}
         if usage:

@@ -41,6 +41,11 @@ const CODE_FIELD_MAP: Record<string, { field?: string; fieldLabel?: string; mess
     fieldLabel: "查询内容",
     message: "请填写检索内容或插入上游变量",
   },
+  missing_file_source: {
+    field: "file_source",
+    fieldLabel: "文件来源",
+    message: "请选择输入文件变量或绑定资料库文件",
+  },
   missing_tool_name: {
     field: "tool_name",
     fieldLabel: "调用工具",
@@ -103,6 +108,10 @@ const CODE_FIELD_MAP: Record<string, { field?: string; fieldLabel?: string; mess
   self_loop: {
     fieldLabel: "连线关系",
     message: "节点不能连接到自身",
+  },
+  disconnected_node: {
+    fieldLabel: "连线关系",
+    message: "该节点未连接到上游流程，请从「输入」或上游节点连线后再运行",
   },
   graph_cycle: {
     message: "普通连线存在循环，请将回退边标记为受控循环边",
@@ -181,6 +190,16 @@ function collectLocalIssues(dsl: WorkflowDSL): LocalizedNodeIssue[] {
         message: "请填写检索内容或插入上游变量",
       });
     }
+    if (node.type === "file_parse" && !node.file_source?.trim() && !(node.file_ids?.length)) {
+      issues.push({
+        code: "missing_file_source",
+        severity: "error",
+        nodeId: node.id,
+        field: "file_source",
+        fieldLabel: "文件来源",
+        message: "请选择输入文件变量或绑定资料库文件",
+      });
+    }
     if (node.type === "tool" && !node.tool_name?.trim()) {
       issues.push({
         code: "missing_tool_name",
@@ -217,52 +236,57 @@ function collectLocalIssues(dsl: WorkflowDSL): LocalizedNodeIssue[] {
     }
 
     const upstream = upstreamIds(dsl, node.id);
-    const texts = [
+    const upstreamTexts = [
       node.system_prompt ?? "",
       node.instruction ?? "",
       node.query ?? "",
+      node.file_source ?? "",
       node.review_prompt ?? "",
       ...Object.values(node.input_mapping ?? {}),
-      ...Object.values(node.state_updates ?? {}),
     ];
+    const stateUpdateTexts = Object.values(node.state_updates ?? {});
     const seenRefError = new Set<string>();
-    for (const txt of texts) {
-      TEMPLATE_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = TEMPLATE_RE.exec(txt)) !== null) {
-        const ref = match[1] ?? "";
-        const parts = ref.split(".");
-        if (parts[0] === "nodes" && parts.length >= 2) {
-          const refNodeId = parts[1];
-          if (!nodeById.has(refNodeId)) {
-            const key = `unknown:${refNodeId}`;
-            if (!seenRefError.has(key)) {
-              seenRefError.add(key);
-              issues.push({
-                code: "unknown_node_ref",
-                severity: "error",
-                nodeId: node.id,
-                fieldLabel: "变量引用",
-                message: `引用了不存在的节点「${refNodeId}」`,
-              });
-            }
-          } else if (!upstream.has(refNodeId)) {
-            const key = `non_anc:${refNodeId}`;
-            if (!seenRefError.has(key)) {
-              seenRefError.add(key);
-              const targetTitle = nodeById.get(refNodeId)?.title || refNodeId;
-              issues.push({
-                code: "non_ancestor_ref",
-                severity: "error",
-                nodeId: node.id,
-                fieldLabel: "变量引用",
-                message: `不能引用非上游节点「${targetTitle}」的变量`,
-              });
+    const scanList = (list: string[], allowSelf: boolean) => {
+      for (const txt of list) {
+        TEMPLATE_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = TEMPLATE_RE.exec(txt)) !== null) {
+          const ref = match[1] ?? "";
+          const parts = ref.split(".");
+          if (parts[0] === "nodes" && parts.length >= 2) {
+            const refNodeId = parts[1];
+            if (!nodeById.has(refNodeId)) {
+              const key = `unknown:${refNodeId}`;
+              if (!seenRefError.has(key)) {
+                seenRefError.add(key);
+                issues.push({
+                  code: "unknown_node_ref",
+                  severity: "error",
+                  nodeId: node.id,
+                  fieldLabel: "变量引用",
+                  message: `引用了不存在的节点「${refNodeId}」`,
+                });
+              }
+            } else if (!upstream.has(refNodeId) && !(allowSelf && refNodeId === node.id)) {
+              const key = `non_anc:${refNodeId}`;
+              if (!seenRefError.has(key)) {
+                seenRefError.add(key);
+                const targetTitle = nodeById.get(refNodeId)?.title || refNodeId;
+                issues.push({
+                  code: "non_ancestor_ref",
+                  severity: "error",
+                  nodeId: node.id,
+                  fieldLabel: "变量引用",
+                  message: `不能引用非上游节点「${targetTitle}」的变量`,
+                });
+              }
             }
           }
         }
       }
-    }
+    };
+    scanList(upstreamTexts, false);
+    scanList(stateUpdateTexts, true);
   }
 
   for (const edge of dsl.edges) {
@@ -274,6 +298,40 @@ function collectLocalIssues(dsl: WorkflowDSL): LocalizedNodeIssue[] {
           nodeId: edge.source,
           fieldLabel: "循环回退边",
           message: `循环目标「${nodeById.get(edge.target)?.title || edge.target}」不是当前节点的上游祖先`,
+        });
+      }
+    }
+  }
+
+  // Enforce real graph connectivity: when the workflow has an input node, every other node must be
+  // reachable from an input node via forward edges (cannot run disconnected nodes).
+  const inputNodeIds = dsl.nodes.filter((n) => n.type === "input").map((n) => n.id);
+  if (inputNodeIds.length > 0) {
+    const outgoing = new Map<string, string[]>();
+    for (const edge of dsl.edges) {
+      if (edge.edge_kind === "loop_back") continue;
+      const list = outgoing.get(edge.source) ?? [];
+      list.push(edge.target);
+      outgoing.set(edge.source, list);
+    }
+    const reachable = new Set<string>();
+    const stack = [...inputNodeIds];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (reachable.has(cur)) continue;
+      reachable.add(cur);
+      for (const nxt of outgoing.get(cur) ?? []) {
+        if (!reachable.has(nxt)) stack.push(nxt);
+      }
+    }
+    for (const node of dsl.nodes) {
+      if (!reachable.has(node.id)) {
+        issues.push({
+          code: "disconnected_node",
+          severity: "error",
+          nodeId: node.id,
+          fieldLabel: "连线关系",
+          message: "该节点未连接到上游流程，请从「输入」或上游节点连线后再运行",
         });
       }
     }

@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
-import { File, Pencil, Plus, X } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { File, Pencil, Plus, Upload, X } from "lucide-react";
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
-import type { AuthSession, WorkflowDSL, WorkflowInputSpec } from "@/lib/api";
+import { uploadLibraryFile, type AuthSession, type WorkflowDSL, type WorkflowInputSpec } from "@/lib/api";
 import { fieldClass, FormActions, iconButton, Section, smallButton } from "./WorkflowFields";
 
 type FieldType = NonNullable<WorkflowInputSpec["type"]>;
@@ -37,14 +37,28 @@ function ValueField({session,spec,value,label,onChange,multiline=false}:{
 }){
   const modal=useModalHost();
   const [filename,setFilename]=useState("");
+  const [uploading,setUploading]=useState(false);
+  const uploadInputRef=useRef<HTMLInputElement|null>(null);
   const common={className:fieldClass,"aria-label":label,value,onChange:(e:React.ChangeEvent<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>)=>onChange(e.target.value)};
   if(spec.type==="boolean") return <select {...common}><option value="">未设置</option><option value="true">是</option><option value="false">否</option></select>;
   if(spec.type==="json"|| (multiline&&spec.type==="string"))return <textarea {...common} rows={3} className={fieldClass+(spec.type==="json"?" font-mono":"")} />;
   if(spec.type==="file") return <div className="flex items-center gap-1">
-    <button type="button" aria-label={label} className={fieldClass+" flex items-center gap-2 text-left"} onClick={async()=>{
+    <button type="button" aria-label={label} className={fieldClass+" flex min-w-0 flex-1 items-center gap-2 text-left"} onClick={async()=>{
       const files=await modal.open(LibraryPickerModal,{session});
       if(files?.length){setFilename(files[0].filename);onChange(files[0].file_id)}
-    }}><File className="size-3.5 shrink-0"/><span className="truncate">{filename || value || "从资料库选择文件"}</span></button>
+    }}><File className="size-3.5 shrink-0"/><span className="truncate">{uploading ? "正在上传…" : (filename || value || "从资料库选择文件")}</span></button>
+    <input ref={uploadInputRef} type="file" accept=".xlsx,.xlsm,.csv,.pdf,.docx,.pptx,.md,.txt,.json" className="hidden" onChange={async(e)=>{
+      const f=e.target.files?.[0];
+      e.target.value="";
+      if(!f) return;
+      setUploading(true);
+      try{
+        const stored=await uploadLibraryFile(session,f);
+        setFilename(stored.filename);
+        onChange(stored.file_id);
+      }finally{setUploading(false);}
+    }}/>
+    <button type="button" className={iconButton} title="上传本地文件" aria-label="上传本地文件" disabled={uploading} onClick={()=>uploadInputRef.current?.click()}><Upload className="size-3.5"/></button>
     {value&&<button type="button" className={iconButton} aria-label="移除文件" onClick={()=>{setFilename("");onChange("")}}><X className="size-3.5"/></button>}
   </div>;
   return <input {...common} type={spec.type==="number"?"number":"text"} step="any" placeholder={spec.type==="date_range"?"例如，本周":undefined}/>;

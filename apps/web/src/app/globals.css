@@ -268,3 +268,13 @@ body {
   transition: opacity 180ms ease-out;
   will-change: opacity;
 }
+
+/* Workflow nodes: click-to-select pointer on hover, grabbing cursor only while actively dragging */
+[data-testid="workflow-canvas-surface"] .react-flow__node.draggable,
+[data-testid="workflow-canvas-surface"] .react-flow__node.selectable {
+  cursor: pointer;
+}
+
+[data-testid="workflow-canvas-surface"] .react-flow__node.draggable.dragging {
+  cursor: grabbing;
+}

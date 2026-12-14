@@ -127,15 +127,21 @@ def _ser_run(run: Any) -> dict[str, Any]:
 
 
 def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
-    if nr.status.value in {"PENDING", "READY"} and nr.attempt == 0:
+    if nr.status.value in {"PENDING", "READY", "SKIPPED"} and nr.attempt == 0:
         return None
     raw_out = nr.output_data if isinstance(nr.output_data, dict) else {}
     raw_metrics = raw_out.get("_metrics") if isinstance(raw_out.get("_metrics"), dict) else {}
+    history = raw_out.get("_history")
+    if not raw_metrics and nr.status.value == "SKIPPED" and isinstance(history, list) and history:
+        last_hist = history[-1]
+        if isinstance(last_hist, dict) and isinstance(last_hist.get("metrics"), dict):
+            raw_metrics = last_hist["metrics"]
     metrics: dict[str, Any] = {}
     if isinstance(raw_metrics.get("duration_ms"), (int, float)):
         metrics["duration_ms"] = int(raw_metrics["duration_ms"])
     elif (
-        nr.started_at is not None
+        nr.status.value != "SKIPPED"
+        and nr.started_at is not None
         and nr.completed_at is not None
         and nr.node_type != "human_review"
     ):
@@ -150,11 +156,18 @@ def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
         metrics["result_count"] = raw_metrics["result_count"]
     elif nr.node_type == "knowledge" and isinstance(raw_out.get("count"), int):
         metrics["result_count"] = raw_out["count"]
+    if isinstance(raw_metrics.get("file_count"), int):
+        metrics["file_count"] = raw_metrics["file_count"]
+    if isinstance(raw_metrics.get("row_count"), int):
+        metrics["row_count"] = raw_metrics["row_count"]
+    if isinstance(raw_metrics.get("page_count"), int):
+        metrics["page_count"] = raw_metrics["page_count"]
+    if isinstance(raw_metrics.get("sheet_count"), int):
+        metrics["sheet_count"] = raw_metrics["sheet_count"]
     if isinstance(raw_metrics.get("model"), str) and raw_metrics["model"]:
         metrics["model"] = raw_metrics["model"]
     if isinstance(raw_metrics.get("usage"), dict) and raw_metrics["usage"]:
         metrics["usage"] = dict(raw_metrics["usage"])
-    history = raw_out.get("_history")
     if isinstance(history, list) and history:
         metrics["rounds"] = [
             {
@@ -167,32 +180,60 @@ def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
     return metrics or None
 
 
+def _normalize_persisted_logs(items: Any, default_ts: str) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        msg = str(item.get("message") or "").strip()
+        if not msg:
+            continue
+        lvl = str(item.get("level") or "info")
+        entry: dict[str, Any] = {
+            "ts": str(item.get("ts") or default_ts),
+            "level": lvl if lvl in {"info", "success", "warn", "error"} else "info",
+            "message": msg,
+        }
+        if item.get("detail"):
+            entry["detail"] = str(item["detail"])
+        out.append(entry)
+    return out
+
+
 def _ser_node_logs(nr: Any, metrics: dict[str, Any] | None) -> list[dict[str, Any]]:
     raw_out = nr.output_data if isinstance(nr.output_data, dict) else {}
-    stored = raw_out.get("_logs")
-    if isinstance(stored, list) and stored:
-        out: list[dict[str, Any]] = []
-        for item in stored:
-            if not isinstance(item, dict):
-                continue
-            msg = str(item.get("message") or "").strip()
-            if not msg:
-                continue
-            lvl = str(item.get("level") or "info")
-            entry: dict[str, Any] = {
-                "ts": str(item.get("ts") or (nr.started_at.isoformat() if nr.started_at else "")),
-                "level": lvl if lvl in {"info", "success", "warn", "error"} else "info",
-                "message": msg,
-            }
-            if item.get("detail"):
-                entry["detail"] = str(item["detail"])
-            out.append(entry)
-        if out:
-            return out
+    default_ts = nr.started_at.isoformat() if nr.started_at else ""
+    skip_ts = (
+        (nr.updated_at or nr.created_at).isoformat()
+        if (getattr(nr, "updated_at", None) or getattr(nr, "created_at", None))
+        else default_ts
+    )
+    history_logs: list[dict[str, Any]] = []
+    history = raw_out.get("_history")
+    if isinstance(history, list):
+        for h in history:
+            if isinstance(h, dict) and isinstance(h.get("logs"), list):
+                history_logs.extend(_normalize_persisted_logs(h["logs"], default_ts))
+    current_logs = _normalize_persisted_logs(raw_out.get("_logs"), default_ts)
+    if history_logs or current_logs:
+        combined = history_logs + current_logs
+        if nr.status.value == "SKIPPED" and not current_logs:
+            combined.append(
+                {
+                    "ts": skip_ts,
+                    "level": "info",
+                    "message": f"第 {nr.attempt + 1} 轮上游条件未命中，本轮已跳过",
+                }
+            )
+        return combined
 
     # Derive strictly factual lifecycle logs from persisted DB fields for earlier historical runs.
     if nr.status.value in {"PENDING", "READY"} and nr.attempt == 0:
         return []
+    if nr.status.value == "SKIPPED" and nr.attempt == 0:
+        return [{"ts": skip_ts, "level": "info", "message": "上游条件未命中，当前分支已跳过"}]
     logs: list[dict[str, Any]] = []
     start_ts = nr.started_at.isoformat() if nr.started_at else ""
     end_ts = nr.completed_at.isoformat() if nr.completed_at else start_ts

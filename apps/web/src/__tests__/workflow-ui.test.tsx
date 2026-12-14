@@ -148,6 +148,8 @@ describe("Workflow detail workspace", () => {
         </ThemeProvider>
       </QueryClientProvider>,
     );
+    // Floating AI panel starts collapsed; expanding reveals empty guide without duplicating workflow summary
+    fireEvent.click(await screen.findByTestId("workflow-floating-chat-toggle"));
     await screen.findByText("通过自然语言完善此工作流");
     // Save status & validation summary sit directly beside the workflow title in the header
     const titleStatus = screen.getByTestId("workflow-title-status");
@@ -214,7 +216,8 @@ describe("Workflow detail workspace", () => {
         </QueryClientProvider>,
       );
 
-      await screen.findByText("通过自然语言完善此工作流");
+      // Wait for canvas surface to mount (floating AI panel starts collapsed by default)
+      await screen.findByTestId("workflow-canvas-surface");
 
       // 1. Dual-layer dot grid with independent pattern IDs and pointer-events: none
       const surface = screen.getByTestId("workflow-canvas-surface");
@@ -252,8 +255,24 @@ describe("Workflow detail workspace", () => {
       fireEvent(surface, new MouseEvent("pointerleave", { bubbles: false }));
       expect(hl.style.getPropertyValue("--wf-pointer-active")).toBe("0");
 
-      // 2. Typing draft before entering focus mode preserves exact DOM node and text across modes & collapse/expand
+      // 2. Unified collapsible floating AI panel starts collapsed (non-permanent) in normal mode,
+      //    shares dark toggle background with toolbar, and uses one single style across normal & focus modes
       const chatPanel = screen.getByTestId("workflow-chat-panel");
+      expect(chatPanel).toHaveAttribute("data-layout", "floating");
+      expect(chatPanel).toHaveAttribute("data-collapsed", "true");
+      const toggleBtn = screen.getByTestId("workflow-floating-chat-toggle");
+      expect(toggleBtn.className).toContain("bg-background/95");
+      expect(toggleBtn.className).toContain("border-border/70");
+      const toolbar = screen.getByTestId("workflow-canvas-toolbar");
+      expect(toolbar.style.left).toBe("64px");
+
+      // React Flow attribution link is hidden cleanly
+      expect(screen.queryByLabelText("React Flow attribution")).toBeNull();
+
+      // Expand floating panel in normal mode, type draft, then switch to focus mode — same DOM node & layout
+      fireEvent.click(toggleBtn);
+      expect(chatPanel).toHaveAttribute("data-collapsed", "false");
+      expect(toolbar.style.left).toBe("384px");
       const textarea = chatPanel.querySelector('textarea[data-slot="prompt-box-input"]') as HTMLTextAreaElement;
       expect(textarea).toBeTruthy();
       fireEvent.change(textarea, { target: { value: "增加一个人工审核节点" } });
@@ -268,10 +287,6 @@ describe("Workflow detail workspace", () => {
       // Minimal Stitch header has no bulky "工作流 AI 助手" heading
       const floatingHeader = screen.getByTestId("workflow-floating-chat-header");
       expect(floatingHeader).not.toHaveTextContent("工作流 AI 助手");
-
-      // Toolbar clears the wider 360px floating panel (360 + 24 = 384px) and matches toggle height
-      const toolbar = screen.getByTestId("workflow-canvas-toolbar");
-      expect(toolbar.style.left).toBe("384px");
 
       // Collapse floating panel into top-left icon; toolbar slides to clear 64px toggle
       fireEvent.click(screen.getByTestId("workflow-floating-chat-collapse"));
@@ -297,13 +312,13 @@ describe("Workflow detail workspace", () => {
         expect(screen.queryByTestId("workflow-floating-chat-toggle")).toBeNull();
       });
 
-      // Returning to split mode keeps draft, frosted glass overlay, and offsets canvas toolbar past chat pane
+      // Returning from focus mode keeps exact same floating frosted-glass panel & draft without duplicate styles
       fireEvent.click(screen.getByRole("button", { name: "退出专注" }));
       expect(screen.getByTestId("workflow-chat-panel")).toBe(chatPanel);
-      expect(chatPanel).toHaveAttribute("data-layout", "split");
+      expect(chatPanel).toHaveAttribute("data-layout", "floating");
       expect(chatPanel.className).toContain("backdrop-blur-md");
       expect(chatPanel.querySelector('[data-slot="prompt-box"]')?.className).toContain("backdrop-blur-md");
-      expect(toolbar.style.left).toBe("332px");
+      expect(toolbar.style.left).toBe("384px");
       expect(textarea.value).toBe("增加一个人工审核节点");
 
       // Clean up workspace store run state
@@ -394,5 +409,39 @@ describe("Workflow detail workspace", () => {
     expect(logsBox).toHaveTextContent("开始执行节点（第 1 轮 · llm）");
     expect(logsBox).toHaveTextContent("请求模型 gpt-4o-mini（格式 text）");
     expect(logsBox).toHaveTextContent("节点执行完成（耗时 1200ms）");
+  });
+
+  it("computes adaptive node focus centered in the effective unobstructed area and capped at 1.2x zoom", async () => {
+    const {
+      ADAPTIVE_FOCUS_MAX_ZOOM,
+      computeAdaptiveNodeFocusViewport,
+    } = await import("@/features/workflows/WorkflowViewport");
+
+    const node = { x: 400, y: 200, width: 264, height: 140 };
+
+    // 1. Spacious canvas (AI panel collapsed, leftInset=0): zoom caps cleanly at 1.2x and centers in container
+    const collapsed = computeAdaptiveNodeFocusViewport(node, 1100, 740, { left: 0, right: 0 });
+    expect(collapsed.zoom).toBe(ADAPTIVE_FOCUS_MAX_ZOOM);
+    const collapsedNodeCenterX = (node.x + node.width / 2) * collapsed.zoom + collapsed.x;
+    expect(Math.abs(collapsedNodeCenterX - 550)).toBeLessThanOrEqual(1);
+
+    // 2. AI panel expanded (leftInset=384): effective area shrinks -> zoom scales down & re-centers inside [384..1100]
+    const expanded = computeAdaptiveNodeFocusViewport(node, 1100, 740, { left: 384, right: 0 });
+    expect(expanded.zoom).toBeLessThan(collapsed.zoom);
+    expect(expanded.zoom).toBeGreaterThanOrEqual(0.4);
+    const expandedNodeCenterX = (node.x + node.width / 2) * expanded.zoom + expanded.x;
+    expect(Math.abs(expandedNodeCenterX - (384 + (1100 - 384) / 2))).toBeLessThanOrEqual(1);
+
+    // 3. Narrower canvas with overlapping right inspector (leftInset=384, rightInset=340): still fits node without clipping
+    const tight = computeAdaptiveNodeFocusViewport(node, 1000, 680, { left: 384, right: 340 });
+    expect(tight.zoom).toBeLessThan(expanded.zoom);
+    const tightLeft = node.x * tight.zoom + tight.x;
+    const tightRight = (node.x + node.width) * tight.zoom + tight.x;
+    expect(tightLeft).toBeGreaterThanOrEqual(384);
+    expect(tightRight).toBeLessThanOrEqual(1000 - 340);
+
+    // 4. Ultrawide monitor never exceeds 1.2x auto-focus cap
+    const ultrawide = computeAdaptiveNodeFocusViewport(node, 2560, 1440, { left: 0, right: 0 });
+    expect(ultrawide.zoom).toBe(ADAPTIVE_FOCUS_MAX_ZOOM);
   });
 });

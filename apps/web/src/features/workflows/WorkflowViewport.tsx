@@ -12,28 +12,162 @@ import {
 } from "@xyflow/react";
 import type { WorkflowNodeSpec } from "@/lib/api";
 
+export const ADAPTIVE_FOCUS_MAX_ZOOM = 1.2;
+export const ADAPTIVE_FOCUS_MIN_ZOOM = 0.4;
+export const ADAPTIVE_FOCUS_DURATION_MS = 240;
+
+export type ViewportControlMode = "fit" | "focus" | "manual";
+
+export interface CanvasInsets {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface EffectiveCanvasRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  centerX: number;
+  centerY: number;
+}
+
+export interface NodeFlowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Compute the unobstructed visible rectangle inside the React Flow container
+ * after accounting for floating left AI panel, overlapping right inspector, top toolbar, and bottom controls.
+ */
+export function computeEffectiveCanvasRect(
+  containerWidth: number,
+  containerHeight: number,
+  insets: Partial<CanvasInsets> = {},
+): EffectiveCanvasRect {
+  const safeW = Math.max(160, containerWidth);
+  const safeH = Math.max(120, containerHeight);
+  const maxHorizontalInset = Math.max(0, safeW - 160);
+  const left = Math.min(Math.max(0, insets.left ?? 0), maxHorizontalInset);
+  const right = Math.min(Math.max(0, insets.right ?? 0), Math.max(0, maxHorizontalInset - left));
+  const maxVerticalInset = Math.max(0, safeH - 120);
+  const top = Math.min(Math.max(0, insets.top ?? 58), maxVerticalInset);
+  const bottom = Math.min(Math.max(0, insets.bottom ?? 40), Math.max(0, maxVerticalInset - top));
+  const width = Math.max(160, safeW - left - right);
+  const height = Math.max(120, safeH - top - bottom);
+  return {
+    left,
+    top,
+    width,
+    height,
+    centerX: left + width / 2,
+    centerY: top + height / 2,
+  };
+}
+
+/**
+ * Calculate a smooth, context-preserving viewport `{ x, y, zoom }` that:
+ * - Centers the selected node inside the actual unobstructed visible canvas rect (NOT raw container center).
+ * - Scales zoom adaptively based on node rendered dimensions + surrounding context for adjacent nodes & edges.
+ * - Caps automatic zoom at `maxZoom` (default 1.2 = 120%) without restricting manual user zooming.
+ */
+export function computeAdaptiveNodeFocusViewport(
+  nodeRect: NodeFlowBounds,
+  containerWidth: number,
+  containerHeight: number,
+  insets: Partial<CanvasInsets> = {},
+  options: { maxZoom?: number; minZoom?: number } = {},
+): { x: number; y: number; zoom: number; effective: EffectiveCanvasRect } {
+  const maxZoom = options.maxZoom ?? ADAPTIVE_FOCUS_MAX_ZOOM;
+  const minZoom = options.minZoom ?? ADAPTIVE_FOCUS_MIN_ZOOM;
+  const effective = computeEffectiveCanvasRect(containerWidth, containerHeight, insets);
+
+  const padX = Math.min(48, Math.max(18, effective.width * 0.08));
+  const padY = Math.min(44, Math.max(18, effective.height * 0.08));
+  const usableW = Math.max(120, effective.width - padX * 2);
+  const usableH = Math.max(96, effective.height - padY * 2);
+
+  const nw = Math.max(120, nodeRect.width);
+  const nh = Math.max(64, nodeRect.height);
+
+  // Reserve space around the focused node so upstream/downstream neighbors and connecting wires stay in view.
+  const contextSpanW = Math.max(nw * 2.3, nw + 320);
+  const contextSpanH = Math.max(nh * 2.05, nh + 160);
+
+  const fitNodeZoom = Math.min(usableW / nw, usableH / nh);
+  const contextZoom = Math.min(usableW / contextSpanW, usableH / contextSpanH);
+  const targetZoom = Math.min(fitNodeZoom, contextZoom);
+  const zoom = Math.round(Math.min(maxZoom, Math.max(minZoom, targetZoom)) * 1000) / 1000;
+
+  const nodeCenterX = nodeRect.x + nw / 2;
+  const nodeCenterY = nodeRect.y + nh / 2;
+  const x = Math.round(effective.centerX - nodeCenterX * zoom);
+  const y = Math.round(effective.centerY - nodeCenterY * zoom);
+
+  return { x, y, zoom, effective };
+}
+
+/**
+ * Unified workflow viewport coordinator:
+ * - Coordinates `fit` (initial load / explicit auto-layout / mode change), `focus` (Adaptive Node Focus),
+ *   and `manual` (user pan/zoom) so viewport controllers never compete or jitter.
+ * - Coalesces rapid container resize / panel toggle events into a single smooth 240ms transition.
+ */
 export function FitWorkflow({
   layoutKey,
   modeKey = "",
   leftInset = 0,
   rightInset = 0,
+  topInset = 58,
+  bottomInset = 40,
+  viewportMode = "fit",
+  focusedNodeId = null,
+  focusSeq = 0,
+  onProgrammaticMove,
 }: {
   layoutKey: string;
   modeKey?: string;
   leftInset?: number;
   rightInset?: number;
+  topInset?: number;
+  bottomInset?: number;
+  viewportMode?: ViewportControlMode;
+  focusedNodeId?: string | null;
+  focusSeq?: number;
+  onProgrammaticMove?: (durationMs: number) => void;
 }) {
   const flow = useReactFlow();
   const ready = useNodesInitialized();
   const width = useStore((state) => state.width);
   const height = useStore((state) => state.height);
   const previous = useRef({ layoutKey: "", modeKey: "" });
+  const lastFocusApplied = useRef<{
+    nodeId: string;
+    seq: number;
+    width: number;
+    height: number;
+    leftInset: number;
+    rightInset: number;
+  } | null>(null);
+
+  // 1. Whole-graph FitWorkflow (initial load, auto-layout, or explicit fit-mode resize)
   useEffect(() => {
     if (!ready || !width || !height) return;
     const last = previous.current;
     const layoutChanged = last.layoutKey !== layoutKey;
     const modeChanged = last.modeKey !== "" && last.modeKey !== modeKey;
     if (!layoutChanged && !modeChanged) return;
+
+    // Never fight active node focus or manual user pan/zoom unless an explicit layout reset occurred.
+    if (!layoutChanged && viewportMode !== "fit") {
+      previous.current = { layoutKey, modeKey };
+      return;
+    }
 
     const timer = window.setTimeout(() => {
       previous.current = { layoutKey, modeKey };
@@ -56,20 +190,104 @@ export function FitWorkflow({
       if (layoutChanged || (modeChanged && (!fits || zoom < 0.5))) {
         const padLeft = Math.min(clampedLeft + 24, Math.max(24, Math.floor(width - 140)));
         const padRight = Math.min(clampedRight + 24, Math.max(24, Math.floor(width - padLeft - 120)));
+        const duration = layoutChanged && last.layoutKey === "" ? 0 : 220;
+        onProgrammaticMove?.(duration);
         void flow.fitView({
           padding: { top: "60px", bottom: "54px", left: `${padLeft}px`, right: `${padRight}px` },
           maxZoom: 1.05,
-          duration: layoutChanged && last.layoutKey === "" ? 0 : 200,
+          duration,
         });
       }
-    }, 160);
+    }, 140);
     return () => window.clearTimeout(timer);
-  }, [width, height, ready, flow, layoutKey, modeKey, leftInset, rightInset]);
+  }, [width, height, ready, flow, layoutKey, modeKey, leftInset, rightInset, viewportMode, onProgrammaticMove]);
+
+  // 2. Adaptive Node Focus: smoothly pan & zoom selected node into the effective visible canvas area
+  useEffect(() => {
+    if (!ready || !width || !height) return;
+    if (viewportMode !== "focus" || !focusedNodeId) {
+      lastFocusApplied.current = null;
+      return;
+    }
+
+    const prev = lastFocusApplied.current;
+    const isSameSelectionAndGeometry =
+      prev &&
+      prev.nodeId === focusedNodeId &&
+      prev.seq === focusSeq &&
+      Math.abs(prev.width - width) < 2 &&
+      Math.abs(prev.height - height) < 2 &&
+      Math.abs(prev.leftInset - leftInset) < 2 &&
+      Math.abs(prev.rightInset - rightInset) < 2;
+    if (isSameSelectionAndGeometry) return;
+
+    // Coalesce rapid layout transitions (e.g., node click opening right inspector, panel toggle, window resize)
+    // into a single smooth animation without frame-by-frame jitter.
+    const delayMs = prev && prev.nodeId === focusedNodeId && prev.seq === focusSeq ? 85 : 48;
+    const timer = window.setTimeout(() => {
+      const liveNode = flow.getNode(focusedNodeId);
+      if (!liveNode) return;
+      const nodeW = liveNode.measured?.width ?? 264;
+      const nodeH = liveNode.measured?.height ?? 136;
+      const target = computeAdaptiveNodeFocusViewport(
+        { x: liveNode.position.x, y: liveNode.position.y, width: nodeW, height: nodeH },
+        width,
+        height,
+        { left: leftInset, right: rightInset, top: topInset, bottom: bottomInset },
+      );
+
+      lastFocusApplied.current = {
+        nodeId: focusedNodeId,
+        seq: focusSeq,
+        width,
+        height,
+        leftInset,
+        rightInset,
+      };
+
+      const cur = flow.getViewport();
+      if (
+        Math.abs(cur.x - target.x) < 1.5 &&
+        Math.abs(cur.y - target.y) < 1.5 &&
+        Math.abs(cur.zoom - target.zoom) < 0.005
+      ) {
+        return;
+      }
+
+      onProgrammaticMove?.(ADAPTIVE_FOCUS_DURATION_MS);
+      void flow.setViewport(
+        { x: target.x, y: target.y, zoom: target.zoom },
+        { duration: ADAPTIVE_FOCUS_DURATION_MS },
+      );
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    ready,
+    width,
+    height,
+    flow,
+    viewportMode,
+    focusedNodeId,
+    focusSeq,
+    leftInset,
+    rightInset,
+    topInset,
+    bottomInset,
+    onProgrammaticMove,
+  ]);
+
   return null;
 }
 
 // Keep the graph readable even when most of the viewport is empty.
-export function WorkflowOverview({ colors }: { colors: Record<string, string> }) {
+export function WorkflowOverview({
+  colors,
+  onUserInteract,
+}: {
+  colors: Record<string, string>;
+  onUserInteract?: () => void;
+}) {
   const flow = useReactFlow();
   const nodes = useNodes();
   const edges = useEdges();
@@ -82,6 +300,7 @@ export function WorkflowOverview({ colors }: { colors: Record<string, string> })
   const pan = (event: React.PointerEvent<SVGSVGElement>) => {
     const matrix = event.currentTarget.getScreenCTM();
     if (!matrix) return;
+    onUserInteract?.();
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
     void flow.setCenter(point.x, point.y, { zoom });
   };
@@ -152,9 +371,10 @@ export function WorkflowOverview({ colors }: { colors: Record<string, string> })
             <g
               key={node.id}
               transform={`translate(${node.position.x} ${node.position.y})`}
-              onDoubleClick={() =>
-                void flow.setCenter(node.position.x + nw / 2, node.position.y + nh / 2, { zoom: 1, duration: 160 })
-              }
+              onDoubleClick={() => {
+                onUserInteract?.();
+                void flow.setCenter(node.position.x + nw / 2, node.position.y + nh / 2, { zoom: 1, duration: 160 });
+              }}
             >
               <title>{label}</title>
               <rect

@@ -9,6 +9,7 @@ import type {
 
 export const nodeLabels: Record<WorkflowNodeType, string> = {
   input: "输入",
+  file_parse: "文件解析",
   llm: "LLM",
   code: "代码 / 校验",
   knowledge: "知识检索",
@@ -21,13 +22,14 @@ export const nodeLabels: Record<WorkflowNodeType, string> = {
 };
 
 export const nodeDescriptions = {
+  file_parse: "确定性解析 Excel / PDF / Word / PPT / CSV 等文档为结构化数据",
   llm: "调用大模型推理、生成文本或结构化 JSON",
   code: "确定性 Python 脚本，用于数据转换与规则校验",
   knowledge: "从知识库检索相关内容",
-  tool: "调用已授权的连接器工具",
+  tool: "调用个人或组织已授权的连接器工具",
   condition: "根据单路或多路条件走不同路径",
   human_review: "请求审批或填写结构化澄清表单",
-  output: "整理结果或生成交付文件",
+  output: "整理结果或生成 HTML / Word / Excel / PPT 交付文件",
   input: "定义运行时输入参数",
 };
 
@@ -235,6 +237,7 @@ export function addStep(dsl: WorkflowDSL, request: StepLocation & { type: NewNod
     title: nodeLabels[type] + (count ? ` ${count + 1}` : ""),
     position: place(nodes, desired),
     ...(type === "llm" ? { instruction: "", response_format: "text" as const } : {}),
+    ...(type === "file_parse" ? { file_source: "", parse_mode: "auto" as const } : {}),
     ...(type === "code" ? { code: DEFAULT_CODE_TEMPLATE, code_language: "python" as const } : {}),
     ...(type === "output" ? { artifact_type: "markdown" } : {}),
     ...(type === "human_review" ? { review_prompt: "请确认是否继续" } : {}),
@@ -311,10 +314,17 @@ export interface WorkflowVariable {
 
 export function variablesFor(dsl: WorkflowDSL, current: string): WorkflowVariable[] {
   const upstream = upstreamIds(dsl, current);
+  const inputNodeIds = dsl.nodes.filter((n) => n.type === "input").map((n) => n.id);
+  const canReadInputs =
+    inputNodeIds.length === 0 ||
+    inputNodeIds.includes(current) ||
+    inputNodeIds.some((id) => upstream.has(id));
   const options: WorkflowVariable[] = [];
-  for (const [name, spec] of Object.entries(dsl.inputs ?? {})) {
-    if (!/^[a-zA-Z0-9-][a-zA-Z0-9_-]*$/.test(name)) continue;
-    options.push({ path: "inputs." + name, label: name, group: "工作流输入", kind: spec.type ?? "string" });
+  if (canReadInputs) {
+    for (const [name, spec] of Object.entries(dsl.inputs ?? {})) {
+      if (!/^[a-zA-Z0-9-][a-zA-Z0-9_-]*$/.test(name)) continue;
+      options.push({ path: "inputs." + name, label: name, group: "工作流输入", kind: spec.type ?? "string" });
+    }
   }
   for (const [name, spec] of Object.entries(dsl.state_schema ?? {})) {
     if (!/^[a-zA-Z0-9-][a-zA-Z0-9_-]*$/.test(name)) continue;
@@ -336,6 +346,16 @@ export function variablesFor(dsl: WorkflowDSL, current: string): WorkflowVariabl
     if (node.type === "knowledge") {
       add("count", "命中数量", "number");
       add("hits", "检索结果", "json");
+    }
+    if (node.type === "file_parse") {
+      add("text", "解析文本");
+      add("filename", "文件名");
+      add("format", "文件格式");
+      add("headers", "表头列表", "json");
+      add("rows", "表格行数据", "json");
+      add("tables", "全部表格", "json");
+      add("sheets", "全部工作表", "json");
+      add("row_count", "数据行数", "number");
     }
     if (node.type === "condition") {
       add("matched", "条件结果", "boolean");
@@ -521,6 +541,8 @@ export function nodeInputBindings(dsl: WorkflowDSL, node: WorkflowNodeSpec): Var
     for (const ref of extractTemplateRefs(node.instruction)) push(ref, "prompt");
   } else if (node.type === "knowledge") {
     for (const ref of extractTemplateRefs(node.query || node.instruction)) push(ref, "query");
+  } else if (node.type === "file_parse") {
+    for (const ref of extractTemplateRefs(node.file_source)) push(ref, "file");
   } else if (node.type === "tool") {
     for (const [k, v] of Object.entries(node.tool_args ?? {})) {
       const refs = extractTemplateRefs(typeof v === "string" ? v : JSON.stringify(v));
@@ -602,6 +624,15 @@ export function nodeOutputFields(dsl: WorkflowDSL, spec: WorkflowNodeSpec): Node
       { name: "output", type: "String", desc: "命中知识片段" },
       { name: "count", type: "Number", desc: "命中条数" },
       { name: "hits", type: "Array", desc: "检索命中列表" },
+    ];
+  }
+  if (spec.type === "file_parse") {
+    return [
+      { name: "text", type: "String", desc: "解析文本摘要" },
+      { name: "tables", type: "Array", desc: "结构化表格列表" },
+      { name: "sheets", type: "Array", desc: "工作表 / 模板结构" },
+      { name: "rows", type: "Array", desc: "主表行数据" },
+      { name: "row_count", type: "Number", desc: "数据行数" },
     ];
   }
   if (spec.type === "tool") {
@@ -877,8 +908,14 @@ export function formatNodeMetricSummary(nodeRun: WorkflowNodeRunItem | undefined
   if (!nodeRun) return null;
   if ((nodeRun.status === "PENDING" || nodeRun.status === "READY") && nodeRun.attempt === 0) return null;
   if (nodeRun.status === "RUNNING") return "执行中…";
-  if (nodeRun.status === "WAITING_APPROVAL" || nodeRun.status === "WAITING_INPUT") return "等待人工确认";
-  if (nodeRun.status === "SKIPPED") return "已跳过";
+  if (nodeRun.status === "WAITING_APPROVAL") return "等待人工确认";
+  if (nodeRun.status === "WAITING_INPUT") return "等待人工输入";
+  if (nodeRun.status === "CANCELLING") return "取消中…";
+  if (nodeRun.status === "CANCELLED") return "已取消";
+  if (nodeRun.status === "SKIPPED") {
+    const dur = formatDurationMs(nodeRun.metrics?.duration_ms);
+    return nodeRun.attempt > 0 && dur ? `已跳过 · 上轮 ${dur}` : "已跳过";
+  }
 
   const m = nodeRun.metrics;
   const dur = formatDurationMs(m?.duration_ms);
@@ -891,6 +928,11 @@ export function formatNodeMetricSummary(nodeRun: WorkflowNodeRunItem | undefined
   } else if (nodeRun.node_type === "knowledge") {
     const cnt = typeof m?.result_count === "number" ? m.result_count : typeof nodeRun.output_data?.count === "number" ? Number(nodeRun.output_data.count) : null;
     if (cnt !== null) parts.push(`${cnt} 条结果`);
+    if (dur) parts.push(dur);
+  } else if (nodeRun.node_type === "file_parse") {
+    if (typeof m?.row_count === "number" && m.row_count > 0) parts.push(`${m.row_count} 行`);
+    else if (typeof m?.page_count === "number" && m.page_count > 0) parts.push(`${m.page_count} 页`);
+    else if (typeof m?.file_count === "number" && m.file_count > 0) parts.push(`${m.file_count} 个文件`);
     if (dur) parts.push(dur);
   } else if (nodeRun.node_type === "human_review") {
     const wait = formatDurationMs(m?.wait_duration_ms);

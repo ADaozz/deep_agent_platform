@@ -30,6 +30,7 @@ from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole
 from packages.platform_core.application.workflow_code_runner import execute_safe_python_code
+from packages.platform_core.application.workflow_file_parser import parse_workflow_files
 from packages.platform_core.domain.workflows import (
     TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
@@ -186,6 +187,66 @@ def _build_output_artifact_bytes(artifact_type: str, title: str, content: str, d
         buf = io.BytesIO()
         wb.save(buf)
         return buf.getvalue(), f"{safe_base}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if artifact_type == "html":
+        import html as _html
+
+        cleaned = (content or "").strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 2:
+                cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+        head_lower = cleaned[:256].lower()
+        if "<!doctype html" in head_lower or "<html" in head_lower:
+            doc_html = cleaned
+        else:
+            escaped_title = _html.escape(title or "工作流可视化交付")
+            body_inner = cleaned if ("<" in cleaned and ">" in cleaned) else f"<pre>{_html.escape(cleaned)}</pre>"
+            doc_html = (
+                "<!DOCTYPE html>\n"
+                "<html lang=\"zh-CN\">\n<head>\n<meta charset=\"UTF-8\"/>\n"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>\n"
+                f"<title>{escaped_title}</title>\n"
+                "<style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;margin:0;padding:24px;background:#f8fafc;color:#0f172a;line-height:1.6}main{max-width:960px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 4px 20px rgba(15,23,42,.05)}pre{white-space:pre-wrap;word-break:break-word;background:#f1f5f9;padding:16px;border-radius:10px}</style>\n"
+                f"</head>\n<body><main><h1>{escaped_title}</h1>{body_inner}</main></body>\n</html>"
+            )
+        return doc_html.encode("utf-8"), f"{safe_base}.html", "text/html; charset=utf-8"
+    if artifact_type == "pptx":
+        from pptx import Presentation
+
+        prs = Presentation()
+        lines = [ln.strip() for ln in (content or "").splitlines() if ln.strip()]
+        slides_data: list[tuple[str, list[str]]] = []
+        cur_title = title or "工作流交付演示"
+        cur_bullets: list[str] = []
+        for ln in lines:
+            if ln.startswith(("# ", "## ", "### ")):
+                if cur_bullets:
+                    slides_data.append((cur_title, cur_bullets))
+                    cur_bullets = []
+                cur_title = ln.lstrip("#").strip() or cur_title
+            else:
+                cur_bullets.append(ln.lstrip("-*• ").strip())
+        if cur_bullets or not slides_data:
+            slides_data.append((cur_title, cur_bullets or [content[:500] if content else "已完成"]))
+        layout_idx = 1 if len(prs.slide_layouts) > 1 else 0
+        for s_title, bullets in slides_data[:30]:
+            slide = prs.slides.add_slide(prs.slide_layouts[layout_idx])
+            if slide.shapes.title is not None:
+                slide.shapes.title.text = s_title[:120]
+            body_placeholder = next((p for p in slide.placeholders if p != slide.shapes.title), None)
+            if body_placeholder is not None and getattr(body_placeholder, "has_text_frame", False):
+                tf = body_placeholder.text_frame
+                tf.clear()
+                for b_idx, bullet in enumerate(bullets[:12]):
+                    para = tf.paragraphs[0] if b_idx == 0 else tf.add_paragraph()
+                    para.text = bullet[:300]
+        buf = io.BytesIO()
+        prs.save(buf)
+        return (
+            buf.getvalue(),
+            f"{safe_base}.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        )
     if artifact_type == "json":
         payload = data if data else {"output": content}
         return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), f"{safe_base}.json", "application/json"
@@ -252,17 +313,28 @@ class WorkflowService:
             return []
         tools = []
         for auth in self._connectors.list_runtime_installations(ctx):
+            raw_scope = getattr(auth.installation, "scope", None)
+            scope_val = raw_scope.value if hasattr(raw_scope, "value") else (str(raw_scope) if raw_scope else "organization")
+            cached_by_remote = {
+                str(t.get("remote_name") or t.get("name") or ""): t
+                for t in (getattr(auth.installation, "cached_tools", None) or [])
+                if isinstance(t, dict)
+            }
             for tool in self._connectors.filter_tools_for_auth(auth):
                 # An interactive tool approval must stay in the Agent approval path.
                 if tool["requires_approval"]:
                     continue
+                cached_meta = cached_by_remote.get(str(tool.get("remote_name") or ""), {})
                 tools.append({
                     "connector_id": auth.installation.installation_id,
                     "connector_name": auth.definition.display_name,
+                    "connector_slug": getattr(auth.definition, "slug", ""),
+                    "scope": scope_val,
                     "name": tool["name"],
                     "remote_name": tool["remote_name"],
                     "description": tool["description"],
                     "mutating": tool["mutating"],
+                    **({"input_schema": cached_meta["input_schema"]} if isinstance(cached_meta.get("input_schema"), dict) else {}),
                 })
         return tools
 
@@ -687,6 +759,43 @@ class WorkflowService:
         self._audit(ctx, "workflow.run.cancel", "workflow_run", workflow_run_id, {})
         return updated
 
+    def fail_run(self, ctx: TenantContext, workflow_run_id: str, error_message: str) -> WorkflowRunRecord:
+        """Fail-closed helper invoked if background orchestration or an activity fails unexpectedly."""
+        run = self.get_run(ctx, workflow_run_id)
+        if run.status in TERMINAL_WORKFLOW_STATUSES:
+            return run
+        now = datetime.now(UTC)
+        msg = (error_message or "Workflow execution failed").strip()[:1000]
+        nodes = self._repo.list_node_runs(ctx, workflow_run_id)
+        for nr in nodes:
+            if nr.status == WorkflowRunStatus.RUNNING:
+                out_data = dict(nr.output_data or {})
+                logs = list(out_data.get("_logs") or [])
+                logs.append(_node_log("error", "工作流后台执行器异常终止", detail=msg, ts=now))
+                out_data["_logs"] = logs[-40:]
+                self._repo.upsert_node_run(
+                    ctx,
+                    NodeRunRecord(
+                        **{
+                            **nr.__dict__,
+                            "status": WorkflowRunStatus.FAILED,
+                            "error_message": msg,
+                            "output_data": out_data,
+                            "completed_at": now,
+                            "updated_at": now,
+                        }
+                    ),
+                )
+        updated = self._repo.update_run(
+            ctx,
+            workflow_run_id,
+            status=WorkflowRunStatus.FAILED,
+            error_message=msg,
+            completed_at=now,
+        )
+        self._audit(ctx, "workflow.run.fail", "workflow_run", workflow_run_id, {"error": msg[:300]})
+        return updated
+
     def respond_human_review(
         self,
         ctx: TenantContext,
@@ -921,12 +1030,18 @@ class WorkflowService:
         latest_run = self.get_run(ctx, run.workflow_run_id)
         cur_outputs = dict(latest_run.outputs or {})
         state = self._get_run_state(latest_run, dsl)
+        clean_out_data = {k: v for k, v in out_data.items() if not str(k).startswith("_")}
+        self_entry = {"output": out_text, "data": clean_out_data, **clean_out_data}
+        nodes_ctx = dict(context.get("nodes") or {})
+        nodes_ctx[spec.id] = self_entry
         eval_ctx = {
             **context,
+            "nodes": nodes_ctx,
             "state": state,
+            "self": self_entry,
             "output": out_text,
-            "data": dict(out_data),
-            **{k: v for k, v in out_data.items() if not str(k).startswith("_")},
+            "data": clean_out_data,
+            **clean_out_data,
         }
         for state_key, tpl in spec.state_updates.items():
             resolved = resolve_templates(tpl, eval_ctx)
@@ -970,6 +1085,35 @@ class WorkflowService:
                 outgoing_normal[e.source].append(e.target)
 
         now = datetime.now(UTC)
+        input_node_ids = [n.id for n in dsl.nodes if n.type == "input"]
+        reachable_from_inputs: set[str] = set()
+        if input_node_ids:
+            reach_stack = list(input_node_ids)
+            while reach_stack:
+                cur_id = reach_stack.pop()
+                if cur_id in reachable_from_inputs:
+                    continue
+                reachable_from_inputs.add(cur_id)
+                reach_stack.extend(outgoing_normal.get(cur_id, []))
+            for node in dsl.nodes:
+                nr = by_id.get(node.id)
+                if nr is not None and nr.status == WorkflowRunStatus.PENDING and node.id not in reachable_from_inputs:
+                    out_data = dict(nr.output_data or {})
+                    out_data["_logs"] = [_node_log("info", "该节点未连接到上游输入链路，已跳过执行", ts=now)]
+                    skipped = self._repo.upsert_node_run(
+                        ctx,
+                        NodeRunRecord(
+                            **{
+                                **nr.__dict__,
+                                "status": WorkflowRunStatus.SKIPPED,
+                                "output_data": out_data,
+                                "completed_at": now,
+                                "updated_at": now,
+                            }
+                        ),
+                    )
+                    by_id[node.id] = skipped
+
         changed = True
         while changed:
             changed = False
@@ -1092,11 +1236,29 @@ class WorkflowService:
                     return {"action": "run_wave", "status": WorkflowRunStatus.RUNNING.value, "ready_nodes": [edge.target]}
 
                 # Stopped by circuit-breaker or max_iterations
+                reason = "stagnation" if stagnated else "max_iterations"
                 state = self._get_run_state(run, dsl)
-                state["loop_stopped_reason"] = "stagnation" if stagnated else "max_iterations"
+                state["loop_stopped_reason"] = reason
                 cur_outputs["_state"] = state
                 cur_outputs["_loop_handled"] = loop_handled
                 run = self._repo.update_run(ctx, workflow_run_id, outputs=cur_outputs)
+                src_out = dict(src_nr.output_data or {})
+                src_logs = list(src_out.get("_logs") or [])
+                src_logs.append(
+                    _node_log(
+                        "warn",
+                        f"回环保护触发：错误签名未收敛（stagnation），已终止继续重试"
+                        if stagnated
+                        else f"回环保护触发：已达最大回环次数（{edge.max_iterations}），停止继续重试",
+                        detail=f"error_signature={sig}" if sig else None,
+                        ts=now,
+                    )
+                )
+                src_out["_logs"] = src_logs[-40:]
+                by_id[src_nr.node_id] = self._repo.upsert_node_run(
+                    ctx,
+                    NodeRunRecord(**{**src_nr.__dict__, "output_data": src_out, "updated_at": now}),
+                )
 
         # Collect ready nodes whose normal incoming edges are all terminal and at least one active (or entry node).
         ready: list[str] = []
@@ -1104,9 +1266,12 @@ class WorkflowService:
             nr = by_id.get(node.id)
             if nr is None or nr.status not in {WorkflowRunStatus.PENDING, WorkflowRunStatus.READY}:
                 continue
+            if input_node_ids and node.id not in reachable_from_inputs:
+                continue
             inc = incoming[node.id]
             if not inc:
-                ready.append(node.id)
+                if not input_node_ids or node.type == "input":
+                    ready.append(node.id)
                 continue
             if all(by_id[e.source].status in TERMINAL_WORKFLOW_STATUSES for e in inc):
                 ready.append(node.id)
@@ -1650,6 +1815,55 @@ class WorkflowService:
                 False,
             )
 
+        if spec.type == "file_parse":
+            if self._files is None:
+                raise RuntimeError("File service is unavailable")
+            raw_ids: list[str] = []
+            if spec.file_source.strip():
+                resolved_src = resolve_templates(spec.file_source, context)
+                if isinstance(resolved_src, str):
+                    for part in resolved_src.replace("\n", ",").split(","):
+                        clean = part.strip()
+                        if clean:
+                            raw_ids.append(clean)
+                elif isinstance(resolved_src, (list, tuple)):
+                    for item in resolved_src:
+                        if isinstance(item, dict) and item.get("file_id"):
+                            raw_ids.append(str(item["file_id"]).strip())
+                        elif item:
+                            raw_ids.append(str(item).strip())
+                elif isinstance(resolved_src, dict) and resolved_src.get("file_id"):
+                    raw_ids.append(str(resolved_src["file_id"]).strip())
+            for fid in spec.file_ids:
+                if fid and fid.strip():
+                    raw_ids.append(fid.strip())
+            file_ids = list(dict.fromkeys(raw_ids))
+            if not file_ids:
+                raise ValueError("文件解析节点未获取到有效的文件 ID（请通过输入变量传入文件或绑定资料库文件）")
+            downloaded: list[tuple[str, bytes]] = []
+            for fid in file_ids[:10]:
+                stored_file, raw_bytes = self._files.download_file(ctx, fid)
+                downloaded.append((stored_file.filename, raw_bytes))
+                node_logs.append(
+                    _node_log(
+                        "info",
+                        f"已读取文件：{stored_file.filename}（{len(raw_bytes)} bytes）",
+                        detail=f"file_id={fid} · 解析模式={spec.parse_mode}",
+                    )
+                )
+            out_text, out_data = parse_workflow_files(downloaded, parse_mode=spec.parse_mode)
+            metrics_info = out_data.get("_metrics") or {}
+            summary_bits = [f"格式 {out_data.get('format')}"]
+            if metrics_info.get("sheet_count"):
+                summary_bits.append(f"{metrics_info['sheet_count']} 个工作表")
+            if metrics_info.get("row_count"):
+                summary_bits.append(f"{metrics_info['row_count']} 行数据")
+            if metrics_info.get("page_count"):
+                summary_bits.append(f"{metrics_info['page_count']} 页")
+            summary_bits.append(f"{out_data.get('char_count', 0)} 字符")
+            node_logs.append(_node_log("info", f"文件解析完成（{' · '.join(summary_bits)}）"))
+            return (out_text, out_data, [], None, None, False)
+
         if spec.type == "tool":
             resolved_args = resolve_templates(spec.tool_args, context)
             if run.trigger_type == "test" and spec.has_side_effect:
@@ -1669,6 +1883,8 @@ class WorkflowService:
                     False,
                 )
             if spec.connector_id and self._connectors is not None:
+                wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
+                project_id = wf_record.project_id if wf_record is not None else None
                 node_logs.append(
                     _node_log(
                         "info",
@@ -1681,6 +1897,7 @@ class WorkflowService:
                     installation_id=spec.connector_id,
                     tool_name=spec.tool_name or "",
                     arguments=resolved_args if isinstance(resolved_args, dict) else {},
+                    project_id=project_id,
                 )
                 node_logs.append(_node_log("info", f"工具 {spec.tool_name} 返回结果"))
                 return (
@@ -1716,7 +1933,7 @@ class WorkflowService:
                     f"汇总最终输出（来源 {len(upstream_data)} 个节点，格式 {spec.artifact_type or 'text'}）",
                 )
             )
-            if spec.artifact_type in {"docx", "xlsx", "markdown", "json", "text"} and self._files is not None:
+            if spec.artifact_type in {"docx", "xlsx", "pptx", "html", "markdown", "json", "text"} and self._files is not None:
                 raw_bytes, fname, ctype = _build_output_artifact_bytes(
                     spec.artifact_type,
                     spec.artifact_filename or spec.title or dsl.name,
@@ -2062,5 +2279,5 @@ class WorkflowService:
             "has_file_inputs": has_attachments,
             "file_extensions": attachment_exts,
             "converged_branches": len([c for c in convergences if c.get("status") == "committed"]),
-            "security_note": "已自动剥离历史会话中的私有文件ID、凭证明文与一次性临时授权；生成工作流时请使用参数化 inputs 与可复用的步骤描述。",
+            "security_note": "已自动剥离历史会话中的私有文件ID、凭证明文与一次性临时授权；生成工作流时请使用参数化 inputs 与可复用的节点描述。",
         }

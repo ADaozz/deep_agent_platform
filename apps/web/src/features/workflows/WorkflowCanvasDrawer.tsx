@@ -51,7 +51,7 @@ import { createPortal } from "react-dom";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { alignDrag, AlignmentGuides, type Guide } from "./WorkflowAlignment";
 import { WorkflowCanvasBackground } from "./WorkflowCanvasBackground";
-import { FitWorkflow, WorkflowOverview } from "./WorkflowViewport";
+import { FitWorkflow, WorkflowOverview, type ViewportControlMode } from "./WorkflowViewport";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { collectInputs } from "./WorkflowInputs";
 import { WorkflowHighlightContext, WorkflowNodeCard, type FlowNodeData } from "./WorkflowNodeCard";
@@ -95,6 +95,7 @@ import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
 
 const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   input: "#0ea5e9",
+  file_parse: "#f97316",
   llm: "#6366f1",
   code: "#0891b2",
   knowledge: "#10b981",
@@ -168,7 +169,13 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
 
   return (
     <>
-      <BaseEdge id={props.id} path={edgePath} style={edgeStyle} markerEnd={props.markerEnd} />
+      <BaseEdge
+        id={props.id}
+        path={edgePath}
+        style={edgeStyle}
+        markerEnd={props.markerEnd}
+        interactionWidth={22}
+      />
       <EdgeLabelRenderer>
         <div
           style={{
@@ -176,7 +183,7 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
             transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             pointerEvents: "all",
           }}
-          className={`nodrag nopan group/edge flex items-center gap-1 transition-opacity ${
+          className={`nodrag nopan group/edge -m-2 flex items-center gap-1 p-2 transition-opacity ${
             edgeDimmed ? "opacity-25" : "opacity-100"
           }`}
         >
@@ -216,8 +223,8 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
               )}
               <button
                 type="button"
-                title="删除此连线"
-                aria-label={`删除连线 ${edgeData.edgeIndex + 1}`}
+                title="断开此连线"
+                aria-label={`断开连线 ${edgeData.edgeIndex + 1}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   edgeData.onRemove?.(edgeData.edgeIndex);
@@ -320,8 +327,12 @@ export function WorkflowCanvasDrawer({
   const modal = useModalHost();
   const queryClient = useQueryClient();
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const rightInspectorRef = useRef<HTMLElement | null>(null);
   const reactFlowRef = useRef<ReactFlowInstance<Node<FlowNodeData>, Edge<FlowEdgeData>> | null>(null);
   const [hoverFocus, setHoverFocus] = useState<WorkflowHoverFocus | null>(null);
+  const [viewportMode, setViewportMode] = useState<ViewportControlMode>("fit");
+  const [focusSeq, setFocusSeq] = useState(0);
+  const [rightOverlayInset, setRightOverlayInset] = useState(0);
 
   const [dsl, setDsl] = useState<WorkflowDSL | null>(null);
   const [undoStack, setUndoStack] = useState<WorkflowDSL[]>([]);
@@ -452,16 +463,12 @@ export function WorkflowCanvasDrawer({
     setHoverFocus(null);
     setSelectedNodeId(nodeId);
     setActiveTab("inspector");
-    const rf = reactFlowRef.current;
-    const node = rf?.getNode(nodeId);
-    if (rf && node) {
-      const nw = node.measured?.width ?? 264;
-      const nh = node.measured?.height ?? 116;
-      void rf.setCenter(node.position.x + nw / 2, node.position.y + nh / 2, {
-        zoom: Math.max(rf.getZoom(), 0.78),
-        duration: 220,
-      });
-    }
+    setViewportMode("focus");
+    setFocusSeq((s) => s + 1);
+  }, []);
+
+  const handleUserViewportInteract = useCallback(() => {
+    setViewportMode("manual");
   }, []);
 
   // Initialize or live-refresh local draft DSL from server (when user hasn't made unsaved manual edits)
@@ -607,6 +614,7 @@ export function WorkflowCanvasDrawer({
             spec,
             dsl,
             nodeRun: nodeRunMap.get(spec.id),
+            runStatus: runDetail?.status,
             runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
             issues: validationSummary.byNode.get(spec.id),
             readOnly,
@@ -627,6 +635,10 @@ export function WorkflowCanvasDrawer({
       const srcStatus = nodeRunMap.get(e.source)?.status;
       const tgtStatus = nodeRunMap.get(e.target)?.status;
       const activeFlow = srcStatus === "COMPLETED" && tgtStatus === "RUNNING";
+      const waitingFlow =
+        srcStatus === "COMPLETED" && (tgtStatus === "WAITING_APPROVAL" || tgtStatus === "WAITING_INPUT");
+      const failedFlow = srcStatus === "COMPLETED" && tgtStatus === "FAILED";
+      const completedFlow = srcStatus === "COMPLETED" && tgtStatus === "COMPLETED";
       const isLoopBack = e.edge_kind === "loop_back";
       const branch =
         srcNode?.type === "condition"
@@ -656,10 +668,16 @@ export function WorkflowCanvasDrawer({
             ? "#8b5cf6"
             : activeFlow
               ? "#6366f1"
-              : tgtStatus === "SKIPPED"
-                ? "#a3a3a3"
-                : defaultEdgeStroke,
-          strokeWidth: activeFlow ? 2.25 : 1.75,
+              : waitingFlow
+                ? "#f59e0b"
+                : failedFlow
+                  ? "#ef4444"
+                  : completedFlow
+                    ? "#10b981"
+                    : tgtStatus === "SKIPPED"
+                      ? "#a3a3a3"
+                      : defaultEdgeStroke,
+          strokeWidth: activeFlow ? 2.25 : waitingFlow || failedFlow ? 2 : completedFlow ? 1.9 : 1.75,
           strokeDasharray: isLoopBack ? "6 4" : tgtStatus === "SKIPPED" ? "4 4" : undefined,
         },
       };
@@ -673,6 +691,7 @@ export function WorkflowCanvasDrawer({
     selectedNodeId,
     activeTab,
     nodeRunMap,
+    runDetail?.status,
     resolvedRunId,
     validationSummary,
     readOnly,
@@ -700,6 +719,7 @@ export function WorkflowCanvasDrawer({
       return;
     }
     if (latestDsl.current !== dsl) return;
+    setViewportMode("fit");
     setLayoutRevision((v) => v + 1);
     commitDsl({
       ...dsl,
@@ -1012,7 +1032,33 @@ export function WorkflowCanvasDrawer({
     setActiveTab(null);
     setSelectedNodeId(null);
     setStepPicker(null);
+    setViewportMode((m) => (m === "focus" ? "manual" : m));
   };
+  const detailPanelOpen = Boolean(activeTab && (activeTab !== "inspector" || selectedSpec));
+  useEffect(() => {
+    if (!detailPanelOpen) {
+      setRightOverlayInset(0);
+      return;
+    }
+    const measureOverlap = () => {
+      const surface = canvasContainerRef.current;
+      const panel = rightInspectorRef.current;
+      if (!surface || !panel) {
+        setRightOverlayInset(0);
+        return;
+      }
+      const sr = surface.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
+      const overlap = Math.max(0, Math.round(sr.right - pr.left));
+      setRightOverlayInset((prev) => (Math.abs(prev - overlap) >= 2 ? overlap : prev));
+    };
+    measureOverlap();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measureOverlap);
+    if (canvasContainerRef.current) ro.observe(canvasContainerRef.current);
+    if (rightInspectorRef.current) ro.observe(rightInspectorRef.current);
+    return () => ro.disconnect();
+  }, [detailPanelOpen, activeTab]);
   const scopedVariables = useMemo(
     () => (dsl && selectedSpec ? variablesFor(dsl, selectedSpec.id) : []),
     [dsl, selectedSpec],
@@ -1029,7 +1075,7 @@ export function WorkflowCanvasDrawer({
     if (!stepPicker || !dsl) return null;
     if (stepPicker.edgeIndex !== undefined) {
       const edge = dsl.edges[stepPicker.edgeIndex];
-      if (!edge) return "在连线上插入步骤";
+      if (!edge) return "在连线上插入节点";
       const src = dsl.nodes.find((n) => n.id === edge.source);
       const tgt = dsl.nodes.find((n) => n.id === edge.target);
       const b = src?.type === "condition" ? branchOf(edge.condition_label) : undefined;
@@ -1037,7 +1083,7 @@ export function WorkflowCanvasDrawer({
     }
     if (stepPicker.source) {
       const src = dsl.nodes.find((n) => n.id === stepPicker.source);
-      return `从「${src?.title || stepPicker.source}」${stepPicker.branch ? `（${branchLabels[stepPicker.branch]}）` : ""}添加下游步骤`;
+      return `从「${src?.title || stepPicker.source}」${stepPicker.branch ? `（${branchLabels[stepPicker.branch]}）` : ""}添加下游节点`;
     }
     return null;
   }, [dsl, stepPicker]);
@@ -1070,8 +1116,7 @@ export function WorkflowCanvasDrawer({
           }
           onClick={() => {
             if (validationSummary.firstErrorNodeId) {
-              setSelectedNodeId(validationSummary.firstErrorNodeId);
-              setActiveTab("inspector");
+              handleFocusNode(validationSummary.firstErrorNodeId);
             }
           }}
           className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
@@ -1121,7 +1166,7 @@ export function WorkflowCanvasDrawer({
               title="使用当前草稿进行试运行，不影响已发布版本"
               disabled={blocked || hasValidationErrors}
               onClick={() => void handleStartRun("test")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted disabled:opacity-50"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FlaskConical className="size-3.5 shrink-0" /> 试运行
             </button>
@@ -1130,7 +1175,7 @@ export function WorkflowCanvasDrawer({
               title="将当前草稿固化为新的不可变发布版本"
               disabled={blocked || hasValidationErrors || unchanged}
               onClick={() => void handlePublish()}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Upload className="size-3.5 shrink-0" /> 发布
             </button>
@@ -1143,7 +1188,7 @@ export function WorkflowCanvasDrawer({
               }
               disabled={blocked || (!workflow?.published_version_id && hasValidationErrors)}
               onClick={() => void handleStartRun("manual")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
             >
               <Play className="size-3.5 shrink-0" /> {workflow?.published_version_id ? "正式运行" : "发布并运行"}
             </button>
@@ -1427,6 +1472,9 @@ export function WorkflowCanvasDrawer({
                   reactFlowRef.current = instance;
                   zoom.current = instance.getZoom();
                 }}
+                onMoveStart={(event) => {
+                  if (event !== null) handleUserViewportInteract();
+                }}
                 onMove={(_, viewport) => {
                   zoom.current = viewport.zoom;
                 }}
@@ -1434,35 +1482,12 @@ export function WorkflowCanvasDrawer({
                 onEdgesDelete={handleEdgesDelete}
                 isValidConnection={handleIsValidConnection}
                 onConnect={handleConnect}
-                onNodeClick={(_, node) => {
-                  setStepPicker(null);
-                  setSelectedNodeId(node.id);
-                  setActiveTab("inspector");
-                  // Preserve current zoom strictly; only pan horizontally if the node becomes occluded by panels.
-                  requestAnimationFrame(() => {
-                    const rf = reactFlowRef.current;
-                    const containerEl = canvasContainerRef.current;
-                    const liveNode = rf?.getNode(node.id);
-                    if (!rf || !containerEl || !liveNode) return;
-                    const rect = containerEl.getBoundingClientRect();
-                    if (!rect.width) return;
-                    const { x, y, zoom: curZoom } = rf.getViewport();
-                    const nw = liveNode.measured?.width ?? 264;
-                    const screenLeft = liveNode.position.x * curZoom + x;
-                    const screenRight = screenLeft + nw * curZoom;
-                    const safeRight = rect.width - 20;
-                    const safeLeft = Math.min(leftOverlayInset + 20, Math.max(20, rect.width - nw * curZoom - 20));
-                    if (screenRight > safeRight) {
-                      void rf.setViewport({ x: x - (screenRight - safeRight), y, zoom: curZoom }, { duration: 180 });
-                    } else if (screenLeft < safeLeft) {
-                      void rf.setViewport({ x: x + (safeLeft - screenLeft), y, zoom: curZoom }, { duration: 180 });
-                    }
-                  });
-                }}
+                onNodeClick={(_, node) => handleFocusNode(node.id)}
                 nodeTypes={nodeTypes}
                 edgeTypes={edgeTypes}
                 connectionLineType={ConnectionLineType.Bezier}
                 connectionLineStyle={{ stroke: "#6366f1", strokeWidth: 2 }}
+                proOptions={{ hideAttribution: true }}
                 style={{ background: "transparent" }}
                 colorMode={theme}
                 fitView
@@ -1473,6 +1498,9 @@ export function WorkflowCanvasDrawer({
                 <Controls
                   showInteractive={false}
                   fitViewOptions={fitViewOptions}
+                  onZoomIn={handleUserViewportInteract}
+                  onZoomOut={handleUserViewportInteract}
+                  onFitView={() => setViewportMode("fit")}
                   style={leftOverlayInset ? { marginLeft: `${leftOverlayInset}px` } : undefined}
                   className="transition-[margin] duration-200 ease-out"
                 />
@@ -1480,15 +1508,22 @@ export function WorkflowCanvasDrawer({
                   layoutKey={layoutRevision + ":" + (seed?.key ?? "")}
                   modeKey={focusMode ? "focus" : "split"}
                   leftInset={leftOverlayInset}
+                  rightInset={rightOverlayInset}
+                  viewportMode={viewportMode}
+                  focusedNodeId={selectedNodeId}
+                  focusSeq={focusSeq}
                 />
-                {showMap && <WorkflowOverview colors={NODE_MINIMAP_COLORS} />}
+                {showMap && (
+                  <WorkflowOverview colors={NODE_MINIMAP_COLORS} onUserInteract={handleUserViewportInteract} />
+                )}
               </ReactFlow>
             </WorkflowHighlightContext.Provider>
           )}
         </div>
 
-        {activeTab && (activeTab !== "inspector" || selectedSpec) && (
+        {detailPanelOpen && activeTab && (
           <section
+            ref={rightInspectorRef}
             aria-label="工作流详情"
             data-wf-canvas-overlay="true"
             className="absolute inset-y-0 right-0 z-20 flex w-[min(23rem,92%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[340px]"
@@ -1849,7 +1884,7 @@ export function WorkflowCanvasDrawer({
                     <button
                       type="submit"
                       disabled={busy !== null}
-                      className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900"
+                      className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
                     >
                       添加定时
                     </button>

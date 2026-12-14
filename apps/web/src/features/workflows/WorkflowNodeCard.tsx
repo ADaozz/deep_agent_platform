@@ -5,10 +5,13 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
-  Check,
+  Ban,
+  CheckCircle2,
+  Clock,
   Loader2,
+  PauseCircle,
   Plus,
-  ShieldCheck,
+  SkipForward,
 } from "lucide-react";
 import React, { createContext, memo, useContext } from "react";
 
@@ -17,6 +20,7 @@ import type {
   WorkflowNodeRunItem,
   WorkflowNodeSpec,
   WorkflowNodeType,
+  WorkflowRunItem,
 } from "@/lib/api";
 import { nodeTypeIcon } from "./WorkflowCard";
 import {
@@ -41,6 +45,7 @@ export const WorkflowHighlightContext = createContext<WorkflowHighlightSet | nul
 
 export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
   input: "bg-sky-500 text-white",
+  file_parse: "bg-orange-500 text-white",
   llm: "bg-indigo-500 text-white",
   code: "bg-cyan-600 text-white",
   knowledge: "bg-emerald-500 text-white",
@@ -56,6 +61,7 @@ export interface FlowNodeData extends Record<string, unknown> {
   spec: WorkflowNodeSpec;
   dsl: WorkflowDSL;
   nodeRun?: WorkflowNodeRunItem;
+  runStatus?: WorkflowRunItem["status"];
   runLabel?: string;
   issues?: LocalizedNodeIssue[];
   readOnly?: boolean;
@@ -70,17 +76,25 @@ export interface FlowNodeData extends Record<string, unknown> {
 }
 
 const OUTPUT_FORMAT_LABELS: Record<string, string> = {
+  html: "HTML 表单 / 报告",
   markdown: "Markdown",
   docx: "Word (.docx)",
   xlsx: "Excel (.xlsx)",
+  pptx: "PPT (.pptx)",
   json: "JSON",
+  text: "纯文本",
+};
+
+const PARSE_MODE_LABELS: Record<string, string> = {
+  auto: "自动识别",
+  table: "表格数据",
+  template: "模板结构",
   text: "纯文本",
 };
 
 function BindingRow({
   binding,
   consumerNodeId,
-  onFocusNode,
   onHoverFocus,
 }: {
   binding: VariableBinding;
@@ -88,7 +102,6 @@ function BindingRow({
   onFocusNode?: (nodeId: string) => void;
   onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }) {
-  const clickable = Boolean(binding.sourceNodeId && onFocusNode);
   return (
     <div
       data-testid={`wf-var-binding-${consumerNodeId}`}
@@ -101,15 +114,8 @@ function BindingRow({
         })
       }
       onMouseLeave={() => onHoverFocus?.(null)}
-      onClick={(e) => {
-        if (!clickable || !binding.sourceNodeId) return;
-        e.stopPropagation();
-        onFocusNode?.(binding.sourceNodeId);
-      }}
-      title={clickable ? `点击定位到「${binding.sourceNodeTitle}」` : binding.path}
-      className={`nodrag flex min-w-0 items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors ${
-        clickable ? "cursor-pointer hover:bg-muted" : ""
-      }`}
+      title={binding.sourceNodeTitle ? `来源：${binding.sourceNodeTitle} (${binding.path})` : binding.path}
+      className="flex min-w-0 items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors hover:bg-muted/85"
     >
       {binding.paramName ? (
         <span className="shrink-0 truncate font-mono text-muted-foreground max-w-[74px]">{binding.paramName}</span>
@@ -128,7 +134,6 @@ function OutputChipsRow({
   nodeId,
   fields,
   consumerMap,
-  onFocusNode,
   onHoverFocus,
 }: {
   nodeId: string;
@@ -146,32 +151,23 @@ function OutputChipsRow({
       {visible.map((f) => {
         const consumers = consumerMap.get(f.name) ?? [];
         const hasConsumers = consumers.length > 0;
-        const firstTarget = consumers[0];
         return (
-          <button
+          <span
             key={f.name}
-            type="button"
             onMouseEnter={() => onHoverFocus?.({ kind: "output", sourceNodeId: nodeId, fieldName: f.name })}
             onMouseLeave={() => onHoverFocus?.(null)}
-            onClick={(e) => {
-              if (!firstTarget || !onFocusNode) return;
-              e.stopPropagation();
-              onFocusNode(firstTarget.targetNodeId);
-            }}
             title={
               hasConsumers
-                ? `被 ${consumers.map((c) => c.targetNodeTitle).join("、")} 引用（点击定位）`
+                ? `被 ${consumers.map((c) => c.targetNodeTitle).join("、")} 引用`
                 : `${f.name} (${f.type})`
             }
-            className={`nodrag inline-flex max-w-[116px] items-center gap-1 rounded bg-muted/65 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 transition-colors ${
-              hasConsumers ? "cursor-pointer hover:bg-indigo-500/12 hover:text-indigo-600 dark:hover:text-indigo-300" : "cursor-default"
-            }`}
+            className="inline-flex max-w-[116px] items-center gap-1 rounded bg-muted/65 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 transition-colors hover:bg-muted"
           >
             <span className="truncate">{f.name}</span>
             {hasConsumers && (
               <span className="shrink-0 font-sans text-[9px] text-muted-foreground">→{consumers.length}</span>
             )}
-          </button>
+          </span>
         );
       })}
       {overflow > 0 && <span className="text-[10px] text-muted-foreground">+{overflow}</span>}
@@ -190,6 +186,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     spec,
     dsl,
     nodeRun,
+    runStatus,
     runLabel,
     issues,
     readOnly,
@@ -231,18 +228,30 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
   const metrics = nodeRun?.metrics;
   const highlightedHandleSet = highlightSet?.handleKeys ?? new Set<string>();
 
+  const isDisconnected = errorIssues.some((i) => i.code === "disconnected_node");
+  const isActiveRun =
+    runStatus === "RUNNING" ||
+    runStatus === "PENDING" ||
+    runStatus === "READY" ||
+    runStatus === "WAITING_APPROVAL" ||
+    runStatus === "WAITING_INPUT";
+
   const borderClass =
     status === "RUNNING"
-      ? "border-indigo-500 ring-1 ring-indigo-500/35"
+      ? "border-indigo-500 ring-2 ring-indigo-500/25"
       : status === "FAILED"
-        ? "border-destructive/80 ring-1 ring-destructive/20"
-        : selected
-          ? "border-indigo-500 ring-1 ring-indigo-500/35"
-          : highlighted
-            ? "border-indigo-500/80 ring-1 ring-indigo-500/25"
-            : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
-              ? "border-amber-500/70"
-              : "border-border/85 hover:border-foreground/25";
+        ? "border-destructive/85 ring-2 ring-destructive/20"
+        : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
+          ? "border-amber-500/85 ring-2 ring-amber-500/20"
+          : selected
+            ? "border-indigo-500 ring-2 ring-indigo-500/25"
+            : highlighted
+              ? "border-indigo-500/80 ring-1 ring-indigo-500/25"
+              : status === "SKIPPED"
+                ? "border-dashed border-border/80"
+                : isDisconnected
+                  ? "border-dashed border-amber-500/65"
+                  : "border-border/85 hover:border-foreground/25";
 
   const statusDotClass =
     status === "COMPLETED"
@@ -250,10 +259,12 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
       : status === "RUNNING"
         ? "animate-pulse bg-indigo-500"
         : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
-          ? "bg-amber-500"
+          ? "animate-pulse bg-amber-500"
           : status === "FAILED"
             ? "bg-destructive"
-            : "bg-muted-foreground/50";
+            : status === "CANCELLED" || status === "CANCELLING"
+              ? "bg-rose-400"
+              : "bg-muted-foreground/50";
 
   // Build hover breakdown tooltip for the execution metrics footer
   const metricDetailLines: string[] = [];
@@ -299,8 +310,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
       data-testid={`wf-node-${spec.id}`}
       data-highlighted={highlighted ? "true" : "false"}
       data-dimmed={dimmed ? "true" : "false"}
-      className={`group/wfnode relative w-[264px] rounded-2xl border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow,opacity] duration-150 dark:bg-[#252629] ${borderClass} ${
-        dimmed ? "opacity-35" : status === "SKIPPED" ? "opacity-55" : ""
+      className={`group/wfnode relative w-[264px] cursor-pointer rounded-2xl border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow,opacity] duration-150 dark:bg-[#252629] ${borderClass} ${
+        dimmed ? "opacity-35" : status === "SKIPPED" ? "opacity-60" : status === "CANCELLED" ? "opacity-65" : ""
       }`}
     >
       {/* Left incoming handle (all non-input nodes) */}
@@ -308,7 +319,9 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         <Handle
           type="target"
           position={Position.Left}
-          className="!-left-[6px] !top-[26px] !size-2.5 !border-2 !border-card !bg-muted-foreground/65 transition-all hover:!scale-125 hover:!bg-indigo-500 dark:!border-[#252629]"
+          className={`!-left-[6px] !top-[26px] !size-2.5 !border-2 !border-card transition-all hover:!scale-125 hover:!bg-indigo-500 dark:!border-[#252629] ${
+            isDisconnected ? "!bg-amber-500" : "!bg-muted-foreground/65"
+          }`}
         />
       )}
 
@@ -325,8 +338,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
           {!readOnly && onQuickAdd && !isOutput && (
             <button
               type="button"
-              title="添加下游分支步骤"
-              aria-label={`在 ${spec.title || spec.id} 后添加步骤`}
+              title="添加下游分支节点"
+              aria-label={`在 ${spec.title || spec.id} 后添加节点`}
               onClick={(e) => {
                 e.stopPropagation();
                 onQuickAdd({ source: spec.id });
@@ -366,13 +379,63 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             </span>
           )}
           {status === "RUNNING" ? (
-            <Loader2 className="size-3.5 animate-spin text-indigo-500" aria-label="执行中" />
-          ) : status === "COMPLETED" ? (
-            <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="已完成" />
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              className="inline-flex items-center gap-1 rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300"
+            >
+              <Loader2 className="size-3 animate-spin" /> 运行中
+            </span>
           ) : status === "WAITING_APPROVAL" || status === "WAITING_INPUT" ? (
-            <ShieldCheck className="size-3.5 text-amber-500" aria-label="等待确认" />
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              <PauseCircle className="size-3" /> {status === "WAITING_INPUT" ? "待输入" : "待确认"}
+            </span>
           ) : status === "FAILED" ? (
-            <AlertCircle className="size-3.5 text-destructive" aria-label="执行失败" />
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              className="inline-flex items-center gap-1 rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+            >
+              <AlertCircle className="size-3" /> 失败
+            </span>
+          ) : status === "COMPLETED" ? (
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              title="已完成"
+              className="inline-flex size-5 items-center justify-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+            >
+              <CheckCircle2 className="size-3.5" aria-label="已完成" />
+            </span>
+          ) : status === "SKIPPED" ? (
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+            >
+              <SkipForward className="size-2.5" /> 已跳过
+            </span>
+          ) : status === "CANCELLED" || status === "CANCELLING" ? (
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+            >
+              <Ban className="size-2.5" /> {status === "CANCELLING" ? "取消中" : "已取消"}
+            </span>
+          ) : (status === "PENDING" || status === "READY") && isActiveRun ? (
+            <span
+              data-testid={`wf-node-status-${spec.id}`}
+              data-status={status}
+              title="等待上游节点执行"
+              className="inline-flex items-center gap-0.5 rounded-full bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+            >
+              <Clock className="size-2.5" /> 待执行
+            </span>
           ) : null}
         </div>
       </div>
@@ -397,19 +460,12 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                         onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: field.name })
                       }
                       onMouseLeave={() => onHoverFocus?.(null)}
-                      onClick={(e) => {
-                        if (!usedBy[0] || !onFocusNode) return;
-                        e.stopPropagation();
-                        onFocusNode(usedBy[0].targetNodeId);
-                      }}
                       title={
                         usedBy.length
                           ? `被 ${usedBy.map((u) => u.targetNodeTitle).join("、")} 引用`
                           : `${field.name} (${field.type})`
                       }
-                      className={`nodrag flex items-center justify-between gap-2 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors ${
-                        usedBy.length ? "cursor-pointer hover:bg-muted" : ""
-                      }`}
+                      className="flex items-center justify-between gap-2 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors hover:bg-muted/85"
                     >
                       <span className="flex min-w-0 items-center gap-1 truncate font-mono text-foreground">
                         <span className="text-muted-foreground/75">{`{x}`}</span>
@@ -525,8 +581,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                   {!readOnly && onQuickAdd && (
                     <button
                       type="button"
-                      title={`在「${port.label}」分支添加步骤`}
-                      aria-label={`在 ${spec.title || spec.id} ${port.label}分支添加步骤`}
+                      title={`在「${port.label}」分支添加节点`}
+                      aria-label={`在 ${spec.title || spec.id} ${port.label}分支添加节点`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onQuickAdd({ source: spec.id, branch: port.id });
@@ -540,6 +596,44 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
               );
             })}
           </div>
+        )}
+
+        {/* FILE PARSE NODE */}
+        {spec.type === "file_parse" && (
+          <>
+            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
+              <span className="truncate font-medium text-foreground/90">
+                {PARSE_MODE_LABELS[spec.parse_mode ?? "auto"] ?? "自动识别"}
+              </span>
+              {(spec.file_ids?.length ?? 0) > 0 && (
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {spec.file_ids!.length} 个固定文件
+                </span>
+              )}
+            </div>
+            {bindings.length > 0 ? (
+              bindings.slice(0, 2).map((b, i) => (
+                <BindingRow
+                  key={`${b.path}-${i}`}
+                  binding={b}
+                  consumerNodeId={spec.id}
+                  onFocusNode={onFocusNode}
+                  onHoverFocus={onHoverFocus}
+                />
+              ))
+            ) : spec.file_source ? (
+              <div className="truncate rounded-md bg-muted/45 px-2 py-1 font-mono text-[10px] text-muted-foreground">
+                {spec.file_source}
+              </div>
+            ) : null}
+            <OutputChipsRow
+              nodeId={spec.id}
+              fields={outputFields.slice(0, 3)}
+              consumerMap={consumerMap}
+              onFocusNode={onFocusNode}
+              onHoverFocus={onHoverFocus}
+            />
+          </>
         )}
 
         {/* KNOWLEDGE NODE */}
@@ -715,6 +809,16 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             {incomingSources.length > 0
               ? `汇总 ${incomingSources.length} 条分支：${incomingSources.map((s) => s.title || s.id).join("、")}`
               : nodeLabels[spec.type]}
+          </div>
+        )}
+
+        {/* Inline failure reason preview so failed nodes never look mysterious on the canvas */}
+        {status === "FAILED" && nodeRun?.error_message && (
+          <div
+            title={nodeRun.error_message}
+            className="line-clamp-2 rounded-md border border-destructive/25 bg-destructive/8 px-2 py-1 text-[10px] leading-snug text-destructive"
+          >
+            {nodeRun.error_message}
           </div>
         )}
       </div>

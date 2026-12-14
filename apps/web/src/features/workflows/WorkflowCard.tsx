@@ -8,6 +8,7 @@ import {
   Clock,
   Code2,
   FileOutput,
+  FileSearch,
   GitBranch,
   GitMerge,
   Loader2,
@@ -41,6 +42,8 @@ export function extractWorkflowIds(text: string): string[] {
 
 export function nodeTypeIcon(type: WorkflowNodeType) {
   switch (type) {
+    case "file_parse":
+      return FileSearch;
     case "llm":
       return Sparkles;
     case "code":

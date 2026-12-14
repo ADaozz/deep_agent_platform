@@ -209,7 +209,7 @@ export function WorkflowsHomeView({
       : `新建工作流 ${new Date().getMonth() + 1}/${new Date().getDate()}`;
     try {
       const created = await workflowsApi(session).create({
-        dsl: buildStarterWorkflowDsl(title, cleanPrompt || "通过自然语言描述步骤，自动构建可执行工作流"),
+        dsl: buildStarterWorkflowDsl(title, cleanPrompt || "通过自然语言描述节点，自动构建可执行工作流"),
       });
       await Promise.all([
         refetch(),
@@ -272,7 +272,7 @@ export function WorkflowsHomeView({
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">工作流</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              用自然语言描述目标与步骤，沉淀为可试运行、可定时调度的自动化流程
+              用自然语言描述目标与节点，沉淀为可试运行、可定时调度的自动化流程
             </p>
           </div>
           <button

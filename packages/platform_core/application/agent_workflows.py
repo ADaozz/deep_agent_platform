@@ -62,9 +62,10 @@ _WORKFLOW_KEYWORDS = (
 WORKFLOW_INSTRUCTIONS = (
     "当前已按需加载 AI 原生工作流能力（支持 LangGraph 级别状态机编排）。\n"
     "1. 创建或修改工作流时，先用 create_workflow_draft 或 patch_workflow 生成结构化 DSL（schema_version='1.0'）：\n"
-    "   - 节点类型支持：input、llm（大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates）、"
-    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool、condition、"
-    "human_review（支持单选/多选/文本字段与 allow_skip）、output。\n"
+    "   - 节点类型支持：input、file_parse（确定性文件解析节点，支持 Excel/CSV/PDF/Word/PPT/Markdown/JSON，配置 file_source='{{inputs.xxx}}' 或 file_ids 及 parse_mode='auto'|'table'|'template'|'text'）、"
+    "llm（大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates）、"
+    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool（调用个人/组织已授权连接器工具）、condition、"
+    "human_review（支持单选/多选/文本字段与 allow_skip）、output（支持 text/markdown/json/html/docx/xlsx/pptx 交付，其中 html 支持可视化交互表单与报告）。\n"
     "   - 共享状态通过顶层 state_schema 定义（支持 replace/append/merge Reducer），节点通过 state_updates 写回，模板和条件支持 {{state.xxx}} 与 loop.iteration。\n"
     "   - 条件节点支持二元 expression（出边 condition_label='true'/'false'）或多路 cases（出边 condition_label 对应 case.id 或 'else'）。\n"
     "   - 校验-修复等受控循环使用 edge_kind='loop_back' 指向祖先节点，必须配置 max_iterations（1..20）并建议配置 stagnation_key 防止重复报错空转。\n"

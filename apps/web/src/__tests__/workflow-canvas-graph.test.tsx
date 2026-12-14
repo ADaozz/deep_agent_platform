@@ -198,12 +198,12 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     expect(screen.getByTestId("workflow-step-picker")).toBeInTheDocument();
 
     // Condition node renders quick-add buttons for both "满足" and "否则" branches
-    const trueBranchBtn = screen.getByLabelText("在 是否达标 满足分支添加步骤");
-    expect(screen.getByLabelText("在 是否达标 否则分支添加步骤")).toBeInTheDocument();
+    const trueBranchBtn = screen.getByLabelText("在 是否达标 满足分支添加节点");
+    expect(screen.getByLabelText("在 是否达标 否则分支添加节点")).toBeInTheDocument();
 
     // Open step picker on the "满足" branch
     fireEvent.click(trueBranchBtn);
-    expect(screen.getByText("从「是否达标」（满足）添加下游步骤")).toBeInTheDocument();
+    expect(screen.getByText("从「是否达标」（满足）添加下游节点")).toBeInTheDocument();
 
     // Picker excludes duplicate "输入", synthetic "并行", and "汇总"
     expect(screen.queryByRole("button", { name: /^输入/ })).toBeNull();
@@ -494,6 +494,10 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     expect(screen.getByTestId("wf-node-out")).toHaveAttribute("data-dimmed", "true");
     fireEvent.mouseLeave(kbBinding);
 
+    // Clicking a variable binding inside KB must select KB itself (never hijack selection to upstream start node)
+    fireEvent.click(kbBinding);
+    expect(await screen.findByDisplayValue("知识检索")).toBeInTheDocument();
+
     // Clicking LLM node opens inspector showing upstream bindings, NEXT STEP tree, and collapsible execution details
     fireEvent.click(screen.getByTestId("wf-node-llm1"));
     expect(await screen.findByTestId("workflow-inspector-bindings")).toHaveTextContent("知识检索.output");
@@ -520,5 +524,188 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       { variable: "nodes.a.output", op: "contains", value: "通过" },
       { variable: "inputs.topic", op: "not_empty", value: "" },
     ]);
+  });
+
+  it("renders file_parse node card, inspector controls, and HTML artifact preview trigger", async () => {
+    const dsl: WorkflowDSL = {
+      schema_version: "1.0",
+      name: "模板解析与HTML表单预览测试",
+      inputs: {
+        tpl_file: { type: "file", description: "Excel 模板", required: true },
+      },
+      state_schema: {
+        form_spec: { type: "json", default: {}, reducer: "replace" },
+      },
+      nodes: [
+        { id: "start", type: "input", title: "导入模板", position: { x: 40, y: 120 } },
+        {
+          id: "parse",
+          type: "file_parse",
+          title: "解析Excel模板",
+          file_source: "{{inputs.tpl_file}}",
+          parse_mode: "template",
+          position: { x: 320, y: 120 },
+        },
+        {
+          id: "deliver",
+          type: "output",
+          title: "输出HTML表单",
+          artifact_type: "html",
+          instruction: "<!DOCTYPE html><html><body><h1>表单</h1></body></html>",
+          position: { x: 640, y: 120 },
+        },
+      ],
+      edges: [
+        { source: "start", target: "parse" },
+        { source: "parse", target: "deliver" },
+      ],
+    };
+
+    const wf = makeWorkflow(dsl);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith(`/workflows/${wf.workflow_id}`)) {
+        return Response.json(wf);
+      }
+      if (url.includes(`/workflows/${wf.workflow_id}/runs`)) {
+        return Response.json([
+          {
+            workflow_run_id: "wfr_html_preview_1",
+            workflow_id: wf.workflow_id,
+            status: "COMPLETED",
+            trigger_type: "manual",
+            inputs: { tpl_file: "fil_tpl" },
+            outputs: {},
+            error_message: null,
+            started_at: "2026-12-14T10:00:00Z",
+            completed_at: "2026-12-14T10:00:02Z",
+            created_at: "2026-12-14T10:00:00Z",
+          },
+        ]);
+      }
+      if (url.endsWith("/workflow-runs/wfr_html_preview_1")) {
+        return Response.json({
+          workflow_run_id: "wfr_html_preview_1",
+          workflow_id: wf.workflow_id,
+          version_id: null,
+          workspace_id: "ws_1",
+          principal_id: "usr_1",
+          status: "COMPLETED",
+          trigger_type: "manual",
+          schedule_id: null,
+          inputs: { tpl_file: "fil_tpl" },
+          outputs: {},
+          error_message: null,
+          fencing_token: 1,
+          started_at: "2026-12-14T10:00:00Z",
+          completed_at: "2026-12-14T10:00:02Z",
+          created_at: "2026-12-14T10:00:00Z",
+          updated_at: "2026-12-14T10:00:02Z",
+          nodes: [
+            {
+              node_run_id: "nr_parse",
+              workflow_run_id: "wfr_html_preview_1",
+              node_id: "parse",
+              node_type: "file_parse",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "解析完成",
+              output_data: { format: "xlsx", sheet_count: 2 },
+              artifact_ids: [],
+              agent_run_id: null,
+              runtime_thread_id: null,
+              pending_interaction: null,
+              error_message: null,
+              side_effect_committed: false,
+              started_at: "2026-12-14T10:00:00Z",
+              completed_at: "2026-12-14T10:00:00.015Z",
+              metrics: { duration_ms: 15, file_count: 1, sheet_count: 2 },
+              logs: [{ ts: "2026-12-14T10:00:00Z", level: "success", message: "文件解析完成" }],
+            },
+            {
+              node_run_id: "nr_deliver",
+              workflow_run_id: "wfr_html_preview_1",
+              node_id: "deliver",
+              node_type: "output",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "<!DOCTYPE html><html><body><h1>表单</h1></body></html>",
+              output_data: { filename: "企业填报表单.html", artifact_type: "html" },
+              artifact_ids: ["fil_html_1"],
+              agent_run_id: null,
+              runtime_thread_id: null,
+              pending_interaction: null,
+              error_message: null,
+              side_effect_committed: false,
+              started_at: "2026-12-14T10:00:01Z",
+              completed_at: "2026-12-14T10:00:01.012Z",
+              metrics: { duration_ms: 12 },
+              logs: [{ ts: "2026-12-14T10:00:01Z", level: "success", message: "已生成成果文件：企业填报表单.html" }],
+            },
+          ],
+        });
+      }
+      return Response.json([]);
+    });
+
+    renderCanvas(wf);
+
+    // file_parse node card renders with parse mode, variable binding, and factual metrics
+    const parseCard = await screen.findByTestId("wf-node-parse");
+    expect(parseCard).toHaveTextContent("模板结构");
+    await waitFor(() => {
+      expect(screen.getByTestId("wf-node-metrics-parse")).toHaveTextContent("1 个文件");
+    });
+
+    // Clicking output node reveals Execution Details with the HTML preview button
+    fireEvent.click(screen.getByTestId("wf-node-deliver"));
+    const details = await screen.findByTestId("workflow-node-execution-details");
+    const summaryBtn = details.querySelector("summary");
+    if (summaryBtn) fireEvent.click(summaryBtn);
+    expect(await screen.findByTestId("workflow-preview-html-btn")).toHaveTextContent("预览 HTML");
+  });
+
+  it("blocks disconnected nodes from running and allows disconnecting from the next-nodes section", async () => {
+    const dsl: WorkflowDSL = {
+      schema_version: "1.0",
+      name: "连通性强制校验测试",
+      inputs: { topic: { type: "string", required: true } },
+      nodes: [
+        { id: "start", type: "input", title: "输入", position: { x: 40, y: 120 } },
+        { id: "analyze", type: "llm", title: "智能分析", instruction: "分析 {{inputs.topic}}", position: { x: 340, y: 120 } },
+      ],
+      edges: [{ source: "start", target: "analyze" }],
+    };
+
+    const wf = makeWorkflow(dsl);
+    const { savedDsls } = mockWorkflowApi(wf);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ThemeProvider>
+          <ModalHostProvider>
+            <WorkflowCanvasDrawer session={SESSION} workflowId={wf.workflow_id} onClose={vi.fn()} />
+          </ModalHostProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Initially connected: no validation issue on analyze, next-nodes shows analyze + "添加节点"
+    fireEvent.click(await screen.findByTestId("wf-node-start"));
+    const nextSection = await screen.findByTestId("workflow-next-step-section");
+    expect(nextSection).toHaveTextContent("智能分析");
+    expect(nextSection).toHaveTextContent("添加节点");
+    expect(screen.queryByTestId("wf-node-issue-analyze")).toBeNull();
+    expect(screen.getByRole("button", { name: /试运行/ })).not.toBeDisabled();
+
+    // Disconnect start -> analyze directly from the inspector next-nodes section
+    fireEvent.click(screen.getByLabelText("断开与 智能分析 的连线"));
+    await waitFor(() => {
+      expect(savedDsls.at(-1)?.edges).toEqual([]);
+      expect(screen.getByTestId("wf-node-issue-analyze")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /试运行/ })).toBeDisabled();
   });
 });

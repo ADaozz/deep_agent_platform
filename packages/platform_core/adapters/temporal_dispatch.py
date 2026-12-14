@@ -32,31 +32,41 @@ class WorkflowExecution:
 
     @workflow.run
     async def run(self, ref: dict[str, str]) -> None:
-        for _ in range(100):
-            plan: dict = await workflow.execute_activity(
-                "plan_workflow_wave",
-                ref,
+        try:
+            for _ in range(100):
+                plan: dict = await workflow.execute_activity(
+                    "plan_workflow_wave",
+                    ref,
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(maximum_attempts=3),
+                )
+                action = str(plan.get("action") or "stop")
+                if action in {"complete", "wait", "stop"}:
+                    return
+                ready_nodes: list[str] = list(plan.get("ready_nodes") or [])
+                if not ready_nodes:
+                    return
+                await asyncio.gather(
+                    *[
+                        workflow.execute_activity(
+                            "execute_workflow_node",
+                            {**ref, "node_id": nid},
+                            start_to_close_timeout=timedelta(hours=2),
+                            heartbeat_timeout=timedelta(seconds=30),
+                            retry_policy=RetryPolicy(maximum_attempts=1),
+                        )
+                        for nid in ready_nodes
+                    ]
+                )
+        except ActivityError as exc:
+            detail = str(getattr(exc, "cause", None) or exc)[:800]
+            await workflow.execute_activity(
+                "fail_workflow_run",
+                {**ref, "error_message": detail},
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )
-            action = str(plan.get("action") or "stop")
-            if action in {"complete", "wait", "stop"}:
-                return
-            ready_nodes: list[str] = list(plan.get("ready_nodes") or [])
-            if not ready_nodes:
-                return
-            await asyncio.gather(
-                *[
-                    workflow.execute_activity(
-                        "execute_workflow_node",
-                        {**ref, "node_id": nid},
-                        start_to_close_timeout=timedelta(hours=2),
-                        heartbeat_timeout=timedelta(seconds=30),
-                        retry_policy=RetryPolicy(maximum_attempts=1),
-                    )
-                    for nid in ready_nodes
-                ]
-            )
+            raise
 
 
 class TemporalDispatch:

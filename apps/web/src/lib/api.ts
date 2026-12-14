@@ -1462,6 +1462,7 @@ export function connectorsApi(session: AuthSession) {
 
 export type WorkflowNodeType =
   | "input"
+  | "file_parse"
   | "llm"
   | "tool"
   | "knowledge"
@@ -1513,6 +1514,9 @@ export interface WorkflowNodeSpec {
   system_prompt?: string;
   instruction?: string;
   query?: string;
+  file_source?: string;
+  file_ids?: string[];
+  parse_mode?: "auto" | "text" | "table" | "template";
   expression?: string;
   cases?: WorkflowConditionCase[];
   code?: string;
@@ -1543,10 +1547,13 @@ export interface WorkflowNodeSpec {
 export interface WorkflowTool {
   connector_id: string;
   connector_name: string;
+  connector_slug?: string;
+  scope?: "personal" | "organization" | string;
   name: string;
   remote_name: string;
   description: string;
   mutating: boolean;
+  input_schema?: Record<string, unknown>;
 }
 
 export interface WorkflowInputSpec {
@@ -1652,6 +1659,10 @@ export interface WorkflowNodeRunMetrics {
   wait_duration_ms?: number;
   waiting_since?: string;
   result_count?: number;
+  file_count?: number;
+  row_count?: number;
+  page_count?: number;
+  sheet_count?: number;
   model?: string;
   usage?: WorkflowNodeTokenUsage;
   rounds?: Array<{ attempt: number; metrics?: Omit<WorkflowNodeRunMetrics, "rounds"> }>;
