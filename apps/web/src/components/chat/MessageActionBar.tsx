@@ -2,7 +2,8 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Download, GitBranch, Info, Loader2, MoreHorizontal } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
@@ -238,44 +239,77 @@ export function MessageActionBar({
   onShowInfo?: (msg: MessageItem) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; placement: "top" | "bottom" } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const portalMenuRef = useRef<HTMLDivElement>(null);
+
+  const updateMenuPosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || typeof window === "undefined") return;
+    const rect = trigger.getBoundingClientRect();
+    const menuWidth = 176;
+    const estimatedHeight = 132;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openAbove = spaceBelow < estimatedHeight && rect.top > estimatedHeight;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
+    setMenuPos({
+      left,
+      top: openAbove ? rect.top - 6 : rect.bottom + 6,
+      placement: openAbove ? "top" : "bottom",
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!menuOpen) {
+      setMenuPos(null);
+      return;
+    }
+    updateMenuPosition();
+  }, [menuOpen, updateMenuPosition]);
 
   useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setMenuOpen(false);
+      const target = event.target as Node | null;
+      if (triggerRef.current?.contains(target) || portalMenuRef.current?.contains(target)) {
+        return;
       }
+      setMenuOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setMenuOpen(false);
     };
+    const onViewportChange = () => updateMenuPosition();
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onViewportChange);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onViewportChange, true);
+      window.removeEventListener("resize", onViewportChange);
     };
-  }, [menuOpen]);
+  }, [menuOpen, updateMenuPosition]);
 
-  const hoverRevealClass = menuOpen
+  const subtleActionClass = menuOpen
     ? "opacity-100"
-    : "opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100";
+    : "opacity-60 group-hover/message:opacity-100 group-focus-within/message:opacity-100";
 
   if (msg.role === "user") {
     return (
       <div
-        className="mt-2 flex min-h-7 items-center justify-end gap-1.5"
+        className="mt-1.5 flex min-h-7 items-center justify-end gap-1.5"
         data-testid="user-message-actions"
       >
-        <div className={cn("flex items-center gap-1 transition-opacity", hoverRevealClass)}>
-          {msg.content && <CopyMessageButton text={msg.content} />}
+        <div className="flex items-center gap-1">
+          {msg.content && <CopyMessageButton text={msg.content} className={subtleActionClass} />}
         </div>
         {timestamp.label && (
           <time
             dateTime={msg.created_at}
             title={timestamp.full}
-            className="text-[11px] leading-4 tabular-nums text-muted-foreground/70"
+            className="text-[13px] leading-5 tabular-nums text-muted-foreground/75"
           >
             {timestamp.label}
           </time>
@@ -284,97 +318,107 @@ export function MessageActionBar({
     );
   }
 
+  const menuContent =
+    menuOpen && (
+      <div
+        ref={portalMenuRef}
+        role="menu"
+        aria-label="消息更多操作"
+        style={
+          menuPos
+            ? {
+                position: "fixed",
+                left: menuPos.left,
+                top: menuPos.top,
+                transform: menuPos.placement === "top" ? "translateY(-100%)" : undefined,
+              }
+            : undefined
+        }
+        className="z-50 min-w-44 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+      >
+        <button
+          type="button"
+          role="menuitem"
+          disabled={!msg.content}
+          onClick={() => {
+            setMenuOpen(false);
+            downloadMarkdown(msg);
+          }}
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
+        >
+          <Download className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
+          <span>导出为 Markdown</span>
+        </button>
+        {msg.run_id && onInspectExecution && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setMenuOpen(false);
+              onInspectExecution(msg);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted"
+          >
+            <Activity className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
+            <span>查看执行详情</span>
+          </button>
+        )}
+        {onShowInfo && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setMenuOpen(false);
+              onShowInfo(msg);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted"
+          >
+            <Info className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
+            <span>消息信息</span>
+          </button>
+        )}
+      </div>
+    );
+
   return (
     <div
       className="mt-2 flex min-h-7 flex-wrap items-center gap-1.5"
       data-testid="assistant-message-actions"
     >
       <div className="flex items-center gap-1">
-        {msg.content && <CopyMessageButton text={msg.content} className={hoverRevealClass} />}
+        {msg.content && <CopyMessageButton text={msg.content} className={subtleActionClass} />}
         {onFork && (
           <button
             type="button"
             title="从此创建分支"
             aria-label="从此创建分支"
             onClick={() => onFork(msg.node_id)}
-            className={cn(
-              ACTION_BTN_CLASS,
-              menuOpen
-                ? "opacity-100"
-                : "opacity-60 group-hover/message:opacity-100 group-focus-within/message:opacity-100",
-            )}
+            className={cn(ACTION_BTN_CLASS, subtleActionClass)}
           >
             <GitBranch className="size-4" strokeWidth={1.5} />
           </button>
         )}
-        <div ref={menuRef} className="relative">
+        <div className="relative">
           <button
+            ref={triggerRef}
             type="button"
             title="更多操作"
             aria-label="更多操作"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((prev) => !prev)}
-            className={cn(ACTION_BTN_CLASS, hoverRevealClass, menuOpen && "bg-muted text-foreground")}
+            className={cn(ACTION_BTN_CLASS, subtleActionClass, menuOpen && "bg-muted text-foreground")}
           >
             <MoreHorizontal className="size-4" strokeWidth={1.5} />
           </button>
-          {menuOpen && (
-            <div
-              role="menu"
-              aria-label="消息更多操作"
-              className="absolute bottom-full left-0 z-30 mb-1.5 min-w-40 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
-            >
-              <button
-                type="button"
-                role="menuitem"
-                disabled={!msg.content}
-                onClick={() => {
-                  setMenuOpen(false);
-                  downloadMarkdown(msg);
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-40"
-              >
-                <Download className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
-                <span>导出为 Markdown</span>
-              </button>
-              {msg.run_id && onInspectExecution && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onInspectExecution(msg);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted"
-                >
-                  <Activity className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
-                  <span>查看执行详情</span>
-                </button>
-              )}
-              {onShowInfo && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onShowInfo(msg);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-muted"
-                >
-                  <Info className="size-3.5 text-muted-foreground" strokeWidth={1.5} />
-                  <span>消息信息</span>
-                </button>
-              )}
-            </div>
-          )}
+          {menuContent && (typeof document !== "undefined" ? createPortal(menuContent, document.body) : menuContent)}
         </div>
       </div>
       {timestamp.label && (
         <time
           dateTime={msg.created_at}
           title={timestamp.full}
-          className="text-[11px] leading-4 tabular-nums text-muted-foreground/70"
+          className="text-[13px] leading-5 tabular-nums text-muted-foreground/75"
         >
           {timestamp.label}
         </time>

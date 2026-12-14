@@ -1,0 +1,1851 @@
+"use client";
+
+import { useQuery } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  Database,
+  Download,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  GitMerge,
+  Plus,
+  Repeat,
+  RotateCcw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import React, { useMemo, useState } from "react";
+
+import { SelectMenu } from "@/components/ui/select-menu";
+import {
+  fetchModels,
+  knowledgeApi,
+  workflowsApi,
+  type AuthSession,
+  type WorkflowConditionCase,
+  type WorkflowDSL,
+  type WorkflowEdgeSpec,
+  type WorkflowNodeRunItem,
+  type WorkflowNodeSpec,
+  type WorkflowNodeType,
+  type WorkflowOutputFieldSpec,
+} from "@/lib/api";
+import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
+import {
+  conditionPath,
+  Disclosure,
+  fieldClass,
+  MappingFields,
+  Section,
+  smallButton,
+  TemplateField,
+} from "./WorkflowFields";
+import { InputDefinitions, reviewFields, reviewInputs } from "./WorkflowInputs";
+import {
+  branchOf,
+  conditionBranchesOf,
+  connectSteps,
+  directBranches,
+  groupInputs,
+  nodeLabels,
+  removeEdge,
+  upstreamIds,
+  type StepLocation,
+  type WorkflowVariable,
+} from "./workflowGraph";
+import type { LocalizedNodeIssue } from "./workflowValidation";
+
+// ---------------------------------------------------------------------------
+// Dify-style visual condition rule builder (round-trips safe Python AST expr)
+// ---------------------------------------------------------------------------
+
+type ConditionOp =
+  | "eq"
+  | "neq"
+  | "contains"
+  | "not_contains"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "not_empty"
+  | "is_empty"
+  | "is_true"
+  | "is_false";
+
+export interface ConditionRule {
+  id: string;
+  variable: string;
+  op: ConditionOp;
+  value: string;
+}
+
+const CONDITION_OPS: Array<{ value: ConditionOp; label: string; unary?: boolean; numeric?: boolean }> = [
+  { value: "eq", label: "等于" },
+  { value: "neq", label: "不等于" },
+  { value: "contains", label: "包含" },
+  { value: "not_contains", label: "不包含" },
+  { value: "gt", label: "大于", numeric: true },
+  { value: "gte", label: "大于等于", numeric: true },
+  { value: "lt", label: "小于", numeric: true },
+  { value: "lte", label: "小于等于", numeric: true },
+  { value: "not_empty", label: "不为空", unary: true },
+  { value: "is_empty", label: "为空", unary: true },
+  { value: "is_true", label: "为真 (是)", unary: true },
+  { value: "is_false", label: "为假 (否)", unary: true },
+];
+
+const UNARY_OPS = new Set<ConditionOp>(["not_empty", "is_empty", "is_true", "is_false"]);
+const NUMERIC_OPS = new Set<ConditionOp>(["gt", "gte", "lt", "lte"]);
+
+function formatLiteral(raw: string, numeric = false): string {
+  const trimmed = raw.trim();
+  if (numeric || (trimmed !== "" && /^-?\d+(\.\d+)?$/.test(trimmed))) {
+    return trimmed === "" ? "0" : trimmed;
+  }
+  if (trimmed === "true" || trimmed === "True") return "True";
+  if (trimmed === "false" || trimmed === "False") return "False";
+  return JSON.stringify(raw);
+}
+
+function unquoteString(raw: string): string {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    try {
+      return JSON.parse(s.startsWith("'") ? `"${s.slice(1, -1).replace(/"/g, '\\"')}"` : s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+export function serializeConditionRules(rules: ConditionRule[], combinator: "and" | "or"): string {
+  const clauses = rules
+    .filter((r) => r.variable.trim())
+    .map((r) => {
+      const path = conditionPath(r.variable.trim());
+      switch (r.op) {
+        case "is_true":
+          return `${path} == True`;
+        case "is_false":
+          return `${path} == False`;
+        case "is_empty":
+          return `not ${path}`;
+        case "not_empty":
+          return `(${path} != None and ${path} != "")`;
+        case "contains":
+          return `${JSON.stringify(r.value)} in ${path}`;
+        case "not_contains":
+          return `${JSON.stringify(r.value)} not in ${path}`;
+        case "eq":
+          return `${path} == ${formatLiteral(r.value, false)}`;
+        case "neq":
+          return `${path} != ${formatLiteral(r.value, false)}`;
+        case "gt":
+          return `${path} > ${formatLiteral(r.value, true)}`;
+        case "gte":
+          return `${path} >= ${formatLiteral(r.value, true)}`;
+        case "lt":
+          return `${path} < ${formatLiteral(r.value, true)}`;
+        case "lte":
+          return `${path} <= ${formatLiteral(r.value, true)}`;
+      }
+    });
+  return clauses.join(` ${combinator} `);
+}
+
+function splitTopLevel(expr: string, sep: " and " | " or "): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < expr.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && expr.slice(i, i + sep.length) === sep) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + sep.length;
+      i += sep.length - 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+const VAR_PATH_RE = String.raw`(?:inputs|nodes|state|loop)(?:\.[a-zA-Z0-9_-]+|\[(?:"[^"]+"|'[^']+')\])+`;
+
+function normalizeVarPath(raw: string): string {
+  return raw.replace(/\[(?:"([^"]+)"|'([^']+)')\]/g, (_, a, b) => `.${a ?? b}`);
+}
+
+function parseSingleClause(clause: string, index: number): ConditionRule | null {
+  const c = clause.trim();
+  const id = `rule_${index}`;
+
+  const notEmptyMatch = c.match(
+    new RegExp(`^\\((${VAR_PATH_RE})\\s*!=\\s*None\\s+and\\s+(${VAR_PATH_RE})\\s*!=\\s*(?:""|'')\\)$`),
+  );
+  if (notEmptyMatch && notEmptyMatch[1] === notEmptyMatch[2]) {
+    return { id, variable: normalizeVarPath(notEmptyMatch[1]), op: "not_empty", value: "" };
+  }
+  const emptyMatch = c.match(new RegExp(`^not\\s+(${VAR_PATH_RE})$`));
+  if (emptyMatch) {
+    return { id, variable: normalizeVarPath(emptyMatch[1]), op: "is_empty", value: "" };
+  }
+  const containsMatch = c.match(
+    new RegExp(`^((?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'))\\s+(not\\s+in|in)\\s+(${VAR_PATH_RE})$`),
+  );
+  if (containsMatch) {
+    return {
+      id,
+      variable: normalizeVarPath(containsMatch[3]),
+      op: containsMatch[2].startsWith("not") ? "not_contains" : "contains",
+      value: unquoteString(containsMatch[1]),
+    };
+  }
+  const cmpMatch = c.match(new RegExp(`^(${VAR_PATH_RE})\\s*(==|!=|>=|<=|>|<)\\s*(.+)$`));
+  if (cmpMatch) {
+    const variable = normalizeVarPath(cmpMatch[1]);
+    const rawOp = cmpMatch[2];
+    const rhs = cmpMatch[3].trim();
+    if (rawOp === "==" && (rhs === "True" || rhs === "true")) {
+      return { id, variable, op: "is_true", value: "" };
+    }
+    if (rawOp === "==" && (rhs === "False" || rhs === "false")) {
+      return { id, variable, op: "is_false", value: "" };
+    }
+    const opMap: Record<string, ConditionOp> = {
+      "==": "eq",
+      "!=": "neq",
+      ">": "gt",
+      ">=": "gte",
+      "<": "lt",
+      "<=": "lte",
+    };
+    return { id, variable, op: opMap[rawOp], value: unquoteString(rhs) };
+  }
+  return null;
+}
+
+export function parseConditionExpression(
+  expr: string,
+): { combinator: "and" | "or"; rules: ConditionRule[] } | null {
+  const clean = expr.trim();
+  if (!clean) return { combinator: "and", rules: [] };
+
+  const orParts = splitTopLevel(clean, " or ");
+  if (orParts.length > 1) {
+    const parsed = orParts.map((part, idx) => parseSingleClause(part, idx));
+    if (parsed.every((p): p is ConditionRule => p !== null)) {
+      return { combinator: "or", rules: parsed };
+    }
+    return null;
+  }
+
+  const andParts = splitTopLevel(clean, " and ");
+  const parsed = andParts.map((part, idx) => parseSingleClause(part, idx));
+  if (parsed.every((p): p is ConditionRule => p !== null)) {
+    return { combinator: "and", rules: parsed };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Single clause-group editor (reused by binary IF and every multi-way IF/ELIF)
+// ---------------------------------------------------------------------------
+
+function ConditionRuleGroupEditor({
+  badge,
+  title,
+  expression,
+  variables,
+  error,
+  onChangeExpression,
+  onTitleChange,
+  onDeleteCase,
+}: {
+  badge: string;
+  title: string;
+  expression: string;
+  variables: WorkflowVariable[];
+  error?: string;
+  onChangeExpression: (expr: string) => void;
+  onTitleChange?: (nextLabel: string) => void;
+  onDeleteCase?: () => void;
+}) {
+  const initialParsed = useMemo(() => parseConditionExpression(expression), [expression]);
+  const [expressionMode, setExpressionMode] = useState<boolean>(() => Boolean(expression.trim()) && initialParsed === null);
+  const [combinator, setCombinator] = useState<"and" | "or">(() => initialParsed?.combinator ?? "and");
+  const [draftRules, setDraftRules] = useState<ConditionRule[]>(() =>
+    initialParsed?.rules.length
+      ? initialParsed.rules
+      : [{ id: "rule_init", variable: variables[0]?.path ?? "", op: "not_empty", value: "" }],
+  );
+
+  const commitRules = (nextRules: ConditionRule[], nextComb: "and" | "or") => {
+    setDraftRules(nextRules);
+    setCombinator(nextComb);
+    onChangeExpression(serializeConditionRules(nextRules, nextComb));
+  };
+
+  const variableOptions = useMemo(() => {
+    const base = variables.map((v) => ({
+      value: v.path,
+      label: `${v.group} / ${v.label}`,
+    }));
+    for (const r of draftRules) {
+      if (r.variable && !base.some((o) => o.value === r.variable)) {
+        base.push({ value: r.variable, label: r.variable });
+      }
+    }
+    return base;
+  }, [variables, draftRules]);
+
+  return (
+    <div className="rounded-xl border border-border/80 bg-muted/25 p-2.5">
+      <div className="mb-2 flex items-center justify-between gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="shrink-0 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+            {badge}
+          </span>
+          {onTitleChange ? (
+            <input
+              type="text"
+              aria-label={`${badge} 分支名称`}
+              value={title}
+              onChange={(e) => onTitleChange(e.target.value)}
+              className="min-w-0 flex-1 rounded bg-transparent px-1 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-background/60 focus:bg-background"
+            />
+          ) : (
+            <span className="text-xs font-medium text-foreground">
+              {title} <span className="text-destructive">*</span>
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {!expressionMode && draftRules.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => commitRules(draftRules, combinator === "and" ? "or" : "and")}
+              className="rounded-md border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-muted dark:text-indigo-400"
+              title="点击切换全部满足 / 满足任意一条"
+            >
+              {combinator === "and" ? "且 (AND)" : "或 (OR)"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setExpressionMode((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            {expressionMode ? <SlidersHorizontal className="size-3" /> : <Code2 className="size-3" />}
+            {expressionMode ? "可视化" : "表达式"}
+          </button>
+          {onDeleteCase && (
+            <button
+              type="button"
+              aria-label={`删除分支 ${title}`}
+              onClick={onDeleteCase}
+              className="rounded-md p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+            >
+              <X className="size-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {expressionMode ? (
+        <TemplateField
+          label="条件表达式"
+          expression
+          rows={2}
+          value={expression}
+          onChange={onChangeExpression}
+          variables={variables}
+          placeholder="例如：nodes.validate.valid == True"
+          error={error}
+        />
+      ) : (
+        <div className="space-y-2">
+          {draftRules.map((rule, idx) => {
+            const isUnary = UNARY_OPS.has(rule.op);
+            const isNumeric = NUMERIC_OPS.has(rule.op);
+            return (
+              <div
+                key={rule.id}
+                data-testid={`condition-rule-${idx}`}
+                className="space-y-1.5 rounded-lg border border-border/70 bg-background p-2"
+              >
+                <div className="flex items-center gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    {variableOptions.length > 0 ? (
+                      <SelectMenu
+                        ariaLabel={`条件 ${idx + 1} 变量`}
+                        value={rule.variable}
+                        placeholder="选择上游或状态变量…"
+                        onChange={(variable) =>
+                          commitRules(
+                            draftRules.map((r) => (r.id === rule.id ? { ...r, variable } : r)),
+                            combinator,
+                          )
+                        }
+                        options={variableOptions}
+                        className="h-7 w-full text-[11px]"
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        aria-label={`条件 ${idx + 1} 变量`}
+                        placeholder="输入变量路径（如 inputs.score）"
+                        value={rule.variable}
+                        onChange={(e) =>
+                          commitRules(
+                            draftRules.map((r) => (r.id === rule.id ? { ...r, variable: e.target.value } : r)),
+                            combinator,
+                          )
+                        }
+                        className={`${fieldClass} py-1 text-[11px]`}
+                      />
+                    )}
+                  </div>
+                  {draftRules.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={`删除条件 ${idx + 1}`}
+                      onClick={() =>
+                        commitRules(
+                          draftRules.filter((r) => r.id !== rule.id),
+                          combinator,
+                        )
+                      }
+                      className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className={isUnary ? "w-full" : "w-[44%] shrink-0"}>
+                    <SelectMenu
+                      ariaLabel={`条件 ${idx + 1} 运算符`}
+                      value={rule.op}
+                      onChange={(op) =>
+                        commitRules(
+                          draftRules.map((r) => (r.id === rule.id ? { ...r, op: op as ConditionOp } : r)),
+                          combinator,
+                        )
+                      }
+                      options={CONDITION_OPS.map((o) => ({ value: o.value, label: o.label }))}
+                      className="h-7 w-full text-[11px]"
+                    />
+                  </div>
+                  {!isUnary && (
+                    <input
+                      type={isNumeric ? "number" : "text"}
+                      aria-label={`条件 ${idx + 1} 比较值`}
+                      placeholder={isNumeric ? "输入数值…" : "输入比较值…"}
+                      value={rule.value}
+                      onChange={(e) =>
+                        commitRules(
+                          draftRules.map((r) => (r.id === rule.id ? { ...r, value: e.target.value } : r)),
+                          combinator,
+                        )
+                      }
+                      className={`${fieldClass} h-7 py-1 text-[11px]`}
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() =>
+              commitRules(
+                [
+                  ...draftRules,
+                  {
+                    id: `rule_${Date.now().toString(36)}`,
+                    variable: variables[0]?.path ?? "",
+                    op: "eq",
+                    value: "",
+                  },
+                ],
+                combinator,
+              )
+            }
+            className={`${smallButton} w-full border border-dashed border-border bg-background/60 py-1 text-[11px]`}
+          >
+            <Plus className="size-3" /> 添加条件
+          </button>
+          {error && (
+            <p role="alert" className="text-[11px] text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-way Condition Editor (IF / ELIF / ELSE)
+// ---------------------------------------------------------------------------
+
+function ConditionVisualEditor({
+  spec,
+  dsl,
+  variables,
+  error,
+  onUpdateNode,
+  onAddBranch,
+}: {
+  spec: WorkflowNodeSpec;
+  dsl: WorkflowDSL;
+  variables: WorkflowVariable[];
+  error?: string;
+  onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
+  onAddBranch: (branch: string) => void;
+}) {
+  const isMultiWay = Boolean(spec.cases && spec.cases.length > 0);
+  const cases: WorkflowConditionCase[] = spec.cases ?? [];
+  const ports = useMemo(() => conditionBranchesOf(spec), [spec]);
+
+  const branchTargets = useMemo(() => {
+    const byId = new Map(dsl.nodes.map((n) => [n.id, n]));
+    const map = new Map<string, string[]>();
+    for (const e of dsl.edges) {
+      if (e.source !== spec.id) continue;
+      const b = branchOf(e.condition_label) ?? ports[0]?.id ?? "true";
+      const list = map.get(b) ?? [];
+      list.push(`${byId.get(e.target)?.title || e.target}${e.edge_kind === "loop_back" ? "（循环）" : ""}`);
+      map.set(b, list);
+    }
+    return map;
+  }, [dsl.edges, dsl.nodes, ports, spec.id]);
+
+  const handleAddElifBranch = () => {
+    if (!isMultiWay) {
+      onUpdateNode({
+        cases: [
+          { id: "case_1", label: "分支 1", expression: spec.expression ?? "" },
+          { id: "case_2", label: "分支 2", expression: "" },
+        ],
+      });
+      return;
+    }
+    const nextIdx = cases.length + 1;
+    let id = `case_${nextIdx}`;
+    while (cases.some((c) => c.id === id)) id = `case_${Math.random().toString(36).slice(2, 6)}`;
+    onUpdateNode({
+      cases: [...cases, { id, label: `分支 ${nextIdx}`, expression: "" }],
+    });
+  };
+
+  return (
+    <div className="space-y-3" data-testid="workflow-condition-builder">
+      {isMultiWay ? (
+        <div className="space-y-2.5">
+          {cases.map((c, idx) => (
+            <ConditionRuleGroupEditor
+              key={c.id}
+              badge={idx === 0 ? "IF" : `ELIF ${idx}`}
+              title={c.label || c.id}
+              expression={c.expression}
+              variables={variables}
+              error={!c.expression.trim() ? error : undefined}
+              onTitleChange={(label) =>
+                onUpdateNode({
+                  cases: cases.map((item) => (item.id === c.id ? { ...item, label } : item)),
+                })
+              }
+              onChangeExpression={(expression) =>
+                onUpdateNode({
+                  cases: cases.map((item) => (item.id === c.id ? { ...item, expression } : item)),
+                })
+              }
+              onDeleteCase={
+                cases.length > 1
+                  ? () => onUpdateNode({ cases: cases.filter((item) => item.id !== c.id) })
+                  : undefined
+              }
+            />
+          ))}
+        </div>
+      ) : (
+        <ConditionRuleGroupEditor
+          badge="IF"
+          title="满足条件"
+          expression={spec.expression ?? ""}
+          variables={variables}
+          error={error}
+          onChangeExpression={(expression) => onUpdateNode({ expression })}
+        />
+      )}
+
+      <button
+        type="button"
+        onClick={handleAddElifBranch}
+        className={`${smallButton} w-full border border-dashed border-indigo-500/40 bg-indigo-500/[0.04] py-1.5 text-[11px] text-indigo-700 hover:bg-indigo-500/10 dark:text-indigo-300`}
+      >
+        <Plus className="size-3.5" /> 添加 ELIF 多路分支
+      </button>
+
+      {/* Branch exits */}
+      <div className="space-y-1.5">
+        {ports.map((port) => {
+          const targets = branchTargets.get(port.id) ?? [];
+          return (
+            <div
+              key={port.id}
+              className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 ${
+                port.isElse
+                  ? "border-amber-500/25 bg-amber-500/[0.05]"
+                  : "border-emerald-500/25 bg-emerald-500/[0.05]"
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div
+                  className={`text-[11px] font-medium ${
+                    port.isElse ? "text-amber-700 dark:text-amber-300" : "text-emerald-700 dark:text-emerald-300"
+                  }`}
+                >
+                  {port.label}
+                  {port.isElse ? "（ELSE）" : ""}
+                </div>
+                <div className="truncate text-[10px] text-muted-foreground">
+                  {targets.length ? `→ ${targets.join("、")}` : port.isElse ? "其余情况执行" : "暂未连接下游步骤"}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onAddBranch(port.id)}
+                className={`inline-flex shrink-0 items-center gap-0.5 rounded-lg border bg-background px-2 py-1 text-[11px] font-medium ${
+                  port.isElse
+                    ? "border-amber-500/30 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+                    : "border-emerald-500/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+                }`}
+              >
+                <Plus className="size-3" /> 添加步骤
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Structured JSON Output Schema editor for LLM nodes
+// ---------------------------------------------------------------------------
+
+const OUTPUT_FIELD_TYPES: Array<{ value: NonNullable<WorkflowOutputFieldSpec["type"]>; label: string }> = [
+  { value: "string", label: "文本" },
+  { value: "number", label: "数字" },
+  { value: "boolean", label: "布尔" },
+  { value: "array", label: "列表" },
+  { value: "object", label: "对象" },
+];
+
+function StructuredOutputSchemaEditor({
+  schema,
+  onChange,
+}: {
+  schema: Record<string, WorkflowOutputFieldSpec>;
+  onChange: (next: Record<string, WorkflowOutputFieldSpec>) => void;
+}) {
+  const [newName, setNewName] = useState("");
+  const [newType, setNewType] = useState<NonNullable<WorkflowOutputFieldSpec["type"]>>("string");
+  const [newDesc, setNewDesc] = useState("");
+
+  const addField = () => {
+    const clean = newName.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+    if (!clean || schema[clean]) return;
+    onChange({
+      ...schema,
+      [clean]: { type: newType, description: newDesc.trim(), required: true },
+    });
+    setNewName("");
+    setNewDesc("");
+  };
+
+  return (
+    <div className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-2.5" data-testid="llm-output-schema-editor">
+      <div className="text-[11px] text-muted-foreground">
+        声明结构化输出字段后，运行时自动校验 JSON，且每个字段可直接被下游条件与节点引用。
+      </div>
+      {Object.entries(schema).map(([name, field]) => (
+        <div
+          key={name}
+          className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background px-2.5 py-1.5 text-[11px]"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono font-medium text-foreground">{name}</span>
+              <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                {OUTPUT_FIELD_TYPES.find((t) => t.value === field.type)?.label ?? "文本"}
+              </span>
+            </div>
+            {field.description && <div className="truncate text-[10px] text-muted-foreground">{field.description}</div>}
+          </div>
+          <button
+            type="button"
+            aria-label={`删除输出字段 ${name}`}
+            onClick={() => {
+              const rest = { ...schema };
+              delete rest[name];
+              onChange(rest);
+            }}
+            className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      ))}
+      <div className="space-y-1.5 pt-1">
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            aria-label="新增输出字段名"
+            placeholder="字段名（如 route / score）"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
+          />
+          <div className="w-20 shrink-0">
+            <SelectMenu
+              ariaLabel="输出字段类型"
+              value={newType}
+              onChange={(v) => setNewType(v as NonNullable<WorkflowOutputFieldSpec["type"]>)}
+              options={OUTPUT_FIELD_TYPES}
+              className="h-7 w-full text-[11px]"
+            />
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            aria-label="新增输出字段说明"
+            placeholder="字段含义说明（可选）"
+            value={newDesc}
+            onChange={(e) => setNewDesc(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addField();
+              }
+            }}
+            className={`${fieldClass} h-7 flex-1 py-1 text-[11px]`}
+          />
+          <button
+            type="button"
+            onClick={addField}
+            disabled={!newName.trim()}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background disabled:opacity-40"
+          >
+            <Plus className="size-3" /> 添加
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Loop-Back Edge Editor (LangGraph cyclic repair with circuit-breaker)
+// ---------------------------------------------------------------------------
+
+function LoopBackEdgeEditor({
+  dsl,
+  spec,
+  variables,
+  onCommitDsl,
+}: {
+  dsl: WorkflowDSL;
+  spec: WorkflowNodeSpec;
+  variables: WorkflowVariable[];
+  onCommitDsl: (next: WorkflowDSL) => void;
+}) {
+  const ancestors = useMemo(() => {
+    const ids = upstreamIds(dsl, spec.id);
+    return dsl.nodes.filter((n) => ids.has(n.id) && n.type !== "input");
+  }, [dsl, spec.id]);
+
+  const outgoingLoops = useMemo(
+    () =>
+      dsl.edges
+        .map((edge, idx) => ({ edge, idx }))
+        .filter(({ edge }) => edge.source === spec.id && edge.edge_kind === "loop_back"),
+    [dsl.edges, spec.id],
+  );
+
+  const [targetId, setTargetId] = useState("");
+  const [branchId, setBranchId] = useState(() => (spec.type === "condition" ? conditionBranchesOf(spec)[0]?.id ?? "true" : ""));
+  const [maxIterations, setMaxIterations] = useState(3);
+  const [stagnationKey, setStagnationKey] = useState("");
+
+  if (ancestors.length === 0 && outgoingLoops.length === 0) return null;
+
+  const updateEdgeAt = (idx: number, patch: Partial<WorkflowEdgeSpec>) => {
+    onCommitDsl({
+      ...dsl,
+      edges: dsl.edges.map((e, i) => (i === idx ? { ...e, ...patch } : e)),
+    });
+  };
+
+  return (
+    <Disclosure title={`循环回退${outgoingLoops.length ? ` (${outgoingLoops.length})` : ""}`}>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        将当前节点执行结果回退至上游节点形成受控循环（如校验失败后自动定向修复），受最大轮数与停滞熔断保护。
+      </p>
+      {outgoingLoops.map(({ edge, idx }) => {
+        const tgt = dsl.nodes.find((n) => n.id === edge.target);
+        return (
+          <div key={idx} className="space-y-2 rounded-xl border border-violet-500/30 bg-violet-500/[0.06] p-2.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <Repeat className="size-3.5 text-violet-600 dark:text-violet-400" />
+                回退至「{tgt?.title || edge.target}」
+                {edge.condition_label ? `（${edge.condition_label}）` : ""}
+              </span>
+              <button
+                type="button"
+                aria-label="删除循环回退边"
+                onClick={() => onCommitDsl(removeEdge(dsl, idx))}
+                className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">最大循环次数</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={edge.max_iterations ?? 3}
+                  onChange={(e) =>
+                    updateEdgeAt(idx, { max_iterations: Math.max(1, Math.min(20, Number(e.target.value) || 1)) })
+                  }
+                  className={`${fieldClass} h-7 py-1 text-[11px]`}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">停滞熔断指纹路径</span>
+                <input
+                  type="text"
+                  placeholder="如 nodes.val.error_signature"
+                  value={edge.stagnation_key ?? ""}
+                  onChange={(e) => updateEdgeAt(idx, { stagnation_key: e.target.value.trim() || null })}
+                  className={`${fieldClass} h-7 py-1 font-mono text-[10px]`}
+                />
+              </label>
+            </div>
+          </div>
+        );
+      })}
+
+      {ancestors.length > 0 && (
+        <div className="space-y-2 rounded-xl border border-dashed border-border/80 bg-muted/20 p-2.5">
+          <div className="space-y-1">
+            <span className="text-[10px] text-muted-foreground">回退目标（上游节点）</span>
+            <SelectMenu
+              ariaLabel="循环回退目标节点"
+              value={targetId}
+              placeholder="选择上游祖先节点…"
+              onChange={setTargetId}
+              options={ancestors.map((n) => ({ value: n.id, label: `${n.title || n.id} (${nodeLabels[n.type]})` }))}
+              className="h-7 w-full text-[11px]"
+            />
+          </div>
+          {spec.type === "condition" && (
+            <div className="space-y-1">
+              <span className="text-[10px] text-muted-foreground">触发分支</span>
+              <SelectMenu
+                ariaLabel="循环触发分支"
+                value={branchId}
+                onChange={setBranchId}
+                options={conditionBranchesOf(spec).map((p) => ({ value: p.id, label: p.label }))}
+                className="h-7 w-full text-[11px]"
+              />
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="space-y-1">
+              <span className="text-[10px] text-muted-foreground">最多循环</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={maxIterations}
+                onChange={(e) => setMaxIterations(Math.max(1, Math.min(20, Number(e.target.value) || 3)))}
+                className={`${fieldClass} h-7 py-1 text-[11px]`}
+              />
+            </label>
+            <div className="space-y-1">
+              <span className="text-[10px] text-muted-foreground">停滞熔断变量（可选）</span>
+              <SelectMenu
+                ariaLabel="停滞熔断变量"
+                value={stagnationKey}
+                placeholder="不启用"
+                onChange={setStagnationKey}
+                options={[
+                  { value: "", label: "不启用" },
+                  ...variables.map((v) => ({ value: v.path, label: `${v.group} / ${v.label}` })),
+                ]}
+                className="h-7 w-full text-[11px]"
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={!targetId}
+            onClick={() => {
+              const next = connectSteps(dsl, spec.id, targetId, spec.type === "condition" ? branchId || "true" : undefined, {
+                edge_kind: "loop_back",
+                max_iterations: maxIterations,
+                stagnation_key: stagnationKey || null,
+              });
+              if (next !== dsl) {
+                onCommitDsl(next);
+                setTargetId("");
+                setStagnationKey("");
+              }
+            }}
+            className={`${smallButton} w-full border border-violet-500/35 bg-background text-violet-700 hover:bg-violet-500/10 disabled:opacity-40 dark:text-violet-300`}
+          >
+            <Repeat className="size-3.5" /> 添加循环回退边
+          </button>
+        </div>
+      )}
+    </Disclosure>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Output variable preview metadata (Dify signature "输出变量" section)
+// ---------------------------------------------------------------------------
+
+function outputVariablesFor(spec: WorkflowNodeSpec, dsl: WorkflowDSL): Array<{ name: string; type: string; desc: string }> {
+  if (spec.type === "input") {
+    const entries = Object.entries(dsl.inputs ?? {});
+    if (entries.length === 0) {
+      return [{ name: "inputs.*", type: "未配置", desc: "添加输入字段后，下游节点即可引用" }];
+    }
+    const typeLabels: Record<string, string> = {
+      string: "文本",
+      number: "数字",
+      boolean: "布尔",
+      file: "文件",
+      date_range: "日期范围",
+      json: "JSON",
+    };
+    return entries.map(([k, v]) => ({
+      name: `inputs.${k}`,
+      type: typeLabels[v.type ?? "string"] ?? "文本",
+      desc: v.description || "工作流输入参数",
+    }));
+  }
+  if (spec.type === "llm") {
+    const base = [{ name: "output", type: "文本", desc: "模型生成的文本或 JSON 字符串" }];
+    if (spec.response_format === "json_schema" && spec.output_schema) {
+      for (const [fname, fspec] of Object.entries(spec.output_schema)) {
+        base.push({
+          name: fname,
+          type: OUTPUT_FIELD_TYPES.find((t) => t.value === fspec.type)?.label ?? "文本",
+          desc: fspec.description || "结构化输出字段",
+        });
+      }
+    }
+    base.push({ name: "data", type: "JSON", desc: "完整结构化数据" });
+    return base;
+  }
+  if (spec.type === "code") {
+    return [
+      { name: "output", type: "文本", desc: "return 字典中的 output 字段或 JSON 串" },
+      { name: "data", type: "JSON", desc: "main() 返回字典的全部字段（可直接按字段名引用）" },
+    ];
+  }
+  if (spec.type === "knowledge") {
+    return [
+      { name: "output", type: "文本", desc: "命中的知识片段摘要" },
+      { name: "count", type: "数字", desc: "命中的相关片段条数" },
+      { name: "hits", type: "JSON", desc: "完整检索结果列表" },
+    ];
+  }
+  if (spec.type === "tool") {
+    return [
+      { name: "result", type: "JSON", desc: "工具返回的原始结果" },
+      { name: "output", type: "文本", desc: "工具输出文本" },
+    ];
+  }
+  if (spec.type === "condition") {
+    return [
+      { name: "matched", type: "布尔", desc: "是否有条件分支命中" },
+      { name: "branch", type: "文本", desc: "命中的分支标识（如 true / case_1 / else）" },
+    ];
+  }
+  if (spec.type === "human_review") {
+    const base = [
+      { name: "approved", type: "布尔", desc: "审批是否通过" },
+      { name: "action", type: "文本", desc: "submit / skip / reject" },
+      { name: "comment", type: "文本", desc: "审批人填写的意见" },
+    ];
+    for (const f of spec.review_fields ?? []) {
+      const key = String(f.key ?? f.name ?? f.id ?? "");
+      if (key) base.push({ name: `values.${key}`, type: String(f.type ?? "文本"), desc: String(f.label ?? key) });
+    }
+    return base;
+  }
+  if (spec.type === "output") {
+    return [
+      { name: "output", type: "文本", desc: "最终输出的文本内容" },
+      { name: "file_id", type: "文件 ID", desc: "生成的成果文件标识" },
+    ];
+  }
+  if (spec.type === "merge") {
+    return [
+      { name: "output", type: "文本", desc: "按来源合并后的文本" },
+      { name: "data", type: "JSON", desc: "按上游分支分组的结果字典" },
+    ];
+  }
+  return [{ name: "output", type: "文本", desc: "节点输出结果" }];
+}
+
+const OUTPUT_FORMATS = [
+  { value: "markdown", label: "Markdown", ext: ".md", Icon: FileText },
+  { value: "docx", label: "Word 文档", ext: ".docx", Icon: FileText },
+  { value: "xlsx", label: "Excel 表格", ext: ".xlsx", Icon: FileSpreadsheet },
+  { value: "json", label: "JSON 数据", ext: ".json", Icon: FileCode2 },
+  { value: "text", label: "纯文本", ext: ".txt", Icon: FileText },
+] as const;
+
+const EFFORT_OPTIONS: Array<{ value: NonNullable<WorkflowNodeSpec["reasoning_effort"]>; label: string }> = [
+  { value: "default", label: "默认" },
+  { value: "quick", label: "快速" },
+  { value: "think", label: "思考" },
+  { value: "deep", label: "深度" },
+];
+
+const FAILURE_POLICY_OPTIONS: Array<{ value: "fail" | "skip" | "fallback"; label: string }> = [
+  { value: "fail", label: "失败时中止流程" },
+  { value: "skip", label: "跳过当前节点继续" },
+  { value: "fallback", label: "使用兜底文本继续" },
+];
+
+const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
+  input: "bg-sky-500 text-white",
+  llm: "bg-indigo-500 text-white",
+  code: "bg-cyan-600 text-white",
+  knowledge: "bg-emerald-500 text-white",
+  tool: "bg-blue-500 text-white",
+  condition: "bg-violet-500 text-white",
+  parallel: "bg-cyan-500 text-white",
+  merge: "bg-purple-500 text-white",
+  human_review: "bg-amber-500 text-white",
+  output: "bg-teal-500 text-white",
+};
+
+// ---------------------------------------------------------------------------
+// Main Dify-style Node Inspector
+// ---------------------------------------------------------------------------
+
+export function WorkflowNodeInspector({
+  session,
+  workflowId,
+  dsl,
+  spec,
+  readOnly,
+  scopedVariables,
+  incomingSources,
+  nodeIssues,
+  selectedRunNode,
+  onUpdateNode,
+  onCommitDsl,
+  onSelectNode,
+  onCloseDetails,
+  onDeleteNode,
+  onOpenStepPicker,
+  onResumeFailed,
+  onDownloadFile,
+}: {
+  session: AuthSession;
+  workflowId: string;
+  dsl: WorkflowDSL;
+  spec: WorkflowNodeSpec;
+  readOnly: boolean;
+  scopedVariables: WorkflowVariable[];
+  incomingSources: WorkflowNodeSpec[];
+  nodeIssues: LocalizedNodeIssue[];
+  selectedRunNode: WorkflowNodeRunItem | null;
+  onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
+  onCommitDsl: (next: WorkflowDSL) => void;
+  onSelectNode: (nodeId: string) => void;
+  onCloseDetails: () => void;
+  onDeleteNode: (nodeId: string) => void;
+  onOpenStepPicker: (loc: StepLocation) => void;
+  onResumeFailed: (nodeId: string) => void;
+  onDownloadFile: (fileId: string) => void;
+}) {
+  const Icon = nodeTypeIcon(spec.type);
+  const [customToolInput, setCustomToolInput] = useState(false);
+
+  const { data: models = [] } = useQuery({
+    queryKey: ["workflow-inspector-models", session.tenantId],
+    queryFn: () => fetchModels(session).catch(() => []),
+    enabled: spec.type === "llm",
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const { data: knowledgeSpaces = [] } = useQuery({
+    queryKey: ["workflow-inspector-spaces", session.tenantId],
+    queryFn: () => knowledgeApi(session).spaces().catch(() => []),
+    enabled: spec.type === "knowledge",
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const { data: workflowTools = [] } = useQuery({
+    queryKey: ["workflow-inspector-tools", session.tenantId, workflowId],
+    queryFn: () => workflowsApi(session).tools(workflowId).catch(() => []),
+    enabled: spec.type === "tool",
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const simplifiedParallel = useMemo(
+    () => (spec.type === "parallel" ? directBranches(dsl, spec.id) : null),
+    [dsl, spec.id, spec.type],
+  );
+
+  const issueByField = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const issue of nodeIssues) {
+      if (issue.field && issue.severity === "error" && !map.has(issue.field)) {
+        map.set(issue.field, issue.message);
+      }
+    }
+    return map;
+  }, [nodeIssues]);
+
+  const errorIssues = nodeIssues.filter((i) => i.severity === "error");
+  const outputs = useMemo(() => outputVariablesFor(spec, dsl), [spec, dsl]);
+  const selectedSpaceIds = useMemo(() => new Set(spec.knowledge_space_ids ?? []), [spec.knowledge_space_ids]);
+
+  const selectedToolObj = useMemo(
+    () =>
+      workflowTools.find(
+        (t) => t.name === spec.tool_name && (!spec.connector_id || t.connector_id === spec.connector_id),
+      ) ?? null,
+    [workflowTools, spec.tool_name, spec.connector_id],
+  );
+
+  const stateWriteVariables = useMemo<WorkflowVariable[]>(
+    () => [
+      { path: "output", label: "当前节点输出文本", group: "当前节点", kind: "string" },
+      ...(spec.type === "llm" && spec.response_format === "json_schema"
+        ? Object.keys(spec.output_schema ?? {}).map((k) => ({
+            path: k,
+            label: k,
+            group: "当前节点",
+            kind: "string",
+          }))
+        : []),
+      ...scopedVariables,
+    ],
+    [spec.type, spec.response_format, spec.output_schema, scopedVariables],
+  );
+
+  return (
+    <div className="space-y-4">
+      <fieldset key={spec.id} disabled={readOnly} className="min-w-0">
+        <div className="space-y-4">
+          {/* Dify-style Node Header */}
+          <div className="flex items-start gap-2.5 border-b border-border/60 pb-3">
+            <div
+              className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
+            >
+              <Icon className="size-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <input
+                type="text"
+                aria-label="节点名称"
+                value={spec.title ?? ""}
+                placeholder={nodeLabels[spec.type]}
+                onChange={(e) => onUpdateNode({ title: e.target.value })}
+                className="w-full rounded-md border border-transparent bg-transparent px-1 py-0.5 text-[13px] font-semibold text-foreground outline-none transition-colors hover:border-border/70 hover:bg-muted/40 focus:border-indigo-500/70 focus:bg-background"
+              />
+              <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+                <span>{nodeLabels[spec.type]}</span>
+                <span className="opacity-40">·</span>
+                <span className="font-mono text-[10px] opacity-75">{spec.id}</span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {selectedRunNode?.status === "FAILED" && (
+                <button
+                  type="button"
+                  title="重试该节点"
+                  onClick={() => onResumeFailed(spec.id)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-destructive/10 px-2 py-1 text-[11px] text-destructive hover:bg-destructive/20"
+                >
+                  <RotateCcw className="size-3" /> 重试
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="删除节点"
+                title="删除节点"
+                onClick={() => onDeleteNode(spec.id)}
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Missing required fields / validation issue callout */}
+          {errorIssues.length > 0 && (
+            <div
+              data-testid="workflow-node-issues-banner"
+              role="alert"
+              className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="size-3.5 shrink-0" />
+                <span>还有 {errorIssues.length} 项必填配置待完善</span>
+              </div>
+              <ul className="mt-1.5 list-disc space-y-1 pl-5 text-amber-900/90 dark:text-amber-200/90">
+                {errorIssues.map((issue) => (
+                  <li key={`${issue.code}-${issue.message}`}>
+                    {issue.fieldLabel ? <strong className="font-medium">{issue.fieldLabel}：</strong> : null}
+                    {issue.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Convergence helper when >= 2 upstream branches merge into this node */}
+          {incomingSources.length >= 2 && spec.type !== "merge" && (
+            <div
+              data-testid="workflow-convergence-panel"
+              className="space-y-2 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-2.5"
+            >
+              <div className="text-[11px] text-foreground/85">
+                已汇合 {incomingSources.length} 条上游分支：
+                <span className="font-medium">{incomingSources.map((s) => s.title || s.id).join("、")}</span>
+              </div>
+              <p className="text-[10px] leading-relaxed text-muted-foreground">
+                点击下方「插入变量」即可同时选用所有汇入分支的结果，或先按来源分组汇总。
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = `merge_${Math.random().toString(36).slice(2, 6)}`;
+                  const next = groupInputs(dsl, spec.id, id);
+                  if (next !== dsl) {
+                    onCommitDsl(next);
+                    onSelectNode(id);
+                  }
+                }}
+                className={`${smallButton} border border-border bg-background text-foreground`}
+              >
+                <GitMerge className="size-3.5" /> 按来源分组汇总
+              </button>
+            </div>
+          )}
+
+          {/* ===================== INPUT NODE ===================== */}
+          {spec.type === "input" && (
+            <div className="space-y-3">
+              <p className="rounded-xl border border-border/60 bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                配置工作流启动前需要用户填写的参数，所有下游节点均可通过「插入变量」引用。
+              </p>
+              <InputDefinitions
+                session={session}
+                fields={dsl.inputs ?? {}}
+                onChange={(inputs) => onCommitDsl({ ...dsl, inputs })}
+              />
+            </div>
+          )}
+
+          {/* ===================== LLM NODE ===================== */}
+          {spec.type === "llm" && (
+            <div className="space-y-4">
+              <Section title="模型与推理">
+                <SelectMenu
+                  ariaLabel="选择模型"
+                  value={spec.model_id ?? "__default__"}
+                  onChange={(val) => onUpdateNode({ model_id: val === "__default__" ? null : val })}
+                  options={[
+                    { value: "__default__", label: "跟随系统默认模型" },
+                    ...models.map((m) => ({
+                      value: m.model_id,
+                      label: `${m.label}${m.provider ? ` (${m.provider})` : ""}`,
+                    })),
+                    ...(spec.model_id && !models.some((m) => m.model_id === spec.model_id)
+                      ? [{ value: spec.model_id, label: spec.model_id }]
+                      : []),
+                  ]}
+                  className="h-8 w-full text-xs"
+                />
+                <div className="grid grid-cols-4 gap-1 pt-1">
+                  {EFFORT_OPTIONS.map((opt) => {
+                    const active = (spec.reasoning_effort ?? "default") === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => onUpdateNode({ reasoning_effort: opt.value })}
+                        className={`rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                          active
+                            ? "border-indigo-500/60 bg-indigo-500/10 font-medium text-indigo-700 dark:text-indigo-300"
+                            : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Section>
+
+              <TemplateField
+                label="系统提示词（SYSTEM，可选）"
+                rows={2}
+                value={spec.system_prompt ?? ""}
+                onChange={(system_prompt) => onUpdateNode({ system_prompt })}
+                variables={scopedVariables}
+                placeholder="设定角色、规则与约束边界（可选）"
+              />
+
+              <TemplateField
+                label="用户提示词"
+                required
+                rows={4}
+                value={spec.instruction ?? ""}
+                onChange={(instruction) => onUpdateNode({ instruction })}
+                variables={scopedVariables}
+                hint="输入 / 或点击右上角「插入变量」引用输入、共享状态及上游节点结果"
+                placeholder="例如：请根据 {{inputs.topic}} 输出结构化分析结论…"
+                error={issueByField.get("instruction")}
+              />
+
+              <Section title="输出格式">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      ["text", "纯文本 / Markdown"],
+                      ["json_schema", "结构化 JSON"],
+                    ] as const
+                  ).map(([fmt, label]) => {
+                    const active = (spec.response_format ?? "text") === fmt;
+                    return (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() => onUpdateNode({ response_format: fmt })}
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? "border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                            : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {spec.response_format === "json_schema" && (
+                  <StructuredOutputSchemaEditor
+                    schema={spec.output_schema ?? {}}
+                    onChange={(output_schema) => onUpdateNode({ output_schema })}
+                  />
+                )}
+              </Section>
+            </div>
+          )}
+
+          {/* ===================== CODE (DETERMINISTIC PYTHON) NODE ===================== */}
+          {spec.type === "code" && (
+            <div className="space-y-4">
+              <p className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] px-2.5 py-2 text-[11px] leading-relaxed text-foreground/85">
+                确定性安全 Python 沙箱（零 Token 消耗）：定义{" "}
+                <code className="font-mono text-[10px]">def main(inputs, nodes, state):</code>{" "}
+                并返回字典，适合归一化、规则校验、分诊与结果编译。
+              </p>
+              <Section
+                title="Python 代码"
+                required
+                hint="允许内置标准库：json, re, math, datetime, collections, itertools, statistics"
+                error={issueByField.get("code")}
+              >
+                <textarea
+                  aria-label="Python 代码"
+                  rows={10}
+                  spellCheck={false}
+                  value={spec.code ?? ""}
+                  onChange={(e) => onUpdateNode({ code: e.target.value })}
+                  placeholder={`def main(inputs, nodes, state):\n    return {"valid": True, "output": ""}`}
+                  className={`${fieldClass} resize-y font-mono text-[11px] leading-relaxed ${
+                    issueByField.get("code") ? "border-destructive/75" : ""
+                  }`}
+                />
+              </Section>
+            </div>
+          )}
+
+          {/* ===================== KNOWLEDGE NODE ===================== */}
+          {spec.type === "knowledge" && (
+            <div className="space-y-4">
+              <TemplateField
+                label="查询内容"
+                required
+                rows={3}
+                value={spec.query ?? ""}
+                onChange={(query) => onUpdateNode({ query })}
+                variables={scopedVariables}
+                hint="选择要用于知识检索的上游变量，或直接输入关键词"
+                placeholder="例如：{{inputs.question}}"
+                error={issueByField.get("query")}
+              />
+
+              <Section
+                title="检索范围（知识库）"
+                hint={
+                  selectedSpaceIds.size === 0
+                    ? "未指定时默认检索当前工作区全部可用知识库"
+                    : `已选 ${selectedSpaceIds.size} 个知识库`
+                }
+              >
+                {knowledgeSpaces.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-border/80 px-2.5 py-2 text-[11px] text-muted-foreground">
+                    将自动检索当前工作区资料库中的已索引文档
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {knowledgeSpaces.map((sp) => {
+                      const checked = selectedSpaceIds.has(sp.space_id);
+                      return (
+                        <button
+                          key={sp.space_id}
+                          type="button"
+                          onClick={() => {
+                            const next = checked
+                              ? (spec.knowledge_space_ids ?? []).filter((id) => id !== sp.space_id)
+                              : [...(spec.knowledge_space_ids ?? []), sp.space_id];
+                            onUpdateNode({ knowledge_space_ids: next });
+                          }}
+                          className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            checked
+                              ? "border-emerald-500/50 bg-emerald-500/10 text-foreground"
+                              : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                          }`}
+                        >
+                          <Database className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <span className="min-w-0 flex-1 truncate">{sp.name}</span>
+                          {checked && <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </Section>
+            </div>
+          )}
+
+          {/* ===================== TOOL NODE ===================== */}
+          {spec.type === "tool" && (
+            <div className="space-y-4">
+              <Section
+                title="调用工具"
+                required
+                error={issueByField.get("tool_name")}
+                actions={
+                  workflowTools.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setCustomToolInput((v) => !v)}
+                      className="text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {customToolInput ? "从列表选择" : "手动填写"}
+                    </button>
+                  ) : undefined
+                }
+              >
+                {workflowTools.length > 0 && !customToolInput ? (
+                  <div className="space-y-2">
+                    <SelectMenu
+                      ariaLabel="选择工具"
+                      value={spec.tool_name ?? ""}
+                      placeholder="请选择要调用的工具…"
+                      onChange={(toolName) => {
+                        const matched = workflowTools.find((t) => t.name === toolName);
+                        onUpdateNode({
+                          tool_name: toolName || null,
+                          connector_id: matched?.connector_id ?? null,
+                          has_side_effect: matched?.mutating ?? false,
+                        });
+                      }}
+                      options={workflowTools.map((t) => ({
+                        value: t.name,
+                        label: `${t.connector_name} · ${t.name}${t.mutating ? "（写操作）" : ""}`,
+                      }))}
+                      className="h-8 w-full text-xs"
+                    />
+                    {selectedToolObj && (
+                      <div className="rounded-lg border border-border/70 bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+                        <div className="flex items-center gap-1.5 font-medium text-foreground">
+                          <Wrench className="size-3" />
+                          <span>{selectedToolObj.name}</span>
+                          {selectedToolObj.mutating && (
+                            <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                              外部写操作
+                            </span>
+                          )}
+                        </div>
+                        {selectedToolObj.description && (
+                          <p className="mt-1 leading-relaxed">{selectedToolObj.description}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <input
+                      type="text"
+                      aria-label="调用工具"
+                      placeholder="输入已授权的工具名称…"
+                      value={spec.tool_name ?? ""}
+                      onChange={(e) => onUpdateNode({ tool_name: e.target.value || null })}
+                      className={`${fieldClass} ${issueByField.get("tool_name") ? "border-destructive/75" : ""}`}
+                    />
+                    {workflowTools.length === 0 && (
+                      <p className="text-[11px] text-muted-foreground">
+                        当前空间暂无已启用的连接器工具，可在「设置 → 扩展能力 → 连接的服务」中安装后自动展示。
+                      </p>
+                    )}
+                  </div>
+                )}
+              </Section>
+
+              <MappingFields
+                title="工具参数"
+                values={spec.tool_args ?? {}}
+                variables={scopedVariables}
+                onChange={(tool_args) => onUpdateNode({ tool_args })}
+              />
+
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
+                <span className="flex items-center gap-1.5 text-foreground/85">
+                  <ShieldAlert className="size-3.5 text-amber-500" />
+                  包含外部写操作（禁用自动重试）
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(spec.has_side_effect)}
+                  onChange={(e) => onUpdateNode({ has_side_effect: e.target.checked })}
+                  className="accent-indigo-600"
+                />
+              </label>
+            </div>
+          )}
+
+          {/* ===================== CONDITION (IF / ELIF / ELSE) NODE ===================== */}
+          {spec.type === "condition" && (
+            <ConditionVisualEditor
+              spec={spec}
+              dsl={dsl}
+              variables={scopedVariables}
+              error={issueByField.get("expression")}
+              onUpdateNode={onUpdateNode}
+              onAddBranch={(branch) => onOpenStepPicker({ source: spec.id, branch })}
+            />
+          )}
+
+          {/* ===================== HUMAN REVIEW NODE ===================== */}
+          {spec.type === "human_review" && (
+            <div className="space-y-4">
+              <TemplateField
+                label="审批提示说明"
+                rows={3}
+                value={spec.review_prompt ?? ""}
+                onChange={(review_prompt) => onUpdateNode({ review_prompt })}
+                variables={scopedVariables}
+                hint="执行到此处时流程将暂停，向审批人展示以下内容等待确认或填写表单"
+                placeholder="例如：请确认以下方案细节：\n{{nodes.gen.output}}"
+              />
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
+                <span className="text-foreground/85">允许用户跳过此步继续后续流程</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(spec.allow_skip)}
+                  onChange={(e) => onUpdateNode({ allow_skip: e.target.checked })}
+                  className="accent-indigo-600"
+                />
+              </label>
+              <InputDefinitions
+                review
+                session={session}
+                fields={reviewInputs(spec.review_fields)}
+                onChange={(fields) =>
+                  onUpdateNode({ review_fields: reviewFields(fields, spec.review_fields) })
+                }
+              />
+            </div>
+          )}
+
+          {/* ===================== OUTPUT NODE ===================== */}
+          {spec.type === "output" && (
+            <div className="space-y-4">
+              <Section title="输出形态">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {OUTPUT_FORMATS.map(({ value, label, ext, Icon: FormatIcon }) => {
+                    const active = (spec.artifact_type ?? "markdown") === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => onUpdateNode({ artifact_type: value })}
+                        className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                          active
+                            ? "border-teal-500/60 bg-teal-500/10 text-foreground"
+                            : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                        }`}
+                      >
+                        <FormatIcon className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[11px] font-medium text-foreground">{label}</span>
+                          <span className="block text-[10px] text-muted-foreground">{ext}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </Section>
+
+              <TemplateField
+                label="任务说明"
+                rows={4}
+                value={spec.instruction ?? ""}
+                onChange={(instruction) => onUpdateNode({ instruction })}
+                variables={scopedVariables}
+                hint="整理上游结果，汇合多条分支后可在此同时插入两边变量"
+                placeholder="例如：结合 {{nodes.a.output}} 与 {{nodes.b.output}} 生成最终交付报告…"
+              />
+
+              <Section title="输出文件名" hint="可选，留空时按工作流名称自动生成">
+                <input
+                  type="text"
+                  className={fieldClass}
+                  placeholder={`例如：周报汇总.${(spec.artifact_type ?? "markdown") === "markdown" ? "md" : spec.artifact_type === "text" ? "txt" : spec.artifact_type}`}
+                  value={spec.artifact_filename ?? ""}
+                  onChange={(e) => onUpdateNode({ artifact_filename: e.target.value || null })}
+                />
+              </Section>
+            </div>
+          )}
+
+          {/* ===================== MERGE / PARALLEL NODE ===================== */}
+          {spec.type === "merge" && (
+            <div className="rounded-xl border border-border/70 bg-muted/30 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
+              等待上游 {incomingSources.length} 条分支全部完成后，自动按来源分组整理输出，供下游节点统一引用。
+              {incomingSources.length > 0 && (
+                <div className="mt-1.5 font-medium text-foreground">
+                  上游分支：{incomingSources.map((s) => s.title || s.id).join("、")}
+                </div>
+              )}
+            </div>
+          )}
+
+          {simplifiedParallel && (
+            <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/30 p-2.5">
+              <div className="text-[11px] text-muted-foreground">
+                当前旧版并行节点未被下游引用，可简化为直接并行分支。
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onCommitDsl(simplifiedParallel);
+                  onCloseDetails();
+                }}
+                className={`${smallButton} border border-border bg-background text-foreground`}
+              >
+                转为直接并行分支
+              </button>
+            </div>
+          )}
+
+          {/* ===================== BOUNDED LOOP-BACK EDGE ===================== */}
+          {spec.type !== "input" && (
+            <LoopBackEdgeEditor
+              dsl={dsl}
+              spec={spec}
+              variables={scopedVariables}
+              onCommitDsl={onCommitDsl}
+            />
+          )}
+
+          {/* ===================== ADVANCED SETTINGS ===================== */}
+          {spec.type !== "input" && (
+            <Disclosure title="高级设置">
+              {spec.type === "llm" && (
+                <Section title="采样温度（Temperature）" hint="留空使用模型默认；0 更确定，1 更有创造性">
+                  <input
+                    type="number"
+                    min={0}
+                    max={2}
+                    step={0.1}
+                    placeholder="默认"
+                    value={spec.temperature ?? ""}
+                    onChange={(e) =>
+                      onUpdateNode({
+                        temperature: e.target.value === "" ? null : Math.max(0, Math.min(2, Number(e.target.value))),
+                      })
+                    }
+                    className={fieldClass}
+                  />
+                </Section>
+              )}
+              {(spec.type === "llm" || spec.type === "tool" || spec.type === "code") && (
+                <Section title="异常失败策略">
+                  <SelectMenu
+                    ariaLabel="异常失败策略"
+                    value={spec.failure_policy?.on_error ?? "fail"}
+                    onChange={(val) =>
+                      onUpdateNode({
+                        failure_policy: {
+                          on_error: val as "fail" | "skip" | "fallback",
+                          fallback_value: spec.failure_policy?.fallback_value,
+                        },
+                      })
+                    }
+                    options={FAILURE_POLICY_OPTIONS}
+                    className="h-8 w-full text-xs"
+                  />
+                  {spec.failure_policy?.on_error === "fallback" && (
+                    <input
+                      type="text"
+                      placeholder="失败时返回的兜底内容…"
+                      value={String(spec.failure_policy.fallback_value ?? "")}
+                      onChange={(e) =>
+                        onUpdateNode({
+                          failure_policy: { on_error: "fallback", fallback_value: e.target.value },
+                        })
+                      }
+                      className={fieldClass}
+                    />
+                  )}
+                </Section>
+              )}
+              <MappingFields
+                title="写入共享状态（State Updates）"
+                values={spec.state_updates ?? {}}
+                variables={stateWriteVariables}
+                stringsOnly
+                onChange={(nextUpdates) =>
+                  onUpdateNode({
+                    state_updates: Object.fromEntries(
+                      Object.entries(nextUpdates).map(([k, v]) => [k, String(v ?? "")]),
+                    ),
+                  })
+                }
+              />
+              {(spec.type === "llm" || spec.type === "code" || spec.type === "output" || spec.type === "merge") && (
+                <MappingFields
+                  title="输入变量映射"
+                  values={spec.input_mapping ?? {}}
+                  variables={scopedVariables}
+                  stringsOnly
+                  onChange={(nextMapping) =>
+                    onUpdateNode({
+                      input_mapping: Object.fromEntries(
+                        Object.entries(nextMapping).map(([k, v]) => [k, String(v ?? "")]),
+                      ),
+                    })
+                  }
+                />
+              )}
+            </Disclosure>
+          )}
+
+          {/* ===================== DIFY SIGNATURE: OUTPUT VARIABLES ===================== */}
+          <div className="border-t border-border/60 pt-3">
+            <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <span>输出变量</span>
+              <span className="text-[10px] font-normal">下游节点可引用</span>
+            </div>
+            <div className="space-y-1">
+              {outputs.map((item) => (
+                <div
+                  key={item.name}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono font-medium text-foreground">{item.name}</span>
+                    <span className="ml-1.5 text-[10px] text-muted-foreground">{item.desc}</span>
+                  </div>
+                  <span className="shrink-0 rounded bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                    {item.type}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </fieldset>
+
+      {/* Latest Run Status Card */}
+      {selectedRunNode && (
+        <div className="rounded-xl border border-border bg-muted/30 p-3">
+          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+            <span>最近一次运行状态：{workflowStatusMeta(selectedRunNode.status).label}</span>
+            {selectedRunNode.artifact_ids.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onDownloadFile(selectedRunNode.artifact_ids[0])}
+                className="inline-flex items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
+              >
+                <Download className="size-3" /> 下载成果文件
+              </button>
+            )}
+          </div>
+          {selectedRunNode.error_message && (
+            <p className="mt-1.5 text-[11px] text-destructive">{selectedRunNode.error_message}</p>
+          )}
+          {selectedRunNode.output_text && (
+            <p className="mt-1.5 whitespace-pre-wrap text-[11px] text-foreground/90">
+              {selectedRunNode.output_text.slice(0, 600)}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

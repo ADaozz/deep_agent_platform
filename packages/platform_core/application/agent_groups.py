@@ -44,9 +44,11 @@ _GROUP_KEYWORDS = (
 )
 
 GROUP_INSTRUCTIONS = (
-    "你已按需加载群组协作工具：仅在需要另一位专业 Agent 协作时调用 delegate_to_group_agent，"
-    "系统会自动限制委派深度与协作轮数以防无限循环；可使用 react_to_group_message 对指定消息添加或撤销轻量级表情回应"
-    "（如 👍、👀、✅、🤔），表达认可、关注或疑问而无需刷屏；禁止泄露任何成员的个人私有数据。"
+    "你已按需加载群组协作工具：仅在需要另一位专业成员协作时调用 delegate_to_group_agent；"
+    "可使用 react_to_group_message 对指定消息添加或撤销轻量级表情回应（如 👍、👀、✅、🤔），"
+    "对简单确认或无需文字展开的消息优先用表情回应代替刷屏；"
+    "执行中的中间进度会由活动面板自动展示，不要频繁调用 post_proactive_group_update 发送过程通知。"
+    "禁止泄露任何成员的个人私有数据。"
 )
 
 
@@ -100,7 +102,7 @@ class GroupCapabilityProvider:
             tool_summaries=(
                 ("list_group_agents", "列出当前群组启用的持久化 Agent 成员及其职责"),
                 ("delegate_to_group_agent", "在受控轮数与委派深度预算内将子任务委派给群组内另一位 Agent"),
-                ("post_proactive_group_update", "在后台任务完成或关键变化时向群组发送简洁主动汇报"),
+                ("post_proactive_group_update", "仅在后台长任务完成或出现关键结果变化时向群组发送简洁结果汇报（中间进度由活动面板展示）"),
                 ("react_to_group_message", "对群组中指定消息添加或撤销轻量级表情回应（不触发新对话轮次）"),
             ),
             discovery_keywords=_GROUP_KEYWORDS,

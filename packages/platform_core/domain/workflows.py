@@ -22,9 +22,10 @@ from packages.platform_core.domain.tenancy import TenantContext
 
 WorkflowNodeType = Literal[
     "input",
-    "agent",
+    "llm",
     "tool",
     "knowledge",
+    "code",
     "condition",
     "parallel",
     "merge",
@@ -35,6 +36,7 @@ WorkflowNodeType = Literal[
 WorkflowVisibility = Literal["personal", "tenant"]
 WorkflowTriggerType = Literal["manual", "schedule", "test"]
 WorkflowScheduleType = Literal["once", "cron", "interval"]
+WorkflowEdgeKind = Literal["normal", "loop_back"]
 
 
 class WorkflowRunStatus(StrEnum):
@@ -67,6 +69,42 @@ class WorkflowInputSpec(BaseModel):
     required: bool = False
     default: Any = None
     description: str = Field(default="", max_length=300)
+
+
+class WorkflowOutputFieldSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["string", "number", "boolean", "array", "object"] = "string"
+    description: str = Field(default="", max_length=300)
+    required: bool = True
+    enum: list[str] = Field(default_factory=list, max_length=30)
+
+
+class WorkflowStateFieldSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["string", "number", "boolean", "json", "list"] = "string"
+    default: Any = None
+    reducer: Literal["replace", "append", "merge"] = "replace"
+    description: str = Field(default="", max_length=300)
+
+
+class WorkflowConditionCase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=32)
+    label: str = Field(default="", max_length=64)
+    expression: str = Field(default="", max_length=500)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_case_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean or clean.lower() == "else":
+            raise ValueError(f"Invalid condition case id {value!r}")
+        if not _NODE_ID_RE.match(clean):
+            raise ValueError(f"Invalid condition case id {value!r}: must start with a letter and use [a-zA-Z0-9_-]")
+        return clean
 
 
 class WorkflowRetryPolicy(BaseModel):
@@ -102,9 +140,13 @@ class WorkflowNodeSpec(BaseModel):
     id: str = Field(min_length=1, max_length=64)
     type: WorkflowNodeType
     title: str = Field(default="", max_length=120)
+    system_prompt: str = Field(default="", max_length=6000)
     instruction: str = Field(default="", max_length=6000)
     model_id: str | None = Field(default=None, max_length=128)
     reasoning_effort: Literal["default", "quick", "think", "deep"] = "quick"
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    response_format: Literal["text", "json_schema"] = "text"
+    output_schema: dict[str, WorkflowOutputFieldSpec] = Field(default_factory=dict)
     skill_refs: list[dict[str, str]] = Field(default_factory=list)
     knowledge_space_ids: list[str] = Field(default_factory=list)
     connector_id: str | None = Field(default=None, max_length=128)
@@ -113,11 +155,16 @@ class WorkflowNodeSpec(BaseModel):
     credential_slot: str | None = Field(default=None, max_length=128)
     query: str = Field(default="", max_length=1000)
     expression: str = Field(default="", max_length=500)
+    cases: list[WorkflowConditionCase] = Field(default_factory=list, max_length=12)
+    code: str = Field(default="", max_length=12000)
+    code_language: Literal["python"] = "python"
     artifact_type: Literal["text", "markdown", "json", "docx", "xlsx", "pptx"] | None = None
     artifact_filename: str | None = Field(default=None, max_length=180)
     review_prompt: str = Field(default="", max_length=1000)
     review_fields: list[dict[str, Any]] = Field(default_factory=list)
+    allow_skip: bool = False
     input_mapping: dict[str, str] = Field(default_factory=dict)
+    state_updates: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=300, ge=5, le=7200)
     retry_policy: WorkflowRetryPolicy = Field(default_factory=WorkflowRetryPolicy)
     failure_policy: WorkflowFailurePolicy = Field(default_factory=WorkflowFailurePolicy)
@@ -140,6 +187,9 @@ class WorkflowEdgeSpec(BaseModel):
     source: str = Field(min_length=1, max_length=64)
     target: str = Field(min_length=1, max_length=64)
     condition_label: str | None = Field(default=None, max_length=32)
+    edge_kind: WorkflowEdgeKind = "normal"
+    max_iterations: int = Field(default=3, ge=1, le=20)
+    stagnation_key: str | None = Field(default=None, max_length=160)
 
 
 class WorkflowDSL(BaseModel):
@@ -149,6 +199,7 @@ class WorkflowDSL(BaseModel):
     name: str = Field(min_length=1, max_length=140)
     description: str = Field(default="", max_length=1000)
     inputs: dict[str, WorkflowInputSpec] = Field(default_factory=dict)
+    state_schema: dict[str, WorkflowStateFieldSpec] = Field(default_factory=dict)
     nodes: list[WorkflowNodeSpec] = Field(min_length=1, max_length=50)
     edges: list[WorkflowEdgeSpec] = Field(default_factory=list, max_length=150)
     budget: WorkflowResourceBudget = Field(default_factory=WorkflowResourceBudget)
@@ -324,6 +375,100 @@ def evaluate_safe_condition(expression: str, context: Mapping[str, Any]) -> bool
     return bool(_eval_ast_node(tree, context))
 
 
+_SAFE_CODE_MODULES = frozenset(
+    {
+        "json",
+        "re",
+        "math",
+        "datetime",
+        "collections",
+        "itertools",
+        "statistics",
+        "string",
+        "functools",
+        "decimal",
+        "copy",
+    }
+)
+_FORBIDDEN_CODE_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "input",
+        "breakpoint",
+        "exit",
+        "quit",
+        "memoryview",
+        "type",
+    }
+)
+
+
+class UnsafeCodeError(ValueError):
+    """Raised when a workflow `code` node violates static safety constraints."""
+
+
+def validate_safe_python_code(code: str) -> None:
+    clean = (code or "").strip()
+    if not clean:
+        raise UnsafeCodeError("Code node requires non-empty Python code")
+    try:
+        tree = ast.parse(clean, mode="exec")
+    except SyntaxError as exc:
+        raise UnsafeCodeError(f"Invalid Python syntax on line {exc.lineno}: {exc.msg}") from exc
+
+    has_main = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            has_main = True
+        elif isinstance(node, ast.AsyncFunctionDef) and node.name == "main":
+            raise UnsafeCodeError("Code node main() must be a synchronous function")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod not in _SAFE_CODE_MODULES:
+                    raise UnsafeCodeError(f"Disallowed import module: {alias.name!r}")
+        elif isinstance(node, ast.ImportFrom):
+            root_mod = (node.module or "").split(".", 1)[0]
+            if node.level > 0 or root_mod not in _SAFE_CODE_MODULES:
+                raise UnsafeCodeError(f"Disallowed import from module: {node.module!r}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise UnsafeCodeError(f"Private/dunder attribute access not permitted: {node.attr!r}")
+        elif isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_CODE_NAMES or node.id.startswith("__"):
+                raise UnsafeCodeError(f"Disallowed identifier: {node.id!r}")
+        elif isinstance(node, ast.Global):
+            raise UnsafeCodeError("global statement is not permitted")
+
+    if not has_main:
+        raise UnsafeCodeError("Code node must define `def main(inputs, nodes, state):`")
+
+
+def apply_state_reducer(spec: WorkflowStateFieldSpec | None, current: Any, incoming: Any) -> Any:
+    reducer = spec.reducer if spec is not None else "replace"
+    if reducer == "append":
+        base = list(current) if isinstance(current, list) else ([] if current is None else [current])
+        if isinstance(incoming, list):
+            return [*base, *incoming]
+        return [*base, incoming]
+    if reducer == "merge":
+        base_dict = dict(current) if isinstance(current, Mapping) else {}
+        if isinstance(incoming, Mapping):
+            return {**base_dict, **dict(incoming)}
+        return base_dict
+    return incoming
+
+
 _TEMPLATE_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
 
@@ -430,7 +575,8 @@ def validate_workflow_dsl(
     adj: dict[str, list[str]] = {nid: [] for nid in node_by_id}
     indegree: dict[str, int] = {nid: 0 for nid in node_by_id}
     parents: dict[str, set[str]] = {nid: set() for nid in node_by_id}
-    edge_pairs: set[tuple[str, str, str | None]] = set()
+    edge_pairs: set[tuple[str, str, str | None, str]] = set()
+    loop_edges: list[WorkflowEdgeSpec] = []
     for edge in dsl.edges:
         if edge.source not in node_by_id:
             issues.append(WorkflowValidationIssue("missing_edge_source", "error", f"Edge source '{edge.source}' not found"))
@@ -441,16 +587,19 @@ def validate_workflow_dsl(
         if edge.source == edge.target:
             issues.append(WorkflowValidationIssue("self_loop", "error", f"Self-loop on node '{edge.source}'", edge.source))
             continue
-        key = (edge.source, edge.target, edge.condition_label)
+        key = (edge.source, edge.target, edge.condition_label, edge.edge_kind)
         if key in edge_pairs:
             issues.append(WorkflowValidationIssue("duplicate_edge", "warning", f"Duplicate edge {edge.source}->{edge.target}"))
             continue
         edge_pairs.add(key)
+        if edge.edge_kind == "loop_back":
+            loop_edges.append(edge)
+            continue
         adj[edge.source].append(edge.target)
         indegree[edge.target] += 1
         parents[edge.target].add(edge.source)
 
-    # Topological sort (Kahn) to enforce acyclic DAG.
+    # Topological sort (Kahn) on normal edges to enforce an acyclic forward backbone.
     queue: deque[str] = deque(sorted(nid for nid, deg in indegree.items() if deg == 0))
     topo: list[str] = []
     while queue:
@@ -461,9 +610,15 @@ def validate_workflow_dsl(
             if indegree[nxt] == 0:
                 queue.append(nxt)
     if len(topo) != len(node_by_id):
-        issues.append(WorkflowValidationIssue("graph_cycle", "error", "Workflow graph contains a cycle; DAG required"))
+        issues.append(
+            WorkflowValidationIssue(
+                "graph_cycle",
+                "error",
+                "Normal edges contain a cycle; mark intentional back-edges as edge_kind='loop_back' with max_iterations",
+            )
+        )
 
-    # Ancestor map for template reference validation.
+    # Ancestor map along forward DAG edges for template scope & loop_back validation.
     ancestors: dict[str, set[str]] = {nid: set() for nid in node_by_id}
     for nid in topo:
         anc: set[str] = set()
@@ -472,19 +627,50 @@ def validate_workflow_dsl(
             anc.update(ancestors[p])
         ancestors[nid] = anc
 
-    # Per-node semantic, expression, template, budget, and capability checks.
+    # Validate explicit bounded loop_back edges: target must be a forward ancestor of source.
+    for edge in loop_edges:
+        if len(topo) == len(node_by_id) and edge.target not in ancestors[edge.source]:
+            issues.append(
+                WorkflowValidationIssue(
+                    "invalid_loop_back",
+                    "error",
+                    f"Loop-back edge {edge.source}->{edge.target} must target an upstream ancestor node",
+                    edge.source,
+                )
+            )
+
+    # Per-node semantic, expression, template, code, budget, and capability checks.
     for node in dsl.nodes:
-        if node.type == "agent" and not node.instruction.strip():
-            issues.append(WorkflowValidationIssue("missing_instruction", "error", "Agent node requires non-empty instruction", node.id))
+        if node.type == "llm" and not node.instruction.strip():
+            issues.append(WorkflowValidationIssue("missing_instruction", "error", "LLM node requires non-empty instruction", node.id))
+        if node.type == "code":
+            if not node.code.strip():
+                issues.append(WorkflowValidationIssue("missing_code", "error", "Code node requires non-empty Python code", node.id))
+            else:
+                try:
+                    validate_safe_python_code(node.code)
+                except UnsafeCodeError as exc:
+                    issues.append(WorkflowValidationIssue("unsafe_code", "error", str(exc), node.id))
         if node.type == "knowledge" and not (node.query.strip() or node.instruction.strip()):
             issues.append(WorkflowValidationIssue("missing_query", "error", "Knowledge node requires query or instruction", node.id))
         if node.type == "tool" and not node.tool_name:
             issues.append(WorkflowValidationIssue("missing_tool_name", "error", "Tool node requires tool_name", node.id))
         if node.type == "condition":
-            try:
-                validate_safe_condition(node.expression)
-            except UnsafeExpressionError as exc:
-                issues.append(WorkflowValidationIssue("unsafe_condition", "error", str(exc), node.id))
+            if node.cases:
+                seen_case_ids: set[str] = set()
+                for case in node.cases:
+                    if case.id in seen_case_ids:
+                        issues.append(WorkflowValidationIssue("duplicate_condition_case", "error", f"Duplicate condition case '{case.id}'", node.id))
+                    seen_case_ids.add(case.id)
+                    try:
+                        validate_safe_condition(case.expression)
+                    except UnsafeExpressionError as exc:
+                        issues.append(WorkflowValidationIssue("unsafe_condition", "error", f"Case '{case.label or case.id}': {exc}", node.id))
+            else:
+                try:
+                    validate_safe_condition(node.expression)
+                except UnsafeExpressionError as exc:
+                    issues.append(WorkflowValidationIssue("unsafe_condition", "error", str(exc), node.id))
         if node.has_side_effect and node.retry_policy.retry_on_side_effect and node.retry_policy.max_attempts > 1:
             issues.append(
                 WorkflowValidationIssue(
@@ -494,8 +680,15 @@ def validate_workflow_dsl(
                     node.id,
                 )
             )
-        # Validate {{inputs.x}} / {{nodes.y...}} references
-        texts_to_scan = [node.instruction, node.query, node.review_prompt, *node.input_mapping.values()]
+        # Validate {{inputs.x}} / {{nodes.y...}} / {{state.z}} references
+        texts_to_scan = [
+            node.system_prompt,
+            node.instruction,
+            node.query,
+            node.review_prompt,
+            *node.input_mapping.values(),
+            *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.state_updates.values()),
+        ]
         for txt in texts_to_scan:
             for ref in _TEMPLATE_RE.findall(txt or ""):
                 parts = ref.split(".")
@@ -505,6 +698,15 @@ def validate_workflow_dsl(
                             "unknown_input_ref",
                             "warning",
                             f"References undeclared input '{parts[1]}'",
+                            node.id,
+                        )
+                    )
+                elif parts[0] == "state" and len(parts) >= 2 and dsl.state_schema and parts[1] not in dsl.state_schema:
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "unknown_state_ref",
+                            "warning",
+                            f"References undeclared state field '{parts[1]}'",
                             node.id,
                         )
                     )
@@ -607,7 +809,14 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
             edges = [e for e in edges if e["source"] != nid and e["target"] != nid]
             changes.append(f"移除节点 {nid}")
         elif kind == "add_edge":
-            edge_spec = dict(op.get("edge") or {k: op[k] for k in ("source", "target", "condition_label", "id") if k in op})
+            edge_spec = dict(
+                op.get("edge")
+                or {
+                    k: op[k]
+                    for k in ("source", "target", "condition_label", "id", "edge_kind", "max_iterations", "stagnation_key")
+                    if k in op
+                }
+            )
             edges.append(edge_spec)
             changes.append(f"连接 {edge_spec.get('source')} → {edge_spec.get('target')}")
         elif kind == "remove_edge":
@@ -629,6 +838,9 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
         elif kind == "set_inputs":
             data["inputs"] = dict(op.get("inputs") or {})
             changes.append("更新工作流输入参数")
+        elif kind == "set_state_schema":
+            data["state_schema"] = dict(op.get("state_schema") or {})
+            changes.append("更新工作流共享状态定义")
         elif kind == "set_budget":
             data["budget"] = {**data.get("budget", {}), **dict(op.get("budget") or {})}
             changes.append("更新资源预算")

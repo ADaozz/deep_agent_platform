@@ -40,9 +40,11 @@ export const emptyRun: BranchRun = {
   liveTrace: [],
 };
 
+export type WorkspaceViewKind = "chat" | "library" | "groups" | "group" | "workflows" | "workflow";
+
 interface WorkspaceState {
   session: AuthSession | null;
-  activeView: "chat" | "library" | "group";
+  activeView: WorkspaceViewKind;
   activeConversationId: string | null;
   activeBranchId: string | null;
   selectedModelId: string;
@@ -56,7 +58,7 @@ interface WorkspaceState {
   inspectedCitation: { active: CitationRef; siblings: CitationRef[]; nonce: number } | null;
 
   setSession: (session: AuthSession) => void;
-  setActiveView: (view: "chat" | "library" | "group") => void;
+  setActiveView: (view: WorkspaceViewKind) => void;
   setActiveConversation: (conversationId: string | null, branchId: string | null, preserveDraft?: boolean) => void;
   setSelectedModelId: (modelId: string) => void;
   setPermissionMode: (mode: "ask" | "allow") => void;

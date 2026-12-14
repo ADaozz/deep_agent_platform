@@ -22,8 +22,12 @@ export function AttentionPopover({
 }) {
   const [open, setOpen] = useState(false);
 
-  // Strictly hidden when there are zero L3 items requiring user action.
-  if (items.length === 0) return null;
+  // Only surface blocking items requiring user interaction (approvals, human input, expired connector auth).
+  // System/message send failures are shown inline on the conversation item & in-chat retry bubble instead.
+  const blockingItems = items.filter((item) => item.kind !== "run_failed");
+
+  // Strictly hidden when there are zero blocking L3 items requiring user action.
+  if (blockingItems.length === 0) return null;
 
   return (
     <div className="px-2.5 pt-2" data-testid="attention-section">
@@ -35,7 +39,7 @@ export function AttentionPopover({
       >
         <span className="inline-flex items-center gap-2">
           <Bell className="size-3.5 shrink-0" />
-          <span>待处理 · {items.length}</span>
+          <span>待处理 · {blockingItems.length}</span>
         </span>
         <ChevronDown className={`size-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
@@ -46,7 +50,7 @@ export function AttentionPopover({
           aria-label="待处理事项"
           className="mt-1.5 max-h-60 space-y-1 overflow-y-auto rounded-xl border border-border bg-background p-1.5 shadow-sm"
         >
-          {items.map((item) => (
+          {blockingItems.map((item) => (
             <div
               key={item.item_id}
               className="group flex items-start gap-1.5 rounded-lg p-1.5 transition-colors hover:bg-muted"

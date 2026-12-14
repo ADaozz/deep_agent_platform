@@ -86,7 +86,10 @@ describe("SettingsModal defaults and embedded Long-Term Memory", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "打开设置" }));
-    expect(screen.getByTestId("settings-modal")).toBeInTheDocument();
+    const settingsModal = screen.getByTestId("settings-modal");
+    expect(settingsModal).toBeInTheDocument();
+    // Modal locks a consistent fixed height so switching tabs never causes layout jumps
+    expect(settingsModal.className).toContain("h-[min(74dvh,600px)]");
 
     // Default tab is 默认设置.
     const memorySwitch = screen.getByRole("switch", { name: "新对话默认开启长期记忆" });

@@ -1,0 +1,186 @@
+"use client";
+
+export type WorkspaceRoute =
+  | { kind: "chat-new" }
+  | { kind: "chat"; conversationId: string; branchId: string | null }
+  | { kind: "library" }
+  | { kind: "groups" }
+  | { kind: "group"; groupId: string }
+  | { kind: "workflows" }
+  | { kind: "workflow"; workflowId: string; runId: string | null };
+
+export type PrimaryNavSection = "chat" | "library" | "groups" | "workflows";
+
+export function parseWorkspaceRoute(pathname: string, search: string): WorkspaceRoute {
+  const cleanPath = (pathname || "/").replace(/\/+$/, "") || "/";
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+
+  if (cleanPath === "/" || cleanPath === "/chat") {
+    const legacyView = params.get("view");
+    const legacyConv = params.get("conv");
+    const legacyBranch = params.get("branch");
+    if (legacyView === "library") return { kind: "library" };
+    if (legacyConv) return { kind: "chat", conversationId: legacyConv, branchId: legacyBranch };
+    return { kind: "chat-new" };
+  }
+
+  if (cleanPath === "/chat/new") {
+    return { kind: "chat-new" };
+  }
+
+  if (cleanPath.startsWith("/chat/")) {
+    const convId = decodeURIComponent(cleanPath.slice("/chat/".length));
+    if (convId && convId !== "new") {
+      return { kind: "chat", conversationId: convId, branchId: params.get("branch") };
+    }
+    return { kind: "chat-new" };
+  }
+
+  if (cleanPath === "/library") {
+    return { kind: "library" };
+  }
+
+  if (cleanPath === "/groups") {
+    return { kind: "groups" };
+  }
+
+  if (cleanPath.startsWith("/groups/")) {
+    const groupId = decodeURIComponent(cleanPath.slice("/groups/".length));
+    if (groupId) return { kind: "group", groupId };
+    return { kind: "groups" };
+  }
+
+  if (cleanPath === "/workflows") {
+    return { kind: "workflows" };
+  }
+
+  if (cleanPath.startsWith("/workflows/")) {
+    const workflowId = decodeURIComponent(cleanPath.slice("/workflows/".length));
+    if (workflowId) return { kind: "workflow", workflowId, runId: params.get("run") };
+    return { kind: "workflows" };
+  }
+
+  return { kind: "chat-new" };
+}
+
+export function workspaceRouteToUrl(route: WorkspaceRoute): string {
+  switch (route.kind) {
+    case "chat-new":
+      return "/chat/new";
+    case "chat": {
+      const qs = route.branchId ? `?branch=${encodeURIComponent(route.branchId)}` : "";
+      return `/chat/${encodeURIComponent(route.conversationId)}${qs}`;
+    }
+    case "library":
+      return "/library";
+    case "groups":
+      return "/groups";
+    case "group":
+      return `/groups/${encodeURIComponent(route.groupId)}`;
+    case "workflows":
+      return "/workflows";
+    case "workflow": {
+      const qs = route.runId ? `?run=${encodeURIComponent(route.runId)}` : "";
+      return `/workflows/${encodeURIComponent(route.workflowId)}${qs}`;
+    }
+  }
+}
+
+export function getPrimaryNavSection(route: WorkspaceRoute): PrimaryNavSection {
+  switch (route.kind) {
+    case "library":
+      return "library";
+    case "groups":
+    case "group":
+      return "groups";
+    case "workflows":
+    case "workflow":
+      return "workflows";
+    case "chat-new":
+    case "chat":
+    default:
+      return "chat";
+  }
+}
+
+export interface NavPreferences {
+  pinnedGroupIds: string[];
+  pinnedWorkflowIds: string[];
+  recentGroupVisits: Record<string, number>;
+  recentWorkflowVisits: Record<string, number>;
+}
+
+const EMPTY_PREFS: NavPreferences = {
+  pinnedGroupIds: [],
+  pinnedWorkflowIds: [],
+  recentGroupVisits: {},
+  recentWorkflowVisits: {},
+};
+
+function prefsKey(tenantId: string, principalId: string): string {
+  return `dap.navPrefs.${tenantId}.${principalId}`;
+}
+
+export function loadNavPreferences(tenantId: string, principalId: string): NavPreferences {
+  if (typeof window === "undefined") return { ...EMPTY_PREFS };
+  try {
+    const raw = window.localStorage.getItem(prefsKey(tenantId, principalId));
+    if (!raw) return { ...EMPTY_PREFS };
+    const parsed = JSON.parse(raw) as Partial<NavPreferences>;
+    return {
+      pinnedGroupIds: Array.isArray(parsed.pinnedGroupIds) ? parsed.pinnedGroupIds : [],
+      pinnedWorkflowIds: Array.isArray(parsed.pinnedWorkflowIds) ? parsed.pinnedWorkflowIds : [],
+      recentGroupVisits: parsed.recentGroupVisits && typeof parsed.recentGroupVisits === "object" ? parsed.recentGroupVisits : {},
+      recentWorkflowVisits: parsed.recentWorkflowVisits && typeof parsed.recentWorkflowVisits === "object" ? parsed.recentWorkflowVisits : {},
+    };
+  } catch {
+    return { ...EMPTY_PREFS };
+  }
+}
+
+export function saveNavPreferences(tenantId: string, principalId: string, prefs: NavPreferences): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(prefsKey(tenantId, principalId), JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export interface ListViewMemory {
+  query: string;
+  filter: string;
+  scrollTop: number;
+}
+
+const listViewMemories = new Map<string, ListViewMemory>();
+
+export function getListViewMemory(scopeKey: string, defaultFilter: string): ListViewMemory {
+  return (
+    listViewMemories.get(scopeKey) ?? {
+      query: "",
+      filter: defaultFilter,
+      scrollTop: 0,
+    }
+  );
+}
+
+export function setListViewMemory(scopeKey: string, next: ListViewMemory): void {
+  listViewMemories.set(scopeKey, next);
+}
+
+export function formatRelativeActivity(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffMs = Date.now() - d.getTime();
+  if (diffMs < 60_000) return "刚刚";
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return `${mins} 分钟前`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days} 天前`;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}

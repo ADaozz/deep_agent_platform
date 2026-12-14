@@ -60,9 +60,15 @@ _WORKFLOW_KEYWORDS = (
 )
 
 WORKFLOW_INSTRUCTIONS = (
-    "当前已按需加载 AI 原生工作流能力。\n"
-    "1. 创建或修改工作流时，先用 create_workflow_draft 或 patch_workflow 生成结构化 DSL（schema_version='1.0'），"
-    "绝不生成任意可执行脚本或 React 代码。\n"
+    "当前已按需加载 AI 原生工作流能力（支持 LangGraph 级别状态机编排）。\n"
+    "1. 创建或修改工作流时，先用 create_workflow_draft 或 patch_workflow 生成结构化 DSL（schema_version='1.0'）：\n"
+    "   - 节点类型支持：input、llm（大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates）、"
+    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool、condition、"
+    "human_review（支持单选/多选/文本字段与 allow_skip）、output。\n"
+    "   - 共享状态通过顶层 state_schema 定义（支持 replace/append/merge Reducer），节点通过 state_updates 写回，模板和条件支持 {{state.xxx}} 与 loop.iteration。\n"
+    "   - 条件节点支持二元 expression（出边 condition_label='true'/'false'）或多路 cases（出边 condition_label 对应 case.id 或 'else'）。\n"
+    "   - 校验-修复等受控循环使用 edge_kind='loop_back' 指向祖先节点，必须配置 max_iterations（1..20）并建议配置 stagnation_key 防止重复报错空转。\n"
+    "   - 并行步骤由同一上游分别连向多个后继，等待汇合时直接连向共同后继，不额外创建 parallel 或仅用于等待的 merge。\n"
     "2. 修改已有工作流草稿必须使用 patch_workflow 增量修改，不得重复创建同名工作流。\n"
     "3. 从当前对话提炼工作流时，先调用 extract_workflow_from_conversation 抽取任务目标与可变输入，"
     "抽象为可复用参数化流程，不得机械重放工具日志或固化私有凭证。\n"
@@ -87,7 +93,7 @@ class _InspectWorkflowArgs(BaseModel):
 class _PatchWorkflowArgs(BaseModel):
     workflow_id: str = Field(description="待修改的工作流 ID")
     operations: list[dict[str, Any]] = Field(
-        description="结构化补丁操作列表，支持 add_node / update_node / remove_node / add_edge / remove_edge / set_metadata / set_schedule / set_inputs / set_budget"
+        description="结构化补丁操作列表，支持 add_node / update_node / remove_node / add_edge / remove_edge / set_metadata / set_schedule / set_inputs / set_state_schema / set_budget"
     )
 
 

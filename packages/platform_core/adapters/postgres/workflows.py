@@ -233,6 +233,30 @@ class PostgresWorkflowRepository:
             raise ResourceNotFoundError(f"Workflow '{workflow_id}' not found")
         return _to_workflow(row)
 
+    def set_source_conversation(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        conversation_id: str,
+        branch_id: str,
+    ) -> WorkflowRecord:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    UPDATE workflow.workflows
+                    SET source_conversation_id = :scid, source_branch_id = :sbid, updated_at = now()
+                    WHERE workflow_id = :wid
+                    RETURNING *
+                    """
+                ),
+                {"wid": workflow_id, "scid": conversation_id, "sbid": branch_id},
+            ).mappings().first()
+        if row is None:
+            raise ResourceNotFoundError(f"Workflow '{workflow_id}' not found")
+        return _to_workflow(row)
+
     def publish_version(
         self,
         ctx: TenantContext,

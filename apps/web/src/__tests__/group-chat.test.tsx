@@ -423,6 +423,43 @@ describe("GroupChatView (Dots-style IM layout)", () => {
       if (url.endsWith("/groups/grp_1/messages")) {
         return new Response(JSON.stringify(MESSAGES), { status: 200 });
       }
+      if (url.includes("/groups/grp_1/tasks/gtk_run_1/trace")) {
+        return new Response(
+          JSON.stringify({
+            task_id: "gtk_run_1",
+            group_id: "grp_1",
+            run_id: "grun_1",
+            status: "RUNNING",
+            error_message: null,
+            latest_summary: "已阅读 3 个文件",
+            has_trace: true,
+            steps: [
+              { id: "s1", kind: "step", status: "completed", summary: "已阅读 3 个文件", timestamp: "2026-12-14T02:05:02Z" },
+              { id: "s2", kind: "step", status: "running", summary: "正在审查执行结果", timestamp: "2026-12-14T02:05:05Z" },
+            ],
+            created_at: "2026-12-14T02:05:00Z",
+            updated_at: "2026-12-14T02:05:05Z",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/groups/grp_1/tasks/gtk_done_removed/trace")) {
+        return new Response(
+          JSON.stringify({
+            task_id: "gtk_done_removed",
+            group_id: "grp_1",
+            run_id: null,
+            status: "COMPLETED",
+            error_message: null,
+            latest_summary: null,
+            has_trace: false,
+            steps: [],
+            created_at: "2026-12-12T08:00:00Z",
+            updated_at: "2026-12-12T08:01:00Z",
+          }),
+          { status: 200 },
+        );
+      }
       if (url.includes("/groups/grp_1/tasks/stop") && init?.method === "POST") {
         stopSpy();
         return new Response(JSON.stringify([]), { status: 200 });
@@ -465,11 +502,11 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     // Group chat does not expose reasoning effort toggle
     expect(screen.queryByTestId("group-effort-toggle")).not.toBeInTheDocument();
 
-    // Centered sticky title toggles right-side GroupActivityPanel
+    // Centered sticky title toggles floating GroupActivityPanel in list view
     fireEvent.click(screen.getByTestId("group-title-activity-trigger"));
     const panel = screen.getByTestId("group-activity-panel");
-    expect(panel).toBeInTheDocument();
-    expect(screen.getByTestId("group-activity-active-count")).toHaveTextContent("2 个执行中");
+    expect(panel).toHaveAttribute("data-view", "list");
+    expect(panel).toHaveTextContent("正在执行（2）");
     // Removed Agent's historical activity is preserved
     expect(screen.getByTestId("group-activity-item-gtk_done_removed")).toHaveTextContent("已移出");
 
@@ -478,8 +515,28 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     fireEvent.click(screen.getByTestId("group-activity-filter-toggle"));
     expect(screen.getByTestId("group-activity-filters")).toBeInTheDocument();
 
-    // Clicking an activity item closes panel and highlights target message
+    // Clicking an activity item switches to in-panel Detail View (does NOT close panel)
     fireEvent.click(screen.getByTestId("group-activity-item-gtk_run_1"));
+    expect(screen.getByTestId("group-activity-panel")).toHaveAttribute("data-view", "detail");
+    await waitFor(() => {
+      expect(screen.getByTestId("group-activity-timeline")).toHaveTextContent("已阅读 3 个文件");
+      expect(screen.getByTestId("group-activity-timeline")).toHaveTextContent("正在审查执行结果");
+    });
+
+    // Back button returns to list view preserving filter state
+    fireEvent.click(screen.getByTestId("group-activity-back"));
+    expect(screen.getByTestId("group-activity-panel")).toHaveAttribute("data-view", "list");
+    expect(screen.getByTestId("group-activity-filters")).toBeInTheDocument();
+
+    // Legacy task without trace shows explicit empty trace message
+    fireEvent.click(screen.getByTestId("group-activity-item-gtk_done_removed"));
+    await waitFor(() => {
+      expect(screen.getByTestId("group-activity-empty-trace")).toHaveTextContent("暂无详细执行记录");
+    });
+
+    // More menu inside Detail View jumps to and highlights target message
+    fireEvent.click(screen.getByTestId("group-activity-detail-more"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "定位关联消息" }));
     expect(screen.queryByTestId("group-activity-panel")).not.toBeInTheDocument();
     expect(screen.getByTestId("group-msg-m1")).toHaveAttribute("data-highlighted", "true");
   });
@@ -546,5 +603,134 @@ describe("GroupChatView (Dots-style IM layout)", () => {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it("hides all avatars, placeholders, and sender names in 1-on-1 chat while keeping top Dot header", async () => {
+    const oneOnOneDetail = {
+      ...DETAIL,
+      members: [DETAIL.members[0]],
+      agents: [DETAIL.agents[0]],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(oneOnOneDetail), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(MESSAGES), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("group-chat-view")).toHaveAttribute("data-chat-mode", "one-on-one");
+    });
+
+    // Top Dot title trigger remains visible
+    expect(screen.getByTestId("group-title-activity-trigger")).toBeInTheDocument();
+    // Message stream hides all avatars, placeholders, and sender names
+    expect(screen.queryByTestId("group-msg-avatar-col-m2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-sender-header-m2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-avatar-m2")).not.toBeInTheDocument();
+  });
+
+  it("in multi-party mode omits Agent badge, groups consecutive messages, and opens member popover on avatar/name click", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(MESSAGES), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("group-chat-view")).toHaveAttribute("data-chat-mode", "multi");
+    });
+
+    // Self message m1 has no avatar column or sender header
+    expect(screen.queryByTestId("group-msg-avatar-col-m1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-sender-header-m1")).not.toBeInTheDocument();
+
+    // First Agent message m2 shows avatar & colored sender name, with NO yellow "Agent" badge
+    const m2Header = screen.getByTestId("group-msg-sender-header-m2");
+    expect(m2Header).toHaveTextContent("架构师");
+    expect(m2Header).not.toHaveTextContent("Agent");
+    expect(screen.getByTestId("group-msg-avatar-m2")).toBeInTheDocument();
+
+    // Consecutive Agent message m3 keeps avatar alignment column but hides avatar & sender header
+    expect(screen.getByTestId("group-msg-avatar-col-m3")).toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-avatar-m3")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-sender-header-m3")).not.toBeInTheDocument();
+
+    // Clicking sender name opens lightweight member info popover with role description & model
+    fireEvent.click(screen.getByTestId("group-msg-sender-name-m2"));
+    const popover = screen.getByTestId("group-mention-info-popover");
+    expect(popover).toHaveTextContent("架构师");
+    expect(popover).toHaveTextContent("评审系统架构");
+    expect(popover).toHaveTextContent("模型：default");
+  });
+
+  it("aligns collapsed and expanded group composer layout with regular PromptBox", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(MESSAGES), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const composer = await screen.findByTestId("group-pill-composer");
+    expect(composer).toHaveAttribute("data-expanded", "false");
+    // Send button matches PromptBox size-9 circle
+    const sendBtn = screen.getByRole("button", { name: "发送群组消息" });
+    expect(sendBtn.className).toContain("size-9");
+
+    // Focusing textarea expands composer to match PromptBox 2-row expanded state
+    const input = screen.getByPlaceholderText(/发送群组消息/);
+    fireEvent.focus(input);
+    expect(composer).toHaveAttribute("data-expanded", "true");
   });
 });

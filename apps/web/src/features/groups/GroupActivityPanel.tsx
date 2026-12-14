@@ -1,21 +1,35 @@
 "use client";
 
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowLeft,
   Ban,
   Bot,
+  Check,
   CheckCircle2,
   Clock,
+  CornerDownRight,
+  Ellipsis,
+  FileSearch,
   HelpCircle,
   ListFilter,
   Loader2,
+  Reply,
   ShieldAlert,
-  X,
 } from "lucide-react";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import { type AgentAvatarTone, getAgentAvatarTone } from "@/features/groups/agentAvatar";
-import type { GroupAgentItem, GroupMessageItem, GroupTaskItem, GroupTaskStatus } from "@/lib/api";
+import {
+  type AuthSession,
+  type GroupAgentItem,
+  type GroupMessageItem,
+  type GroupTaskItem,
+  type GroupTaskStatus,
+  type GroupTaskTraceDetail,
+  groupsApi,
+} from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 export const ACTIVE_TASK_STATUSES: ReadonlySet<GroupTaskStatus> = new Set([
@@ -26,41 +40,35 @@ export const ACTIVE_TASK_STATUSES: ReadonlySet<GroupTaskStatus> = new Set([
 
 const STATUS_META: Record<
   GroupTaskStatus,
-  { label: string; dotClass: string; textClass: string; icon: React.ComponentType<{ className?: string }> }
+  { label: string; textClass: string; icon: React.ComponentType<{ className?: string }> }
 > = {
   RUNNING: {
-    label: "运行中",
-    dotClass: "bg-sky-500",
+    label: "执行中",
     textClass: "text-sky-600 dark:text-sky-400",
     icon: Loader2,
   },
   WAITING_APPROVAL: {
     label: "等待审批",
-    dotClass: "bg-amber-500",
     textClass: "text-amber-600 dark:text-amber-400",
     icon: ShieldAlert,
   },
   WAITING_INPUT: {
     label: "等待输入",
-    dotClass: "bg-violet-500",
     textClass: "text-violet-600 dark:text-violet-400",
     icon: HelpCircle,
   },
   COMPLETED: {
     label: "已完成",
-    dotClass: "bg-emerald-500",
     textClass: "text-emerald-600 dark:text-emerald-400",
     icon: CheckCircle2,
   },
   FAILED: {
     label: "失败",
-    dotClass: "bg-rose-500",
     textClass: "text-rose-600 dark:text-rose-400",
     icon: AlertCircle,
   },
   CANCELLED: {
     label: "已取消",
-    dotClass: "bg-neutral-400",
     textClass: "text-muted-foreground",
     icon: Ban,
   },
@@ -68,7 +76,8 @@ const STATUS_META: Record<
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
 
-function formatActivityTime(iso: string): string {
+function formatActivityTime(iso?: string | null): string {
+  if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -93,36 +102,114 @@ function singleLineExcerpt(text: string, maxLen = 88): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
 }
 
+/**
+ * Derive a concise task title from the triggering message (stripping leading @mentions),
+ * ensuring the task title is the primary label rather than duplicating the Agent name.
+ */
+function deriveTaskTitle(triggerContent: string, replyContent: string): string {
+  const stripped = (triggerContent || "")
+    .replace(/^(?:@[A-Za-z0-9_\u4e00-\u9fff-]+\s*)+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (stripped) {
+    return stripped.length > 34 ? `${stripped.slice(0, 34)}…` : stripped;
+  }
+  const replyLead = (replyContent || "").replace(/\s+/g, " ").trim();
+  if (replyLead) {
+    return replyLead.length > 34 ? `${replyLead.slice(0, 34)}…` : replyLead;
+  }
+  return "群组协作任务";
+}
+
+/**
+ * Strict 3-tier summary priority:
+ * 1. Latest real execution progress (ActivitySummaryUpdated / RunTrace) or final result summary.
+ * 2. Explicit failure reason, waiting approval, or waiting input state.
+ * 3. Fallback to original task description only when no execution summary exists yet.
+ */
+function resolveActivitySummary(
+  task: GroupTaskItem,
+  triggerContent: string,
+  replyContent: string,
+): string {
+  const realSummary = (task.latest_summary || "").trim();
+  if (realSummary) return singleLineExcerpt(realSummary, 100);
+  if (task.status === "COMPLETED" && replyContent.trim()) {
+    return singleLineExcerpt(replyContent, 100);
+  }
+  if (task.status === "FAILED") {
+    return singleLineExcerpt(task.error_message || "执行失败", 100);
+  }
+  if (task.status === "WAITING_APPROVAL") return "等待审批确认后继续执行";
+  if (task.status === "WAITING_INPUT") return "等待补充信息后继续执行";
+  if (task.status === "CANCELLED") return "任务已取消";
+  const fallback = singleLineExcerpt(triggerContent, 100);
+  return fallback || "正在准备执行";
+}
+
 export interface EnrichedGroupActivity {
   task: GroupTaskItem;
+  taskTitle: string;
   agentKey: string;
   agentName: string;
   agentRemoved: boolean;
   tone: AgentAvatarTone | null;
   summary: string;
+  targetMessage: GroupMessageItem | null;
   targetNodeId: string | null;
 }
 
 export interface GroupActivityPanelProps {
+  session: AuthSession;
+  groupId: string;
   tasks: GroupTaskItem[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   agents: GroupAgentItem[];
   messages: GroupMessageItem[];
   agentToneMap: ReadonlyMap<string, AgentAvatarTone>;
-  onClose: () => void;
-  onSelectActivity: (activity: EnrichedGroupActivity) => void;
+  onJumpToMessage: (nodeId: string) => void;
+  onReplyToMessage: (msg: GroupMessageItem) => void;
+  onInspectRun?: (runId: string) => void;
 }
 
 export function GroupActivityPanel({
+  session,
+  groupId,
   tasks,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   agents,
   messages,
   agentToneMap,
-  onClose,
-  onSelectActivity,
+  onJumpToMessage,
+  onReplyToMessage,
+  onInspectRun,
 }: GroupActivityPanelProps) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedAgentKey, setSelectedAgentKey] = useState<string>("all");
   const [selectedStatus, setSelectedStatus] = useState<GroupTaskStatus | "all">("all");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [detailMoreOpen, setDetailMoreOpen] = useState(false);
+
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
+
+  // Reset detail selection when switching groups.
+  useEffect(() => {
+    setSelectedTaskId(null);
+    setDetailMoreOpen(false);
+    savedScrollTopRef.current = 0;
+  }, [groupId]);
+
+  // Restore saved scroll position when returning from Detail View to List View.
+  useEffect(() => {
+    if (selectedTaskId === null && listScrollRef.current) {
+      listScrollRef.current.scrollTop = savedScrollTopRef.current;
+    }
+  }, [selectedTaskId]);
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.agent_id, a])), [agents]);
   const msgById = useMemo(() => new Map(messages.map((m) => [m.node_id, m])), [messages]);
@@ -161,32 +248,41 @@ export function GroupActivityPanel({
       const agentKey = liveAgent?.agent_id || replyMsg?.sender_id || "__removed__";
       const tone = liveAgent ? getAgentAvatarTone(liveAgent.agent_id, agentToneMap) : null;
 
-      const summary =
-        (task.status === "FAILED" && task.error_message
-          ? singleLineExcerpt(task.error_message, 84)
-          : "") ||
-        singleLineExcerpt(triggerMsg?.content ?? "", 84) ||
-        singleLineExcerpt(replyMsg?.content ?? "", 84) ||
-        "群组协作任务";
-
-      const targetNodeId = replyMsg?.node_id ?? triggerMsg?.node_id ?? null;
+      const triggerContent = triggerMsg?.content ?? "";
+      const replyContent = replyMsg?.content ?? "";
+      const taskTitle = deriveTaskTitle(triggerContent, replyContent);
+      const summary = resolveActivitySummary(task, triggerContent, replyContent);
+      const targetMessage = replyMsg ?? triggerMsg ?? null;
 
       return {
         task,
+        taskTitle,
         agentKey,
         agentName,
         agentRemoved,
         tone,
         summary,
-        targetNodeId,
+        targetMessage,
+        targetNodeId: targetMessage?.node_id ?? null,
       };
     });
   }, [tasks, agentById, replyByRunId, replyByTriggerId, msgById, agentToneMap]);
 
-  const activeCount = useMemo(
-    () => enriched.filter((item) => ACTIVE_TASK_STATUSES.has(item.task.status)).length,
-    [enriched],
+  const selectedActivity = useMemo(
+    () => (selectedTaskId ? enriched.find((item) => item.task.task_id === selectedTaskId) ?? null : null),
+    [enriched, selectedTaskId],
   );
+
+  const selectedIsActive = selectedActivity
+    ? ACTIVE_TASK_STATUSES.has(selectedActivity.task.status)
+    : false;
+
+  const { data: traceDetail, isLoading: traceLoading } = useQuery<GroupTaskTraceDetail>({
+    queryKey: ["group-task-trace", session.tenantId, groupId, selectedTaskId],
+    queryFn: () => groupsApi(session).taskTrace(groupId, selectedTaskId!),
+    enabled: Boolean(selectedTaskId),
+    refetchInterval: selectedIsActive ? 2000 : false,
+  });
 
   const agentFilterOptions = useMemo(() => {
     const map = new Map<string, { key: string; label: string }>();
@@ -223,11 +319,11 @@ export function GroupActivityPanel({
   const historyGroups = useMemo(() => {
     const history = filtered
       .filter((item) => !ACTIVE_TASK_STATUSES.has(item.task.status))
-      .sort((a, b) => new Date(b.task.created_at).getTime() - new Date(a.task.created_at).getTime());
+      .sort((a, b) => new Date(b.task.updated_at).getTime() - new Date(a.task.updated_at).getTime());
 
     const groups: Array<{ label: string; items: EnrichedGroupActivity[] }> = [];
     for (const item of history) {
-      const label = formatDateGroupLabel(item.task.created_at);
+      const label = formatDateGroupLabel(item.task.updated_at || item.task.created_at);
       const existing = groups.find((g) => g.label === label);
       if (existing) existing.items.push(item);
       else groups.push({ label, items: [item] });
@@ -237,7 +333,20 @@ export function GroupActivityPanel({
 
   const hasActiveFilter = selectedAgentKey !== "all" || selectedStatus !== "all";
 
-  const renderActivityRow = (item: EnrichedGroupActivity) => {
+  const handleOpenDetail = (taskId: string) => {
+    if (listScrollRef.current) {
+      savedScrollTopRef.current = listScrollRef.current.scrollTop;
+    }
+    setDetailMoreOpen(false);
+    setSelectedTaskId(taskId);
+  };
+
+  const handleBackToList = () => {
+    setDetailMoreOpen(false);
+    setSelectedTaskId(null);
+  };
+
+  const renderListRow = (item: EnrichedGroupActivity) => {
     const meta = STATUS_META[item.task.status];
     const StatusIcon = meta.icon;
     const isRunning = item.task.status === "RUNNING";
@@ -248,8 +357,8 @@ export function GroupActivityPanel({
         key={item.task.task_id}
         type="button"
         data-testid={`group-activity-item-${item.task.task_id}`}
-        onClick={() => onSelectActivity(item)}
-        className="group/act flex w-full cursor-pointer items-start gap-2.5 rounded-2xl px-2.5 py-2.5 text-left transition-colors hover:bg-black/[0.045] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:hover:bg-white/[0.06]"
+        onClick={() => handleOpenDetail(item.task.task_id)}
+        className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-black/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 dark:hover:bg-white/[0.05]"
       >
         <span
           className={cn(
@@ -263,80 +372,258 @@ export function GroupActivityPanel({
         </span>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-[13px] font-medium text-foreground">{item.agentName}</span>
-              {item.agentRemoved && (
-                <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-                  已移出
-                </span>
-              )}
-            </div>
-            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/75">{timeStr}</span>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="truncate text-[13px] font-medium text-foreground">{item.taskTitle}</span>
+            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/70">{timeStr}</span>
           </div>
 
-          <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span className="truncate">{item.agentName}</span>
+            {item.agentRemoved && <span className="shrink-0 opacity-75">· 已移出</span>}
+            <span className="opacity-40">·</span>
+            <span className={cn("inline-flex shrink-0 items-center gap-1 font-medium", meta.textClass)}>
+              <StatusIcon className={cn("size-3", isRunning && "animate-spin")} />
+              {meta.label}
+            </span>
+          </div>
+
+          <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground/90">
             {item.summary}
           </p>
-
-          <div className="mt-1 flex items-center gap-1.5 text-[11px]">
-            <StatusIcon
-              className={cn("size-3 shrink-0", meta.textClass, isRunning && "animate-spin")}
-            />
-            <span className={cn("font-medium", meta.textClass)}>{meta.label}</span>
-          </div>
         </div>
       </button>
     );
   };
 
+  // Detail View inside the same floating panel
+  if (selectedActivity) {
+    const meta = STATUS_META[selectedActivity.task.status];
+    const StatusIcon = meta.icon;
+    const isRunning = selectedActivity.task.status === "RUNNING";
+    const steps = traceDetail?.steps ?? [];
+    const detailSummary =
+      (traceDetail?.latest_summary || "").trim() || selectedActivity.summary;
+
+    return (
+      <aside
+        role="dialog"
+        aria-label="活动详情"
+        data-testid="group-activity-panel"
+        data-view="detail"
+        data-group-activity-panel
+        className="animate-in fade-in-0 zoom-in-95 duration-150 flex max-h-[min(640px,calc(100dvh-7.5rem))] w-[360px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-3xl border border-black/[0.08] bg-white/95 text-foreground shadow-xl backdrop-blur-xl dark:border-white/[0.09] dark:bg-[#1f1f22]/95"
+      >
+        {/* Detail Header: Back, Quote Reply, More Actions */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-black/[0.06] px-3 py-2.5 dark:border-white/[0.07]">
+          <button
+            type="button"
+            aria-label="返回活动列表"
+            data-testid="group-activity-back"
+            onClick={handleBackToList}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
+          >
+            <ArrowLeft className="size-3.5" />
+            <span>活动</span>
+          </button>
+
+          <div className="relative flex items-center gap-1">
+            {selectedActivity.targetMessage && (
+              <button
+                type="button"
+                title="引用回复"
+                aria-label="引用回复关联消息"
+                data-testid="group-activity-reply"
+                onClick={() => onReplyToMessage(selectedActivity.targetMessage!)}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
+              >
+                <Reply className="size-3.5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              title="更多操作"
+              aria-label="活动更多操作"
+              aria-expanded={detailMoreOpen}
+              data-testid="group-activity-detail-more"
+              onClick={() => setDetailMoreOpen((v) => !v)}
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
+            >
+              <Ellipsis className="size-4" />
+            </button>
+
+            {detailMoreOpen && (
+              <div
+                role="menu"
+                aria-label="活动操作菜单"
+                className="absolute top-full right-0 z-40 mt-1 w-44 rounded-2xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+              >
+                {selectedActivity.targetNodeId && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDetailMoreOpen(false);
+                      onJumpToMessage(selectedActivity.targetNodeId!);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left hover:bg-muted"
+                  >
+                    <CornerDownRight className="size-3.5 text-muted-foreground" />
+                    <span>定位关联消息</span>
+                  </button>
+                )}
+                {selectedActivity.task.run_id && onInspectRun && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDetailMoreOpen(false);
+                      onInspectRun(selectedActivity.task.run_id!);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2 text-left hover:bg-muted"
+                  >
+                    <FileSearch className="size-3.5 text-muted-foreground" />
+                    <span>查看完整执行记录</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Scrollable Detail Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
+          {/* Task Identity */}
+          <div className="flex items-start gap-3">
+            <span
+              className={cn(
+                "flex size-10 shrink-0 items-center justify-center rounded-2xl",
+                selectedActivity.tone
+                  ? selectedActivity.tone.avatarClass
+                  : "bg-neutral-200/80 text-neutral-500 dark:bg-neutral-700/70 dark:text-neutral-300",
+              )}
+            >
+              <Bot className="size-5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-semibold leading-snug text-foreground">
+                {selectedActivity.taskTitle}
+              </h3>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                <span>{selectedActivity.agentName}</span>
+                {selectedActivity.agentRemoved && <span>· 已移出</span>}
+                <span className="opacity-40">·</span>
+                <span className={cn("inline-flex items-center gap-1 font-medium", meta.textClass)}>
+                  <StatusIcon className={cn("size-3.5", isRunning && "animate-spin")} />
+                  {meta.label}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Execution Summary */}
+          <div className="mt-4 border-t border-black/[0.06] pt-3.5 dark:border-white/[0.07]">
+            <div className="text-[11px] font-medium text-muted-foreground">执行摘要</div>
+            <p className="mt-1 text-xs leading-relaxed text-foreground/90">{detailSummary}</p>
+          </div>
+
+          {/* Chronological Progress Timeline */}
+          <div className="mt-4 border-t border-black/[0.06] pt-3.5 dark:border-white/[0.07]">
+            <div className="mb-2.5 text-[11px] font-medium text-muted-foreground">进度</div>
+            {traceLoading ? (
+              <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" />
+                <span>加载执行进度…</span>
+              </div>
+            ) : steps.length === 0 ? (
+              <p
+                data-testid="group-activity-empty-trace"
+                className="py-3 text-xs text-muted-foreground"
+              >
+                暂无详细执行记录
+              </p>
+            ) : (
+              <ol data-testid="group-activity-timeline" className="relative space-y-3 pl-5">
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 bottom-1.5 left-[7px] w-px bg-black/[0.08] dark:bg-white/[0.1]"
+                />
+                {steps.map((step) => {
+                  const st = step.status.toLowerCase();
+                  const stepRunning = st === "running" || st === "in_progress";
+                  const stepFailed = st === "failed" || st === "error";
+                  const stepWaiting = st === "waiting_approval" || st === "waiting_input";
+                  return (
+                    <li key={step.id} className="relative flex items-start justify-between gap-2 text-xs">
+                      <span
+                        className={cn(
+                          "absolute top-0.5 -left-5 flex size-4 items-center justify-center rounded-full bg-white dark:bg-[#1f1f22]",
+                          stepRunning
+                            ? "text-sky-500"
+                            : stepFailed
+                              ? "text-rose-500"
+                              : stepWaiting
+                                ? "text-amber-500"
+                                : "text-emerald-500",
+                        )}
+                      >
+                        {stepRunning ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : stepFailed ? (
+                          <AlertCircle className="size-3.5" />
+                        ) : stepWaiting ? (
+                          <ShieldAlert className="size-3.5" />
+                        ) : (
+                          <Check className="size-3.5" strokeWidth={2.2} />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1 leading-relaxed text-foreground/90">
+                        {step.summary}
+                      </span>
+                      {step.timestamp && (
+                        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground/70">
+                          {formatActivityTime(step.timestamp)}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  // List View
   return (
     <aside
       role="dialog"
       aria-label="群聊活动汇总"
       data-testid="group-activity-panel"
+      data-view="list"
       data-group-activity-panel
-      className="flex h-full w-80 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-3xl border border-black/[0.08] bg-white/95 text-foreground shadow-xl backdrop-blur-xl dark:border-white/[0.09] dark:bg-[#1f1f22]/95"
+      className="animate-in fade-in-0 zoom-in-95 duration-150 flex max-h-[min(640px,calc(100dvh-7.5rem))] w-[360px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-3xl border border-black/[0.08] bg-white/95 text-foreground shadow-xl backdrop-blur-xl dark:border-white/[0.09] dark:bg-[#1f1f22]/95"
     >
-      {/* Panel Header */}
-      <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="text-base font-semibold tracking-tight text-foreground">活动</h2>
-          {activeCount > 0 && (
-            <span
-              data-testid="group-activity-active-count"
-              className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-600 dark:bg-sky-400/15 dark:text-sky-400"
-            >
-              <span className="size-1.5 rounded-full bg-sky-500" />
-              {activeCount} 个执行中
-            </span>
+      {/* Minimal Dot-style Header: Title + Filter Icon Only */}
+      <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-3.5 pb-2">
+        <h2 className="text-base font-semibold tracking-tight text-foreground">活动</h2>
+        <button
+          type="button"
+          aria-label="筛选活动"
+          aria-expanded={filterOpen}
+          data-testid="group-activity-filter-toggle"
+          onClick={() => setFilterOpen((v) => !v)}
+          className={cn(
+            "inline-flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]",
+            filterOpen || hasActiveFilter
+              ? "bg-black/[0.06] text-foreground dark:bg-white/[0.1]"
+              : "text-muted-foreground",
           )}
-        </div>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            aria-label="筛选活动"
-            aria-expanded={filterOpen}
-            data-testid="group-activity-filter-toggle"
-            onClick={() => setFilterOpen((v) => !v)}
-            className={cn(
-              "inline-flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-black/[0.06] dark:hover:bg-white/[0.08]",
-              filterOpen || hasActiveFilter
-                ? "bg-black/[0.06] text-foreground dark:bg-white/[0.1]"
-                : "text-muted-foreground",
-            )}
-          >
-            <ListFilter className="size-4" />
-          </button>
-          <button
-            type="button"
-            aria-label="关闭活动面板"
-            onClick={onClose}
-            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
+        >
+          <ListFilter className="size-4" />
+        </button>
       </div>
 
       {/* Collapsible Filter Controls (collapsed by default) */}
@@ -371,7 +658,7 @@ export function GroupActivityPanel({
                 className="w-full rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none"
               >
                 <option value="all">全部状态</option>
-                <option value="RUNNING">运行中</option>
+                <option value="RUNNING">执行中</option>
                 <option value="WAITING_APPROVAL">等待审批</option>
                 <option value="WAITING_INPUT">等待输入</option>
                 <option value="COMPLETED">已完成</option>
@@ -395,32 +682,50 @@ export function GroupActivityPanel({
         </div>
       )}
 
-      {/* Activity Feed */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      {/* Scrollable Activity List */}
+      <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto pb-2">
         {activeItems.length === 0 && historyGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-14 text-center text-xs text-muted-foreground">
+          <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-muted-foreground">
             <Clock className="mb-2 size-6 opacity-35" />
             <p>{hasActiveFilter ? "没有符合筛选条件的活动" : "暂无 Agent 执行活动"}</p>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div>
             {activeItems.length > 0 && (
               <section aria-label="正在执行">
-                <div className="px-2.5 pb-1 text-[11px] font-semibold text-muted-foreground">
-                  正在执行
+                <div className="px-4 pt-2 pb-1 text-[11px] font-medium text-muted-foreground">
+                  正在执行（{activeItems.length}）
                 </div>
-                <div className="space-y-0.5">{activeItems.map(renderActivityRow)}</div>
+                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                  {activeItems.map(renderListRow)}
+                </div>
               </section>
             )}
 
             {historyGroups.map((group) => (
               <section key={group.label} aria-label={group.label}>
-                <div className="px-2.5 pb-1 text-[11px] font-semibold text-muted-foreground">
+                <div className="px-4 pt-2.5 pb-1 text-[11px] font-medium text-muted-foreground">
                   {group.label}
                 </div>
-                <div className="space-y-0.5">{group.items.map(renderActivityRow)}</div>
+                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                  {group.items.map(renderListRow)}
+                </div>
               </section>
             ))}
+
+            {hasMore && onLoadMore && (
+              <div className="px-4 pt-2 pb-1">
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-black/[0.04] hover:text-foreground disabled:opacity-50 dark:hover:bg-white/[0.06]"
+                >
+                  {loadingMore && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>{loadingMore ? "加载中…" : "加载更多历史活动"}</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

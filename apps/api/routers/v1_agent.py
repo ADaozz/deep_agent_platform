@@ -394,8 +394,23 @@ def list_conversations(
     container: ContainerDep,
     workspace_id: str | None = None,
     limit: int = 50,
+    include_internal: bool = False,
 ) -> list[dict[str, Any]]:
     convs = container.agent_run_service.list_conversations(ctx, workspace_id=workspace_id, limit=limit)
+    if not include_internal:
+        excluded_ids: set[str] = set()
+        try:
+            for g in container.group_service.list_groups(ctx, include_archived=True):
+                excluded_ids.add(g.conversation_id)
+        except Exception:  # noqa: BLE001
+            pass
+        convs = [
+            c
+            for c in convs
+            if c.conversation_id not in excluded_ids
+            and not (c.title or "").startswith("群组 · ")
+            and not (c.title or "").startswith("工作流 · ")
+        ]
     return [
         {
             "conversation_id": c.conversation_id,

@@ -155,5 +155,9 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         tasks_after = client.get(f"/api/v1/groups/{group_id}/tasks", headers=headers).json()
         assert len(tasks_after) == 0
 
-        # Verify COMMON_GROUP_COLLAB_PRINCIPLE is non-empty and exact
-        assert "你是团队中的独立协作成员" in COMMON_GROUP_COLLAB_PRINCIPLE
+        # Verify COMMON_GROUP_COLLAB_PRINCIPLE encodes natural team communication principles
+        assert "真实协作成员" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "不重复自我介绍" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "表情回应" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "活动面板" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "不限制回复长度" in COMMON_GROUP_COLLAB_PRINCIPLE

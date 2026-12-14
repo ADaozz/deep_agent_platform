@@ -366,6 +366,58 @@ class GroupService:
     def list_groups(self, ctx: TenantContext, *, include_archived: bool = False) -> list[GroupRecord]:
         return self._repo.list_groups_for_principal(ctx, include_archived=include_archived)
 
+    def list_group_summaries(self, ctx: TenantContext, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        groups = self._repo.list_groups_for_principal(ctx, include_archived=include_archived)
+        summaries: list[dict[str, Any]] = []
+        for g in groups:
+            members = self._repo.list_members(ctx, g.group_id)
+            agents = self._repo.list_agents(ctx, g.group_id)
+            enabled_agents = [a for a in agents if a.enabled]
+            tasks = self._repo.list_tasks(ctx, g.group_id, limit=30)
+            running_tasks = [t for t in tasks if t.status in ("RUNNING", "WAITING_APPROVAL", "WAITING_INPUT")]
+            waiting_tasks = [t for t in tasks if t.status in ("WAITING_APPROVAL", "WAITING_INPUT")]
+
+            last_preview: str | None = None
+            last_sender: str | None = None
+            last_activity_at = g.updated_at
+
+            try:
+                raw_msgs = self._agent_runs.list_messages(ctx, g.default_branch_id)
+                if raw_msgs:
+                    last_msg = raw_msgs[-1]
+                    if last_msg.created_at and last_msg.created_at > last_activity_at:
+                        last_activity_at = last_msg.created_at
+                    collapsed = " ".join((last_msg.content or "").split()).strip()
+                    if collapsed:
+                        last_preview = collapsed[:120] + ("…" if len(collapsed) > 120 else "")
+                    elif getattr(last_msg, "attachments", None):
+                        last_preview = "（附件消息）"
+                    meta = self._repo.list_message_meta(ctx, g.group_id).get(last_msg.node_id)
+                    if meta and meta.sender_name:
+                        last_sender = meta.sender_name
+            except Exception:  # noqa: BLE001
+                pass
+
+            for t in tasks[:5]:
+                if t.updated_at and t.updated_at > last_activity_at:
+                    last_activity_at = t.updated_at
+
+            summaries.append(
+                {
+                    "group": g,
+                    "agent_count": len(enabled_agents),
+                    "member_count": len(members),
+                    "last_message_preview": last_preview,
+                    "last_message_sender": last_sender,
+                    "last_activity_at": last_activity_at.isoformat(),
+                    "running_agent_count": len(running_tasks),
+                    "waiting_action_count": len(waiting_tasks),
+                }
+            )
+
+        summaries.sort(key=lambda item: item["last_activity_at"], reverse=True)
+        return summaries
+
     def get_group_detail(self, ctx: TenantContext, group_id: str) -> dict[str, Any]:
         group, _ = self._require_group_member(ctx, group_id)
         return {
@@ -738,6 +790,125 @@ class GroupService:
         self._require_group_member(ctx, group_id)
         return self._repo.list_tasks(ctx, group_id, limit=limit)
 
+    @staticmethod
+    def _extract_level1_steps(
+        events: Sequence[Any],
+        *,
+        is_active: bool,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Project persisted PresentationEvents into strictly Level-1 activity steps (no raw args/logs/tokens)."""
+        if not events:
+            return [], None
+        from packages.runtime_adapter.event_projector import project_run_trace
+
+        raw_items = project_run_trace(events, is_active=is_active)
+        steps: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items):
+            kind = str(item.get("kind") or "")
+            if kind == "thinking":
+                continue
+            summary = str(item.get("summary") or "").strip()
+            if not summary:
+                continue
+            step: dict[str, Any] = {
+                "id": str(item.get("id") or f"step_{idx}"),
+                "kind": kind or "step",
+                "status": str(item.get("status") or ("running" if is_active else "completed")),
+                "summary": summary,
+                "timestamp": item.get("timestamp"),
+                "duration_ms": item.get("duration_ms"),
+            }
+            if item.get("search_kind"):
+                step["search_kind"] = str(item["search_kind"])
+            if isinstance(item.get("source_count"), int):
+                step["source_count"] = item["source_count"]
+            steps.append(step)
+        latest = steps[-1]["summary"] if steps else None
+        return steps, latest
+
+    def list_tasks_enriched(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """List active + paginated historical tasks enriched with real Level-1 execution summaries."""
+        group, _ = self._require_group_member(ctx, group_id)
+        if hasattr(self._repo, "list_tasks_page"):
+            tasks, has_more = self._repo.list_tasks_page(ctx, group_id, limit=limit, offset=offset)
+        else:
+            tasks = self._repo.list_tasks(ctx, group_id, limit=limit)
+            has_more = False
+
+        active_statuses = {"RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
+        enriched: list[dict[str, Any]] = []
+        for t in tasks:
+            latest_summary: str | None = None
+            has_trace = False
+            if t.run_id and hasattr(self._agent_runs, "list_group_run_events"):
+                try:
+                    events = self._agent_runs.list_group_run_events(
+                        ctx, t.run_id, expected_conversation_id=group.conversation_id
+                    )
+                    steps, latest = self._extract_level1_steps(events, is_active=t.status in active_statuses)
+                    has_trace = len(steps) > 0
+                    latest_summary = latest
+                except Exception:  # noqa: BLE001
+                    latest_summary = None
+                    has_trace = False
+            enriched.append(
+                {
+                    "task_id": t.task_id,
+                    "group_id": t.group_id,
+                    "trigger_message_id": t.trigger_message_id,
+                    "initiator_principal_id": t.initiator_principal_id,
+                    "owner_agent_id": t.owner_agent_id,
+                    "parent_task_id": t.parent_task_id,
+                    "status": t.status,
+                    "round_count": t.round_count,
+                    "delegation_depth": t.delegation_depth,
+                    "max_rounds": t.max_rounds,
+                    "max_depth": t.max_depth,
+                    "run_id": t.run_id,
+                    "error_message": t.error_message,
+                    "latest_summary": latest_summary,
+                    "has_trace": has_trace,
+                    "created_at": t.created_at.isoformat(),
+                    "updated_at": t.updated_at.isoformat(),
+                }
+            )
+        return enriched, has_more
+
+    def get_task_trace(self, ctx: TenantContext, group_id: str, task_id: str) -> dict[str, Any]:
+        """Return strictly authorized Level-1 chronological execution trace for a single GroupTask."""
+        group, _ = self._require_group_member(ctx, group_id)
+        task = self._repo.get_task(ctx, task_id)
+        if task is None or task.group_id != group_id:
+            raise ResourceNotFoundError(f"Group task '{task_id}' not found")
+        active_statuses = {"RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
+        is_active = task.status in active_statuses
+        steps: list[dict[str, Any]] = []
+        latest_summary: str | None = None
+        if task.run_id and hasattr(self._agent_runs, "list_group_run_events"):
+            events = self._agent_runs.list_group_run_events(
+                ctx, task.run_id, expected_conversation_id=group.conversation_id
+            )
+            steps, latest_summary = self._extract_level1_steps(events, is_active=is_active)
+        return {
+            "task_id": task.task_id,
+            "group_id": task.group_id,
+            "run_id": task.run_id,
+            "status": task.status,
+            "error_message": task.error_message,
+            "latest_summary": latest_summary,
+            "has_trace": len(steps) > 0,
+            "steps": steps,
+            "created_at": task.created_at.isoformat(),
+            "updated_at": task.updated_at.isoformat(),
+        }
+
     def stop_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]:
         """Cancel all active (RUNNING / WAITING_APPROVAL / WAITING_INPUT) tasks in this group."""
         self._require_group_member(ctx, group_id)
@@ -1052,13 +1223,14 @@ class GroupService:
             list(dict.fromkeys([*group.connector_ids, *agent.connector_ids])),
         )
 
+        role_section = f"角色职责：{agent.role_description}\n" if agent.role_description else ""
         system_persona = (
-            f"你是群组「{group.name}」中的持久化协作 Agent「{agent.name}」。\n"
-            f"职责：{agent.role_description or '协助群组成员完成协作任务与结论汇总'}\n"
-            f"协作原则：{COMMON_GROUP_COLLAB_PRINCIPLE}\n"
-            "严格隐私边界：你只能基于本群组对话内容和群组明确授权的组织共享资料回答；"
-            "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证。"
-            "若所需信息不在群组共享资料中，直接明确说明群组共享范围内未找到相关依据。"
+            f"你是群组「{group.name}」中的协作成员「{agent.name}」。\n"
+            f"{role_section}"
+            f"群聊公共行为原则：\n{COMMON_GROUP_COLLAB_PRINCIPLE}\n"
+            "隐私约束：仅依据本群组对话及群组明确授权的组织共享资料作答，"
+            "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证；"
+            "群组共享范围内未找到依据时直接说明即可，无需主动展开权限边界。"
         )
         full_prompt = (
             "以下是本群组最近的对话上下文：\n"
@@ -1067,23 +1239,116 @@ class GroupService:
             + f"\n\n当前需要你响应的任务：\n{prompt}"
         )
 
-        try:
-            output_text, run_id, artifact_ids = self._agent_runs.execute_group_agent_turn(
-                ctx,
-                workspace_id=group.workspace_id,
-                conversation_id=group.conversation_id,
-                branch_id=group.default_branch_id,
-                group_id=group.group_id,
-                agent_id=agent.agent_id,
-                agent_instructions=system_persona,
-                prompt=full_prompt,
-                model_id=agent.model_id,
-                authorized_knowledge_space_ids=live_spaces,
-                authorized_connector_ids=live_connectors,
-                allowed_skill_ids=agent.skill_ids,
-                group_service=self,
-                parent_task_id=task.task_id,
+        def _on_run_created(bound_run_id: str) -> None:
+            try:
+                self._repo.update_task(ctx, task.task_id, run_id=bound_run_id)
+                self._publish_group_event(
+                    ctx.tenant_id,
+                    group.group_id,
+                    "task_updated",
+                    {
+                        "task_id": task.task_id,
+                        "run_id": bound_run_id,
+                        "status": "RUNNING",
+                        "owner_agent_id": agent.agent_id,
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _on_activity_event(evt: Any) -> None:
+            summary = str((getattr(evt, "payload", None) or {}).get("summary") or "").strip()
+            self._publish_group_event(
+                ctx.tenant_id,
+                group.group_id,
+                "task_activity",
+                {
+                    "task_id": task.task_id,
+                    "run_id": getattr(evt, "run_id", None),
+                    "owner_agent_id": agent.agent_id,
+                    "summary": summary,
+                },
             )
+
+        try:
+            turn_kwargs: dict[str, Any] = {
+                "workspace_id": group.workspace_id,
+                "conversation_id": group.conversation_id,
+                "branch_id": group.default_branch_id,
+                "group_id": group.group_id,
+                "agent_id": agent.agent_id,
+                "agent_instructions": system_persona,
+                "prompt": full_prompt,
+                "model_id": agent.model_id,
+                "authorized_knowledge_space_ids": live_spaces,
+                "authorized_connector_ids": live_connectors,
+                "allowed_skill_ids": agent.skill_ids,
+                "group_service": self,
+                "parent_task_id": task.task_id,
+            }
+            import inspect
+
+            sig = inspect.signature(self._agent_runs.execute_group_agent_turn)
+            if "on_run_created" in sig.parameters:
+                turn_kwargs["on_run_created"] = _on_run_created
+            if "on_activity_event" in sig.parameters:
+                turn_kwargs["on_activity_event"] = _on_activity_event
+
+            turn_res = self._agent_runs.execute_group_agent_turn(ctx, **turn_kwargs)
+            if len(turn_res) == 5:
+                output_text, run_id, artifact_ids, final_task_status, err_msg = turn_res
+            else:
+                output_text, run_id, artifact_ids = turn_res
+                final_task_status, err_msg = "COMPLETED", None
+
+            # Never overwrite a user-cancelled task with a late completion or post a stale reply.
+            latest_task = self._repo.get_task(ctx, task.task_id)
+            if latest_task is not None and latest_task.status == "CANCELLED":
+                return latest_task, None
+
+            if final_task_status == "FAILED":
+                failed_task = self._repo.update_task(
+                    ctx,
+                    task.task_id,
+                    status="FAILED",
+                    run_id=run_id,
+                    error_message=err_msg or "执行失败",
+                    if_not_cancelled=True,
+                )
+                self._publish_group_event(
+                    ctx.tenant_id,
+                    group.group_id,
+                    "task_updated",
+                    {
+                        "task_id": failed_task.task_id,
+                        "run_id": failed_task.run_id,
+                        "status": failed_task.status,
+                        "owner_agent_id": failed_task.owner_agent_id,
+                    },
+                )
+                return failed_task, None
+
+            if final_task_status in ("WAITING_APPROVAL", "WAITING_INPUT", "CANCELLED"):
+                paused_task = self._repo.update_task(
+                    ctx,
+                    task.task_id,
+                    status=final_task_status,
+                    run_id=run_id,
+                    if_not_cancelled=True,
+                )
+                self._publish_group_event(
+                    ctx.tenant_id,
+                    group.group_id,
+                    "task_updated",
+                    {
+                        "task_id": paused_task.task_id,
+                        "run_id": paused_task.run_id,
+                        "status": paused_task.status,
+                        "owner_agent_id": paused_task.owner_agent_id,
+                    },
+                )
+                return paused_task, None
+
             node = self._agent_runs.append_group_message(
                 ctx,
                 conversation_id=group.conversation_id,
@@ -1108,12 +1373,23 @@ class GroupService:
                     created_at=node.created_at,
                 ),
             )
-            done_task = self._repo.update_task(ctx, task.task_id, status="COMPLETED", run_id=run_id)
+            done_task = self._repo.update_task(
+                ctx,
+                task.task_id,
+                status="COMPLETED",
+                run_id=run_id,
+                if_not_cancelled=True,
+            )
             self._publish_group_event(
                 ctx.tenant_id,
                 group.group_id,
                 "task_updated",
-                {"task_id": done_task.task_id, "status": done_task.status, "owner_agent_id": done_task.owner_agent_id},
+                {
+                    "task_id": done_task.task_id,
+                    "run_id": done_task.run_id,
+                    "status": done_task.status,
+                    "owner_agent_id": done_task.owner_agent_id,
+                },
             )
             return done_task, {
                 "node_id": node.node_id,
@@ -1132,12 +1408,23 @@ class GroupService:
             }
         except Exception as exc:  # noqa: BLE001
             err = str(exc)[:300] or type(exc).__name__
-            failed = self._repo.update_task(ctx, task.task_id, status="FAILED", error_message=err)
+            failed = self._repo.update_task(
+                ctx,
+                task.task_id,
+                status="FAILED",
+                error_message=err,
+                if_not_cancelled=True,
+            )
             self._publish_group_event(
                 ctx.tenant_id,
                 group.group_id,
                 "task_updated",
-                {"task_id": failed.task_id, "status": failed.status, "owner_agent_id": failed.owner_agent_id},
+                {
+                    "task_id": failed.task_id,
+                    "run_id": failed.run_id,
+                    "status": failed.status,
+                    "owner_agent_id": failed.owner_agent_id,
+                },
             )
             logger.warning("group.agent_turn_failed", group_id=group.group_id, agent_id=agent.agent_id, error=err)
             return failed, None

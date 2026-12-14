@@ -4,15 +4,16 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   BookOpen,
-  Bot,
   Check,
   Clock,
+  Code2,
   FileOutput,
   GitBranch,
   GitMerge,
   Loader2,
   Play,
   ShieldCheck,
+  Sparkles,
   Split,
   Workflow,
   Wrench,
@@ -40,8 +41,10 @@ export function extractWorkflowIds(text: string): string[] {
 
 export function nodeTypeIcon(type: WorkflowNodeType) {
   switch (type) {
-    case "agent":
-      return Bot;
+    case "llm":
+      return Sparkles;
+    case "code":
+      return Code2;
     case "knowledge":
       return BookOpen;
     case "tool":

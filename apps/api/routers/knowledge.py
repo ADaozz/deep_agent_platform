@@ -31,7 +31,7 @@ def ask(ctx: TenantCtxDep, container: ContainerDep, body: Question):
 
 @router.get("/spaces")
 def spaces(ctx: TenantCtxDep, container: ContainerDep):
-    return container.knowledge_service.index.spaces(ctx)
+    return container.knowledge_service.list_spaces(ctx)
 
 
 @router.post("/spaces", status_code=201)

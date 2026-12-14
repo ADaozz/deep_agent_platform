@@ -499,6 +499,7 @@ class PostgresGroupRepository:
         round_count: int | None = None,
         run_id: str | None = None,
         error_message: str | None = None,
+        if_not_cancelled: bool = False,
     ) -> GroupTaskRecord:
         sets = ["updated_at = NOW()"]
         params: dict[str, Any] = {"tkid": task_id}
@@ -514,12 +515,21 @@ class PostgresGroupRepository:
         if error_message is not None:
             sets.append("error_message = :err")
             params["err"] = error_message
+        where_clause = "WHERE task_id = :tkid"
+        if if_not_cancelled:
+            where_clause += " AND status != 'CANCELLED'"
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
-                text(f"UPDATE collab.group_tasks SET {', '.join(sets)} WHERE task_id = :tkid RETURNING *"),
+                text(f"UPDATE collab.group_tasks SET {', '.join(sets)} {where_clause} RETURNING *"),
                 params,
             ).mappings().first()
             if row is None:
+                existing = conn.execute(
+                    text("SELECT * FROM collab.group_tasks WHERE task_id = :tkid"),
+                    {"tkid": task_id},
+                ).mappings().first()
+                if existing is not None:
+                    return _to_task(existing)
                 raise ResourceNotFoundError(f"Group task '{task_id}' not found")
             return _to_task(row)
 
@@ -532,14 +542,50 @@ class PostgresGroupRepository:
             return _to_task(row) if row else None
 
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]:
+        items, _ = self.list_tasks_page(ctx, group_id, limit=limit, offset=0)
+        return items
+
+    def list_tasks_page(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> tuple[list[GroupTaskRecord], bool]:
+        """Return all active tasks first (on offset=0) plus paginated historical tasks."""
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
         with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT * FROM collab.group_tasks WHERE group_id = :gid ORDER BY created_at DESC LIMIT :lim"
-                ),
-                {"gid": group_id, "lim": limit},
-            ).mappings().all()
-            return [_to_task(r) for r in rows]
+            active_rows = (
+                conn.execute(
+                    text(
+                        "SELECT * FROM collab.group_tasks "
+                        "WHERE group_id = :gid AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "ORDER BY updated_at DESC"
+                    ),
+                    {"gid": group_id},
+                )
+                .mappings()
+                .all()
+                if safe_offset == 0
+                else []
+            )
+            history_rows = (
+                conn.execute(
+                    text(
+                        "SELECT * FROM collab.group_tasks "
+                        "WHERE group_id = :gid AND status NOT IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "ORDER BY updated_at DESC, created_at DESC LIMIT :lim OFFSET :off"
+                    ),
+                    {"gid": group_id, "lim": safe_limit + 1, "off": safe_offset},
+                )
+                .mappings()
+                .all()
+            )
+        has_more = len(history_rows) > safe_limit
+        tasks = [_to_task(r) for r in active_rows] + [_to_task(r) for r in history_rows[:safe_limit]]
+        return tasks, has_more
 
     def count_active_tasks(self, ctx: TenantContext, group_id: str) -> int:
         with self._db.tenant_transaction(ctx) as conn:

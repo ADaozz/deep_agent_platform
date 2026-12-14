@@ -43,6 +43,7 @@ class StartWorkflowRunRequest(BaseModel):
 
 class HumanReviewResponseRequest(BaseModel):
     approved: bool = True
+    action: str | None = None
     values: dict[str, Any] = Field(default_factory=dict)
     comment: str = ""
     execute_inline: bool = False
@@ -65,6 +66,10 @@ class CreateScheduleRequest(BaseModel):
 
 class UpdateScheduleRequest(BaseModel):
     status: str
+
+
+class ArchiveWorkflowRequest(BaseModel):
+    archived: bool = True
 
 
 def _ser_workflow(wf: Any) -> dict[str, Any]:
@@ -173,7 +178,26 @@ def list_workflows(
     workspace_id: str | None = None,
     include_archived: bool = False,
 ) -> list[dict[str, Any]]:
-    return [_ser_workflow(w) for w in container.workflow_service.list_workflows(ctx, workspace_id=workspace_id, include_archived=include_archived)]
+    items = container.workflow_service.list_workflow_summaries(
+        ctx, workspace_id=workspace_id, include_archived=include_archived
+    )
+    return [
+        {
+            **_ser_workflow(item["workflow"]),
+            "definition_status": item["definition_status"],
+            "node_count": item["node_count"],
+            "schedule_status": item["schedule_status"],
+            "trigger_type": item["trigger_type"],
+            "cron_expr": item["cron_expr"],
+            "next_run_at": item["next_run_at"],
+            "latest_run_id": item["latest_run_id"],
+            "latest_run_status": item["latest_run_status"],
+            "latest_run_at": item["latest_run_at"],
+            "active_run_count": item["active_run_count"],
+            "waiting_human_count": item["waiting_human_count"],
+        }
+        for item in items
+    ]
 
 
 @router.post("/workflows", status_code=201)
@@ -203,6 +227,12 @@ def get_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -
     }
 
 
+@router.get("/workflows/{workflow_id}/tools")
+def list_workflow_tools(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    container.workflow_service.get_workflow(ctx, workflow_id)
+    return container.workflow_service.list_workflow_tools(ctx)
+
+
 @router.put("/workflows/{workflow_id}/draft")
 def update_workflow_draft(workflow_id: str, body: UpdateWorkflowDraftRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     wf, report = container.workflow_service.update_draft(ctx, workflow_id, body.dsl)
@@ -229,9 +259,30 @@ def publish_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDe
 
 
 @router.post("/workflows/{workflow_id}/archive")
-def archive_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep, archived: bool = True) -> dict[str, Any]:
-    wf = container.workflow_service.archive_workflow(ctx, workflow_id, archived=archived)
+def archive_workflow(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    archived: bool | None = None,
+    body: ArchiveWorkflowRequest | None = None,
+) -> dict[str, Any]:
+    target_archived = archived if archived is not None else (body.archived if body is not None else True)
+    wf = container.workflow_service.archive_workflow(ctx, workflow_id, archived=target_archived)
     return _ser_workflow(wf)
+
+
+@router.post("/workflows/{workflow_id}/conversation")
+def ensure_workflow_conversation(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    conversation_id, branch_id = container.workflow_service.ensure_workspace_conversation(ctx, workflow_id)
+    return {
+        "workflow_id": workflow_id,
+        "conversation_id": conversation_id,
+        "branch_id": branch_id,
+    }
 
 
 @router.post("/workflows/{workflow_id}/runs", status_code=201)
@@ -286,6 +337,7 @@ def respond_workflow_human_review(
         workflow_run_id,
         node_id,
         approved=body.approved,
+        action=body.action,
         values=body.values,
         comment=body.comment,
         execute_inline=body.execute_inline,

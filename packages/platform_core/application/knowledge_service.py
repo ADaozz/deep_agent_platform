@@ -90,6 +90,9 @@ class KnowledgeService:
             self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
         self.index.unbind_project_space(ctx, project_id, space_id)
 
+    def list_spaces(self, ctx) -> list[dict[str, str]]:
+        return self.index.spaces(ctx)
+
     def project_spaces(self, ctx, project_id: str) -> list[dict[str, str]]:
         if self.tenancy is not None:
             self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)

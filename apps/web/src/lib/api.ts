@@ -1442,14 +1442,37 @@ export function connectorsApi(session: AuthSession) {
 
 export type WorkflowNodeType =
   | "input"
-  | "agent"
+  | "llm"
   | "tool"
   | "knowledge"
+  | "code"
   | "condition"
   | "parallel"
   | "merge"
   | "human_review"
   | "output";
+
+export type WorkflowEdgeKind = "normal" | "loop_back";
+
+export interface WorkflowOutputFieldSpec {
+  type?: "string" | "number" | "boolean" | "array" | "object";
+  description?: string;
+  required?: boolean;
+  enum?: string[];
+}
+
+export interface WorkflowStateFieldSpec {
+  type?: "string" | "number" | "boolean" | "json" | "list";
+  default?: unknown;
+  reducer?: "replace" | "append" | "merge";
+  description?: string;
+}
+
+export interface WorkflowConditionCase {
+  id: string;
+  label?: string;
+  expression: string;
+}
 
 export type WorkflowRunStatus =
   | "PENDING"
@@ -1467,11 +1490,20 @@ export interface WorkflowNodeSpec {
   id: string;
   type: WorkflowNodeType;
   title?: string;
+  system_prompt?: string;
   instruction?: string;
   query?: string;
   expression?: string;
+  cases?: WorkflowConditionCase[];
+  code?: string;
+  code_language?: "python";
   model_id?: string | null;
-  skill_ids?: string[];
+  reasoning_effort?: "default" | "quick" | "think" | "deep";
+  temperature?: number | null;
+  response_format?: "text" | "json_schema";
+  output_schema?: Record<string, WorkflowOutputFieldSpec>;
+  skill_refs?: Record<string,string>[];
+  failure_policy?: { on_error: "fail" | "skip" | "fallback"; fallback_value?: unknown };
   knowledge_space_ids?: string[];
   connector_id?: string | null;
   tool_name?: string | null;
@@ -1480,28 +1512,52 @@ export interface WorkflowNodeSpec {
   has_side_effect?: boolean;
   review_prompt?: string;
   review_fields?: Array<Record<string, unknown>>;
+  allow_skip?: boolean;
   artifact_type?: string | null;
   artifact_filename?: string | null;
-  input_mapping?: Record<string, unknown>;
+  input_mapping?: Record<string, string>;
+  state_updates?: Record<string, string>;
   position?: { x: number; y: number } | null;
 }
 
+export interface WorkflowTool {
+  connector_id: string;
+  connector_name: string;
+  name: string;
+  remote_name: string;
+  description: string;
+  mutating: boolean;
+}
+
+export interface WorkflowInputSpec {
+  type?: "string" | "number" | "boolean" | "date_range" | "file" | "json";
+  description?: string;
+  required?: boolean;
+  default?: unknown;
+}
+
 export interface WorkflowEdgeSpec {
+  id?: string | null;
   source: string;
   target: string;
   condition_label?: string | null;
+  edge_kind?: WorkflowEdgeKind;
+  max_iterations?: number;
+  stagnation_key?: string | null;
 }
 
 export interface WorkflowDSL {
   schema_version?: string;
   name: string;
   description?: string;
-  inputs?: Record<string, { type?: string; description?: string; required?: boolean; default?: unknown }>;
+  inputs?: Record<string, WorkflowInputSpec>;
+  state_schema?: Record<string, WorkflowStateFieldSpec>;
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
   budget?: {
-    max_total_tokens?: number;
-    max_wall_seconds?: number;
+    max_steps?: number;
+    max_tokens?: number;
+    max_duration_seconds?: number;
     max_parallel_nodes?: number;
   };
 }
@@ -1537,6 +1593,20 @@ export interface WorkflowItem {
   updated_at: string;
   validation?: WorkflowValidationReport;
   changes?: string[];
+  versions?: WorkflowVersionItem[];
+  schedules?: WorkflowScheduleItem[];
+  // Summary fields returned by GET /workflows (strictly separating definition, schedule, and run states)
+  definition_status?: "draft" | "published" | "archived";
+  node_count?: number;
+  schedule_status?: "active" | "paused" | "none";
+  trigger_type?: "manual" | "schedule";
+  cron_expr?: string | null;
+  next_run_at?: string | null;
+  latest_run_id?: string | null;
+  latest_run_status?: WorkflowRunStatus | null;
+  latest_run_at?: string | null;
+  active_run_count?: number;
+  waiting_human_count?: number;
 }
 
 export interface WorkflowVersionItem {
@@ -1622,6 +1692,13 @@ export function workflowsApi(session: AuthSession) {
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ workspace_id: session.workspaceId, ...body }),
       }),
+    tools: (workflowId: string) => jsonRequest<WorkflowTool[]>(`${root}/${workflowId}/tools`, { headers }),
+    validate: (workflowId: string) =>
+      jsonRequest<WorkflowValidationReport>(`${root}/${workflowId}/validate`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: "{}",
+      }),
     updateDraft: (workflowId: string, dsl: WorkflowDSL) =>
       jsonRequest<WorkflowItem>(`${root}/${workflowId}/draft`, {
         method: "PUT",
@@ -1639,11 +1716,19 @@ export function workflowsApi(session: AuthSession) {
     listVersions: (workflowId: string) =>
       jsonRequest<WorkflowVersionItem[]>(`${root}/${workflowId}/versions`, { headers }),
     archive: (workflowId: string, archived = true) =>
-      jsonRequest<WorkflowItem>(`${root}/${workflowId}/archive`, {
+      jsonRequest<WorkflowItem>(`${root}/${workflowId}/archive?archived=${archived ? "true" : "false"}`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ archived }),
       }),
+    ensureConversation: (workflowId: string) =>
+      jsonRequest<{ workflow_id: string; conversation_id: string; branch_id: string }>(
+        `${root}/${workflowId}/conversation`,
+        {
+          method: "POST",
+          headers,
+        },
+      ),
     startRun: (
       workflowId: string,
       body: { trigger_type?: "manual" | "test"; version_id?: string | null; inputs?: Record<string, unknown>; execute_inline?: boolean } = {},
@@ -1660,7 +1745,7 @@ export function workflowsApi(session: AuthSession) {
     respondReview: (
       workflowRunId: string,
       nodeId: string,
-      body: { approved: boolean; comment?: string; values?: Record<string, unknown>; execute_inline?: boolean },
+      body: { approved: boolean; action?: "submit" | "approve" | "reject" | "skip"; comment?: string; values?: Record<string, unknown>; execute_inline?: boolean },
     ) =>
       jsonRequest<WorkflowRunItem>(`${API_BASE}/workflow-runs/${workflowRunId}/nodes/${nodeId}/respond`, {
         method: "POST",
@@ -1751,6 +1836,14 @@ export interface GroupItem {
   created_by: string;
   created_at: string;
   updated_at: string;
+  // Real backend summary fields returned by GET /groups
+  agent_count?: number;
+  member_count?: number;
+  last_message_preview?: string | null;
+  last_message_sender?: string | null;
+  last_activity_at?: string;
+  running_agent_count?: number;
+  waiting_action_count?: number;
 }
 
 export interface GroupMemberItem {
@@ -1853,6 +1946,32 @@ export interface GroupTaskItem {
   max_depth: number;
   run_id: string | null;
   error_message: string | null;
+  latest_summary?: string | null;
+  has_trace?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupTaskTraceStep {
+  id: string;
+  kind: string;
+  status: string;
+  summary: string;
+  timestamp?: string | null;
+  duration_ms?: number | null;
+  search_kind?: string;
+  source_count?: number;
+}
+
+export interface GroupTaskTraceDetail {
+  task_id: string;
+  group_id: string;
+  run_id: string | null;
+  status: GroupTaskStatus;
+  error_message: string | null;
+  latest_summary: string | null;
+  has_trace: boolean;
+  steps: GroupTaskTraceStep[];
   created_at: string;
   updated_at: string;
 }
@@ -1932,8 +2051,26 @@ export function groupsApi(session: AuthSession) {
     removeAgent: (groupId: string, agentId: string) =>
       jsonRequest<void>(`${root}/${groupId}/agents/${agentId}`, { method: "DELETE", headers }),
     messages: (groupId: string) => jsonRequest<GroupMessageItem[]>(`${root}/${groupId}/messages`, { headers }),
-    tasks: (groupId: string, limit = 80) =>
-      jsonRequest<GroupTaskItem[]>(`${root}/${groupId}/tasks?limit=${limit}`, { headers }),
+    tasks: (groupId: string, limit = 30, offset = 0) =>
+      jsonRequest<GroupTaskItem[]>(`${root}/${groupId}/tasks?limit=${limit}&offset=${offset}`, { headers }),
+    tasksPage: async (
+      groupId: string,
+      limit = 30,
+      offset = 0,
+    ): Promise<{ items: GroupTaskItem[]; hasMore: boolean }> => {
+      const resp = await fetch(`${root}/${groupId}/tasks?limit=${limit}&offset=${offset}`, { headers });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        throw new Error(text || `HTTP ${resp.status}`);
+      }
+      const items = (await resp.json()) as GroupTaskItem[];
+      const hasMore = resp.headers.get("X-Has-More") === "true";
+      return { items: Array.isArray(items) ? items : [], hasMore };
+    },
+    taskTrace: (groupId: string, taskId: string) =>
+      jsonRequest<GroupTaskTraceDetail>(`${root}/${groupId}/tasks/${encodeURIComponent(taskId)}/trace`, {
+        headers,
+      }),
     stopTasks: (groupId: string) =>
       jsonRequest<GroupTaskItem[]>(`${root}/${groupId}/tasks/stop`, {
         method: "POST",

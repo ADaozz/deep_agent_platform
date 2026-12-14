@@ -67,8 +67,11 @@ export function SettingsModal({
     settings.defaultPermissionMode === DEFAULT_USER_SETTINGS.defaultPermissionMode;
 
   return (
-    <div className="min-w-0 w-full space-y-4" data-testid="settings-modal">
-      <div className="flex items-center gap-2 pr-8">
+    <div
+      className="flex h-[min(74dvh,600px)] min-w-0 w-full flex-col gap-4"
+      data-testid="settings-modal"
+    >
+      <div className="flex shrink-0 items-center gap-2 pr-8">
         <Settings className="size-4 text-muted-foreground" />
         <h2 className="text-base font-semibold">设置</h2>
       </div>
@@ -76,7 +79,7 @@ export function SettingsModal({
       <div
         role="tablist"
         aria-label="设置分组"
-        className="grid grid-cols-2 gap-1 rounded-xl bg-black/[0.06] p-1 text-xs font-medium dark:bg-muted sm:grid-cols-4"
+        className="grid shrink-0 grid-cols-2 gap-1 rounded-xl bg-black/[0.06] p-1 text-xs font-medium dark:bg-muted sm:grid-cols-4"
       >
         {TABS.map(({ id, label, icon: Icon }) => (
           <button
@@ -98,6 +101,7 @@ export function SettingsModal({
         ))}
       </div>
 
+      <div className="min-h-0 flex-1 overflow-y-auto pr-1">
       {tab === "defaults" && (
         <div role="tabpanel" className="space-y-3">
           <div className="flex items-center justify-between gap-4 rounded-xl border border-border/80 px-3.5 py-3">
@@ -283,6 +287,7 @@ export function SettingsModal({
           {advTab === "models" ? <ModelsPanel session={session} /> : <CredentialsPanel session={session} />}
         </div>
       )}
+      </div>
     </div>
   );
 }

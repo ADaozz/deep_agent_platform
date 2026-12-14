@@ -48,7 +48,7 @@ describe("MessageActionBar", () => {
     expect(screen.getByRole("button", { name: "复制消息" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "从此创建分支" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
-    expect(screen.getByText("12-10 17:03")).toHaveClass("text-[11px]");
+    expect(screen.getByText("12-10 17:03")).toHaveClass("text-[13px]");
   });
 
   it("renders copy, persistent fork, and more menu for assistant messages without inline tokens or copy-link", async () => {

@@ -1,0 +1,538 @@
+"use client";
+
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  Archive,
+  ArchiveRestore,
+  Clock,
+  Loader2,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Workflow,
+  X,
+} from "lucide-react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+
+import {
+  type AuthSession,
+  type WorkflowDSL,
+  type WorkflowItem,
+  workflowsApi,
+} from "@/lib/api";
+import {
+  formatRelativeActivity,
+  getListViewMemory,
+  setListViewMemory,
+} from "@/lib/navigation";
+import { workflowStatusMeta } from "./WorkflowCard";
+
+type WorkflowFilter = "all" | "active" | "published" | "draft" | "archived";
+
+function isForbiddenError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b403\b|forbidden|permission|权限/i.test(msg);
+}
+
+function buildStarterWorkflowDsl(name: string, description: string): WorkflowDSL {
+  return {
+    schema_version: "1.0",
+    name,
+    description,
+    nodes: [
+      { id: "n_input", type: "input", title: "输入" },
+      {
+        id: "n_llm",
+        type: "llm",
+        title: "LLM 处理",
+        instruction: description || "根据输入完成自动化任务并输出清晰结果。",
+      },
+      { id: "n_output", type: "output", title: "成果输出", artifact_type: "markdown" },
+    ],
+    edges: [
+      { source: "n_input", target: "n_llm" },
+      { source: "n_llm", target: "n_output" },
+    ],
+  };
+}
+
+function deriveDefinitionStatus(wf: WorkflowItem): "draft" | "published" | "archived" {
+  if (wf.definition_status) return wf.definition_status;
+  if (wf.archived) return "archived";
+  return wf.published_version_id ? "published" : "draft";
+}
+
+function formatScheduleBrief(wf: WorkflowItem): string {
+  const status = wf.schedule_status ?? "none";
+  if (status === "active") {
+    if (wf.next_run_at) {
+      const d = new Date(wf.next_run_at);
+      if (!Number.isNaN(d.getTime())) {
+        const pad = (n: number) => String(n).padStart(2, "0");
+        return `定时运行 · 下次 ${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+    }
+    return wf.cron_expr ? `定时运行 · ${wf.cron_expr}` : "定时运行";
+  }
+  if (status === "paused") {
+    return wf.cron_expr ? `定时已暂停 · ${wf.cron_expr}` : "定时已暂停";
+  }
+  return "手动触发";
+}
+
+export function WorkflowsHomeView({
+  session,
+  pinnedWorkflowIds,
+  onTogglePin,
+  onSelectWorkflow,
+}: {
+  session: AuthSession;
+  pinnedWorkflowIds: readonly string[];
+  onTogglePin: (workflowId: string) => void;
+  onSelectWorkflow: (workflowId: string, options?: { initialPrompt?: string }) => void;
+}) {
+  const queryClient = useQueryClient();
+  const memoryKey = `workflows:${session.tenantId}:${session.principalId}`;
+  const initialMemory = useMemo(() => getListViewMemory(memoryKey, "all"), [memoryKey]);
+
+  const [query, setQuery] = useState(initialMemory.query);
+  const [filter, setFilter] = useState<WorkflowFilter>(
+    initialMemory.filter === "active" ||
+      initialMemory.filter === "published" ||
+      initialMemory.filter === "draft" ||
+      initialMemory.filter === "archived"
+      ? initialMemory.filter
+      : "all",
+  );
+  const [creating, setCreating] = useState(false);
+  const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const restoredScrollRef = useRef(false);
+
+  const {
+    data: workflows = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
+    queryKey: ["workflows-list-all", session.tenantId, session.principalId, session.workspaceId],
+    queryFn: () => workflowsApi(session).list(true),
+    refetchInterval: 8000,
+  });
+
+  useLayoutEffect(() => {
+    if (restoredScrollRef.current || isLoading) return;
+    restoredScrollRef.current = true;
+    const el = scrollRef.current;
+    if (el && initialMemory.scrollTop > 0) {
+      el.scrollTop = initialMemory.scrollTop;
+    }
+  }, [isLoading, initialMemory.scrollTop]);
+
+  useEffect(() => {
+    setListViewMemory(memoryKey, {
+      query,
+      filter,
+      scrollTop: scrollRef.current?.scrollTop ?? initialMemory.scrollTop,
+    });
+  }, [memoryKey, query, filter, initialMemory.scrollTop]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedWorkflowIds), [pinnedWorkflowIds]);
+
+  const counts = useMemo(() => {
+    let all = 0;
+    let active = 0;
+    let published = 0;
+    let draft = 0;
+    let archived = 0;
+    for (const wf of workflows) {
+      const defStatus = deriveDefinitionStatus(wf);
+      if (defStatus === "archived") {
+        archived += 1;
+        continue;
+      }
+      all += 1;
+      if (defStatus === "published") published += 1;
+      else draft += 1;
+      if ((wf.active_run_count ?? 0) > 0 || (wf.waiting_human_count ?? 0) > 0) {
+        active += 1;
+      }
+    }
+    return { all, active, published, draft, archived };
+  }, [workflows]);
+
+  const filteredWorkflows = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = workflows.filter((wf) => {
+      const defStatus = deriveDefinitionStatus(wf);
+      if (filter === "archived") {
+        if (defStatus !== "archived") return false;
+      } else {
+        if (defStatus === "archived") return false;
+        if (filter === "published" && defStatus !== "published") return false;
+        if (filter === "draft" && defStatus !== "draft") return false;
+        if (filter === "active" && (wf.active_run_count ?? 0) === 0 && (wf.waiting_human_count ?? 0) === 0) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return `${wf.name} ${wf.description || ""}`.toLowerCase().includes(q);
+    });
+
+    return [...list].sort((a, b) => {
+      if (filter !== "archived") {
+        const aPin = pinnedSet.has(a.workflow_id) ? 1 : 0;
+        const bPin = pinnedSet.has(b.workflow_id) ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        const aActive = (a.waiting_human_count ?? 0) > 0 || (a.active_run_count ?? 0) > 0 ? 1 : 0;
+        const bActive = (b.waiting_human_count ?? 0) > 0 || (b.active_run_count ?? 0) > 0 ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+      }
+      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+    });
+  }, [workflows, filter, query, pinnedSet]);
+
+  const handleCreateWorkflow = async (naturalDescription?: string) => {
+    if (creating) return;
+    setCreating(true);
+    setActionError(null);
+    const cleanPrompt = (naturalDescription ?? "").trim();
+    const title = cleanPrompt
+      ? cleanPrompt.replace(/\s+/g, " ").slice(0, 22) + (cleanPrompt.length > 22 ? "…" : "")
+      : `新建工作流 ${new Date().getMonth() + 1}/${new Date().getDate()}`;
+    try {
+      const created = await workflowsApi(session).create({
+        dsl: buildStarterWorkflowDsl(title, cleanPrompt || "通过自然语言描述步骤，自动构建可执行工作流"),
+      });
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
+      ]);
+      onSelectWorkflow(created.workflow_id, cleanPrompt ? { initialPrompt: cleanPrompt } : undefined);
+    } catch (err) {
+      setActionError(
+        isForbiddenError(err)
+          ? "当前空间无权创建工作流。"
+          : err instanceof Error
+            ? err.message
+            : "创建工作流失败，请稍后重试",
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleToggleArchive = async (e: React.MouseEvent, wf: WorkflowItem) => {
+    e.stopPropagation();
+    if (mutatingId) return;
+    setMutatingId(wf.workflow_id);
+    setActionError(null);
+    try {
+      await workflowsApi(session).archive(wf.workflow_id, !wf.archived);
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
+      ]);
+    } catch (err) {
+      setActionError(
+        isForbiddenError(err)
+          ? "仅工作流创建者或管理员可归档/恢复该工作流。"
+          : err instanceof Error
+            ? err.message
+            : "操作失败，请稍后重试",
+      );
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  return (
+    <section
+      ref={scrollRef}
+      data-testid="workflows-home-view"
+      onScroll={(e) => {
+        setListViewMemory(memoryKey, {
+          query,
+          filter,
+          scrollTop: e.currentTarget.scrollTop,
+        });
+      }}
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-8 sm:py-9"
+    >
+      <div className="mx-auto flex w-full max-w-[900px] flex-col">
+        {/* Header: Title + Single Primary Action */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">工作流</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              用自然语言描述目标与步骤，沉淀为可试运行、可定时调度的自动化流程
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="workflows-home-create-btn"
+            disabled={creating}
+            onClick={() => void handleCreateWorkflow()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-neutral-900 px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
+          >
+            {creating ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+            <span>新建工作流</span>
+          </button>
+        </div>
+
+        {/* Search + Lightweight Filters */}
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="relative flex-1 sm:max-w-sm">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索工作流名称或描述…"
+              aria-label="搜索工作流"
+              className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setQuery("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 text-xs" role="tablist" aria-label="工作流筛选">
+            {(
+              [
+                { id: "all", label: `全部${counts.all > 0 ? ` (${counts.all})` : ""}` },
+                { id: "active", label: `进行中${counts.active > 0 ? ` (${counts.active})` : ""}` },
+                { id: "published", label: `已发布${counts.published > 0 ? ` (${counts.published})` : ""}` },
+                { id: "draft", label: `草稿${counts.draft > 0 ? ` (${counts.draft})` : ""}` },
+                { id: "archived", label: `已归档${counts.archived > 0 ? ` (${counts.archived})` : ""}` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={filter === tab.id}
+                onClick={() => setFilter(tab.id)}
+                className={`cursor-pointer rounded-full px-3 py-1.5 font-medium transition-colors ${
+                  filter === tab.id
+                    ? "bg-foreground/10 text-foreground"
+                    : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {actionError && (
+          <div
+            role="alert"
+            className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>{actionError}</span>
+            <button type="button" onClick={() => setActionError(null)} aria-label="关闭提示">
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* List Body */}
+        <div className="mt-5">
+          {isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-20 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              <span>正在加载工作流…</span>
+            </div>
+          ) : isError ? (
+            <div
+              role="alert"
+              className="flex flex-col items-center justify-center rounded-2xl border border-border/70 bg-background/60 px-6 py-16 text-center"
+            >
+              {isForbiddenError(error) ? (
+                <>
+                  <ShieldAlert className="size-7 text-muted-foreground/70" />
+                  <p className="mt-3 text-sm font-medium text-foreground">暂无权限查看工作流</p>
+                  <p className="mt-1 text-xs text-muted-foreground">请确认当前空间权限后重试。</p>
+                </>
+              ) : (
+                <>
+                  <AlertCircle className="size-7 text-rose-500/80" />
+                  <p className="mt-3 text-sm font-medium text-foreground">无法加载工作流列表</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {error instanceof Error ? error.message : "请检查网络连接后重试"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void refetch()}
+                    className="mt-4 rounded-full border border-border bg-background px-3.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                  >
+                    重试
+                  </button>
+                </>
+              )}
+            </div>
+          ) : filteredWorkflows.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border/80 bg-background/40 px-6 py-16 text-center">
+              <Workflow className="size-7 text-muted-foreground/50" />
+              <p className="mt-3 text-sm font-medium text-foreground">
+                {query.trim()
+                  ? "未找到匹配的工作流"
+                  : filter === "active"
+                    ? "当前没有运行中或待处理的工作流"
+                    : filter === "published"
+                      ? "暂无已发布工作流"
+                      : filter === "draft"
+                        ? "暂无工作流草稿"
+                        : filter === "archived"
+                          ? "暂无已归档工作流"
+                          : "还没有工作流"}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {query.trim()
+                  ? "尝试更换关键词或切换筛选条件。"
+                  : "直接在上方输入一句话描述，即可自动生成并编辑专属工作流。"}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
+              {filteredWorkflows.map((wf) => {
+                const isPinned = pinnedSet.has(wf.workflow_id);
+                const defStatus = deriveDefinitionStatus(wf);
+                const nodeCount = wf.node_count ?? (wf.draft_dsl?.nodes?.length ?? 0);
+                const scheduleBrief = formatScheduleBrief(wf);
+                const waitingCount = wf.waiting_human_count ?? 0;
+                const activeCount = wf.active_run_count ?? 0;
+                const latestRunInfo = wf.latest_run_status ? workflowStatusMeta(wf.latest_run_status) : null;
+                const latestRunTime = formatRelativeActivity(wf.latest_run_at);
+
+                return (
+                  <div
+                    key={wf.workflow_id}
+                    data-testid={`workflow-list-item-${wf.workflow_id}`}
+                    data-definition-status={defStatus}
+                    data-schedule-status={wf.schedule_status ?? "none"}
+                    data-latest-run-status={wf.latest_run_status ?? "none"}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelectWorkflow(wf.workflow_id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectWorkflow(wf.workflow_id);
+                      }
+                    }}
+                    className="group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-foreground/[0.03] focus-visible:bg-foreground/[0.04] focus-visible:outline-none"
+                  >
+                    <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-foreground/[0.05] text-foreground/75">
+                      <Workflow className="size-4" />
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="truncate text-[15px] font-medium text-foreground">{wf.name}</span>
+                        {isPinned && !wf.archived && (
+                          <Pin aria-label="已置顶" className="size-3 shrink-0 text-muted-foreground/70" />
+                        )}
+                        {/* Definition status (distinct from schedule & run status) */}
+                        <span className="text-[11px] text-muted-foreground">
+                          {defStatus === "archived"
+                            ? "已归档"
+                            : defStatus === "published"
+                              ? `已发布 v${wf.latest_version_num}`
+                              : "草稿"}
+                        </span>
+                        {/* Lightweight active / waiting hint ONLY when active */}
+                        {waitingCount > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                            <ShieldCheck className="size-3.5" />
+                            <span>等待人工处理</span>
+                          </span>
+                        ) : activeCount > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                            <Loader2 className="size-3 animate-spin" />
+                            <span>执行中</span>
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                        {wf.description || "暂无描述"}
+                      </p>
+
+                      {/* Metadata line: Node count · Schedule/Trigger status · Latest run status & time */}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground/80">
+                        <span>{nodeCount} 个节点</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1">
+                          {wf.schedule_status === "active" && <Clock className="size-3 text-indigo-500/80" />}
+                          {scheduleBrief}
+                        </span>
+                        {latestRunInfo && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className={latestRunInfo.tone}>
+                              最近执行：{latestRunInfo.label}
+                              {latestRunTime ? ` (${latestRunTime})` : ""}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100">
+                        {!wf.archived && (
+                          <button
+                            type="button"
+                            title={isPinned ? "取消置顶" : "置顶到侧边栏"}
+                            aria-label={isPinned ? `取消置顶 ${wf.name}` : `置顶 ${wf.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onTogglePin(wf.workflow_id);
+                            }}
+                            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            {isPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          title={wf.archived ? "恢复工作流" : "归档工作流"}
+                          aria-label={wf.archived ? `恢复 ${wf.name}` : `归档 ${wf.name}`}
+                          disabled={mutatingId === wf.workflow_id}
+                          onClick={(e) => void handleToggleArchive(e, wf)}
+                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+                        >
+                          {wf.archived ? (
+                            <ArchiveRestore className="size-3.5" />
+                          ) : (
+                            <Archive className="size-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

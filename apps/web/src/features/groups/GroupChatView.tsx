@@ -2,7 +2,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowDown,
+  ArrowLeft,
   ArrowUp,
   AtSign,
   Bot,
@@ -31,12 +31,16 @@ import {
 import { VoiceAttachment, isAudioAttachment } from "@/components/chat/VoiceAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import type { CitationRef } from "@/components/citation/types";
+import { ScrollToBottomButton } from "@/components/ui/scroll-to-bottom-button";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { VoiceNoteGroup } from "@/components/ui/voice-note";
-import { buildAgentToneMap, getAgentAvatarTone } from "@/features/groups/agentAvatar";
+import {
+  type AgentAvatarTone,
+  buildParticipantToneMap,
+  getAgentAvatarTone,
+} from "@/features/groups/agentAvatar";
 import {
   ACTIVE_TASK_STATUSES,
-  type EnrichedGroupActivity,
   GroupActivityPanel,
 } from "@/features/groups/GroupActivityPanel";
 import {
@@ -85,7 +89,11 @@ function classifyMentionKind(
   return "team";
 }
 
-function getMentionClassName(kind: MentionSemanticKind, onSkyBubble: boolean): string {
+function getMentionClassName(
+  kind: MentionSemanticKind,
+  onSkyBubble: boolean,
+  memberTone?: AgentAvatarTone | null,
+): string {
   if (onSkyBubble) {
     switch (kind) {
       case "all":
@@ -99,12 +107,14 @@ function getMentionClassName(kind: MentionSemanticKind, onSkyBubble: boolean): s
   }
   switch (kind) {
     case "all":
-      return "inline cursor-pointer font-semibold text-amber-600 transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60 dark:text-amber-400";
+      return "inline cursor-pointer font-semibold text-amber-600/90 transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60 dark:text-amber-300/90";
     case "team":
-      return "inline cursor-pointer font-semibold text-emerald-600 transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60 dark:text-emerald-400";
+      return "inline cursor-pointer font-semibold text-emerald-600/90 transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-400/60 dark:text-emerald-300/90";
     case "member":
     default:
-      return "inline cursor-pointer font-semibold text-sky-600 transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400/60 dark:text-sky-400";
+      return `inline cursor-pointer font-semibold transition-colors hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring/50 ${
+        memberTone ? memberTone.mentionClass : "text-sky-600/90 dark:text-sky-300/90"
+      }`;
   }
 }
 
@@ -114,6 +124,7 @@ function renderTextWithMentions(
     onSkyBubble: boolean;
     agents: readonly GroupAgentItem[];
     members: readonly GroupMemberItem[];
+    toneMap: ReadonlyMap<string, AgentAvatarTone>;
     groupName?: string;
     onSelectMention: (name: string) => void;
   },
@@ -124,17 +135,20 @@ function renderTextWithMentions(
     if (part.startsWith("@") && part.length > 1) {
       const targetName = part.slice(1);
       const kind = classifyMentionKind(targetName, options.agents, options.members, options.groupName);
+      const memberTone =
+        kind === "member" ? getAgentAvatarTone(targetName.replace(/\s+/g, "").toLowerCase(), options.toneMap) : null;
       return (
         <button
           key={`mention-${idx}-${targetName}`}
           type="button"
           data-mention={targetName}
           data-mention-kind={kind}
+          data-mention-tone={memberTone?.id}
           onClick={(e) => {
             e.stopPropagation();
             options.onSelectMention(targetName);
           }}
-          className={getMentionClassName(kind, options.onSkyBubble)}
+          className={getMentionClassName(kind, options.onSkyBubble, memberTone)}
         >
           {part}
         </button>
@@ -214,6 +228,7 @@ export function GroupChatView({
   session,
   groupId,
   onOpenDrawer,
+  onBackToGroups,
   onOpenModelSettings,
   onInspectRun,
   onSelectCitation,
@@ -221,6 +236,7 @@ export function GroupChatView({
   session: AuthSession;
   groupId: string;
   onOpenDrawer: () => void;
+  onBackToGroups?: () => void;
   onOpenModelSettings?: () => void;
   onInspectRun?: (runId: string) => void;
   onSelectCitation: (citation: CitationRef, siblings: CitationRef[]) => void;
@@ -230,8 +246,11 @@ export function GroupChatView({
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const composerRef = useRef<HTMLFormElement | null>(null);
   const [activityPanelOpen, setActivityPanelOpen] = useState(false);
   const [hasUnreadNewMessages, setHasUnreadNewMessages] = useState(false);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorIsModelMissing, setErrorIsModelMissing] = useState(false);
   const [replyTo, setReplyTo] = useState<GroupMessageItem | null>(null);
@@ -253,7 +272,9 @@ export function GroupChatView({
     name: string;
     kind: "agent" | "user" | "team" | "all";
     subtitle: string;
+    modelId?: string;
     isDefault?: boolean;
+    anchor?: "header" | "mention";
   } | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -264,6 +285,7 @@ export function GroupChatView({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const prevMessageCountRef = useRef<number | null>(null);
+  const initialScrolledGroupRef = useRef<string | null>(null);
 
   const queryKey = useMemo(
     () => ["group-messages", session.tenantId, groupId] as const,
@@ -275,9 +297,16 @@ export function GroupChatView({
     [session.tenantId, groupId],
   );
 
-  const { data: detail, isLoading: detailLoading } = useQuery({
+  const {
+    data: detail,
+    isLoading: detailLoading,
+    isError: detailError,
+    error: detailErrObj,
+    refetch: refetchDetail,
+  } = useQuery({
     queryKey: ["group-detail", session.tenantId, groupId],
     queryFn: () => groupsApi(session).detail(groupId),
+    retry: false,
   });
 
   const {
@@ -290,13 +319,42 @@ export function GroupChatView({
     refetchInterval: 4000,
   });
 
-  const { data: tasks = [], refetch: refetchTasks } = useQuery<GroupTaskItem[]>({
+  const [extraTasks, setExtraTasks] = useState<GroupTaskItem[]>([]);
+  const [extraHasMore, setExtraHasMore] = useState<boolean | null>(null);
+  const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
+
+  const { data: tasksPage, refetch: refetchTasks } = useQuery<{ items: GroupTaskItem[]; hasMore: boolean }>({
     queryKey: tasksQueryKey,
-    queryFn: () => groupsApi(session).tasks(groupId, 80),
+    queryFn: () => groupsApi(session).tasksPage(groupId, 30, 0),
     refetchInterval: 4000,
   });
 
-  // Real-time SSE subscription for messages, reactions, and agent task lifecycle events.
+  const tasks = useMemo(() => {
+    const first = tasksPage?.items ?? [];
+    if (extraTasks.length === 0) return first;
+    const seen = new Set(first.map((t) => t.task_id));
+    return [...first, ...extraTasks.filter((t) => !seen.has(t.task_id))];
+  }, [tasksPage?.items, extraTasks]);
+
+  const hasMoreTasks = extraHasMore ?? tasksPage?.hasMore ?? false;
+
+  const handleLoadMoreTasks = useCallback(async () => {
+    if (loadingMoreTasks) return;
+    setLoadingMoreTasks(true);
+    try {
+      const historyCount = tasks.filter((t) => !ACTIVE_TASK_STATUSES.has(t.status)).length;
+      const page = await groupsApi(session).tasksPage(groupId, 30, historyCount);
+      setExtraTasks((prev) => {
+        const seen = new Set(prev.map((t) => t.task_id));
+        return [...prev, ...page.items.filter((t) => !seen.has(t.task_id))];
+      });
+      setExtraHasMore(page.hasMore);
+    } finally {
+      setLoadingMoreTasks(false);
+    }
+  }, [loadingMoreTasks, tasks, session, groupId]);
+
+  // Real-time SSE subscription for messages, reactions, and agent task lifecycle/activity events.
   useEffect(() => {
     const ctrl = new AbortController();
     subscribeGroupEvents(
@@ -305,18 +363,23 @@ export function GroupChatView({
       () => {
         void refetchMessages();
         void refetchTasks();
+        void queryClient.invalidateQueries({ queryKey: ["group-task-trace", session.tenantId, groupId] });
       },
       ctrl.signal,
     );
     return () => ctrl.abort();
-  }, [session, groupId, refetchMessages, refetchTasks]);
+  }, [session, groupId, refetchMessages, refetchTasks, queryClient]);
 
-  // Reset scroll tracking when switching groups.
+  // Reset scroll tracking & pagination when switching groups.
   useEffect(() => {
     isNearBottomRef.current = true;
     prevMessageCountRef.current = null;
+    initialScrolledGroupRef.current = null;
+    setIsAwayFromBottom(false);
     setHasUnreadNewMessages(false);
     setActivityPanelOpen(false);
+    setExtraTasks([]);
+    setExtraHasMore(null);
   }, [groupId]);
 
   // Auto-grow single-line composer textarea as input wraps.
@@ -331,13 +394,26 @@ export function GroupChatView({
     const el = scrollContainerRef.current;
     if (!el) return;
     isNearBottomRef.current = true;
+    setIsAwayFromBottom(false);
     setHasUnreadNewMessages(false);
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: el.scrollHeight, behavior });
+    if (behavior === "smooth" && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
       el.scrollTop = el.scrollHeight;
     }
   }, []);
+
+  // Jump straight to the latest message when entering a historical group chat.
+  useEffect(() => {
+    if (messagesLoading || messages.length === 0) return;
+    if (initialScrolledGroupRef.current === groupId) return;
+    initialScrolledGroupRef.current = groupId;
+    scrollToLatest("auto");
+    const raf = window.requestAnimationFrame(() => {
+      scrollToLatest("auto");
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [groupId, messagesLoading, messages.length, scrollToLatest]);
 
   // Track new messages arriving: auto-follow if near bottom, else mark unread without forcing scroll.
   useEffect(() => {
@@ -359,10 +435,24 @@ export function GroupChatView({
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 72;
     isNearBottomRef.current = nearBottom;
+    setIsAwayFromBottom(!nearBottom);
     if (nearBottom) {
       setHasUnreadNewMessages(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!composerFocused) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (composerRef.current?.contains(target)) return;
+      if (target.closest("[data-group-floating-popover], [role='menu'], [role='listbox'], [role='dialog']")) return;
+      setComposerFocused(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [composerFocused]);
 
   // Close popovers & activity panel on outside click or Escape.
   useEffect(() => {
@@ -424,7 +514,17 @@ export function GroupChatView({
   const group = detail?.group;
   const members = detail?.members ?? [];
   const agents = detail?.agents ?? [];
-  const agentToneMap = useMemo(() => buildAgentToneMap(agents), [agents]);
+  const agentToneMap = useMemo(() => buildParticipantToneMap(agents, members), [agents, members]);
+  const otherHumanMembersCount = useMemo(
+    () => members.filter((m) => m.principal_id !== session.principalId).length,
+    [members, session.principalId],
+  );
+  const enabledAgentsCount = useMemo(
+    () => agents.filter((a) => a.enabled).length,
+    [agents],
+  );
+  // Identity display strategy depends on session participants, never on message speaker count.
+  const isOneOnOne = Boolean(detail) && otherHumanMembersCount === 0 && enabledAgentsCount <= 1;
 
   const handleOpenEmojiPicker = useCallback(
     (nodeId: string, triggerEl: HTMLElement | null) => {
@@ -549,6 +649,7 @@ export function GroupChatView({
           name: matchedAgent.name,
           kind: "agent",
           subtitle: matchedAgent.role_description || "持久化协作 Agent",
+          modelId: matchedAgent.model_id ?? undefined,
           isDefault: matchedAgent.is_default,
         });
         return;
@@ -575,6 +676,46 @@ export function GroupChatView({
       });
     },
     [agents, members, group?.name],
+  );
+
+  const handleInspectSender = useCallback(
+    (msg: GroupMessageItem) => {
+      const isAgentSender = msg.sender_kind === "agent" || msg.role === "assistant";
+      if (isAgentSender) {
+        const matchedAgent =
+          agents.find((a) => a.agent_id === msg.sender_id) ??
+          agents.find((a) => a.name === msg.sender_name);
+        setInspectedMention((cur) =>
+          cur?.nodeId === msg.node_id && cur.name === (matchedAgent?.name ?? msg.sender_name)
+            ? null
+            : {
+                nodeId: msg.node_id,
+                name: matchedAgent?.name ?? msg.sender_name,
+                kind: "agent",
+                subtitle: matchedAgent?.role_description || "群组协作 Agent",
+                modelId: matchedAgent?.model_id ?? undefined,
+                isDefault: matchedAgent?.is_default,
+                anchor: "header",
+              },
+        );
+        return;
+      }
+      const matchedMember =
+        members.find((m) => m.principal_id === msg.sender_id) ??
+        members.find((m) => m.display_name === msg.sender_name);
+      setInspectedMention((cur) =>
+        cur?.nodeId === msg.node_id && cur.name === (matchedMember?.display_name || msg.sender_name)
+          ? null
+          : {
+              nodeId: msg.node_id,
+              name: matchedMember?.display_name || msg.sender_name,
+              kind: "user",
+              subtitle: matchedMember?.email || (matchedMember?.role === "owner" ? "群主" : "群组成员"),
+              anchor: "header",
+            },
+      );
+    },
+    [agents, members],
   );
 
   const handleMentionSender = useCallback(
@@ -612,20 +753,26 @@ export function GroupChatView({
     e?.preventDefault();
     const text = input.trim();
     if ((!text && attachedFiles.length === 0) || sending) return;
+    const replyTarget = replyTo;
+    const filesToSend = attachedFiles;
+    // Clear composer immediately on submit so sent text never lingers while Agents execute.
+    setInput("");
+    setReplyTo(null);
+    setAttachedFiles([]);
+    setMentionQuery(null);
+    if (inputRef.current) {
+      inputRef.current.style.height = "auto";
+    }
     setSending(true);
     setError(null);
     setErrorIsModelMissing(false);
     try {
       const res = await groupsApi(session).postMessage(groupId, {
         content: text,
-        reply_to_node_id: replyTo?.node_id ?? null,
-        attachment_ids: attachedFiles.map((f) => f.file_id),
+        reply_to_node_id: replyTarget?.node_id ?? null,
+        attachment_ids: filesToSend.map((f) => f.file_id),
         trigger_agents: true,
       });
-      setInput("");
-      setReplyTo(null);
-      setAttachedFiles([]);
-      setMentionQuery(null);
       const failedTask = res.tasks?.find((t) => t.status === "FAILED" && t.error_message);
       if (failedTask?.error_message) {
         setErrorIsModelMissing(/model is not configured/i.test(failedTask.error_message));
@@ -636,6 +783,7 @@ export function GroupChatView({
       const msg = err instanceof Error ? err.message : "消息发送失败";
       setErrorIsModelMissing(/model is not configured/i.test(msg));
       setError(msg);
+      await refetchMessages();
     } finally {
       setSending(false);
     }
@@ -661,20 +809,6 @@ export function GroupChatView({
     }
   };
 
-  const handleSelectActivity = useCallback(
-    (activity: EnrichedGroupActivity) => {
-      setActivityPanelOpen(false);
-      if (activity.targetNodeId && msgRefs.current.has(activity.targetNodeId)) {
-        handleJumpToMessage(activity.targetNodeId);
-        return;
-      }
-      if (activity.task.run_id && onInspectRun) {
-        onInspectRun(activity.task.run_id);
-      }
-    },
-    [handleJumpToMessage, onInspectRun],
-  );
-
   if (detailLoading && !group) {
     return (
       <div className="grid flex-1 place-items-center text-sm text-muted-foreground">
@@ -683,57 +817,102 @@ export function GroupChatView({
     );
   }
 
+  if (detailError && !group) {
+    const rawMsg = detailErrObj instanceof Error ? detailErrObj.message : "无法加载群聊";
+    const isForbidden = /\b403\b|forbidden|permission|not a member|权限/i.test(rawMsg);
+    return (
+      <div
+        role="alert"
+        data-testid="group-detail-error"
+        className="flex flex-1 flex-col items-center justify-center px-6 text-center"
+      >
+        <Users className="size-8 text-muted-foreground/50" />
+        <p className="mt-3 text-sm font-medium text-foreground">
+          {isForbidden ? "你没有权限访问此群聊" : "群聊不存在或加载失败"}
+        </p>
+        <p className="mt-1 max-w-md text-xs text-muted-foreground">{rawMsg}</p>
+        <div className="mt-4 flex items-center gap-2">
+          {onBackToGroups && (
+            <button
+              type="button"
+              onClick={onBackToGroups}
+              className="rounded-full bg-neutral-900 px-4 py-1.5 text-xs font-medium text-white hover:opacity-90 dark:bg-neutral-100 dark:text-neutral-900"
+            >
+              返回群聊列表
+            </button>
+          )}
+          {!isForbidden && (
+            <button
+              type="button"
+              onClick={() => void refetchDetail()}
+              className="rounded-full border border-border bg-background px-3.5 py-1.5 text-xs text-foreground hover:bg-muted"
+            >
+              重试
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <section ref={containerRef} data-testid="group-chat-view" className="relative flex min-h-0 flex-1 overflow-hidden">
+    <section
+      ref={containerRef}
+      data-testid="group-chat-view"
+      data-chat-mode={isOneOnOne ? "one-on-one" : "multi"}
+      className="relative flex min-h-0 flex-1 overflow-hidden"
+    >
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {/* Dot-style Centered Sticky Group Title + Independent Top-Right Members Trigger */}
-      <div className="pointer-events-none sticky top-0 z-20 flex shrink-0 items-start px-3 pt-2.5 pb-1 sm:px-6">
-        {/* Centered Group Avatar + Compact Pill Title Button (aligned to unified 1000px chat container) */}
-        <div className="mx-auto flex w-full max-w-[1000px] justify-center">
-        <div className="pointer-events-auto flex flex-col items-center gap-1" data-group-activity-trigger>
-          <div className="flex items-center -space-x-1.5">
-            {agents.length > 0 ? (
-              agents.slice(0, 3).map((a) => {
-                const tone = getAgentAvatarTone(a.agent_id, agentToneMap);
-                return (
-                  <span
-                    key={a.agent_id}
-                    data-agent-tone={tone.id}
-                    className={`flex size-7 items-center justify-center rounded-full border-2 border-[#ebebeb] shadow-2xs dark:border-neutral-900 ${tone.avatarClass}`}
-                  >
-                    <Bot className="size-3.5" />
-                  </span>
-                );
-              })
-            ) : (
-              <span className="flex size-8 items-center justify-center rounded-full bg-white/90 text-foreground shadow-xs dark:bg-[#2c2c2e]">
-                <Users className="size-4" />
-              </span>
-            )}
+      {/* Dot-style Floating Header Overlay (zero solid bar, crisp above the top scroll edge fade) */}
+      <div
+        data-testid="group-floating-header"
+        className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start px-3 pt-3 pb-1.5 sm:px-6"
+      >
+        {onBackToGroups && (
+          <div className="pointer-events-auto absolute top-3 left-3 sm:left-6">
+            <button
+              type="button"
+              onClick={onBackToGroups}
+              aria-label="返回全部群聊"
+              data-testid="group-back-to-list"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              <ArrowLeft className="size-3.5" />
+              <span>群聊</span>
+            </button>
           </div>
+        )}
+        {/* Centered Dot Avatar + Transparent Group Name & Chevron (whole region toggles Activity Panel) */}
+        <div className="mx-auto flex w-full max-w-[1000px] justify-center">
           <button
             type="button"
             onClick={() => setActivityPanelOpen((cur) => !cur)}
             aria-expanded={activityPanelOpen}
             aria-label={`查看「${group?.name ?? "群组"}」活动汇总`}
             data-testid="group-title-activity-trigger"
-            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium shadow-xs backdrop-blur-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 ${
-              activityPanelOpen
-                ? "bg-white text-foreground ring-1 ring-black/10 dark:bg-[#363639] dark:text-white dark:ring-white/15"
-                : "bg-white/85 text-foreground/90 hover:bg-white dark:bg-[#2c2c2e]/85 dark:text-neutral-100 dark:hover:bg-[#363639]"
-            }`}
+            data-group-activity-trigger
+            className="pointer-events-auto group/gtitle flex cursor-pointer flex-col items-center gap-1.5 bg-transparent p-0 text-foreground transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent"
           >
-            <span className="max-w-[180px] truncate">{group?.name ?? "群组"}</span>
-            {runningAgentCount > 0 && (
-              <span className="size-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
-            )}
-            <ChevronRight
-              className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${
-                activityPanelOpen ? "rotate-90" : ""
-              }`}
+            <img
+              src="/group-dot-avatar.png"
+              alt=""
+              aria-hidden="true"
+              className="size-[68px] object-contain select-none"
             />
+            <span className="relative inline-flex items-center justify-center text-[15px] font-medium leading-tight tracking-tight text-foreground">
+              <span className="max-w-[220px] truncate text-center">{group?.name ?? "群组"}</span>
+              <span className="absolute left-full ml-0.5 inline-flex items-center gap-1">
+                {runningAgentCount > 0 && (
+                  <span className="size-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
+                )}
+                <ChevronRight
+                  className={`size-4 shrink-0 text-muted-foreground/60 transition-transform duration-150 group-hover/gtitle:text-muted-foreground ${
+                    activityPanelOpen ? "rotate-90" : ""
+                  }`}
+                />
+              </span>
+            </span>
           </button>
-        </div>
         </div>
 
         {/* Top-Right Stacked Member & Agent Avatars Button (independent panel positioning) */}
@@ -773,11 +952,21 @@ export function GroupChatView({
         </div>
       </div>
 
-      {/* Dots-style Instant Messaging Timeline */}
+      {/* Dots-style Instant Messaging Timeline with Top Vertical Scroll Edge Fade Mask */}
+      <div
+        data-testid="group-scroll-fade-mask"
+        className="min-h-0 flex-1 overflow-hidden"
+        style={{
+          WebkitMaskImage:
+            "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.08) 36px, rgba(0, 0, 0, 0.6) 84px, #000 120px)",
+          maskImage:
+            "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.08) 36px, rgba(0, 0, 0, 0.6) 84px, #000 120px)",
+        }}
+      >
       <div
         ref={scrollContainerRef}
         onScroll={handleTimelineScroll}
-        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-3 pb-10 sm:px-6"
+        className="size-full overflow-x-hidden overflow-y-auto px-3 pt-[128px] pb-12 sm:px-6"
         aria-label="群组消息"
       >
         <VoiceNoteGroup>
@@ -816,7 +1005,9 @@ export function GroupChatView({
               expandedReactionsNodeId === msg.node_id;
             const isBarForced = isPopoverOpen || activeActionNodeId === msg.node_id;
             const isHighlighted = highlightedNodeId === msg.node_id;
-            const agentTone = isAgent ? getAgentAvatarTone(msg.sender_id || msg.sender_name, agentToneMap) : null;
+            const memberTone = !isSelf
+              ? getAgentAvatarTone(msg.sender_id || msg.sender_name, agentToneMap)
+              : null;
 
             return (
               <React.Fragment key={msg.node_id}>
@@ -839,50 +1030,67 @@ export function GroupChatView({
                   data-testid={`group-msg-${msg.node_id}`}
                   data-sender-grouped={sameSenderRecent ? "true" : "false"}
                   data-highlighted={isHighlighted ? "true" : "false"}
-                  className={`group/gmsg flex gap-2.5 rounded-2xl transition-shadow ${
+                  className={`group/gmsg flex rounded-2xl transition-shadow ${
+                    isOneOnOne ? "gap-0" : "gap-2"
+                  } ${
                     isSelf ? "justify-end" : "justify-start"
                   } ${sameSenderRecent ? "mt-0.5" : "mt-3.5"} ${
                     isHighlighted ? "bg-sky-500/10 ring-2 ring-sky-500/50" : ""
                   }`}
                 >
-                  {/* Left Avatar for others & Agents (placeholder keeps alignment when grouped) */}
-                  {!isSelf && (
-                    <div className="w-8 shrink-0">
-                      {!sameSenderRecent &&
-                        (isAgent && agentTone ? (
-                          <div
-                            data-agent-tone={agentTone.id}
-                            className={`flex size-8 items-center justify-center rounded-full text-xs font-medium ${agentTone.avatarClass}`}
-                          >
-                            <Bot className="size-4" />
-                          </div>
-                        ) : (
-                          <UserAvatar
-                            name={msg.sender_name}
-                            principalId={msg.sender_id}
-                            currentUserPrincipalId={session.principalId}
-                            size="md"
-                          />
-                        ))}
+                  {/* Multi-party only: left compact avatar for other users & Agents (empty placeholder preserves alignment on grouped messages) */}
+                  {!isSelf && !isOneOnOne && (
+                    <div className="w-[26px] shrink-0 pt-0.5" data-testid={`group-msg-avatar-col-${msg.node_id}`}>
+                      {!sameSenderRecent && memberTone && (
+                        <button
+                          type="button"
+                          data-testid={`group-msg-avatar-${msg.node_id}`}
+                          data-agent-tone={memberTone.id}
+                          data-group-floating-popover
+                          aria-label={`查看 ${msg.sender_name} 成员信息`}
+                          onClick={() => handleInspectSender(msg)}
+                          className={`flex size-[26px] cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${memberTone.avatarClass}`}
+                        >
+                          {isAgent ? (
+                            <Bot className="size-3.5" />
+                          ) : msg.sender_avatar ? (
+                            <img
+                              src={msg.sender_avatar}
+                              alt={msg.sender_name}
+                              className="size-full rounded-full object-cover"
+                            />
+                          ) : (
+                            <span>{initials(msg.sender_name)}</span>
+                          )}
+                        </button>
+                      )}
                     </div>
                   )}
 
                   <div className={`flex max-w-[85%] flex-col ${isSelf ? "items-end" : "items-start"}`}>
-                    {/* Sender Header (only shown on first bubble in a consecutive run) */}
-                    {!isSelf && !sameSenderRecent && (
-                      <div className="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
-                        <span className="font-medium text-foreground/85">{msg.sender_name}</span>
-                        {isAgent && agentTone && (
-                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${agentTone.badgeClass}`}>
-                            Agent
-                          </span>
-                        )}
+                    {/* Multi-party only: sender name (low-saturation identity color) & weakened timestamp on first bubble of a run */}
+                    {!isSelf && !isOneOnOne && !sameSenderRecent && memberTone && (
+                      <div
+                        data-testid={`group-msg-sender-header-${msg.node_id}`}
+                        className="mb-1 flex items-center gap-1.5 px-1"
+                      >
+                        <button
+                          type="button"
+                          data-testid={`group-msg-sender-name-${msg.node_id}`}
+                          data-member-tone={memberTone.id}
+                          data-group-floating-popover
+                          onClick={() => handleInspectSender(msg)}
+                          className={`cursor-pointer text-[12.5px] font-medium leading-none transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:underline ${memberTone.nameClass}`}
+                        >
+                          {msg.sender_name}
+                        </button>
                         {msg.proactive && (
-                          <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                            主动汇报
-                          </span>
+                          <span className="text-[10px] text-muted-foreground/60">主动汇报</span>
                         )}
-                        <time dateTime={msg.created_at} className="tabular-nums opacity-55">
+                        <time
+                          dateTime={msg.created_at}
+                          className="text-[10px] tabular-nums text-muted-foreground/45"
+                        >
                           {formatShortTime(msg.created_at)}
                         </time>
                       </div>
@@ -1273,6 +1481,7 @@ export function GroupChatView({
                                     onSkyBubble: isSelf,
                                     agents,
                                     members,
+                                    toneMap: agentToneMap,
                                     groupName: group?.name,
                                     onSelectMention: (name) => handleInspectMention(msg.node_id, name),
                                   })}
@@ -1307,8 +1516,8 @@ export function GroupChatView({
                           aria-label="提及成员信息"
                           data-testid="group-mention-info-popover"
                           data-group-floating-popover
-                          className={`absolute top-full z-30 mt-1.5 w-60 rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-lg ${
-                            isSelf ? "right-0" : "left-0"
+                          className={`absolute z-30 w-60 rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-lg ${
+                            inspectedMention.anchor === "header" ? "top-0 left-0" : `top-full mt-1.5 ${isSelf ? "right-0" : "left-0"}`
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -1346,6 +1555,11 @@ export function GroupChatView({
                           <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
                             {inspectedMention.subtitle}
                           </p>
+                          {inspectedMention.modelId && (
+                            <p className="mt-1 truncate text-[10.5px] text-muted-foreground/75">
+                              模型：{inspectedMention.modelId}
+                            </p>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1377,38 +1591,37 @@ export function GroupChatView({
         </div>
         </VoiceNoteGroup>
       </div>
+      </div>
 
-      {/* Bottom ChatGPT-style Pill Composer + Floating Dynamic Execution Status Bubble */}
+      {/* Bottom ChatGPT-style Pill Composer + Floating Dynamic Execution Status / Scroll-to-Bottom Button */}
       <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6">
         <div className="relative mx-auto w-full max-w-[1000px]">
-          {/* Independent Floating Dynamic Status / Unread Bubble (zero layout shift) */}
+          {/* Circular Scroll-to-Bottom Button (when scrolled away from latest & no execution pill is shown) */}
+          <ScrollToBottomButton
+            visible={!isExecuting && (isAwayFromBottom || hasUnreadNewMessages)}
+            hasUnread={hasUnreadNewMessages}
+            onClick={() => scrollToLatest("smooth")}
+          />
+
+          {/* Independent Floating Dynamic Execution Status Bubble (zero layout shift) */}
           <div
             className={`pointer-events-none absolute bottom-full left-1/2 z-20 mb-2.5 -translate-x-1/2 transition-all duration-200 ${
-              isExecuting || hasUnreadNewMessages
+              isExecuting
                 ? "translate-y-0 scale-100 opacity-100"
                 : "translate-y-1 scale-95 opacity-0"
             }`}
           >
-            {(isExecuting || hasUnreadNewMessages) && (
+            {isExecuting && (
               <button
                 type="button"
                 data-testid="group-status-bubble"
                 onClick={() => scrollToLatest("smooth")}
                 className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.08] bg-white/95 px-3 py-1 text-xs font-medium text-foreground shadow-md backdrop-blur-md transition-transform hover:scale-[1.02] active:scale-95 dark:border-white/[0.1] dark:bg-[#2c2c2e]/95 dark:text-neutral-100"
               >
-                {isExecuting ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin text-sky-500" />
-                    <span>
-                      {runningAgentCount > 1 ? `${runningAgentCount} 个 Agent 执行中` : "执行中"}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <ArrowDown className="size-3.5 text-sky-500" />
-                    <span>回到最新消息</span>
-                  </>
-                )}
+                <Loader2 className="size-3.5 animate-spin text-sky-500" />
+                <span>
+                  {runningAgentCount > 1 ? `${runningAgentCount} 个 Agent 执行中` : "执行中"}
+                </span>
               </button>
             )}
           </div>
@@ -1559,124 +1772,178 @@ export function GroupChatView({
             }}
           />
 
-          {/* Compact Horizontal Pill Composer (unified with single-agent PromptBox) */}
-          <form
-            onSubmit={(e) => void handleSend(e)}
-            data-testid="group-pill-composer"
-            className="flex items-end gap-1.5 rounded-[28px] border border-black/[0.08] bg-white py-1.5 pr-2 pl-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.12)] transition-colors focus-within:border-black/[0.18] dark:border-white/[0.1] dark:bg-[#2a2a2d] dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)] dark:focus-within:border-white/[0.2]"
-          >
-            {/* Far-Left: Pure borderless/background-less SVG + Button with concise hover tooltip */}
-            <div className="group/gplus relative flex shrink-0 items-center pb-0.5">
-              <button
-                type="button"
-                title="添加附件或提及"
-                aria-label="添加附件或扩展功能"
-                aria-expanded={plusMenuOpen}
-                data-group-floating-popover
-                onClick={() => setPlusMenuOpen((v) => !v)}
-                className="inline-flex size-8 cursor-pointer items-center justify-center bg-transparent text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none"
-              >
-                {uploading ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-5" strokeWidth={1.75} />}
-              </button>
-              {!plusMenuOpen && (
-                <span
-                  role="tooltip"
-                  className="pointer-events-none absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-lg bg-popover px-2 py-1 text-[11px] text-popover-foreground opacity-0 shadow-md ring-1 ring-border/80 transition-opacity duration-150 group-hover/gplus:opacity-100"
-                >
-                  添加附件或提及
-                </span>
-              )}
-            </div>
-
-            {/* Middle: Auto-Growing Single-Line Textarea (never disabled while Agents run) */}
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={input}
-              onChange={(e) => handleInputChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  if (mentionQuery !== null && mentionCandidates.length > 0) {
-                    e.preventDefault();
-                    insertMention(mentionCandidates[0].name);
-                    return;
-                  }
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder="发送群组消息，输入 @ 提及成员或 Agent…"
-              className="max-h-36 min-h-9 flex-1 resize-none bg-transparent py-2 text-sm leading-5 text-foreground outline-none placeholder:text-muted-foreground/75"
-            />
-
-            {/* Right: Voice Input -> Send/Stop */}
-            <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
-              <VoiceRecorderButton
-                onRecorded={(file) => {
-                  const dt = typeof DataTransfer !== "undefined" ? new DataTransfer() : null;
-                  if (dt) {
-                    dt.items.add(file);
-                    void handleUploadFiles(dt.files);
-                  } else {
-                    void uploadLibraryFile(session, file)
-                      .then((uploaded) => setAttachedFiles((prev) => [...prev, uploaded]))
-                      .catch(() => setError("语音上传失败，请重试"));
+          {/* Compact Horizontal Pill Composer (layout & control sizing unified with PromptBox) */}
+          {(() => {
+            const composerExpanded =
+              composerFocused || plusMenuOpen || input.trim().length > 0 || attachedFiles.length > 0 || isExecuting;
+            return (
+              <form
+                ref={composerRef}
+                onSubmit={(e) => void handleSend(e)}
+                data-testid="group-pill-composer"
+                data-expanded={composerExpanded ? "true" : "false"}
+                onClick={(event) => {
+                  if (!composerExpanded) {
+                    setComposerFocused(true);
+                    if (!(event.target as HTMLElement | null)?.closest("button, [role='menu']")) {
+                      inputRef.current?.focus();
+                    }
                   }
                 }}
-              />
+                onFocusCapture={() => setComposerFocused(true)}
+                className={`relative flex w-full flex-wrap items-center rounded-[28px] border border-black/[0.08] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.12)] transition-all duration-200 focus-within:border-black/[0.18] dark:border-white/[0.1] dark:bg-[#2a2a2d] dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)] dark:focus-within:border-white/[0.2] ${
+                  composerExpanded ? "gap-x-1.5" : "min-h-[50px] cursor-text gap-1.5 py-1.5 pr-2 pl-2.5"
+                }`}
+              >
+                {/* Left / Bottom-Left: Pure borderless/background-less SVG + Button */}
+                <div
+                  className={`group/gplus relative flex shrink-0 items-center ${
+                    composerExpanded ? "order-2 pt-2.5 pb-2.5 pl-3" : "order-1"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    title="添加附件或提及"
+                    aria-label="添加附件或扩展功能"
+                    aria-expanded={plusMenuOpen}
+                    data-group-floating-popover
+                    onClick={() => {
+                      setComposerFocused(true);
+                      setPlusMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex size-8 cursor-pointer items-center justify-center bg-transparent text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none"
+                  >
+                    {uploading ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-5" strokeWidth={1.75} />}
+                  </button>
+                  {!plusMenuOpen && (
+                    <span
+                      role="tooltip"
+                      className="pointer-events-none absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-lg bg-popover px-2 py-1 text-[11px] text-popover-foreground opacity-0 shadow-md ring-1 ring-border/80 transition-opacity duration-150 group-hover/gplus:opacity-100"
+                    >
+                      添加附件或提及
+                    </span>
+                  )}
+                </div>
 
-              {isExecuting ? (
-                <>
-                  {(input.trim().length > 0 || attachedFiles.length > 0) && (
+                {/* Middle / Top Row: Auto-Growing Textarea (never disabled while Agents run) */}
+                <div
+                  className={
+                    composerExpanded
+                      ? "order-1 w-full px-4 pt-3.5"
+                      : "order-2 flex min-w-0 flex-1 items-center py-1"
+                  }
+                >
+                  <textarea
+                    ref={inputRef}
+                    rows={1}
+                    value={input}
+                    onChange={(e) => handleInputChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        if (mentionQuery !== null && mentionCandidates.length > 0) {
+                          e.preventDefault();
+                          insertMention(mentionCandidates[0].name);
+                          return;
+                        }
+                        e.preventDefault();
+                        void handleSend();
+                      }
+                    }}
+                    placeholder="发送群组消息，输入 @ 提及成员或 Agent…"
+                    className="block max-h-36 min-h-6 w-full resize-none bg-transparent text-[15px] leading-6 text-foreground outline-none placeholder:text-[#868593]"
+                  />
+                </div>
+
+                {composerExpanded && <div className="order-3 flex min-w-0 flex-1 items-center gap-1 pt-2.5 pb-2.5" />}
+
+                {/* Right / Bottom-Right: Voice Input -> Send/Stop (exact PromptBox alignment & 36px primary button) */}
+                <div
+                  className={`flex shrink-0 items-center gap-1.5 ${
+                    composerExpanded ? "order-4 pt-2.5 pr-3 pb-2.5" : "order-3"
+                  }`}
+                >
+                  <VoiceRecorderButton
+                    onRecorded={(file) => {
+                      const dt = typeof DataTransfer !== "undefined" ? new DataTransfer() : null;
+                      if (dt) {
+                        dt.items.add(file);
+                        void handleUploadFiles(dt.files);
+                      } else {
+                        void uploadLibraryFile(session, file)
+                          .then((uploaded) => setAttachedFiles((prev) => [...prev, uploaded]))
+                          .catch(() => setError("语音上传失败，请重试"));
+                      }
+                    }}
+                  />
+
+                  {isExecuting ? (
+                    <>
+                      {(input.trim().length > 0 || attachedFiles.length > 0) && (
+                        <button
+                          type="submit"
+                          aria-label="追加发送消息"
+                          title="追加发送消息"
+                          className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-neutral-900 text-white transition-opacity hover:opacity-90 dark:bg-neutral-100 dark:text-neutral-900"
+                        >
+                          <ArrowUp className="size-4" strokeWidth={2} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={stopping}
+                        onClick={() => void handleStopTasks()}
+                        aria-label="停止执行"
+                        title="停止执行"
+                        data-testid="group-stop-button"
+                        className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-[#2563eb] text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                      >
+                        <Square className="size-3 fill-current" />
+                      </button>
+                    </>
+                  ) : (
                     <button
                       type="submit"
-                      aria-label="追加发送消息"
-                      title="追加发送消息"
-                      className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-neutral-900 text-white transition-opacity hover:opacity-90 dark:bg-neutral-100 dark:text-neutral-900"
+                      disabled={!input.trim() && attachedFiles.length === 0}
+                      aria-label="发送群组消息"
+                      title="发送"
+                      className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-neutral-900 text-white transition-opacity hover:opacity-90 disabled:opacity-30 dark:bg-neutral-100 dark:text-neutral-900"
                     >
                       <ArrowUp className="size-4" strokeWidth={2} />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={stopping}
-                    onClick={() => void handleStopTasks()}
-                    aria-label="停止执行"
-                    title="停止执行"
-                    data-testid="group-stop-button"
-                    className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-[#2563eb] text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Square className="size-3 fill-current" />
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={!input.trim() && attachedFiles.length === 0}
-                  aria-label="发送群组消息"
-                  title="发送"
-                  className="flex size-8 cursor-pointer items-center justify-center rounded-full bg-neutral-900 text-white transition-opacity hover:opacity-90 disabled:opacity-30 dark:bg-neutral-100 dark:text-neutral-900"
-                >
-                  <ArrowUp className="size-4" strokeWidth={2} />
-                </button>
-              )}
-            </div>
-          </form>
+                </div>
+              </form>
+            );
+          })()}
         </div>
       </div>
       </div>
 
-      {/* Right-Side Group Activity Summary Panel (docked side-by-side on desktop, floating overlay on narrow screens) */}
+      {/* Independent Top-Right Floating Group Activity Panel (never squeezes chat content) */}
       {activityPanelOpen && (
-        <div className="absolute top-14 right-3 bottom-3 z-30 flex lg:static lg:top-auto lg:right-auto lg:bottom-auto lg:shrink-0 lg:py-2 lg:pr-2">
-          <GroupActivityPanel
-            tasks={tasks}
-            agents={agents}
-            messages={messages}
-            agentToneMap={agentToneMap}
-            onClose={() => setActivityPanelOpen(false)}
-            onSelectActivity={handleSelectActivity}
-          />
+        <div className="pointer-events-none absolute top-14 right-4 z-30 flex items-start">
+          <div className="pointer-events-auto">
+            <GroupActivityPanel
+              session={session}
+              groupId={groupId}
+              tasks={tasks}
+              hasMore={hasMoreTasks}
+              loadingMore={loadingMoreTasks}
+              onLoadMore={() => void handleLoadMoreTasks()}
+              agents={agents}
+              messages={messages}
+              agentToneMap={agentToneMap}
+              onJumpToMessage={(nodeId) => {
+                setActivityPanelOpen(false);
+                handleJumpToMessage(nodeId);
+              }}
+              onReplyToMessage={(msg) => {
+                setActivityPanelOpen(false);
+                handleStartReply(msg);
+              }}
+              onInspectRun={onInspectRun}
+            />
+          </div>
         </div>
       )}
     </section>

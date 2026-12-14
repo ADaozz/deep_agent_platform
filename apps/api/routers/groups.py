@@ -169,7 +169,20 @@ def list_group_presets(ctx: TenantCtxDep, container: ContainerDep) -> dict[str, 
 
 @router.get("")
 def list_groups(ctx: TenantCtxDep, container: ContainerDep, include_archived: bool = False) -> list[dict[str, Any]]:
-    return [_group_dto(g) for g in container.group_service.list_groups(ctx, include_archived=include_archived)]
+    items = container.group_service.list_group_summaries(ctx, include_archived=include_archived)
+    return [
+        {
+            **_group_dto(item["group"]),
+            "agent_count": item["agent_count"],
+            "member_count": item["member_count"],
+            "last_message_preview": item["last_message_preview"],
+            "last_message_sender": item["last_message_sender"],
+            "last_activity_at": item["last_activity_at"],
+            "running_agent_count": item["running_agent_count"],
+            "waiting_action_count": item["waiting_action_count"],
+        }
+        for item in items
+    ]
 
 
 @router.post("", status_code=201)
@@ -342,8 +355,29 @@ def stream_group_events(group_id: str, ctx: TenantCtxDep, container: ContainerDe
 
 
 @router.get("/{group_id}/tasks")
-def list_group_tasks(group_id: str, ctx: TenantCtxDep, container: ContainerDep, limit: int = 30) -> list[dict[str, Any]]:
-    return [_task_dto(t) for t in container.group_service.list_tasks(ctx, group_id, limit=min(100, max(1, limit)))]
+def list_group_tasks(
+    group_id: str,
+    response: Response,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    limit: int = 30,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    items, has_more = container.group_service.list_tasks_enriched(
+        ctx, group_id, limit=min(100, max(1, limit)), offset=max(0, offset)
+    )
+    response.headers["X-Has-More"] = "true" if has_more else "false"
+    return items
+
+
+@router.get("/{group_id}/tasks/{task_id}/trace")
+def get_group_task_trace(
+    group_id: str,
+    task_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.get_task_trace(ctx, group_id, task_id)
 
 
 @router.post("/{group_id}/tasks/stop")

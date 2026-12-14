@@ -1526,139 +1526,132 @@ class AgentRunService:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("agent_run.runner_close_failed", run_id=run.run_id, error_type=type(exc).__name__)
 
-    def execute_workflow_agent_node(
+    def execute_workflow_llm_node(
         self,
         ctx: TenantContext,
         *,
-        workspace_id: str,
         runtime_thread_id: str,
         workflow_run_id: str,
         node_id: str,
-        prompt: str,
+        user_prompt: str,
+        system_prompt: str = "",
         model_id: str = "default",
         reasoning_effort: str = "quick",
-        knowledge_space_id: str | None = None,
-        permission_mode: str = "allow",
-    ) -> tuple[str, str, list[str]]:
-        """Execute a workflow Agent node strictly through the unified Core AgentRunner in an independent Runtime Thread."""
-        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
+        temperature: float | None = None,
+        response_format: str = "text",
+        output_schema: Mapping[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any], str]:
+        """Execute a lightweight, deterministic-friendly workflow LLM node directly via the unified model catalog."""
+        from langchain_core.messages import HumanMessage, SystemMessage
 
-        node_sandbox = self._workspace_sandbox_root(ctx.tenant_id, f"wf_{workflow_run_id}_{node_id}")
-        agent_run_id = f"wfa_{uuid.uuid4().hex[:20]}"
-        if self._skill_service:
-            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=None)
-            pins = self._skill_service.materialize_pinned_skills(ctx, pin_map)
-        else:
-            pins = self._builtin_skills
-        scope = RuntimeScope(
-            tenant_id=ctx.tenant_id,
-            principal_id=ctx.principal_id,
-            workspace_id=workspace_id,
-            conversation_id=f"wfconv_{workflow_run_id}",
-            branch_id=f"wfbr_{workflow_run_id}_{node_id}",
-            runtime_thread_id=runtime_thread_id,
-            run_id=agent_run_id,
-            workspace_root=node_sandbox,
-            sandbox_mode="restricted",
-            permission_mode=permission_mode,
-            skill_pins=pins,
-            memory_policy=MemoryPolicy(global_read=True, global_write=False, archive_recall=False, project_memory=True),
-        )
-        model = self._models.build_model(
-            model_id,
+        llm_run_id = f"wfl_{uuid.uuid4().hex[:20]}"
+        runtime_model = self._models.build_model(
+            model_id or "default",
             ctx=ctx,
             project_id=None,
             session_id=runtime_thread_id,
             reasoning_effort=reasoning_effort,
         )
-        checkpointer = self._checkpointer_factory(ctx) if self._checkpointer_factory else None
-        providers: list[DynamicToolCapabilityProvider] = []
-        if self._knowledge and self._resolve_context:
-            pseudo_run = RunRecord(
-                run_id=agent_run_id,
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                conversation_id=scope.conversation_id,
-                branch_id=scope.branch_id,
-                runtime_thread_id=runtime_thread_id,
-                status=PlatformRunStatus.RUNNING,
-                model_id=model_id,
-                permission_mode=permission_mode,
-                reasoning_effort=reasoning_effort,
-                knowledge_space_id=knowledge_space_id,
-            )
-            providers.append(
-                KnowledgeRagCapabilityProvider(
-                    service=self._knowledge,
-                    run=pseudo_run,
-                    resolve_context=self._resolve_context,
-                    project_id=None,
-                    project_space_resolver=self._project_space_resolver,
-                )
-            )
-        if self._web_search_api_key_resolver and self._resolve_context:
-            providers.append(
-                WebSearchCapabilityProvider(
-                    resolve_context=self._resolve_context,
-                    api_key_resolver=self._web_search_api_key_resolver,
-                    trust_env=self._web_search_trust_env,
-                )
-            )
-        connector_providers: list[Any] = []
-        if self._connector_service and self._resolve_context:
-            connector_providers = build_connector_providers(
-                service=self._connector_service,
-                ctx=ctx,
-                project_id=None,
-                resolve_context=self._resolve_context,
-                runs=self._runs,
-                audits=self._audits,
-            )
-            providers.extend(connector_providers)
+        client = runtime_model.client
+        if temperature is not None and hasattr(client, "bind"):
+            try:
+                client = client.bind(temperature=float(temperature))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow_llm_node.bind_temperature_skipped", error=str(exc))
 
-        extra_middleware = [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
-        factory = PlatformRunnerFactory(
-            runtime_data_dir=self._runtime_data_dir,
-            lease_provider=None,
-            owner_id=f"wf-worker-{agent_run_id}",
-        )
-        runner = factory.create_runner(
-            extra_middleware=extra_middleware,
-            instructions=model.settings.agent_instructions if model.settings else None,
-            scope=scope,
-            model=model.client,
-            settings=model.settings,
-            checkpointer=checkpointer,
-            extra_read_only_mounts=self._sandbox_toolchain_mounts,
-            sandbox_env_set=self._sandbox_env_set,
-        )
-        baseline = snapshot_workspace_files_hashes(node_sandbox)
-        try:
-            result = runner.invoke(prompt)
-            after = snapshot_workspace_files_hashes(node_sandbox)
-            artifact_file_ids: list[str] = []
-            for rel_path, digest in after.items():
-                if baseline.get(rel_path) == digest:
-                    continue
-                fp = node_sandbox / rel_path
-                if fp.is_file():
-                    stored = self._files.upload_file(
-                        ctx,
-                        workspace_id=workspace_id,
-                        filename=fp.name,
-                        content_type="application/octet-stream",
-                        data=fp.read_bytes(),
-                        source="artifact",
+        sys_parts: list[str] = []
+        if system_prompt.strip():
+            sys_parts.append(system_prompt.strip())
+
+        want_json = response_format == "json_schema" and bool(output_schema)
+        if want_json and output_schema:
+            schema_lines = []
+            for fname, fspec in output_schema.items():
+                spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
+                ftype = spec_dict.get("type", "string")
+                fdesc = spec_dict.get("description", "")
+                req_flag = "必填" if spec_dict.get("required", True) else "可选"
+                enum_vals = spec_dict.get("enum") or []
+                enum_hint = f"，允许值={enum_vals}" if enum_vals else ""
+                schema_lines.append(f'- "{fname}" ({ftype}, {req_flag}{enum_hint}): {fdesc}')
+            sys_parts.append(
+                "你必须严格只输出一个合法 JSON 对象（不要包含 Markdown 代码块或任何额外解释文字），字段契约如下：\n"
+                + "\n".join(schema_lines)
+            )
+
+        messages: list[Any] = []
+        if sys_parts:
+            messages.append(SystemMessage(content="\n\n".join(sys_parts)))
+        messages.append(HumanMessage(content=user_prompt))
+
+        def _extract_text(resp: Any) -> str:
+            content = getattr(resp, "content", resp)
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                chunks: list[str] = []
+                for item in content:
+                    if isinstance(item, str):
+                        chunks.append(item)
+                    elif isinstance(item, dict) and item.get("type") == "text":
+                        chunks.append(str(item.get("text") or ""))
+                return "".join(chunks)
+            return str(content or "")
+
+        def _parse_json_obj(raw: str) -> dict[str, Any] | None:
+            cleaned = raw.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if len(lines) >= 2:
+                    cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+            try:
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if start != -1 and end > start:
+                    try:
+                        parsed = json.loads(cleaned[start : end + 1])
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        return None
+            return None
+
+        resp = client.invoke(messages)
+        text = _extract_text(resp).strip()
+        if not want_json:
+            return text, {}, llm_run_id
+
+        parsed = _parse_json_obj(text)
+        if parsed is None:
+            repair_msgs = [
+                *messages,
+                HumanMessage(
+                    content=(
+                        f"上一次输出无法解析为合法 JSON 对象：\n{text[:1500]}\n\n"
+                        "请严格仅输出符合上述字段契约的单个 JSON 对象，不要包含任何其他文字或代码块。"
                     )
-                    artifact_file_ids.append(stored.file_id)
-            return (result.output or ""), agent_run_id, artifact_file_ids
-        finally:
-            for cp in connector_providers:
-                try:
-                    cp.close()
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("workflow_agent_node.connector_close_failed", error=str(exc))
-            runner.close()
+                ),
+            ]
+            repaired_resp = client.invoke(repair_msgs)
+            repaired_text = _extract_text(repaired_resp).strip()
+            parsed = _parse_json_obj(repaired_text)
+            if parsed is None:
+                raise ValueError(f"LLM node '{node_id}' failed to produce valid JSON matching output_schema")
+            text = repaired_text
+
+        missing_req: list[str] = []
+        for fname, fspec in (output_schema or {}).items():
+            spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
+            if spec_dict.get("required", True) and fname not in parsed:
+                missing_req.append(fname)
+        if missing_req:
+            raise ValueError(f"LLM node '{node_id}' JSON output missing required fields: {', '.join(missing_req)}")
+
+        return json.dumps(parsed, ensure_ascii=False), parsed, llm_run_id
 
     def append_group_message(
         self,
@@ -1704,6 +1697,32 @@ class AgentRunService:
         """List messages for a group's shared branch (caller MUST verify group membership first)."""
         return self._conversations.list_messages(ctx, branch_id, limit=limit)
 
+    def get_group_run(
+        self,
+        ctx: TenantContext,
+        run_id: str,
+        *,
+        expected_conversation_id: str,
+    ) -> RunRecord | None:
+        """Fetch a Run strictly belonging to a group's shared conversation (caller MUST verify group membership)."""
+        run = self._runs.get_run(ctx, run_id)
+        if run is None or run.conversation_id != expected_conversation_id:
+            return None
+        return run
+
+    def list_group_run_events(
+        self,
+        ctx: TenantContext,
+        run_id: str,
+        *,
+        expected_conversation_id: str,
+    ) -> list[PresentationEvent]:
+        """List persisted PresentationEvents for a group run after verifying conversation ownership."""
+        run = self.get_group_run(ctx, run_id, expected_conversation_id=expected_conversation_id)
+        if run is None:
+            return []
+        return self._runs.list_events(ctx, run.run_id, after_sequence=0)
+
     def execute_group_agent_turn(
         self,
         ctx: TenantContext,
@@ -1721,7 +1740,9 @@ class AgentRunService:
         allowed_skill_ids: Sequence[str] = (),
         group_service: Any = None,
         parent_task_id: str | None = None,
-    ) -> tuple[str, str, list[str]]:
+        on_run_created: Callable[[str], None] | None = None,
+        on_activity_event: Callable[[PresentationEvent], None] | None = None,
+    ) -> tuple[str, str, list[str], str, str | None]:
         """Execute a persistent Group Agent strictly through unified Core AgentRunner with Group Privacy Isolation."""
         from packages.platform_core.application.agent_groups import GroupCapabilityProvider
         from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
@@ -1788,6 +1809,35 @@ class AgentRunService:
                 ),
             )
             self._runs.update_run_state(ctx, agent_run_id, status=PlatformRunStatus.RUNNING)
+        if on_run_created is not None:
+            on_run_created(agent_run_id)
+
+        sink = _CoalescingRunEventSink(
+            ctx=ctx,
+            run_id=agent_run_id,
+            conversation_id=conversation_id,
+            branch_id=branch_id,
+            runs=self._runs,
+            event_bus=self._bus,
+            initial_sequence=0,
+        )
+
+        class _ForwardingGroupEventSink:
+            def emit(self, event: PresentationEvent) -> None:
+                sink.emit(event)
+                if on_activity_event is not None and event.event_type in (
+                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                    PresentationEventType.APPROVAL_REQUIRED,
+                    PresentationEventType.HUMAN_INPUT_REQUIRED,
+                    PresentationEventType.RUN_STATE_CHANGED,
+                    PresentationEventType.RUN_COMPLETED,
+                ):
+                    try:
+                        on_activity_event(event)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        event_sink = _ForwardingGroupEventSink() if persisted_run is not None else None
 
         providers: list[DynamicToolCapabilityProvider] = []
 
@@ -1867,12 +1917,15 @@ class AgentRunService:
             model=model.client,
             settings=model.settings,
             checkpointer=None,
+            event_sink=event_sink,
             extra_read_only_mounts=self._sandbox_toolchain_mounts,
             sandbox_env_set=self._sandbox_env_set,
         )
         baseline = snapshot_workspace_files_hashes(sandbox_dir)
         try:
             result = runner.invoke(prompt)
+            if persisted_run is not None:
+                sink.flush()
             after = snapshot_workspace_files_hashes(sandbox_dir)
             artifact_file_ids: list[str] = []
             for rel_path, digest in after.items():
@@ -1890,17 +1943,35 @@ class AgentRunService:
                     )
                     artifact_file_ids.append(stored.file_id)
             out_text = result.output or ""
+            raw_status = str(getattr(result, "status", "completed") or "completed").lower()
+            err_msg = (getattr(result, "error", None) or None)
+            if raw_status == "failed":
+                final_run_status = PlatformRunStatus.FAILED
+                final_task_status = "FAILED"
+                err_msg = str(err_msg or "执行失败")[:300]
+            elif raw_status == "cancelled":
+                final_run_status = PlatformRunStatus.CANCELLED
+                final_task_status = "CANCELLED"
+            elif raw_status == "interrupted":
+                final_run_status = PlatformRunStatus.WAITING_APPROVAL
+                final_task_status = "WAITING_APPROVAL"
+            else:
+                final_run_status = PlatformRunStatus.COMPLETED
+                final_task_status = "COMPLETED"
+
             if persisted_run is not None:
+                sink.flush_terminal()
                 self._runs.update_run_state(
                     ctx,
                     agent_run_id,
-                    status=PlatformRunStatus.FAILED if result.status == "failed" else PlatformRunStatus.COMPLETED,
+                    status=final_run_status,
                     output_text=out_text,
-                    error_message=result.error or None,
+                    error_message=err_msg,
                 )
-            return out_text, agent_run_id, artifact_file_ids
+            return out_text, agent_run_id, artifact_file_ids, final_task_status, err_msg
         except Exception as exc:
             if persisted_run is not None:
+                sink.flush()
                 self._runs.update_run_state(
                     ctx,
                     agent_run_id,

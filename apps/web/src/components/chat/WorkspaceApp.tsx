@@ -2,7 +2,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Bot,
+  AlertCircle,
   Brain,
   FileText,
   FolderKanban,
@@ -11,13 +11,16 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   Pause,
+  Pin,
   Play,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
   Users,
   Workflow,
 } from "lucide-react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ArtifactInspector } from "@/components/chat/ArtifactInspector";
@@ -30,12 +33,15 @@ import { AttentionPopover } from "@/features/attention/AttentionPopover";
 import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
 import { GroupChatView } from "@/features/groups/GroupChatView";
 import { GroupDrawer } from "@/features/groups/GroupDrawer";
+import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
 import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
 import { ProfileModal, type ProfileTab } from "@/features/profile/ProfileModal";
 import { SettingsModal, type AdvancedSubTab, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
 import { WorkflowCanvasDrawer } from "@/features/workflows/WorkflowCanvasDrawer";
 import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
+import { WorkflowDetailView } from "@/features/workflows/WorkflowDetailView";
+import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
 import {
   WORKFLOW_INTENT_PREFIX,
   WorkflowComposeBanner,
@@ -67,13 +73,13 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ModelPicker, type PickerModel } from "@/components/ui/model-picker";
 import {
   MessageScroller,
-  MessageScrollerButton,
   MessageScrollerContent,
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
+import { ScrollToBottomButton } from "@/components/ui/scroll-to-bottom-button";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -115,6 +121,15 @@ import {
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
 import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
 import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
+import {
+  type NavPreferences,
+  type WorkspaceRoute,
+  getPrimaryNavSection,
+  loadNavPreferences,
+  parseWorkspaceRoute,
+  saveNavPreferences,
+  workspaceRouteToUrl,
+} from "@/lib/navigation";
 import { getTimeGreeting } from "@/lib/profile";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
@@ -147,6 +162,30 @@ function formatMessageTimestamp(iso: string): { label: string; full: string } {
 }
 
 export function WorkspaceApp() {
+  const router = useRouter();
+  const pathname = usePathname() || "/";
+  const searchParams = useSearchParams();
+  const searchString = searchParams.toString();
+  const route = useMemo<WorkspaceRoute>(
+    () => parseWorkspaceRoute(pathname, searchString),
+    [pathname, searchString],
+  );
+  const activePrimaryNav = useMemo(() => getPrimaryNavSection(route), [route]);
+
+  const navigateTo = useCallback(
+    (next: WorkspaceRoute, replace = false) => {
+      const targetUrl = workspaceRouteToUrl(next);
+      const currentUrl = searchString ? `${pathname}?${searchString}` : pathname;
+      if (currentUrl === targetUrl) return;
+      if (replace) {
+        router.replace(targetUrl);
+      } else {
+        router.push(targetUrl);
+      }
+    },
+    [pathname, router, searchString],
+  );
+
   const modal = useModalHost();
   const { theme, setTheme } = useTheme();
   const queryClient = useQueryClient();
@@ -170,6 +209,7 @@ export function WorkspaceApp() {
   const [uploadFailures, setUploadFailures] = useState(0);
   const [deleteFailed, setDeleteFailed] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
   useEffect(() => {
     const media = matchMedia("(max-width: 63.999rem)");
@@ -222,8 +262,64 @@ export function WorkspaceApp() {
   };
 
   const [savedDefaults, setSavedDefaults] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
-  const restoringHistoryRef = useRef(false);
-  const urlInitializedRef = useRef(false);
+  const [navPrefs, setNavPrefs] = useState<NavPreferences>({
+    pinnedGroupIds: [],
+    pinnedWorkflowIds: [],
+    recentGroupVisits: {},
+    recentWorkflowVisits: {},
+  });
+  const [pendingWorkflowPrompt, setPendingWorkflowPrompt] = useState<{
+    workflowId: string;
+    prompt: string;
+  } | null>(null);
+  const chatDraftsRef = useRef<Map<string, string>>(new Map());
+  const prevDraftScopeRef = useRef<string>("new");
+
+  useEffect(() => {
+    if (!session) return;
+    setNavPrefs(loadNavPreferences(session.tenantId, session.principalId));
+  }, [session?.tenantId, session?.principalId]);
+
+  const updateNavPrefs = useCallback(
+    (updater: (prev: NavPreferences) => NavPreferences) => {
+      setNavPrefs((prev) => {
+        const next = updater(prev);
+        if (session) saveNavPreferences(session.tenantId, session.principalId, next);
+        return next;
+      });
+    },
+    [session],
+  );
+
+  const handleTogglePinGroup = useCallback(
+    (groupId: string) => {
+      updateNavPrefs((prev) => {
+        const exists = prev.pinnedGroupIds.includes(groupId);
+        return {
+          ...prev,
+          pinnedGroupIds: exists
+            ? prev.pinnedGroupIds.filter((id) => id !== groupId)
+            : [groupId, ...prev.pinnedGroupIds],
+        };
+      });
+    },
+    [updateNavPrefs],
+  );
+
+  const handleTogglePinWorkflow = useCallback(
+    (workflowId: string) => {
+      updateNavPrefs((prev) => {
+        const exists = prev.pinnedWorkflowIds.includes(workflowId);
+        return {
+          ...prev,
+          pinnedWorkflowIds: exists
+            ? prev.pinnedWorkflowIds.filter((id) => id !== workflowId)
+            : [workflowId, ...prev.pinnedWorkflowIds],
+        };
+      });
+    },
+    [updateNavPrefs],
+  );
 
   useEffect(() => {
     const saved = loadUserSettings();
@@ -237,8 +333,11 @@ export function WorkspaceApp() {
     setSavedDefaults(saved);
     setDraftGlobalMemory(saved.defaultGlobalMemory);
     setPermissionMode(saved.defaultPermissionMode);
-    setActiveConversation(null, null);
-  }, [setActiveConversation, setPermissionMode]);
+    setWorkflowComposeMode(false);
+    setWorkflowDrawer(null);
+    setGroupDrawerOpen(false);
+    navigateTo({ kind: "chat-new" });
+  }, [navigateTo, setPermissionMode]);
 
   const openProfile = useCallback(
     (initialTab?: ProfileTab) => {
@@ -287,11 +386,12 @@ export function WorkspaceApp() {
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<{ text: string; convId: string | null } | null>(null);
 
   const enterWorkflowComposeMode = useCallback(() => {
-    setActiveView("chat");
     setWorkflowComposeMode(true);
-  }, [setActiveView]);
+    navigateTo({ kind: "chat-new" });
+  }, [navigateTo]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
@@ -398,15 +498,18 @@ export function WorkspaceApp() {
     if (result.teamId) {
       await groupsApi(session).applyTeamPreset(created.group_id, result.teamId);
     }
-    await refetchGroups();
+    await Promise.all([
+      refetchGroups(),
+      queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId, session.principalId] }),
+    ]);
     setActiveGroupId(created.group_id);
-    setActiveView("group");
+    navigateTo({ kind: "group", groupId: created.group_id });
     if (!result.teamId) {
       openGroupDrawer();
     } else {
       setGroupDrawerOpen(false);
     }
-  }, [modal, openGroupDrawer, refetchGroups, session, setActiveView]);
+  }, [modal, navigateTo, openGroupDrawer, queryClient, refetchGroups, session]);
 
   const handleCreateProject = useCallback(async () => {
     if (!session) return;
@@ -416,9 +519,8 @@ export function WorkspaceApp() {
     const created = await createProject(session, name);
     await refetchProjects();
     setActiveProjectId(created.project_id);
-    setActiveView("chat");
-    setActiveConversation(null, null);
-  }, [modal, refetchProjects, session, setActiveConversation, setActiveView]);
+    navigateTo({ kind: "chat-new" });
+  }, [modal, navigateTo, refetchProjects, session]);
 
   const handleSwitchSpace = useCallback(
     (targetSpace: TenantSpace) => {
@@ -427,10 +529,8 @@ export function WorkspaceApp() {
         window.localStorage.setItem(
           `dap.spacePos.${session.tenantId}`,
           JSON.stringify({
-            conversationId: activeConversationId,
-            branchId: activeBranchId,
+            routeUrl: workspaceRouteToUrl(route),
             projectId: activeProjectId,
-            view: activeView,
           }),
         );
         window.localStorage.setItem("dap.activeSpaceId", targetSpace.tenant_id);
@@ -466,35 +566,31 @@ export function WorkspaceApp() {
         const raw = window.localStorage.getItem(`dap.spacePos.${targetSpace.tenant_id}`);
         if (raw) {
           const parsed = JSON.parse(raw) as {
-            conversationId?: string | null;
-            branchId?: string | null;
+            routeUrl?: string;
             projectId?: string | null;
-            view?: "chat" | "library";
           };
           setActiveProjectId(parsed.projectId ?? null);
-          setActiveView(parsed.view === "library" ? "library" : "chat");
-          setActiveConversation(parsed.conversationId ?? null, parsed.branchId ?? null);
-          restored = true;
+          if (parsed.routeUrl) {
+            router.replace(parsed.routeUrl);
+            restored = true;
+          }
         }
       } catch {
         // Ignore corrupt saved position.
       }
       if (!restored) {
         setActiveProjectId(null);
-        setActiveView("chat");
-        setActiveConversation(null, null);
+        navigateTo({ kind: "chat-new" }, true);
       }
     },
     [
-      activeBranchId,
-      activeConversationId,
       activeProjectId,
-      activeView,
       clearAttachments,
+      navigateTo,
       queryClient,
+      route,
+      router,
       session,
-      setActiveConversation,
-      setActiveView,
       setInspectedArtifact,
       setInspectedCitation,
       setSession,
@@ -521,15 +617,22 @@ export function WorkspaceApp() {
         return;
       }
       if (item.workflow_id) {
-        openWorkflowCanvas(item.workflow_id, item.workflow_run_id ?? null);
+        navigateTo({
+          kind: "workflow",
+          workflowId: item.workflow_id,
+          runId: item.workflow_run_id ?? null,
+        });
         return;
       }
-      if (item.conversation_id && item.branch_id) {
-        setActiveView("chat");
-        setActiveConversation(item.conversation_id, item.branch_id);
+      if (item.conversation_id) {
+        navigateTo({
+          kind: "chat",
+          conversationId: item.conversation_id,
+          branchId: item.branch_id ?? null,
+        });
       }
     },
-    [openSettings, openWorkflowCanvas, setActiveConversation, setActiveView],
+    [navigateTo, openSettings],
   );
 
   const handleDismissAttention = useCallback(
@@ -545,64 +648,86 @@ export function WorkspaceApp() {
     [refetchAttention, session],
   );
 
-  // Single-route deep linking, refresh recovery, and browser Back/Forward history sync.
+  // Route is the single source of truth: sync workspace view, active conversation/group, and preserve drafts.
   useEffect(() => {
-    if (!session || urlInitializedRef.current) return;
-    urlInitializedRef.current = true;
-    const params = new URLSearchParams(window.location.search);
-    const viewParam = params.get("view");
-    const convParam = params.get("conv");
-    const branchParam = params.get("branch");
-    restoringHistoryRef.current = true;
-    if (viewParam === "library") {
-      setActiveView("library");
-    } else if (convParam && branchParam) {
-      setActiveView("chat");
-      setActiveConversation(convParam, branchParam);
-    }
-    queueMicrotask(() => {
-      restoringHistoryRef.current = false;
-    });
-  }, [session, setActiveConversation, setActiveView]);
+    // Save outgoing chat draft before switching conversation scope
+    const prevScope = prevDraftScopeRef.current;
+    chatDraftsRef.current.set(prevScope, promptInput);
 
-  useEffect(() => {
-    const onPopState = () => {
-      const params = new URLSearchParams(window.location.search);
-      const viewParam = params.get("view");
-      const convParam = params.get("conv");
-      const branchParam = params.get("branch");
-      restoringHistoryRef.current = true;
-      if (viewParam === "library") {
-        setActiveView("library");
-      } else if (convParam && branchParam) {
-        setActiveView("chat");
-        setActiveConversation(convParam, branchParam);
+    // Close right-hand page-specific drawers when navigating away from their context
+    if (route.kind !== "group") setGroupDrawerOpen(false);
+    if (route.kind !== "chat" && route.kind !== "chat-new") setWorkflowDrawer(null);
+
+    if (route.kind === "library") {
+      setActiveView("library");
+      return;
+    }
+    if (route.kind === "groups") {
+      setActiveView("groups");
+      return;
+    }
+    if (route.kind === "group") {
+      setActiveGroupId(route.groupId);
+      setActiveView("group");
+      updateNavPrefs((prev) => ({
+        ...prev,
+        recentGroupVisits: { ...prev.recentGroupVisits, [route.groupId]: Date.now() },
+      }));
+      return;
+    }
+    if (route.kind === "workflows") {
+      setActiveView("workflows");
+      return;
+    }
+    if (route.kind === "workflow") {
+      setActiveView("workflow");
+      updateNavPrefs((prev) => ({
+        ...prev,
+        recentWorkflowVisits: { ...prev.recentWorkflowVisits, [route.workflowId]: Date.now() },
+      }));
+      return;
+    }
+    if (route.kind === "chat-new") {
+      const nextScope = "new";
+      if (prevScope !== nextScope) {
+        setPromptInput(chatDraftsRef.current.get(nextScope) ?? "");
+        prevDraftScopeRef.current = nextScope;
+      }
+      setActiveConversation(null, null, true);
+      return;
+    }
+    if (route.kind === "chat") {
+      const nextScope = route.conversationId;
+      if (prevScope !== nextScope) {
+        setPromptInput(chatDraftsRef.current.get(nextScope) ?? "");
+        prevDraftScopeRef.current = nextScope;
+      }
+      if (route.branchId) {
+        setActiveConversation(route.conversationId, route.branchId, true);
       } else {
         setActiveView("chat");
-        setActiveConversation(null, null);
       }
-      queueMicrotask(() => {
-        restoringHistoryRef.current = false;
-      });
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, [setActiveConversation, setActiveView]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
 
+  // If user directly visits /chat/:conversationId without ?branch=..., resolve default_branch_id cleanly.
   useEffect(() => {
-    if (!urlInitializedRef.current || restoringHistoryRef.current) return;
-    const params = new URLSearchParams();
-    if (activeView === "library") {
-      params.set("view", "library");
-    } else if (activeConversationId && activeBranchId) {
-      params.set("conv", activeConversationId);
-      params.set("branch", activeBranchId);
-    }
-    const nextSearch = params.toString() ? `?${params.toString()}` : "";
-    if (window.location.search !== nextSearch) {
-      window.history.pushState(null, "", `${window.location.pathname}${nextSearch}`);
-    }
-  }, [activeBranchId, activeConversationId, activeView]);
+    if (!session || route.kind !== "chat" || route.branchId) return;
+    let cancelled = false;
+    fetchBranches(session, route.conversationId)
+      .then((list) => {
+        if (cancelled || !list.length) return;
+        const def = list.find((b) => b.is_default) ?? list[0];
+        setActiveConversation(route.conversationId, def.branch_id, true);
+      })
+      .catch(() => {
+        if (!cancelled) setSendError("无法加载该对话，可能不存在或无权限访问。");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route, session, setActiveConversation]);
   const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
     (activeBranchId && runs[activeBranchId]) || emptyRun;
   const setRunStatus = useCallback((activeRunStatus: string, pendingInteraction: PendingInteraction | null) => {
@@ -621,7 +746,7 @@ export function WorkspaceApp() {
       const created = await forkBranch(session, activeBranchId, node, "");
       await queryClient.invalidateQueries({ queryKey: ["branches", activeConversationId] });
       if (useWorkspaceStore.getState().activeBranchId === activeBranchId) {
-        setActiveConversation(activeConversationId, created.branch_id);
+        navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: created.branch_id });
       }
     } catch {
       setSendError("未能创建分支，请检查消息及文件权限。");
@@ -733,6 +858,46 @@ export function WorkspaceApp() {
     queryFn: () => fetchMessages(session!, activeBranchId!),
     enabled: !!session && !!activeBranchId,
   });
+
+  const chatViewportRef = useRef<HTMLDivElement>(null);
+  const initialScrolledBranchRef = useRef<string | null>(null);
+  const [chatAwayFromBottom, setChatAwayFromBottom] = useState(false);
+
+  const scrollChatToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = chatViewportRef.current;
+    if (!el) return;
+    setChatAwayFromBottom(false);
+    if (behavior === "smooth" && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleChatViewportScroll = useCallback(() => {
+    const el = chatViewportRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setChatAwayFromBottom(distanceFromBottom >= 72);
+  }, []);
+
+  useEffect(() => {
+    initialScrolledBranchRef.current = null;
+    setChatAwayFromBottom(false);
+  }, [activeBranchId]);
+
+  useEffect(() => {
+    if (!activeBranchId || messages.length === 0) return;
+    if (initialScrolledBranchRef.current === activeBranchId) return;
+    initialScrolledBranchRef.current = activeBranchId;
+    scrollChatToBottom("auto");
+    const raf = window.requestAnimationFrame(() => scrollChatToBottom("auto"));
+    const timer = window.setTimeout(() => scrollChatToBottom("auto"), 90);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [activeBranchId, messages.length, scrollChatToBottom]);
 
   const { data: artifacts = [] } = useQuery({
     queryKey: ["artifacts", activeConversationId],
@@ -1024,7 +1189,10 @@ export function WorkspaceApp() {
         convId = created.conversation_id;
         branchId = created.default_branch_id;
         if (useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
+        chatDraftsRef.current.set("new", "");
+        prevDraftScopeRef.current = convId;
         setActiveConversation(convId, branchId, true);
+        navigateTo({ kind: "chat", conversationId: convId, branchId }, true);
         void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId] });
       }
 
@@ -1217,19 +1385,27 @@ export function WorkspaceApp() {
           </div>
         </div>
 
-        <nav className="space-y-1 px-2.5">
+        <nav className="space-y-1 px-2.5" aria-label="主导航">
           <button
             type="button"
+            data-testid="nav-chat-new"
+            aria-current={route.kind === "chat-new" ? "page" : undefined}
             onClick={() => { setNavOpen(false); startNewConversation(); }}
-            className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-200/60 dark:text-neutral-200 dark:hover:bg-neutral-800"
+            className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              route.kind === "chat-new"
+                ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+            }`}
           >
             <MessageSquarePlus className="size-4" /> 新建对话
           </button>
           <button
             type="button"
-            onClick={() => { setNavOpen(false); setActiveView(activeView === "library" ? "chat" : "library"); }}
-            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
-              activeView === "library"
+            data-testid="nav-library"
+            aria-current={activePrimaryNav === "library" ? "page" : undefined}
+            onClick={() => { setNavOpen(false); navigateTo({ kind: "library" }); }}
+            className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              activePrimaryNav === "library"
                 ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
                 : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
             }`}
@@ -1238,18 +1414,14 @@ export function WorkspaceApp() {
           </button>
           <button
             type="button"
+            data-testid="nav-groups"
+            aria-current={activePrimaryNav === "groups" ? "page" : undefined}
             onClick={() => {
               setNavOpen(false);
-              if (groups.length > 0) {
-                setActiveGroupId((cur) => cur ?? groups[0].group_id);
-                setActiveView("group");
-                setGroupDrawerOpen(false);
-              } else {
-                void handleCreateGroup();
-              }
+              navigateTo({ kind: "groups" });
             }}
-            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
-              activeView === "group"
+            className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              activePrimaryNav === "groups"
                 ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
                 : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
             }`}
@@ -1258,20 +1430,14 @@ export function WorkspaceApp() {
           </button>
           <button
             type="button"
+            data-testid="nav-workflows"
+            aria-current={activePrimaryNav === "workflows" ? "page" : undefined}
             onClick={() => {
               setNavOpen(false);
-              if (workflows.length > 0) {
-                if (workflowDrawer) {
-                  setWorkflowDrawer(null);
-                } else {
-                  openWorkflowCanvas(workflows[0].workflow_id);
-                }
-              } else {
-                enterWorkflowComposeMode();
-              }
+              navigateTo({ kind: "workflows" });
             }}
-            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
-              workflowDrawer !== null
+            className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              activePrimaryNav === "workflows"
                 ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
                 : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
             }`}
@@ -1284,7 +1450,7 @@ export function WorkspaceApp() {
               aria-haspopup="menu"
               aria-expanded={navMoreOpen}
               onClick={() => setNavMoreOpen((prev) => !prev)}
-              className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
                 navMoreOpen
                   ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
                   : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
@@ -1296,7 +1462,7 @@ export function WorkspaceApp() {
               <div
                 role="menu"
                 aria-label="更多导航"
-                className="absolute left-0 right-0 top-full z-30 mt-1 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+                className="absolute left-0 right-0 top-full z-40 mt-1 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
               >
                 <button
                   type="button"
@@ -1330,12 +1496,12 @@ export function WorkspaceApp() {
                   onClick={() => {
                     setNavMoreOpen(false);
                     setNavOpen(false);
-                    enterWorkflowComposeMode();
+                    navigateTo({ kind: "workflows" });
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
                 >
                   <Workflow className="size-3.5 text-muted-foreground" />
-                  <span>创建自动化流程</span>
+                  <span>管理工作流</span>
                 </button>
                 <div className="my-1 border-t border-border/70" />
                 <button
@@ -1375,16 +1541,16 @@ export function WorkspaceApp() {
           onDismiss={(id) => void handleDismissAttention(id)}
         />
 
-        <div className="mt-4 flex-1 overflow-y-auto px-2.5">
+        <div className="mt-2 flex-1 overflow-y-auto px-2.5 pb-3">
           {projects.length > 0 && (
-            <div className="mb-4" data-testid="sidebar-projects-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
+            <div className="mt-4" data-testid="sidebar-projects-section">
+              <div className="flex items-center justify-between px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
                 <span>项目</span>
                 <button
                   type="button"
                   aria-label="新建项目"
                   onClick={() => void handleCreateProject()}
-                  className="rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
+                  className="cursor-pointer rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
                 >
                   +
                 </button>
@@ -1394,7 +1560,7 @@ export function WorkspaceApp() {
                   <div
                     key={proj.project_id}
                     className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm transition-colors ${
-                      activeProjectId === proj.project_id
+                      activeProjectId === proj.project_id && activePrimaryNav === "chat"
                         ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
                         : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
                     }`}
@@ -1403,8 +1569,8 @@ export function WorkspaceApp() {
                       type="button"
                       onClick={() => {
                         setNavOpen(false);
-                        setActiveView("chat");
                         setActiveProjectId((cur) => (cur === proj.project_id ? null : proj.project_id));
+                        navigateTo({ kind: "chat-new" });
                       }}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
@@ -1425,99 +1591,163 @@ export function WorkspaceApp() {
             </div>
           )}
 
-          {(groups.length > 0 || isOrgSpace) && (
-            <div className="mb-4" data-testid="sidebar-groups-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
-                <span>群组</span>
-                <button
-                  type="button"
-                  aria-label="新建协作群组"
-                  onClick={() => void handleCreateGroup()}
-                  className="rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  +
-                </button>
-              </div>
-              <div className="space-y-0.5">
-                {groups.map((grp) => (
+          {(() => {
+            const pinnedWfSet = new Set(navPrefs.pinnedWorkflowIds);
+            const pinnedWorkflows = workflows.filter((wf) => !wf.archived && pinnedWfSet.has(wf.workflow_id));
+            if (pinnedWorkflows.length === 0) return null;
+            return (
+              <div className="mt-5" data-testid="sidebar-pinned-workflows-section">
+                <div className="flex items-center justify-between px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
+                  <span>置顶工作流</span>
                   <button
-                    key={grp.group_id}
                     type="button"
                     onClick={() => {
                       setNavOpen(false);
-                      setActiveGroupId(grp.group_id);
-                      setActiveView("group");
-                      setGroupDrawerOpen(false);
+                      navigateTo({ kind: "workflows" });
                     }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
-                      activeView === "group" && activeGroupId === grp.group_id
-                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
-                    }`}
+                    className="cursor-pointer text-[11px] font-normal text-muted-foreground transition-colors hover:text-foreground"
                   >
-                    <Users className="size-3.5 shrink-0" />
-                    <span className="truncate">{grp.name}</span>
+                    查看全部
                   </button>
-                ))}
+                </div>
+                <div className="space-y-0.5">
+                  {pinnedWorkflows.slice(0, 5).map((wf) => (
+                    <button
+                      key={wf.workflow_id}
+                      type="button"
+                      onClick={() => {
+                        setNavOpen(false);
+                        navigateTo({ kind: "workflow", workflowId: wf.workflow_id, runId: null });
+                      }}
+                      className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
+                        route.kind === "workflow" && route.workflowId === wf.workflow_id
+                          ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                          : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                      }`}
+                    >
+                      <Workflow className="size-3.5 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{wf.name}</span>
+                      <Pin className="size-3 shrink-0 opacity-50" />
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
-          {workflows.length > 0 && (
-            <div className="mb-4" data-testid="sidebar-workflows-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
-                <span>流程</span>
-              </div>
-              <div className="space-y-0.5">
-                {workflows.map((wf) => (
+          {(() => {
+            const pinnedGrpSet = new Set(navPrefs.pinnedGroupIds);
+            const pinnedGroups = groups.filter((g) => !g.archived && pinnedGrpSet.has(g.group_id));
+            if (pinnedGroups.length === 0) return null;
+
+            return (
+              <div className="mt-5" data-testid="sidebar-groups-section">
+                <div className="flex items-center justify-between px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
+                  <span>置顶群聊</span>
                   <button
-                    key={wf.workflow_id}
                     type="button"
                     onClick={() => {
                       setNavOpen(false);
-                      openWorkflowCanvas(wf.workflow_id);
+                      navigateTo({ kind: "groups" });
                     }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
-                      workflowDrawer?.workflowId === wf.workflow_id
-                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
-                    }`}
+                    className="cursor-pointer text-[11px] font-normal text-muted-foreground transition-colors hover:text-foreground"
                   >
-                    <Workflow className="size-3.5 shrink-0" />
-                    <span className="min-w-0 flex-1 truncate">{wf.name}</span>
-                    {wf.latest_version_num > 0 && (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">v{wf.latest_version_num}</span>
-                    )}
+                    查看全部
                   </button>
-                ))}
+                </div>
+                <div className="space-y-0.5">
+                  {pinnedGroups.slice(0, 6).map((grp) => (
+                    <button
+                      key={grp.group_id}
+                      type="button"
+                      onClick={() => {
+                        setNavOpen(false);
+                        navigateTo({ kind: "group", groupId: grp.group_id });
+                      }}
+                      className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
+                        route.kind === "group" && route.groupId === grp.group_id
+                          ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                          : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                      }`}
+                    >
+                      <Users className="size-3.5 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{grp.name}</span>
+                      <Pin className="size-3 shrink-0 opacity-45" />
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
-          <div className="px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
-            {activeProject ? `${activeProject.name} · 对话` : "最近对话"}
-          </div>
-          <div className="space-y-0.5">
-            {(() => {
-              const groupConvIds = new Set(groups.map((g) => g.conversation_id));
-              const nonGroupConvs = conversations.filter((c) => !groupConvIds.has(c.conversation_id));
-              return activeProjectId
-                ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
-                : nonGroupConvs;
-            })().map((conv) => (
-              <button
-                key={conv.conversation_id}
-                type="button"
-                onClick={() => { setNavOpen(false); setActiveConversation(conv.conversation_id, conv.default_branch_id); }}
-                className={`block w-full truncate rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                  activeConversationId === conv.conversation_id && activeView === "chat"
-                    ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                    : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
-                }`}
-              >
-                {conv.title}
-              </button>
-            ))}
+          <div className="mt-5" data-testid="sidebar-recent-chats-section">
+            <div className="px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
+              {activeProject ? `${activeProject.name} · 对话` : "近期对话"}
+            </div>
+            <div className="space-y-0.5">
+              {(() => {
+                const failedConvIds = new Set<string>();
+                for (const item of attentionItems) {
+                  if (item.kind === "run_failed" && item.conversation_id) {
+                    failedConvIds.add(item.conversation_id);
+                  }
+                }
+                if (activeConversationId && activeRunStatus === "FAILED") {
+                  failedConvIds.add(activeConversationId);
+                }
+                if (lastFailedPrompt?.convId) {
+                  failedConvIds.add(lastFailedPrompt.convId);
+                }
+                const groupConvIds = new Set(groups.map((g) => g.conversation_id));
+                const wfConvIds = new Set(
+                  workflows.map((w) => w.source_conversation_id).filter((id): id is string => Boolean(id)),
+                );
+                const nonGroupConvs = conversations.filter(
+                  (c) =>
+                    !groupConvIds.has(c.conversation_id) &&
+                    !wfConvIds.has(c.conversation_id) &&
+                    !(c.title || "").startsWith("群组 · ") &&
+                    !(c.title || "").startsWith("工作流 · "),
+                );
+                const visibleConvs = (
+                  activeProjectId
+                    ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
+                    : nonGroupConvs
+                ).slice(0, 15);
+                return visibleConvs.map((conv) => {
+                  const hasFailed = failedConvIds.has(conv.conversation_id);
+                  return (
+                    <button
+                      key={conv.conversation_id}
+                      type="button"
+                      data-conversation-failed={hasFailed ? "true" : undefined}
+                      onClick={() => {
+                        setNavOpen(false);
+                        setSendError(null);
+                        navigateTo({
+                          kind: "chat",
+                          conversationId: conv.conversation_id,
+                          branchId: conv.default_branch_id,
+                        });
+                      }}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                        route.kind === "chat" && route.conversationId === conv.conversation_id
+                          ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                          : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+                      {hasFailed && (
+                        <AlertCircle
+                          aria-label="消息发送失败"
+                          className="size-3.5 shrink-0 text-rose-500"
+                        />
+                      )}
+                    </button>
+                  );
+                });
+              })()}
+            </div>
           </div>
         </div>
 
@@ -1559,7 +1789,7 @@ export function WorkspaceApp() {
         if (e.dataTransfer.files?.length) handleFilesSelected(e.dataTransfer.files);
       }}
     >
-      {!compact && sidebar}
+      {!compact && !(route.kind === "workflow" && workflowFocus) && sidebar}
       <main className="relative flex min-w-0 flex-1 flex-col">
         {compact && (
           <header className="flex shrink-0 items-center justify-between px-2 py-1">
@@ -1586,11 +1816,20 @@ export function WorkspaceApp() {
           </div>
         )}
 
-        {activeView === "group" && session && activeGroupId ? (
+        {route.kind === "groups" && session ? (
+          <GroupsHomeView
+            session={session}
+            pinnedGroupIds={navPrefs.pinnedGroupIds}
+            onTogglePin={handleTogglePinGroup}
+            onSelectGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
+            onCreateGroup={() => void handleCreateGroup()}
+          />
+        ) : route.kind === "group" && session ? (
           <GroupChatView
             session={session}
-            groupId={activeGroupId}
+            groupId={route.groupId}
             onOpenDrawer={openGroupDrawer}
+            onBackToGroups={() => navigateTo({ kind: "groups" })}
             onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
             onInspectRun={(runId) => {
               void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
@@ -1603,7 +1842,45 @@ export function WorkspaceApp() {
               setInspectedCitation(citation, siblings);
             }}
           />
-        ) : activeView === "library" ? (
+        ) : route.kind === "workflows" && session ? (
+          <WorkflowsHomeView
+            session={session}
+            pinnedWorkflowIds={navPrefs.pinnedWorkflowIds}
+            onTogglePin={handleTogglePinWorkflow}
+            onSelectWorkflow={(wfId, opts) => {
+              if (opts?.initialPrompt) {
+                setPendingWorkflowPrompt({ workflowId: wfId, prompt: opts.initialPrompt });
+              }
+              navigateTo({ kind: "workflow", workflowId: wfId, runId: null });
+            }}
+          />
+        ) : route.kind === "workflow" && session ? (
+          <WorkflowDetailView
+            key={route.workflowId}
+            onFocusChange={setWorkflowFocus}
+            session={session}
+            workflowId={route.workflowId}
+            pickerModels={pickerModels}
+            initialRunId={route.runId}
+            initialPrompt={
+              pendingWorkflowPrompt?.workflowId === route.workflowId
+                ? pendingWorkflowPrompt.prompt
+                : null
+            }
+            onConsumeInitialPrompt={() => setPendingWorkflowPrompt(null)}
+            isPinned={navPrefs.pinnedWorkflowIds.includes(route.workflowId)}
+            onTogglePin={() => handleTogglePinWorkflow(route.workflowId)}
+            onBackToList={() => navigateTo({ kind: "workflows" })}
+            onWorkflowChanged={() => void refetchWorkflows()}
+            onSelectCitation={(citation, siblings) => {
+              setGroupDrawerOpen(false);
+              setWorkflowDrawer(null);
+              setProjectDrawerId(null);
+              setInspectedArtifact(null);
+              setInspectedCitation(citation, siblings);
+            }}
+          />
+        ) : route.kind === "library" ? (
           <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
               <h1 className="text-lg font-semibold">资料</h1>
@@ -1635,7 +1912,7 @@ export function WorkspaceApp() {
                 session={session}
                 refresh={() => void refetchLibrary()}
                 onAskInChat={(sp) => {
-                  setActiveView("chat");
+                  navigateTo({ kind: "chat-new" });
                   if (sp) {
                     setKnowledge({ ...sp, scope: draftScope });
                   } else {
@@ -1675,13 +1952,28 @@ export function WorkspaceApp() {
           <>
             {session && activeConversationId && activeBranchId && (
               <BranchNavigation key={activeConversationId} session={session} conversation={activeConversationId} branches={branches} current={activeBranchId}
-                select={id => setActiveConversation(activeConversationId, id)}
+                select={id => navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: id })}
                 waiting={new Set(branches.filter(b => runs[b.branch_id]?.pendingInteraction).map(b => b.branch_id))} />
             )}
-            {/* Conversation Stream */}
-            <MessageScrollerProvider key={activeBranchId} autoScroll defaultScrollPosition="end">
-              <MessageScroller className="min-h-0 flex-1">
-                <MessageScrollerViewport className="px-2 py-4 sm:px-4 sm:py-8" aria-label="对话消息">
+            {/* Conversation Stream with Top Scroll Edge Fade Mask */}
+            <div
+              data-testid="chat-scroll-fade-mask"
+              className="min-h-0 flex-1 overflow-hidden"
+              style={{
+                WebkitMaskImage:
+                  "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.14) 20px, rgba(0, 0, 0, 0.68) 48px, #000 72px)",
+                maskImage:
+                  "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.14) 20px, rgba(0, 0, 0, 0.68) 48px, #000 72px)",
+              }}
+            >
+              <MessageScrollerProvider key={activeBranchId} autoScroll defaultScrollPosition="end">
+                <MessageScroller className="size-full">
+                  <MessageScrollerViewport
+                    ref={chatViewportRef}
+                    onScroll={handleChatViewportScroll}
+                    className="px-2 pt-[80px] pb-6 sm:px-4 sm:pb-8"
+                    aria-label="对话消息"
+                  >
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
                 {messages.length === 0 && !activeRunId && (
                   <MessageScrollerItem messageId="empty-state">
@@ -1757,7 +2049,6 @@ export function WorkspaceApp() {
                                 session={session!}
                                 attachment={a}
                                 size="md"
-                                accent="#129bf2"
                               />
                             ))}
                           </div>
@@ -1797,7 +2088,6 @@ export function WorkspaceApp() {
                                   session={session!}
                                   attachment={a}
                                   size="md"
-                                  accent="#129bf2"
                                 />
                               ))}
                             </div>
@@ -1808,7 +2098,7 @@ export function WorkspaceApp() {
                             </WorkflowPromptBlock>
                           ) : (
                             (hasText || otherAtts.length > 0) && (
-                              <div className="space-y-2 rounded-[20px] bg-[#129bf2] px-4 py-2 text-sm leading-relaxed text-white dark:bg-[#0ea5e9] dark:text-white">
+                              <div className="space-y-2 rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
                                 {renderedOtherAtts}
                                 {hasText && (
                                   <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
@@ -1943,11 +2233,10 @@ export function WorkspaceApp() {
                             )}
                           </div>
                         )
-                      ) : !pendingInteraction && (
+                      ) : !pendingInteraction && activeRunStatus !== "FAILED" && (
                         <span role="status" className="text-sm text-muted-foreground">
                           {activeRunStatus === "PAUSED" ? "任务已暂停"
                             : activeRunStatus === "CANCELLED" ? "任务已取消"
-                            : activeRunStatus === "FAILED" ? "任务未完成。请核对已执行的操作后再试。"
                             : activeRunStatus === "CANCELLING" ? "正在取消任务" : activitySummary}
                         </span>
                       )}
@@ -2014,15 +2303,85 @@ export function WorkspaceApp() {
                     <InteractionReceipt text={interactionReceipt} />
                   </MessageScrollerItem>
                 )}
+
+                {/* Red Error Bubble with Retry Button when a message failed to send or latest run failed */}
+                {(() => {
+                  const failedAttentionForConv = activeConversationId
+                    ? attentionItems.find(
+                        (item) => item.kind === "run_failed" && item.conversation_id === activeConversationId,
+                      ) ?? null
+                    : null;
+                  const showFailedBubble =
+                    !isRunning &&
+                    !pendingInteraction &&
+                    (Boolean(sendError) ||
+                      activeRunStatus === "FAILED" ||
+                      Boolean(failedAttentionForConv));
+                  if (!showFailedBubble) return null;
+
+                  const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+                  const retryPrompt =
+                    (lastFailedPrompt?.convId === activeConversationId ? lastFailedPrompt.text : null) ||
+                    lastUserMsg?.content?.trim() ||
+                    "";
+
+                  const handleRetryFailed = async () => {
+                    if (!retryPrompt || sending) return;
+                    setSending(true);
+                    setSendError(null);
+                    setLastFailedPrompt(null);
+                    if (failedAttentionForConv) {
+                      void handleDismissAttention(failedAttentionForConv.item_id);
+                    }
+                    try {
+                      await handleSend(retryPrompt);
+                    } catch {
+                      setLastFailedPrompt({ text: retryPrompt, convId: activeConversationId });
+                      setSendError("消息未发出，请检查网络或服务后重试");
+                    } finally {
+                      setSending(false);
+                    }
+                  };
+
+                  return (
+                    <MessageScrollerItem messageId="chat-failed-bubble">
+                      <div className="flex justify-end">
+                        <div
+                          role="alert"
+                          data-testid="chat-failed-bubble"
+                          className="inline-flex max-w-[85%] flex-wrap items-center gap-2.5 rounded-[20px] border border-rose-500/30 bg-rose-500/12 px-4 py-2.5 text-sm text-rose-700 shadow-2xs dark:border-rose-400/30 dark:bg-rose-500/18 dark:text-rose-200"
+                        >
+                          <AlertCircle className="size-4 shrink-0 text-rose-500 dark:text-rose-400" />
+                          <span>{sendError || "消息发送失败，未能完成响应"}</span>
+                          {retryPrompt && (
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={() => void handleRetryFailed()}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-500 px-2.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                            >
+                              <RotateCcw className="size-3" />
+                              <span>重试</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </MessageScrollerItem>
+                  );
+                })()}
                   </MessageScrollerContent>
                 </MessageScrollerViewport>
-                <MessageScrollerButton />
               </MessageScroller>
             </MessageScrollerProvider>
+            </div>
 
             {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox (unified 1000px width) */}
             <div className="px-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-1 sm:px-6" onPaste={handlePaste}>
-              <div className="mx-auto w-full max-w-[1000px]">
+              <div className="relative mx-auto w-full max-w-[1000px]">
+                <ScrollToBottomButton
+                  visible={chatAwayFromBottom}
+                  onClick={() => scrollChatToBottom("smooth")}
+                />
                 <AttachmentTray
                   attachments={attachments}
                   onRemove={removeAttachment}
@@ -2035,7 +2394,6 @@ export function WorkspaceApp() {
                     无法连接工作空间。<button className="underline" onClick={() => location.reload()}>重试</button>
                   </p>
                 )}
-                {sendError && <p role="alert" className="mb-2 text-center text-sm text-destructive">{sendError}</p>}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
                 {(activeProject ||
                   selectedSpace ||
@@ -2105,7 +2463,10 @@ export function WorkspaceApp() {
                   disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
                   className="mx-auto"
                   value={promptInput}
-                  onValueChange={setPromptInput}
+                  onValueChange={(nextVal) => {
+                    chatDraftsRef.current.set(prevDraftScopeRef.current, nextVal);
+                    setPromptInput(nextVal);
+                  }}
                   modeBadge={
                     workflowComposeMode ? (
                       <WorkflowComposeBanner onExit={() => setWorkflowComposeMode(false)} />
@@ -2118,12 +2479,13 @@ export function WorkspaceApp() {
                         : prompt;
                     setSending(true);
                     setSendError(null);
+                    setLastFailedPrompt(null);
                     try {
                       await handleSend(finalPrompt, effort);
                       if (workflowComposeMode) setWorkflowComposeMode(false);
                     } catch {
-                      setPromptInput(prompt);
-                      setSendError("未能确认任务已提交，请检查对话后再试。");
+                      setLastFailedPrompt({ text: finalPrompt, convId: activeConversationId });
+                      setSendError("消息未发出，请检查网络或服务后重试");
                     } finally {
                       setSending(false);
                     }
@@ -2197,6 +2559,7 @@ export function WorkspaceApp() {
       )}
       {session && workflowDrawer && !groupDrawerOpen && (
         <WorkflowCanvasDrawer
+          key={workflowDrawer.workflowId}
           session={session}
           workflowId={workflowDrawer.workflowId}
           initialRunId={workflowDrawer.runId ?? null}
@@ -2204,15 +2567,17 @@ export function WorkspaceApp() {
           onWorkflowChanged={() => void refetchWorkflows()}
         />
       )}
-      {session && groupDrawerOpen && activeGroupId && (
+      {session && groupDrawerOpen && route.kind === "group" && (
         <GroupDrawer
           session={session}
-          groupId={activeGroupId}
+          groupId={route.groupId}
           onClose={() => setGroupDrawerOpen(false)}
           onGroupArchived={() => {
             setActiveGroupId(null);
-            setActiveView("chat");
+            setGroupDrawerOpen(false);
             void refetchGroups();
+            void queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId, session.principalId] });
+            navigateTo({ kind: "groups" });
           }}
         />
       )}
@@ -2230,20 +2595,28 @@ export function WorkspaceApp() {
         onSaveConversationWorkflow={
           activeConversationId
             ? () => {
-                setActiveView("chat");
+                navigateTo({
+                  kind: "chat",
+                  conversationId: activeConversationId,
+                  branchId: activeBranchId,
+                });
                 setPromptInput("请把当前对话中成功完成的任务提炼并保存为一个可复用的工作流草稿。");
               }
             : undefined
         }
         onCreateWorkflowPrompt={() => {
-          enterWorkflowComposeMode();
+          navigateTo({ kind: "workflows" });
         }}
-        onOpenLibrary={() => setActiveView("library")}
+        onOpenLibrary={() => navigateTo({ kind: "library" })}
         onOpenSettings={() => openSettings()}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         onAbout={() => void modal.open(AboutModal, {})}
         onSelectConversation={(conversation: ConversationItem) =>
-          setActiveConversation(conversation.conversation_id, conversation.default_branch_id)
+          navigateTo({
+            kind: "chat",
+            conversationId: conversation.conversation_id,
+            branchId: conversation.default_branch_id,
+          })
         }
         onSelectFile={(file) =>
           addAttachment({
