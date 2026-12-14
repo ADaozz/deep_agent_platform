@@ -320,7 +320,7 @@ function AiStatusIcon({ state }: AiStatusIconProps) {
             )
         case 'done':
             return (
-                <svg viewBox="0 0 24 24" width={18} height={18} className="text-[#868593]">
+                <svg viewBox="0 0 24 24" width={18} height={18} className="text-emerald-600 dark:text-emerald-400">
                     <motion.path
                         {...STROKE}
                         d="M5 12.5L10 17.5L19 7"

@@ -106,10 +106,25 @@ export interface TokenUsage {
   reasoning_tokens?: number;
 }
 
+export interface FileDiffLine {
+  type: "context" | "add" | "del";
+  old_line?: number | null;
+  new_line?: number | null;
+  text: string;
+}
+
 export interface FileDiffSummary {
   filename: string;
   added: number;
   removed: number;
+  lines?: FileDiffLine[];
+}
+
+export interface RunTraceCommandItem {
+  id: string;
+  label: string;
+  status: "running" | "done" | "error";
+  duration_ms?: number | null;
 }
 
 export interface MessageItem {
@@ -143,6 +158,8 @@ export interface AttentionItem {
   branch_name?: string;
   run_id?: string;
   installation_id?: string;
+  workflow_id?: string;
+  workflow_run_id?: string;
   dismissible: boolean;
   updated_at: string;
 }
@@ -644,7 +661,9 @@ export interface RunTraceStep {
   summary: string;
   phase: string;
   active: boolean;
+  duration_ms?: number | null;
   file_diffs?: FileDiffSummary[];
+  commands?: RunTraceCommandItem[];
 }
 
 export interface RunTraceSearch {
@@ -658,6 +677,7 @@ export interface RunTraceSearch {
   source_refs: SearchSourceRef[];
   source_count: number;
   active: boolean;
+  duration_ms?: number | null;
 }
 
 export interface RunTraceThinking {
@@ -666,6 +686,7 @@ export interface RunTraceThinking {
   sequence: number;
   text: string;
   active: boolean;
+  duration_ms?: number | null;
 }
 
 export type RunTraceItem = RunTraceStep | RunTraceThinking | RunTraceSearch;
@@ -692,6 +713,8 @@ export function applyPresentationEventToTrace(
     const text = String(evt.payload.text ?? "");
     const didReset = Boolean(evt.payload.reset);
     const done = Boolean(evt.payload.done);
+    const rawDur = evt.payload.duration_ms;
+    const durationMs = typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : undefined;
     const idx = items.findIndex((item) => item.kind === "thinking" && item.round === round);
     if (idx === -1) {
       if (!text && !didReset) return items;
@@ -701,15 +724,17 @@ export function applyPresentationEventToTrace(
         sequence: evt.sequence,
         text,
         active: !done,
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
       };
       return [...items, created].slice(-60);
     }
     const existing = items[idx] as RunTraceThinking;
     const nextText = didReset ? text : existing.text + text;
     const nextActive = done ? false : text ? true : existing.active;
-    if (nextText === existing.text && nextActive === existing.active) return items;
+    const nextDur = durationMs ?? existing.duration_ms;
+    if (nextText === existing.text && nextActive === existing.active && nextDur === existing.duration_ms) return items;
     const copy = items.slice();
-    copy[idx] = { ...existing, text: nextText, active: nextActive };
+    copy[idx] = { ...existing, text: nextText, active: nextActive, ...(nextDur !== undefined ? { duration_ms: nextDur } : {}) };
     return copy;
   }
 
@@ -718,6 +743,8 @@ export function applyPresentationEventToTrace(
     if (!summary) return items;
     const phase = String(evt.payload.phase ?? "");
     const active = Boolean(evt.payload.active);
+    const rawDur = evt.payload.duration_ms;
+    const durationMs = typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : undefined;
     const searchId = String(evt.payload.search_id ?? "").trim();
     if (searchId) {
       const searchKind: "file" | "web" = evt.payload.search_kind === "web" ? "web" : "file";
@@ -740,6 +767,7 @@ export function applyPresentationEventToTrace(
           active,
           source_refs: merged,
           source_count: Math.max(sourceCount, merged.length),
+          ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
         };
         return copy;
       }
@@ -754,6 +782,7 @@ export function applyPresentationEventToTrace(
         source_refs: incomingRefs,
         source_count: Math.max(sourceCount, incomingRefs.length),
         active,
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
       });
       return copy.slice(-60);
     }
@@ -762,6 +791,9 @@ export function applyPresentationEventToTrace(
     const toolName = String(evt.payload.tool_name ?? "").trim() || undefined;
     const fileDiffs = Array.isArray(evt.payload.file_diffs)
       ? (evt.payload.file_diffs as FileDiffSummary[])
+      : undefined;
+    const commands = Array.isArray(evt.payload.commands)
+      ? (evt.payload.commands as RunTraceCommandItem[])
       : undefined;
 
     if (stepId) {
@@ -774,6 +806,8 @@ export function applyPresentationEventToTrace(
           phase: phase || prev.phase,
           active,
           ...(fileDiffs !== undefined ? { file_diffs: fileDiffs } : {}),
+          ...(commands !== undefined ? { commands } : {}),
+          ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
         };
         return copy;
       }
@@ -786,6 +820,8 @@ export function applyPresentationEventToTrace(
         phase,
         active,
         ...(fileDiffs ? { file_diffs: fileDiffs } : {}),
+        ...(commands ? { commands } : {}),
+        ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
       });
       return copy.slice(-60);
     }
@@ -1381,6 +1417,453 @@ export function connectorsApi(session: AuthSession) {
       max_calls_per_run?: number;
     }) =>
       jsonRequest<{ grant_id: string }>(`${root}/grants`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    startOAuth: (installationId: string, redirectUri: string) =>
+      jsonRequest<{ authorization_url: string; state: string }>(`${root}/installations/${installationId}/oauth/start`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uri: redirectUri }),
+      }),
+    completeOAuth: (installationId: string, body: { code: string; state: string; redirect_uri: string; account_label?: string }) =>
+      jsonRequest<ConnectorConnectionItem>(`${root}/installations/${installationId}/oauth/callback`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// AI-native Workflow APIs (Sprint F3)
+// ---------------------------------------------------------------------------
+
+export type WorkflowNodeType =
+  | "input"
+  | "agent"
+  | "tool"
+  | "knowledge"
+  | "condition"
+  | "parallel"
+  | "merge"
+  | "human_review"
+  | "output";
+
+export type WorkflowRunStatus =
+  | "PENDING"
+  | "READY"
+  | "RUNNING"
+  | "WAITING_APPROVAL"
+  | "WAITING_INPUT"
+  | "COMPLETED"
+  | "FAILED"
+  | "SKIPPED"
+  | "CANCELLING"
+  | "CANCELLED";
+
+export interface WorkflowNodeSpec {
+  id: string;
+  type: WorkflowNodeType;
+  title?: string;
+  instruction?: string;
+  query?: string;
+  expression?: string;
+  model_id?: string | null;
+  skill_ids?: string[];
+  knowledge_space_ids?: string[];
+  connector_id?: string | null;
+  tool_name?: string | null;
+  tool_args?: Record<string, unknown>;
+  credential_slot?: string | null;
+  has_side_effect?: boolean;
+  review_prompt?: string;
+  review_fields?: Array<Record<string, unknown>>;
+  artifact_type?: string | null;
+  artifact_filename?: string | null;
+  input_mapping?: Record<string, unknown>;
+  position?: { x: number; y: number } | null;
+}
+
+export interface WorkflowEdgeSpec {
+  source: string;
+  target: string;
+  condition_label?: string | null;
+}
+
+export interface WorkflowDSL {
+  schema_version?: string;
+  name: string;
+  description?: string;
+  inputs?: Record<string, { type?: string; description?: string; required?: boolean; default?: unknown }>;
+  nodes: WorkflowNodeSpec[];
+  edges: WorkflowEdgeSpec[];
+  budget?: {
+    max_total_tokens?: number;
+    max_wall_seconds?: number;
+    max_parallel_nodes?: number;
+  };
+}
+
+export interface WorkflowValidationIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  node_id?: string | null;
+}
+
+export interface WorkflowValidationReport {
+  valid: boolean;
+  issues: WorkflowValidationIssue[];
+}
+
+export interface WorkflowItem {
+  workflow_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  project_id: string | null;
+  owner_principal_id: string;
+  visibility: "personal" | "tenant";
+  name: string;
+  description: string;
+  draft_dsl: WorkflowDSL;
+  latest_version_num: number;
+  published_version_id: string | null;
+  source_conversation_id: string | null;
+  source_branch_id: string | null;
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+  validation?: WorkflowValidationReport;
+  changes?: string[];
+}
+
+export interface WorkflowVersionItem {
+  version_id: string;
+  workflow_id: string;
+  version_num: number;
+  dsl: WorkflowDSL;
+  dsl_hash: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface WorkflowNodeRunItem {
+  node_run_id: string;
+  workflow_run_id: string;
+  node_id: string;
+  node_type: WorkflowNodeType;
+  attempt: number;
+  status: WorkflowRunStatus;
+  inputs: Record<string, unknown>;
+  output_text: string;
+  output_data: Record<string, unknown>;
+  artifact_ids: string[];
+  agent_run_id: string | null;
+  runtime_thread_id: string | null;
+  pending_interaction: Record<string, unknown> | null;
+  error_message: string | null;
+  side_effect_committed: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface WorkflowRunItem {
+  workflow_run_id: string;
+  workflow_id: string;
+  version_id: string | null;
+  workspace_id: string;
+  principal_id: string;
+  trigger_type: "manual" | "test" | "schedule";
+  schedule_id: string | null;
+  status: WorkflowRunStatus;
+  inputs: Record<string, unknown>;
+  outputs: Record<string, unknown>;
+  dsl_snapshot: WorkflowDSL;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  nodes?: WorkflowNodeRunItem[];
+}
+
+export interface WorkflowScheduleItem {
+  schedule_id: string;
+  workflow_id: string;
+  version_id: string;
+  name: string;
+  schedule_type: "once" | "cron" | "interval";
+  cron_expr: string | null;
+  timezone: string;
+  inputs: Record<string, unknown>;
+  status: "active" | "paused" | "revoked";
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_workflow_run_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function workflowsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/workflows`;
+  return {
+    list: (includeArchived = false) => {
+      const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+      if (includeArchived) qs.set("include_archived", "true");
+      return jsonRequest<WorkflowItem[]>(`${root}?${qs}`, { headers });
+    },
+    get: (workflowId: string) => jsonRequest<WorkflowItem>(`${root}/${workflowId}`, { headers }),
+    create: (body: { workspace_id?: string; project_id?: string | null; visibility?: "personal" | "tenant"; dsl: WorkflowDSL }) =>
+      jsonRequest<WorkflowItem>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace_id: session.workspaceId, ...body }),
+      }),
+    updateDraft: (workflowId: string, dsl: WorkflowDSL) =>
+      jsonRequest<WorkflowItem>(`${root}/${workflowId}/draft`, {
+        method: "PUT",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ dsl }),
+      }),
+    patchDraft: (workflowId: string, operations: Array<Record<string, unknown>>) =>
+      jsonRequest<WorkflowItem>(`${root}/${workflowId}/draft`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ operations }),
+      }),
+    publish: (workflowId: string) =>
+      jsonRequest<WorkflowVersionItem>(`${root}/${workflowId}/publish`, { method: "POST", headers }),
+    listVersions: (workflowId: string) =>
+      jsonRequest<WorkflowVersionItem[]>(`${root}/${workflowId}/versions`, { headers }),
+    archive: (workflowId: string, archived = true) =>
+      jsonRequest<WorkflowItem>(`${root}/${workflowId}/archive`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ archived }),
+      }),
+    startRun: (
+      workflowId: string,
+      body: { trigger_type?: "manual" | "test"; version_id?: string | null; inputs?: Record<string, unknown>; execute_inline?: boolean } = {},
+    ) =>
+      jsonRequest<WorkflowRunItem>(`${root}/${workflowId}/runs`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    listRuns: (workflowId: string, limit = 20) =>
+      jsonRequest<WorkflowRunItem[]>(`${root}/${workflowId}/runs?limit=${limit}`, { headers }),
+    getRun: (workflowRunId: string) =>
+      jsonRequest<WorkflowRunItem>(`${API_BASE}/workflow-runs/${workflowRunId}`, { headers }),
+    respondReview: (
+      workflowRunId: string,
+      nodeId: string,
+      body: { approved: boolean; comment?: string; values?: Record<string, unknown>; execute_inline?: boolean },
+    ) =>
+      jsonRequest<WorkflowRunItem>(`${API_BASE}/workflow-runs/${workflowRunId}/nodes/${nodeId}/respond`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    resumeRun: (workflowRunId: string, body: { retry_node_id?: string | null; replay_downstream?: boolean; execute_inline?: boolean } = {}) =>
+      jsonRequest<WorkflowRunItem>(`${API_BASE}/workflow-runs/${workflowRunId}/resume`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    cancelRun: (workflowRunId: string) =>
+      jsonRequest<WorkflowRunItem>(`${API_BASE}/workflow-runs/${workflowRunId}/cancel`, { method: "POST", headers }),
+    listSchedules: (workflowId?: string) => {
+      const qs = workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : "";
+      return jsonRequest<WorkflowScheduleItem[]>(`${API_BASE}/workflow-schedules${qs}`, { headers });
+    },
+    createSchedule: (
+      workflowId: string,
+      body: {
+        name: string;
+        schedule_type: "once" | "cron" | "interval";
+        cron_expr?: string | null;
+        run_at?: string | null;
+        timezone?: string;
+        inputs?: Record<string, unknown>;
+      },
+    ) =>
+      jsonRequest<WorkflowScheduleItem>(`${root}/${workflowId}/schedules`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    updateSchedule: (scheduleId: string, body: { status?: "active" | "paused"; cron_expr?: string; timezone?: string; name?: string }) =>
+      jsonRequest<WorkflowScheduleItem>(`${API_BASE}/workflow-schedules/${scheduleId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    deleteSchedule: (scheduleId: string) =>
+      jsonRequest<void>(`${API_BASE}/workflow-schedules/${scheduleId}`, { method: "DELETE", headers }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dots-style Group Collaboration APIs (Sprint F4)
+// ---------------------------------------------------------------------------
+
+export interface TenantMemberItem {
+  principal_id: string;
+  role: string;
+  display_name?: string;
+  email?: string;
+}
+
+export function fetchTenantMembers(session: AuthSession): Promise<TenantMemberItem[]> {
+  return jsonRequest<TenantMemberItem[]>(`${API_BASE}/tenants/members`, { headers: authHeaders(session) });
+}
+
+export interface GroupItem {
+  group_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  conversation_id: string;
+  default_branch_id: string;
+  name: string;
+  description: string;
+  default_agent_id: string | null;
+  knowledge_space_ids: string[];
+  connector_ids: string[];
+  max_collab_rounds: number;
+  max_concurrency: number;
+  max_delegation_depth: number;
+  token_budget: number;
+  archived: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupMemberItem {
+  group_id: string;
+  principal_id: string;
+  role: "owner" | "member";
+  display_name: string;
+  email: string;
+  joined_at: string;
+}
+
+export interface GroupAgentItem {
+  agent_id: string;
+  group_id: string;
+  name: string;
+  avatar: string;
+  role_description: string;
+  model_id: string;
+  skill_ids: string[];
+  connector_ids: string[];
+  knowledge_space_ids: string[];
+  max_tokens: number;
+  is_default: boolean;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupMessageItem {
+  node_id: string;
+  branch_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  run_id: string | null;
+  attachments: MessageAttachment[];
+  created_at: string;
+  sender_kind: "user" | "agent" | "system";
+  sender_id: string;
+  sender_name: string;
+  sender_avatar: string;
+  reply_to_node_id: string | null;
+  mentions: string[];
+  proactive: boolean;
+}
+
+export interface GroupDetailResponse {
+  group: GroupItem;
+  members: GroupMemberItem[];
+  agents: GroupAgentItem[];
+}
+
+export function groupsApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/groups`;
+  return {
+    list: (includeArchived = false) =>
+      jsonRequest<GroupItem[]>(includeArchived ? `${root}?include_archived=true` : root, { headers }),
+    create: (body: { name: string; description?: string; member_principal_ids?: string[]; knowledge_space_ids?: string[] }) =>
+      jsonRequest<GroupItem>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    detail: (groupId: string) => jsonRequest<GroupDetailResponse>(`${root}/${groupId}`, { headers }),
+    update: (
+      groupId: string,
+      body: Partial<{
+        name: string;
+        description: string;
+        default_agent_id: string;
+        knowledge_space_ids: string[];
+        connector_ids: string[];
+        max_collab_rounds: number;
+        max_delegation_depth: number;
+        archived: boolean;
+      }>,
+    ) =>
+      jsonRequest<GroupItem>(`${root}/${groupId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    inviteMember: (groupId: string, principalId: string, role: "owner" | "member" = "member") =>
+      jsonRequest<GroupMemberItem>(`${root}/${groupId}/members`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ principal_id: principalId, role }),
+      }),
+    removeMember: (groupId: string, principalId: string) =>
+      jsonRequest<void>(`${root}/${groupId}/members/${principalId}`, { method: "DELETE", headers }),
+    addAgent: (
+      groupId: string,
+      body: {
+        name: string;
+        role_description?: string;
+        model_id?: string;
+        is_default?: boolean;
+        knowledge_space_ids?: string[];
+      },
+    ) =>
+      jsonRequest<GroupAgentItem>(`${root}/${groupId}/agents`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    updateAgent: (groupId: string, agentId: string, body: Partial<GroupAgentItem>) =>
+      jsonRequest<GroupAgentItem>(`${root}/${groupId}/agents/${agentId}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    removeAgent: (groupId: string, agentId: string) =>
+      jsonRequest<void>(`${root}/${groupId}/agents/${agentId}`, { method: "DELETE", headers }),
+    messages: (groupId: string) => jsonRequest<GroupMessageItem[]>(`${root}/${groupId}/messages`, { headers }),
+    postMessage: (
+      groupId: string,
+      body: { content: string; reply_to_node_id?: string | null; attachment_ids?: string[]; trigger_agents?: boolean },
+    ) =>
+      jsonRequest<{
+        message: GroupMessageItem;
+        routing_mode: string;
+        triggered_agent_ids: string[];
+        replies: GroupMessageItem[];
+      }>(`${root}/${groupId}/messages`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify(body),

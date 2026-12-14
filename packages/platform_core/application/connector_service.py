@@ -1124,3 +1124,49 @@ class ConnectorService:
                 }
             )
         return out
+
+    def invoke_installation_tool(
+        self,
+        ctx: TenantContext,
+        *,
+        installation_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        project_id: str | None = None,
+    ) -> Any:
+        """Invoke a single authorized MCP tool on an installation, re-checking live grants."""
+        auth_ctx = self.authorize_runtime(ctx, installation_id, project_id=project_id)
+        if auth_ctx is None:
+            raise AuthorizationError(f"Connector '{installation_id}' is not authorized or connected")
+        if auth_ctx.definition.transport is ConnectorTransport.STDIO and not self._allow_stdio_exec:
+            raise AuthorizationError("Untrusted stdio MCP cannot be executed in this process")
+        allowed = self.filter_tools_for_auth(auth_ctx)
+        if allowed:
+            match_meta = next(
+                (t for t in allowed if t["name"] == tool_name or t["remote_name"] == tool_name),
+                None,
+            )
+            if match_meta is None:
+                raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
+
+        session = self.open_mcp_session(ctx, auth_ctx)
+        try:
+            target = None
+            for t in session.loaded.tools:
+                remote_name = str(getattr(t, "mcp_remote_name", "") or t.name)
+                if t.name == tool_name or remote_name == tool_name:
+                    target = t
+                    break
+            if target is None:
+                raise ResourceNotFoundError(f"Tool '{tool_name}' not found on connector '{auth_ctx.definition.slug}'")
+            result = target.invoke(dict(arguments or {}))
+            self._audit(
+                ctx,
+                "connector.tool.invoke",
+                "connector_installation",
+                installation_id,
+                metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug},
+            )
+            return result
+        finally:
+            session.close()

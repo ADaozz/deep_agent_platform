@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderKanban, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings } from "lucide-react";
+import { FileText, FolderKanban, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings, Users, Workflow } from "lucide-react";
 import React from "react";
 
 import {
@@ -25,6 +25,9 @@ export function CommandPalette({
   error,
   onNewChat,
   onNewProject,
+  onNewGroup,
+  onSaveConversationWorkflow,
+  onCreateWorkflowPrompt,
   onOpenLibrary,
   onOpenSettings,
   onToggleTheme,
@@ -40,6 +43,9 @@ export function CommandPalette({
   error?: string | null;
   onNewChat: () => void;
   onNewProject?: () => void;
+  onNewGroup?: () => void;
+  onSaveConversationWorkflow?: () => void;
+  onCreateWorkflowPrompt?: () => void;
   onOpenLibrary: () => void;
   onOpenSettings?: () => void;
   onToggleTheme: () => void;
@@ -73,6 +79,24 @@ export function CommandPalette({
               <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onNewProject)}>
                 <FolderKanban />
                 新建项目
+              </CommandItem>
+            )}
+            {onNewGroup && (
+              <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onNewGroup)}>
+                <Users />
+                新建协作群组
+              </CommandItem>
+            )}
+            {onSaveConversationWorkflow && (
+              <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onSaveConversationWorkflow)}>
+                <Workflow />
+                从当前对话保存为工作流
+              </CommandItem>
+            )}
+            {onCreateWorkflowPrompt && (
+              <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onCreateWorkflowPrompt)}>
+                <Workflow />
+                创建自动化流程
               </CommandItem>
             )}
             <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onOpenLibrary)}>

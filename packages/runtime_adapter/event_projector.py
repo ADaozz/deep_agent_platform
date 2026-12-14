@@ -68,25 +68,138 @@ _BRANCH_TOOLS = frozenset(
 _SUBAGENT_TOOLS = frozenset({"start_task", "read_task", "cancel_task"})
 _SSH_TOOLS = frozenset({"ssh_upload", "ssh_download"})
 _HUMAN_INPUT_TOOLS = frozenset({"request_human_input"})
+_WORKFLOW_TOOLS = frozenset(
+    {
+        "discover_workflows",
+        "create_workflow_draft",
+        "inspect_workflow",
+        "patch_workflow",
+        "validate_workflow",
+        "test_workflow",
+        "publish_workflow",
+        "run_workflow",
+        "get_workflow_run",
+        "cancel_workflow_run",
+        "manage_workflow_schedule",
+        "extract_workflow_from_conversation",
+    }
+)
+_SKILL_BUILDER_TOOLS = frozenset(
+    {
+        "extract_skill_from_conversation",
+        "validate_and_test_skill",
+        "publish_built_skill",
+    }
+)
+_GROUP_COLLAB_TOOLS = frozenset(
+    {
+        "list_group_agents",
+        "delegate_to_group_agent",
+        "post_proactive_group_update",
+    }
+)
 _CORE_MCP_MGMT_TOOLS = frozenset({"mcp_list", "mcp_add", "mcp_remove"})
+
+
+_MAX_DIFF_LINES_PER_FILE = 120
+_MAX_DIFF_LINE_CHARS = 200
+_MAX_COMMAND_ENTRIES = 20
+
+
+def _build_numbered_diff_lines(
+    old_text: str,
+    new_text: str,
+    *,
+    start_line: int = 1,
+    context_lines: int = 2,
+    max_lines: int = _MAX_DIFF_LINES_PER_FILE,
+) -> list[dict[str, Any]]:
+    """Build bounded line-numbered unified diff rows reusing Core's 1-based start_line."""
+    old_lines = old_text.splitlines() if old_text else []
+    new_lines = new_text.splitlines() if new_text else []
+    base = max(1, int(start_line or 1))
+    rows: list[dict[str, Any]] = []
+    if not old_lines and new_lines:
+        for idx, line in enumerate(new_lines[:max_lines]):
+            rows.append({"type": "add", "old_line": None, "new_line": base + idx, "text": line[:_MAX_DIFF_LINE_CHARS]})
+        return rows
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines)
+    for group in matcher.get_grouped_opcodes(context_lines):
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    rows.append(
+                        {
+                            "type": "context",
+                            "old_line": base + i1 + k,
+                            "new_line": base + j1 + k,
+                            "text": old_lines[i1 + k][:_MAX_DIFF_LINE_CHARS],
+                        }
+                    )
+            elif tag in {"replace", "delete"}:
+                for k in range(i1, i2):
+                    rows.append(
+                        {
+                            "type": "del",
+                            "old_line": base + k,
+                            "new_line": None,
+                            "text": old_lines[k][:_MAX_DIFF_LINE_CHARS],
+                        }
+                    )
+                if tag == "replace":
+                    for k in range(j1, j2):
+                        rows.append(
+                            {
+                                "type": "add",
+                                "old_line": None,
+                                "new_line": base + k,
+                                "text": new_lines[k][:_MAX_DIFF_LINE_CHARS],
+                            }
+                        )
+            elif tag == "insert":
+                for k in range(j1, j2):
+                    rows.append(
+                        {
+                            "type": "add",
+                            "old_line": None,
+                            "new_line": base + k,
+                            "text": new_lines[k][:_MAX_DIFF_LINE_CHARS],
+                        }
+                    )
+            if len(rows) >= max_lines:
+                return rows[:max_lines]
+    return rows[:max_lines]
 
 
 def _merge_file_diffs(
     existing: Sequence[Mapping[str, Any]],
     incoming: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    by_name: dict[str, list[int]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for item in (*existing, *incoming):
         fn = str(item.get("filename") or "").strip()
         if not fn:
             continue
         if fn not in by_name:
-            by_name[fn] = [0, 0]
+            by_name[fn] = {"filename": fn, "added": 0, "removed": 0, "lines": []}
             order.append(fn)
-        by_name[fn][0] += max(0, int(item.get("added") or 0))
-        by_name[fn][1] += max(0, int(item.get("removed") or 0))
-    return [{"filename": fn, "added": by_name[fn][0], "removed": by_name[fn][1]} for fn in order]
+        entry = by_name[fn]
+        entry["added"] += max(0, int(item.get("added") or 0))
+        entry["removed"] += max(0, int(item.get("removed") or 0))
+        raw_lines = item.get("lines")
+        if isinstance(raw_lines, list) and raw_lines:
+            remaining = _MAX_DIFF_LINES_PER_FILE - len(entry["lines"])
+            if remaining > 0:
+                entry["lines"].extend(dict(r) for r in raw_lines[:remaining] if isinstance(r, Mapping))
+    out: list[dict[str, Any]] = []
+    for fn in order:
+        entry = by_name[fn]
+        record: dict[str, Any] = {"filename": fn, "added": entry["added"], "removed": entry["removed"]}
+        if entry["lines"]:
+            record["lines"] = entry["lines"]
+        out.append(record)
+    return out
 
 
 def _is_empty_write_stdin(args: Mapping[str, Any] | None) -> bool:
@@ -124,37 +237,69 @@ def _compute_line_diff(old_text: str, new_text: str) -> tuple[int, int]:
     return added, removed
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 def _extract_patch_diffs(patch_text: str) -> list[dict[str, Any]]:
-    by_file: dict[str, list[int]] = {}
+    by_file: dict[str, dict[str, Any]] = {}
     current_file: str | None = None
+    old_ln = 1
+    new_ln = 1
     for line in patch_text.splitlines():
         if line.startswith(("*** Update File:", "*** Add File:", "*** Delete File:")):
             current_file = _short_filename(line.split(":", 1)[1])
             if current_file:
-                by_file.setdefault(current_file, [0, 0])
+                by_file.setdefault(current_file, {"added": 0, "removed": 0, "lines": []})
+                old_ln, new_ln = 1, 1
             continue
         if line.startswith("+++ "):
             cand = line[4:].strip().removeprefix("b/")
             if cand != "/dev/null":
                 current_file = _short_filename(cand)
                 if current_file:
-                    by_file.setdefault(current_file, [0, 0])
+                    by_file.setdefault(current_file, {"added": 0, "removed": 0, "lines": []})
+                    old_ln, new_ln = 1, 1
+            continue
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            old_ln = int(hunk_match.group(1))
+            new_ln = int(hunk_match.group(2))
             continue
         if line.startswith(("--- ", "@@", "*** ")):
             continue
         if current_file is None:
             continue
+        bucket = by_file[current_file]
         if line.startswith("+"):
-            by_file[current_file][0] += 1
+            bucket["added"] += 1
+            if len(bucket["lines"]) < _MAX_DIFF_LINES_PER_FILE:
+                bucket["lines"].append({"type": "add", "old_line": None, "new_line": new_ln, "text": line[1:][:_MAX_DIFF_LINE_CHARS]})
+            new_ln += 1
         elif line.startswith("-"):
-            by_file[current_file][1] += 1
-    return [
-        {"filename": fn, "added": counts[0], "removed": counts[1]}
-        for fn, counts in by_file.items()
-    ]
+            bucket["removed"] += 1
+            if len(bucket["lines"]) < _MAX_DIFF_LINES_PER_FILE:
+                bucket["lines"].append({"type": "del", "old_line": old_ln, "new_line": None, "text": line[1:][:_MAX_DIFF_LINE_CHARS]})
+            old_ln += 1
+        elif line.startswith(" "):
+            if len(bucket["lines"]) < _MAX_DIFF_LINES_PER_FILE:
+                bucket["lines"].append({"type": "context", "old_line": old_ln, "new_line": new_ln, "text": line[1:][:_MAX_DIFF_LINE_CHARS]})
+            old_ln += 1
+            new_ln += 1
+    out: list[dict[str, Any]] = []
+    for fn, bucket in by_file.items():
+        rec: dict[str, Any] = {"filename": fn, "added": bucket["added"], "removed": bucket["removed"]}
+        if bucket["lines"]:
+            rec["lines"] = bucket["lines"]
+        out.append(rec)
+    return out
 
 
-def _extract_edit_file_diffs(tool_name: str, args: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def _extract_edit_file_diffs(
+    tool_name: str,
+    args: Mapping[str, Any] | None,
+    *,
+    start_lines: Sequence[int] | None = None,
+) -> list[dict[str, Any]]:
     if not isinstance(args, Mapping):
         return []
     if tool_name == "apply_patch":
@@ -167,26 +312,42 @@ def _extract_edit_file_diffs(tool_name: str, args: Mapping[str, Any] | None) -> 
         return []
     if tool_name in {"write_file", "write"}:
         content = args.get("content")
-        added = len(content.splitlines()) if isinstance(content, str) and content else 0
-        return [{"filename": filename, "added": added, "removed": 0}]
+        text_content = content if isinstance(content, str) else ""
+        added = len(text_content.splitlines()) if text_content else 0
+        lines = _build_numbered_diff_lines("", text_content, start_line=1) if text_content else []
+        rec: dict[str, Any] = {"filename": filename, "added": added, "removed": 0}
+        if lines:
+            rec["lines"] = lines
+        return [rec]
     # edit_file / edit
     total_added = 0
     total_removed = 0
+    all_lines: list[dict[str, Any]] = []
     ops = args.get("edits") or args.get("ops")
+    starts = list(start_lines or ())
     if isinstance(ops, list) and ops:
-        for op in ops:
+        for idx, op in enumerate(ops):
             if isinstance(op, Mapping):
                 old_s = str(op.get("old_string") or op.get("target") or "")
                 new_s = str(op.get("new_string") or op.get("replacement") or "")
                 a, r = _compute_line_diff(old_s, new_s)
                 total_added += a
                 total_removed += r
+                base_ln = starts[idx] if idx < len(starts) else 1
+                remaining = _MAX_DIFF_LINES_PER_FILE - len(all_lines)
+                if remaining > 0 and (old_s or new_s):
+                    all_lines.extend(_build_numbered_diff_lines(old_s, new_s, start_line=base_ln, max_lines=remaining))
     else:
         old_s = str(args.get("old_string") or args.get("target") or "")
         new_s = str(args.get("new_string") or args.get("replacement") or "")
         if old_s or new_s:
             total_added, total_removed = _compute_line_diff(old_s, new_s)
-    return [{"filename": filename, "added": total_added, "removed": total_removed}]
+            base_ln = starts[0] if starts else 1
+            all_lines = _build_numbered_diff_lines(old_s, new_s, start_line=base_ln)
+    rec = {"filename": filename, "added": total_added, "removed": total_removed}
+    if all_lines:
+        rec["lines"] = all_lines
+    return [rec]
 
 
 def _format_edit_summary(file_diffs: Sequence[Mapping[str, Any]], *, active: bool) -> str:
@@ -364,6 +525,36 @@ def approval_summary(call: Mapping[str, Any]) -> str:
         return "检查分支文件差异与冲突"
     if name == "apply_branch_files":
         return "合并分支文件修改"
+    if name in _WORKFLOW_TOOLS:
+        wf_labels = {
+            "discover_workflows": "查看已有工作流",
+            "create_workflow_draft": "创建工作流草稿",
+            "inspect_workflow": "查看工作流结构",
+            "patch_workflow": "更新工作流草稿",
+            "validate_workflow": "校验工作流配置",
+            "test_workflow": "试运行工作流",
+            "publish_workflow": "发布工作流版本",
+            "run_workflow": "运行工作流",
+            "get_workflow_run": "查看工作流执行进度",
+            "cancel_workflow_run": "取消工作流运行",
+            "manage_workflow_schedule": "配置定时自动化",
+            "extract_workflow_from_conversation": "从对话提炼工作流",
+        }
+        return wf_labels.get(name, "操作工作流")
+    if name in _SKILL_BUILDER_TOOLS:
+        sb_labels = {
+            "extract_skill_from_conversation": "提炼对话经验为技能草稿",
+            "validate_and_test_skill": "在沙箱中验证技能草稿",
+            "publish_built_skill": "发布新技能版本",
+        }
+        return sb_labels.get(name, "构建可复用技能")
+    if name in _GROUP_COLLAB_TOOLS:
+        grp_labels = {
+            "list_group_agents": "查看群组协作 Agent",
+            "delegate_to_group_agent": "委派任务给群组协作 Agent",
+            "post_proactive_group_update": "发送群组进展汇报",
+        }
+        return grp_labels.get(name, "群组协作处理")
     if name == "start_task":
         return "委派子任务"
     if name == "read_task":
@@ -413,16 +604,26 @@ def approval_summary(call: Mapping[str, Any]) -> str:
             words = words[2:]
         elif words[1:2] == ["-c"]:
             return "执行 Python 代码"
+        else:
+            return "运行 Python 脚本"
     if words[:1] == ["pytest"]:
         return "运行 Python 测试"
     if words[:1] == ["rm"]:
         return "删除工作区文件或目录"
+    if words[:1] in (["ls"], ["dir"], ["find"], ["tree"]):
+        return "查看工作区目录内容"
+    if words[:2] in (["git", "status"], ["git", "diff"], ["git", "log"]):
+        return "检查代码仓库状态"
     if words[:2] in (["npm", "ci"], ["npm", "install"], ["pip", "install"], ["uv", "sync"]):
         return "安装项目依赖"
     if words[:3] == ["npm", "run", "build"]:
         return "构建项目"
     if words[:2] == ["npm", "test"]:
         return "运行项目测试"
+    if words[:1] in (["node"], ["npx"], ["tsx"]):
+        return "运行 Node.js 命令"
+    if words[:1] in (["ffmpeg"], ["ffprobe"]):
+        return "处理音视频流"
     return fallback
 
 
@@ -497,6 +698,7 @@ class PresentationProjector:
         self._active_search_id: dict[str, str] = {}
         self._active_search_sources: dict[str, list[dict[str, Any]]] = {}
         self._active_search_tools: dict[str, set[str]] = {}
+        self._active_search_started_mono: dict[str, float] = {}
         self._last_search_kind: str | None = None
         self._active_group: dict[str, Any] | None = None
         self._tool_starts: dict[str, dict[str, Any]] = {}
@@ -510,6 +712,7 @@ class PresentationProjector:
         self._reasoning_cursor = ""
         self._thinking_round = 0
         self._thinking_active = False
+        self._thinking_started_mono: dict[int, float] = {}
         self._reuse_thinking_round = False
         self._has_emitted_assistant_text = False
         self._pending_assistant_reset = False
@@ -557,10 +760,11 @@ class PresentationProjector:
         if not self._thinking_active:
             return
         self._thinking_active = False
-        self._emit(
-            PresentationEventType.THINKING_DELTA,
-            {"text": "", "round": self._thinking_round, "done": True},
-        )
+        started = self._thinking_started_mono.pop(self._thinking_round, None)
+        payload: dict[str, Any] = {"text": "", "round": self._thinking_round, "done": True}
+        if started is not None:
+            payload["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        self._emit(PresentationEventType.THINKING_DELTA, payload)
 
     def on_delta(self, kind: str, text: str) -> PresentationEvent | None:
         if kind == "text":
@@ -610,6 +814,7 @@ class PresentationProjector:
                     self._reuse_thinking_round = False
                 else:
                     self._thinking_round += 1
+                self._thinking_started_mono.setdefault(self._thinking_round, time.monotonic())
             payload = {"text": delta, "round": self._thinking_round}
             if did_reset:
                 payload["reset"] = True
@@ -662,10 +867,20 @@ class PresentationProjector:
         if tool_name in _MEMORY_SEARCH_TOOLS:
             return "memory", "memory", "", {"desc": "检索历史记忆与归档"}
         if tool_name in {"execute", "write_stdin"}:
-            return "executing", "executing", "", {"desc": "运行工作区命令"}
+            cmd_label = approval_summary({"name": tool_name, "args": args})
+            return "executing", "executing", "", {"desc": cmd_label, "command_label": cmd_label}
         if tool_name in _BRANCH_TOOLS:
             desc = approval_summary({"name": tool_name, "args": args})
             return "branch", "branch", "", {"desc": desc}
+        if tool_name in _WORKFLOW_TOOLS:
+            desc = approval_summary({"name": tool_name, "args": args})
+            return "workflow", "workflow", "", {"desc": desc}
+        if tool_name in _SKILL_BUILDER_TOOLS:
+            desc = approval_summary({"name": tool_name, "args": args})
+            return "skill_builder", "skill_builder", "", {"desc": desc}
+        if tool_name in _GROUP_COLLAB_TOOLS:
+            desc = approval_summary({"name": tool_name, "args": args})
+            return "group", "group", "", {"desc": desc}
         if tool_name in _SUBAGENT_TOOLS:
             desc = approval_summary({"name": tool_name, "args": args})
             return "subagents", "subagents", "", {"desc": desc}
@@ -732,6 +947,8 @@ class PresentationProjector:
             }
             if file_diffs:
                 payload["file_diffs"] = file_diffs
+            if not active and group.get("started_mono") is not None:
+                payload["duration_ms"] = max(0, int((time.monotonic() - float(group["started_mono"])) * 1000))
             return payload
         elif gkey == "deleting":
             if count == 1 and targets:
@@ -775,12 +992,17 @@ class PresentationProjector:
             else:
                 summary = f"正在执行 {count} 项操作" if active else f"已完成 {count} 项操作"
 
-        return {
+        payload = {
             "step_id": group["step_id"],
             "summary": summary,
             "phase": phase,
             "active": active,
         }
+        if gkey == "executing" and group.get("commands"):
+            payload["commands"] = [dict(c) for c in group["commands"][:_MAX_COMMAND_ENTRIES]]
+        if not active and group.get("started_mono") is not None:
+            payload["duration_ms"] = max(0, int((time.monotonic() - float(group["started_mono"])) * 1000))
+        return payload
 
     def on_event(self, event: RunEvent) -> PresentationEvent | None:
         kind = getattr(event, "type", "") or ""
@@ -836,6 +1058,7 @@ class PresentationProjector:
                     self._active_search_id[search_kind] = search_id
                     self._active_search_sources[search_kind] = []
                     self._active_search_tools[search_kind] = set()
+                    self._active_search_started_mono[search_kind] = time.monotonic()
                 self._active_search_tools.setdefault(search_kind, set()).add(tool_name)
                 self._last_search_kind = search_kind
                 sources = list(self._active_search_sources.get(search_kind, ()))
@@ -860,6 +1083,7 @@ class PresentationProjector:
                 )
 
             self._last_search_kind = None
+            now_mono = time.monotonic()
             group_key, phase, target_label, extra = self._classify_tool_start(tool_name, args)
             if self._active_group is not None and self._active_group["group_key"] == group_key:
                 group = self._active_group
@@ -874,6 +1098,9 @@ class PresentationProjector:
                     "failed_count": 0,
                     "targets": [],
                     "file_diffs": [],
+                    "edit_entries": [],
+                    "commands": [],
+                    "started_mono": now_mono,
                     "recalled_count": 0,
                     "recalled_known": False,
                     "last_desc": extra.get("desc") or "",
@@ -887,7 +1114,20 @@ class PresentationProjector:
             if target_label and target_label not in group["targets"]:
                 group["targets"].append(target_label)
             if extra.get("file_diffs"):
-                group["file_diffs"] = _merge_file_diffs(group["file_diffs"], extra["file_diffs"])
+                group["edit_entries"].append((call_key, list(extra["file_diffs"])))
+                merged_diffs: list[dict[str, Any]] = []
+                for _, item_diffs in group["edit_entries"]:
+                    merged_diffs = _merge_file_diffs(merged_diffs, item_diffs)
+                group["file_diffs"] = merged_diffs
+            cmd_entry: dict[str, Any] | None = None
+            if group_key == "executing":
+                cmd_entry = {
+                    "id": call_key,
+                    "label": str(extra.get("command_label") or "运行工作区命令"),
+                    "status": "running",
+                }
+                if len(group["commands"]) < _MAX_COMMAND_ENTRIES:
+                    group["commands"].append(cmd_entry)
             if extra.get("desc"):
                 group["last_desc"] = extra["desc"]
             if extra.get("is_web"):
@@ -899,6 +1139,9 @@ class PresentationProjector:
                 "group": group,
                 "target": target_label,
                 "extra": extra,
+                "args": dict(args),
+                "started_mono": now_mono,
+                "cmd_entry": cmd_entry,
             }
             payload = self._build_group_payload(group, active=True)
             return self._emit(PresentationEventType.ACTIVITY_SUMMARY_UPDATED, payload)
@@ -924,20 +1167,22 @@ class PresentationProjector:
                 self._active_search_id[search_kind] = search_id
                 self._active_search_tools.setdefault(search_kind, set()).add(tool_name)
                 existing = self._active_search_sources.get(search_kind, [])
+                search_started = self._active_search_started_mono.get(search_kind)
+                search_dur = max(0, int((time.monotonic() - search_started) * 1000)) if search_started is not None else None
                 if failed:
-                    return self._emit(
-                        PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
-                        {
-                            "summary": "资料检索未成功" if search_kind == "file" else "网页搜索未成功",
-                            "phase": "searching",
-                            "active": False,
-                            "search_id": search_id,
-                            "search_kind": search_kind,
-                            "status": "error",
-                            "source_refs": list(existing),
-                            "source_count": len(existing),
-                        },
-                    )
+                    err_payload: dict[str, Any] = {
+                        "summary": "资料检索未成功" if search_kind == "file" else "网页搜索未成功",
+                        "phase": "searching",
+                        "active": False,
+                        "search_id": search_id,
+                        "search_kind": search_kind,
+                        "status": "error",
+                        "source_refs": list(existing),
+                        "source_count": len(existing),
+                    }
+                    if search_dur is not None:
+                        err_payload["duration_ms"] = search_dur
+                    return self._emit(PresentationEventType.ACTIVITY_SUMMARY_UPDATED, err_payload)
                 self._search_count += 1
                 artifact = getattr(event, "artifact", None)
                 extracted = (
@@ -966,19 +1211,19 @@ class PresentationProjector:
                         summary = f"已查看 {source_count} 个网页" if fetch_only else f"已搜索 {source_count} 个网页来源"
                     else:
                         summary = "未获取到网页内容" if fetch_only else "未搜索到相关网页"
-                return self._emit(
-                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
-                    {
-                        "summary": summary,
-                        "phase": "searching",
-                        "active": False,
-                        "search_id": search_id,
-                        "search_kind": search_kind,
-                        "status": "done",
-                        "source_refs": merged,
-                        "source_count": source_count,
-                    },
-                )
+                done_payload: dict[str, Any] = {
+                    "summary": summary,
+                    "phase": "searching",
+                    "active": False,
+                    "search_id": search_id,
+                    "search_kind": search_kind,
+                    "status": "done",
+                    "source_refs": merged,
+                    "source_count": source_count,
+                }
+                if search_dur is not None:
+                    done_payload["duration_ms"] = search_dur
+                return self._emit(PresentationEventType.ACTIVITY_SUMMARY_UPDATED, done_payload)
 
             start_info = self._tool_starts.pop(raw_tcid, None) if raw_tcid else None
             if start_info is None:
@@ -1007,6 +1252,9 @@ class PresentationProjector:
                         "failed_count": 0,
                         "targets": [target_label] if target_label else [],
                         "file_diffs": list(extra.get("file_diffs") or []),
+                        "edit_entries": [],
+                        "commands": [],
+                        "started_mono": time.monotonic(),
                         "recalled_count": 0,
                         "recalled_known": False,
                         "last_desc": extra.get("desc") or "",
@@ -1017,19 +1265,30 @@ class PresentationProjector:
             else:
                 group["open_ids"].discard(start_info["call_key"])
 
+            call_dur_ms = (
+                max(0, int((time.monotonic() - float(start_info["started_mono"])) * 1000))
+                if start_info and start_info.get("started_mono") is not None
+                else None
+            )
+            if start_info and start_info.get("cmd_entry") is not None:
+                ce = start_info["cmd_entry"]
+                ce["status"] = "error" if failed else "done"
+                if call_dur_ms is not None:
+                    ce["duration_ms"] = call_dur_ms
+
             if failed:
                 group["failed_count"] += 1
                 still_active = bool(group["open_ids"])
                 if not still_active and group["completed_count"] == 0:
-                    return self._emit(
-                        PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
-                        {
-                            "step_id": group["step_id"],
-                            "summary": "操作未成功，正在调整处理方式",
-                            "phase": "recovering",
-                            "active": False,
-                        },
-                    )
+                    fail_payload: dict[str, Any] = {
+                        "step_id": group["step_id"],
+                        "summary": "操作未成功，正在调整处理方式",
+                        "phase": "recovering",
+                        "active": False,
+                    }
+                    if group.get("started_mono") is not None:
+                        fail_payload["duration_ms"] = max(0, int((time.monotonic() - float(group["started_mono"])) * 1000))
+                    return self._emit(PresentationEventType.ACTIVITY_SUMMARY_UPDATED, fail_payload)
                 return self._emit(
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
                     self._build_group_payload(group, active=still_active),
@@ -1040,6 +1299,36 @@ class PresentationProjector:
                 self._read_count += 1
             elif tool_name in _WRITE_TOOLS:
                 self._write_count += 1
+                # Refine line numbers using Core's real EditPositionCapture artifact (`edit_start_lines`).
+                artifact = getattr(event, "artifact", None)
+                if (
+                    start_info is not None
+                    and isinstance(artifact, Mapping)
+                    and isinstance(artifact.get("edit_start_lines"), list)
+                    and artifact["edit_start_lines"]
+                ):
+                    real_starts = [int(n) for n in artifact["edit_start_lines"] if isinstance(n, int) and n > 0]
+                    if real_starts:
+                        refined = _extract_edit_file_diffs(
+                            tool_name,
+                            start_info.get("args"),
+                            start_lines=real_starts,
+                        )
+                        if refined:
+                            ck = start_info["call_key"]
+                            entries = group.setdefault("edit_entries", [])
+                            replaced = False
+                            for idx_e, (ek, _) in enumerate(entries):
+                                if ek == ck:
+                                    entries[idx_e] = (ck, refined)
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                entries.append((ck, refined))
+                            merged_diffs = []
+                            for _, item_diffs in entries:
+                                merged_diffs = _merge_file_diffs(merged_diffs, item_diffs)
+                            group["file_diffs"] = merged_diffs
             elif tool_name in _MEMORY_SEARCH_TOOLS:
                 self._search_count += 1
                 evidence_count = _knowledge_evidence_count(result, getattr(event, "content", None))
@@ -1155,6 +1444,18 @@ def project_run_trace(
     """Build chronological Level-1 trace items (steps + collapsible thinking rounds) from PresentationEvents."""
     items: list[dict[str, Any]] = []
     thinking_by_round: dict[int, dict[str, Any]] = {}
+    first_ts_by_key: dict[tuple[str, str], Any] = {}
+
+    def _compute_fallback_ms(key: tuple[str, str], evt: PresentationEvent) -> int | None:
+        raw_dur = evt.payload.get("duration_ms")
+        if isinstance(raw_dur, (int, float)) and raw_dur >= 0:
+            return int(raw_dur)
+        start_ts = first_ts_by_key.get(key)
+        if start_ts is not None and evt.timestamp is not None:
+            delta_ms = int(max(0.0, (evt.timestamp - start_ts).total_seconds() * 1000))
+            if delta_ms > 0:
+                return delta_ms
+        return None
 
     for evt in events:
         if evt.event_type is PresentationEventType.THINKING_DELTA:
@@ -1162,10 +1463,12 @@ def project_run_trace(
             text = str(evt.payload.get("text") or "")
             did_reset = bool(evt.payload.get("reset", False))
             done = bool(evt.payload.get("done", False))
+            tkey = ("thinking", str(round_num))
             entry = thinking_by_round.get(round_num)
             if entry is None:
                 if not text and not did_reset:
                     continue
+                first_ts_by_key[tkey] = evt.timestamp
                 entry = {
                     "kind": "thinking",
                     "round": round_num,
@@ -1182,6 +1485,9 @@ def project_run_trace(
                 entry["active"] = True
             if done:
                 entry["active"] = False
+                dur = _compute_fallback_ms(tkey, evt)
+                if dur is not None:
+                    entry["duration_ms"] = dur
             continue
 
         if evt.event_type is PresentationEventType.ACTIVITY_SUMMARY_UPDATED:
@@ -1192,11 +1498,14 @@ def project_run_trace(
             step_active = bool(evt.payload.get("active", False))
             search_id = str(evt.payload.get("search_id") or "").strip()
             if search_id:
+                skey = ("search", search_id)
+                first_ts_by_key.setdefault(skey, evt.timestamp)
                 search_kind = str(evt.payload.get("search_kind") or "file")
                 status = str(evt.payload.get("status") or ("searching" if step_active else "done"))
                 raw_refs = evt.payload.get("source_refs")
                 incoming_refs = [dict(r) for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
                 source_count = int(evt.payload.get("source_count") or len(incoming_refs))
+                dur = _compute_fallback_ms(skey, evt) if not step_active else None
                 existing_idx = next(
                     (i for i, prev in enumerate(items) if prev.get("kind") == "search" and prev.get("search_id") == search_id),
                     -1,
@@ -1209,21 +1518,24 @@ def project_run_trace(
                     prev["active"] = step_active
                     prev["source_refs"] = merged_refs
                     prev["source_count"] = max(source_count, len(merged_refs))
+                    if dur is not None:
+                        prev["duration_ms"] = dur
                 else:
-                    items.append(
-                        {
-                            "kind": "search",
-                            "sequence": evt.sequence,
-                            "search_id": search_id,
-                            "search_kind": search_kind,
-                            "status": status,
-                            "summary": summary,
-                            "phase": phase or "searching",
-                            "source_refs": incoming_refs,
-                            "source_count": max(source_count, len(incoming_refs)),
-                            "active": step_active,
-                        }
-                    )
+                    s_entry: dict[str, Any] = {
+                        "kind": "search",
+                        "sequence": evt.sequence,
+                        "search_id": search_id,
+                        "search_kind": search_kind,
+                        "status": status,
+                        "summary": summary,
+                        "phase": phase or "searching",
+                        "source_refs": incoming_refs,
+                        "source_count": max(source_count, len(incoming_refs)),
+                        "active": step_active,
+                    }
+                    if dur is not None:
+                        s_entry["duration_ms"] = dur
+                    items.append(s_entry)
                 continue
             step_id = str(evt.payload.get("step_id") or "").strip()
             # Upgrade legacy search summaries (persisted before search_id existed) into unified search capsules.
@@ -1253,12 +1565,18 @@ def project_run_trace(
                             prev["summary"] = summary
                     elif parsed_count > 0 or prev_count == 0:
                         prev["summary"] = summary
+                    if not step_active:
+                        dur = _compute_fallback_ms(("search", str(prev["search_id"])), evt)
+                        if dur is not None:
+                            prev["duration_ms"] = dur
                 else:
+                    legacy_sid = f"legacy_srch_{legacy_kind}_{evt.sequence}"
+                    first_ts_by_key[("search", legacy_sid)] = evt.timestamp
                     items.append(
                         {
                             "kind": "search",
                             "sequence": evt.sequence,
-                            "search_id": f"legacy_srch_{legacy_kind}_{evt.sequence}",
+                            "search_id": legacy_sid,
                             "search_kind": legacy_kind,
                             "status": legacy_status,
                             "summary": summary,
@@ -1271,9 +1589,14 @@ def project_run_trace(
                 continue
             raw_diffs = evt.payload.get("file_diffs")
             file_diffs = [dict(d) for d in raw_diffs if isinstance(d, Mapping)] if isinstance(raw_diffs, list) else None
+            raw_cmds = evt.payload.get("commands")
+            commands = [dict(c) for c in raw_cmds if isinstance(c, Mapping)] if isinstance(raw_cmds, list) else None
             tool_name = str(evt.payload.get("tool_name") or "").strip() or None
 
             if step_id:
+                stkey = ("step", step_id)
+                first_ts_by_key.setdefault(stkey, evt.timestamp)
+                dur = _compute_fallback_ms(stkey, evt) if not step_active else None
                 existing_idx = next(
                     (i for i, prev in enumerate(items) if prev.get("kind") == "step" and prev.get("step_id") == step_id),
                     -1,
@@ -1285,6 +1608,10 @@ def project_run_trace(
                     prev["active"] = step_active
                     if file_diffs is not None:
                         prev["file_diffs"] = file_diffs
+                    if commands is not None:
+                        prev["commands"] = commands
+                    if dur is not None:
+                        prev["duration_ms"] = dur
                     continue
                 entry: dict[str, Any] = {
                     "kind": "step",
@@ -1298,6 +1625,10 @@ def project_run_trace(
                     entry["tool_name"] = tool_name
                 if file_diffs:
                     entry["file_diffs"] = file_diffs
+                if commands:
+                    entry["commands"] = commands
+                if dur is not None:
+                    entry["duration_ms"] = dur
                 items.append(entry)
                 continue
 
@@ -1309,6 +1640,11 @@ def project_run_trace(
                         prev["active"] = False
                         if file_diffs:
                             prev["file_diffs"] = file_diffs
+                        if commands:
+                            prev["commands"] = commands
+                        dur = _compute_fallback_ms(("legacy_step", str(prev["sequence"])), evt)
+                        if dur is not None:
+                            prev["duration_ms"] = dur
                         replaced = True
                         break
                 if replaced:
@@ -1316,6 +1652,7 @@ def project_run_trace(
             if items and items[-1]["kind"] == "step" and not items[-1].get("step_id") and items[-1]["summary"] == summary:
                 items[-1]["active"] = step_active
                 continue
+            first_ts_by_key[("legacy_step", str(evt.sequence))] = evt.timestamp
             legacy_entry: dict[str, Any] = {
                 "kind": "step",
                 "sequence": evt.sequence,
@@ -1325,6 +1662,8 @@ def project_run_trace(
             }
             if file_diffs:
                 legacy_entry["file_diffs"] = file_diffs
+            if commands:
+                legacy_entry["commands"] = commands
             items.append(legacy_entry)
 
     filtered: list[dict[str, Any]] = []

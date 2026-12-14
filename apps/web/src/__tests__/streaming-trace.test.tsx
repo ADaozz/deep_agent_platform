@@ -182,3 +182,77 @@ describe("CopyMessageButton", () => {
     expect(await screen.findByRole("button", { name: "已复制" })).toBeInTheDocument();
   });
 });
+
+describe("RunTrace green check, per-item durations, expandable diffs & commands", () => {
+  it("renders green done checkmark, per-item durations, expandable line-numbered diff and commands", async () => {
+    const user = userEvent.setup();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const liveItems: RunTraceItem[] = [
+      { kind: "thinking", round: 1, sequence: 1, text: "先写文件再校验", active: false, duration_ms: 1400 },
+      {
+        kind: "step",
+        step_id: "ed_1",
+        sequence: 2,
+        summary: "calc_verify.py",
+        phase: "writing",
+        active: false,
+        duration_ms: 350,
+        file_diffs: [
+          {
+            filename: "calc_verify.py",
+            added: 2,
+            removed: 1,
+            lines: [
+              { type: "context", old_line: 10, new_line: 10, text: "def add(a, b):" },
+              { type: "del", old_line: 11, new_line: null, text: "    return a" },
+              { type: "add", old_line: null, new_line: 11, text: "    return a + b" },
+            ],
+          },
+        ],
+      },
+      {
+        kind: "step",
+        step_id: "cmd_1",
+        sequence: 3,
+        summary: "Ran 2 commands",
+        phase: "executing",
+        active: false,
+        duration_ms: 620,
+        commands: [
+          { id: "c1", label: "执行 Python 代码", status: "done", duration_ms: 400 },
+          { id: "c2", label: "查看工作区目录内容", status: "done", duration_ms: 220 },
+        ],
+      },
+    ];
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <RunTrace session={SESSION} runId="run_polish" liveItems={liveItems} active={false} durationMs={15000} />
+      </QueryClientProvider>,
+    );
+
+    // Completed checkmark icon uses emerald green.
+    const doneSvg = container.querySelector('[data-slot="ai-status-icon"] svg');
+    expect(doneSvg?.getAttribute("class")).toContain("text-emerald-600");
+
+    // Expand outer trace
+    await user.click(screen.getByRole("button", { name: /执行过程 用时 15s/ }));
+
+    // Per-item durations visible on thinking + steps
+    expect(screen.getAllByTestId("trace-item-duration").map((el) => el.textContent)).toEqual(["1.4s", "0.3s", "0.6s"]);
+
+    // Click file diff row to expand line-numbered unified diff
+    expect(screen.queryByTestId("file-diff-expanded")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("file-diff-summary"));
+    const diffBox = await screen.findByTestId("file-diff-expanded");
+    expect(diffBox).toHaveTextContent("10");
+    expect(diffBox).toHaveTextContent("11");
+    expect(diffBox).toHaveTextContent("return a + b");
+
+    // Click Ran 2 commands to expand command list
+    expect(screen.queryByTestId("run-trace-commands-expanded")).not.toBeInTheDocument();
+    await user.click(screen.getByText("Ran 2 commands"));
+    const cmdBox = await screen.findByTestId("run-trace-commands-expanded");
+    expect(cmdBox).toHaveTextContent("执行 Python 代码");
+    expect(cmdBox).toHaveTextContent("查看工作区目录内容");
+  });
+});

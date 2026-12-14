@@ -1082,6 +1082,26 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                 }
             )
 
+    # 3. Workflow runs waiting for human approval or structured input.
+    if getattr(container, "workflow_service", None) is not None:
+        for wfr in container.workflow_service.list_pending_review_runs(ctx):
+            wf_name = str((wfr.dsl_snapshot or {}).get("name") or "工作流")
+            kind = "human_input" if wfr.status.value == "WAITING_INPUT" else "approval"
+            summary = f"流程等待确认：{wf_name}" if kind == "approval" else f"流程需要补充信息：{wf_name}"
+            items.append(
+                {
+                    "item_id": f"wfr:{wfr.workflow_run_id}",
+                    "kind": kind,
+                    "summary": summary,
+                    "tenant_id": wfr.tenant_id,
+                    "workflow_id": wfr.workflow_id,
+                    "workflow_run_id": wfr.workflow_run_id,
+                    "conversation_title": wf_name,
+                    "dismissible": False,
+                    "updated_at": wfr.updated_at.isoformat(),
+                }
+            )
+
     items.sort(key=lambda x: x["updated_at"], reverse=True)
     return items[:50]
 

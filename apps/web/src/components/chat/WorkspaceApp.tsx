@@ -15,6 +15,8 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Users,
+  Workflow,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -25,9 +27,14 @@ import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
 import { AttentionPopover } from "@/features/attention/AttentionPopover";
+import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
+import { GroupChatView } from "@/features/groups/GroupChatView";
+import { GroupDrawer } from "@/features/groups/GroupDrawer";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
 import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
 import { SettingsModal, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
+import { WorkflowCanvasDrawer } from "@/features/workflows/WorkflowCanvasDrawer";
+import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
@@ -82,6 +89,7 @@ import {
   fetchMessages,
   fetchModels,
   fetchProjects,
+  groupsApi,
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
@@ -89,6 +97,7 @@ import {
   submitHumanInput,
   updateConversationMemoryPolicy,
   uploadLibraryFile,
+  workflowsApi,
 } from "@/lib/api";
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
 import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
@@ -244,6 +253,9 @@ export function WorkspaceApp() {
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
+  const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
 
   // Unified persisted L3 Needs-Attention queue (cross-conversation, branch & connector auth).
   const { data: attentionItems = [], refetch: refetchAttention } = useQuery({
@@ -259,6 +271,26 @@ export function WorkspaceApp() {
     enabled: !!session,
   });
 
+  const { data: workflows = [], refetch: refetchWorkflows } = useQuery({
+    queryKey: ["workflows", session?.tenantId, session?.principalId, session?.workspaceId],
+    queryFn: () => workflowsApi(session!).list(false),
+    enabled: !!session,
+  });
+
+  const { data: groups = [], refetch: refetchGroups } = useQuery({
+    queryKey: ["groups", session?.tenantId, session?.principalId],
+    queryFn: () => groupsApi(session!).list(false),
+    enabled: !!session,
+  });
+
+  // Determine whether the active space is an Organization space (non-personal tenant slug/name).
+  const isOrgSpace = useMemo(() => {
+    if (!session) return false;
+    const current = session.spaces?.find((s) => s.tenant_id === session.tenantId);
+    const slug = (current?.tenant_slug ?? "").toLowerCase();
+    return slug.startsWith("org-") || (session.spaces?.length ?? 0) > 1 && !slug.startsWith("personal");
+  }, [session]);
+
   const activeProject: ProjectItem | null = useMemo(
     () => projects.find((p) => p.project_id === activeProjectId) ?? null,
     [projects, activeProjectId],
@@ -273,10 +305,43 @@ export function WorkspaceApp() {
     (projectId: string) => {
       setInspectedArtifact(null);
       setInspectedCitation(null);
+      setWorkflowDrawer(null);
+      setGroupDrawerOpen(false);
       setProjectDrawerId(projectId);
     },
     [setInspectedArtifact, setInspectedCitation],
   );
+
+  const openWorkflowCanvas = useCallback(
+    (workflowId: string, runId?: string | null) => {
+      setInspectedArtifact(null);
+      setInspectedCitation(null);
+      setProjectDrawerId(null);
+      setGroupDrawerOpen(false);
+      setWorkflowDrawer({ workflowId, runId: runId ?? null });
+    },
+    [setInspectedArtifact, setInspectedCitation],
+  );
+
+  const openGroupDrawer = useCallback(() => {
+    setInspectedArtifact(null);
+    setInspectedCitation(null);
+    setProjectDrawerId(null);
+    setWorkflowDrawer(null);
+    setGroupDrawerOpen(true);
+  }, [setInspectedArtifact, setInspectedCitation]);
+
+  const handleCreateGroup = useCallback(async () => {
+    if (!session) return;
+    setNavOpen(false);
+    const name = await modal.open(CreateGroupModal, {});
+    if (!name) return;
+    const created = await groupsApi(session).create({ name });
+    await refetchGroups();
+    setActiveGroupId(created.group_id);
+    setActiveView("group");
+    openGroupDrawer();
+  }, [modal, openGroupDrawer, refetchGroups, session, setActiveView]);
 
   const handleCreateProject = useCallback(async () => {
     if (!session) return;
@@ -315,6 +380,9 @@ export function WorkspaceApp() {
       setInspectedArtifact(null);
       setInspectedCitation(null);
       setProjectDrawerId(null);
+      setWorkflowDrawer(null);
+      setActiveGroupId(null);
+      setGroupDrawerOpen(false);
       clearAttachments();
       setKnowledge(null);
       queryClient.clear();
@@ -387,12 +455,16 @@ export function WorkspaceApp() {
         openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" });
         return;
       }
+      if (item.workflow_id) {
+        openWorkflowCanvas(item.workflow_id, item.workflow_run_id ?? null);
+        return;
+      }
       if (item.conversation_id && item.branch_id) {
         setActiveView("chat");
         setActiveConversation(item.conversation_id, item.branch_id);
       }
     },
-    [openSettings, setActiveConversation, setActiveView],
+    [openSettings, openWorkflowCanvas, setActiveConversation, setActiveView],
   );
 
   const handleDismissAttention = useCallback(
@@ -1158,14 +1230,86 @@ export function WorkspaceApp() {
             </div>
           )}
 
+          {(groups.length > 0 || isOrgSpace) && (
+            <div className="mb-4" data-testid="sidebar-groups-section">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+                <span>群组</span>
+                <button
+                  type="button"
+                  aria-label="新建协作群组"
+                  onClick={() => void handleCreateGroup()}
+                  className="rounded px-1 text-[11px] hover:bg-muted hover:text-foreground"
+                >
+                  +
+                </button>
+              </div>
+              <div className="space-y-0.5">
+                {groups.map((grp) => (
+                  <button
+                    key={grp.group_id}
+                    type="button"
+                    onClick={() => {
+                      setNavOpen(false);
+                      setActiveGroupId(grp.group_id);
+                      setActiveView("group");
+                      setGroupDrawerOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
+                      activeView === "group" && activeGroupId === grp.group_id
+                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                    }`}
+                  >
+                    <Users className="size-3.5 shrink-0" />
+                    <span className="truncate">{grp.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {workflows.length > 0 && (
+            <div className="mb-4" data-testid="sidebar-workflows-section">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+                <span>流程</span>
+              </div>
+              <div className="space-y-0.5">
+                {workflows.map((wf) => (
+                  <button
+                    key={wf.workflow_id}
+                    type="button"
+                    onClick={() => {
+                      setNavOpen(false);
+                      openWorkflowCanvas(wf.workflow_id);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
+                      workflowDrawer?.workflowId === wf.workflow_id
+                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
+                    }`}
+                  >
+                    <Workflow className="size-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{wf.name}</span>
+                    {wf.latest_version_num > 0 && (
+                      <span className="shrink-0 text-[10px] text-muted-foreground">v{wf.latest_version_num}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
             {activeProject ? `${activeProject.name} · 对话` : "最近对话"}
           </div>
           <div className="space-y-0.5">
-            {(activeProjectId
-              ? conversations.filter((c) => c.project_id === activeProjectId)
-              : conversations
-            ).map((conv) => (
+            {(() => {
+              const groupConvIds = new Set(groups.map((g) => g.conversation_id));
+              const nonGroupConvs = conversations.filter((c) => !groupConvIds.has(c.conversation_id));
+              return activeProjectId
+                ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
+                : nonGroupConvs;
+            })().map((conv) => (
               <button
                 key={conv.conversation_id}
                 type="button"
@@ -1246,7 +1390,20 @@ export function WorkspaceApp() {
           </div>
         )}
 
-        {activeView === "library" ? (
+        {activeView === "group" && session && activeGroupId ? (
+          <GroupChatView
+            session={session}
+            groupId={activeGroupId}
+            onOpenDrawer={openGroupDrawer}
+            onSelectCitation={(citation, siblings) => {
+              setGroupDrawerOpen(false);
+              setWorkflowDrawer(null);
+              setProjectDrawerId(null);
+              setInspectedArtifact(null);
+              setInspectedCitation(citation, siblings);
+            }}
+          />
+        ) : activeView === "library" ? (
           <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
               <h1 className="text-lg font-semibold">资料</h1>
@@ -1393,6 +1550,7 @@ export function WorkspaceApp() {
                             runId={msg.run_id}
                             durationMs={msg.duration_ms}
                             onSelectSource={(citation, siblings) => {
+                              setWorkflowDrawer(null);
                               setProjectDrawerId(null);
                               setInspectedArtifact(null);
                               setInspectedCitation(citation, siblings);
@@ -1403,8 +1561,23 @@ export function WorkspaceApp() {
                           session={session}
                           runId={msg.run_id}
                           content={msg.content}
-                          onSelectCitation={(citation, siblings) => setInspectedCitation(citation, siblings)}
+                          onSelectCitation={(citation, siblings) => {
+                            setWorkflowDrawer(null);
+                            setProjectDrawerId(null);
+                            setInspectedCitation(citation, siblings);
+                          }}
                         />
+                        {/* Layer 1 Conversation Workflow Cards when assistant created/edited a workflow */}
+                        {session &&
+                          extractWorkflowIds(msg.content).map((wfId) => (
+                            <WorkflowCard
+                              key={wfId}
+                              session={session}
+                              workflowId={wfId}
+                              onOpenCanvas={(id, runId) => openWorkflowCanvas(id, runId)}
+                              onWorkflowChanged={() => void refetchWorkflows()}
+                            />
+                          ))}
                         {/* Artifact cards generated by this run */}
                         {artifacts
                           .filter((art) => art.run_id === msg.run_id)
@@ -1412,7 +1585,12 @@ export function WorkspaceApp() {
                             <button
                               key={art.artifact_id}
                               type="button"
-                              onClick={() => setInspectedArtifact(art)}
+                              onClick={() => {
+                                setWorkflowDrawer(null);
+                                setProjectDrawerId(null);
+                                setInspectedCitation(null);
+                                setInspectedArtifact(art);
+                              }}
                               className="flex max-w-full items-center gap-3 [overflow-wrap:anywhere] rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-left transition-colors hover:bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-neutral-800"
                             >
                               <FileText className="size-4 text-indigo-600" />
@@ -1506,6 +1684,7 @@ export function WorkspaceApp() {
                                 liveItems={liveTrace}
                                 active={isRunning}
                                 onSelectSource={(citation, siblings) => {
+                                  setWorkflowDrawer(null);
                                   setProjectDrawerId(null);
                                   setInspectedArtifact(null);
                                   setInspectedCitation(citation, siblings);
@@ -1557,6 +1736,7 @@ export function WorkspaceApp() {
                         liveItems={liveTrace}
                         active={false}
                         onSelectSource={(citation, siblings) => {
+                          setWorkflowDrawer(null);
                           setProjectDrawerId(null);
                           setInspectedArtifact(null);
                           setInspectedCitation(citation, siblings);
@@ -1722,14 +1902,14 @@ export function WorkspaceApp() {
       </main>
 
       {/* Optional Right Inspector — mutually exclusive: at most ONE right drawer open at a time */}
-      {session && inspectedArtifact && !inspectedCitation && !drawerProject && (
+      {session && inspectedArtifact && !inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerOpen && (
         <ArtifactInspector
           session={session}
           artifact={inspectedArtifact}
           onClose={() => setInspectedArtifact(null)}
         />
       )}
-      {session && inspectedCitation && !drawerProject && (
+      {session && inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerOpen && (
         <CitationPreviewDrawer
           session={session}
           citation={inspectedCitation.active}
@@ -1739,7 +1919,7 @@ export function WorkspaceApp() {
           onClose={() => setInspectedCitation(null)}
         />
       )}
-      {session && drawerProject && (
+      {session && drawerProject && !workflowDrawer && !groupDrawerOpen && (
         <ProjectDrawer
           session={session}
           project={drawerProject}
@@ -1748,6 +1928,27 @@ export function WorkspaceApp() {
           onProjectArchived={(pid) => {
             if (activeProjectId === pid) setActiveProjectId(null);
             void refetchProjects();
+          }}
+        />
+      )}
+      {session && workflowDrawer && !groupDrawerOpen && (
+        <WorkflowCanvasDrawer
+          session={session}
+          workflowId={workflowDrawer.workflowId}
+          initialRunId={workflowDrawer.runId ?? null}
+          onClose={() => setWorkflowDrawer(null)}
+          onWorkflowChanged={() => void refetchWorkflows()}
+        />
+      )}
+      {session && groupDrawerOpen && activeGroupId && (
+        <GroupDrawer
+          session={session}
+          groupId={activeGroupId}
+          onClose={() => setGroupDrawerOpen(false)}
+          onGroupArchived={() => {
+            setActiveGroupId(null);
+            setActiveView("chat");
+            void refetchGroups();
           }}
         />
       )}
@@ -1761,6 +1962,19 @@ export function WorkspaceApp() {
         error={conversationsError ? "无法加载对话" : null}
         onNewChat={startNewConversation}
         onNewProject={() => void handleCreateProject()}
+        onNewGroup={isOrgSpace || groups.length > 0 ? () => void handleCreateGroup() : undefined}
+        onSaveConversationWorkflow={
+          activeConversationId
+            ? () => {
+                setActiveView("chat");
+                setPromptInput("请把当前对话中成功完成的任务提炼并保存为一个可复用的工作流草稿。");
+              }
+            : undefined
+        }
+        onCreateWorkflowPrompt={() => {
+          setActiveView("chat");
+          setPromptInput("帮我创建一个自动化工作流：");
+        }}
         onOpenLibrary={() => setActiveView("library")}
         onOpenSettings={() => openSettings()}
         onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}

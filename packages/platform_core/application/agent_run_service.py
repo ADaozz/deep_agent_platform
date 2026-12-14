@@ -37,7 +37,9 @@ from packages.platform_core.application.agent_knowledge import (
     resolve_knowledge_scope,
 )
 from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
+from packages.platform_core.application.agent_skill_builder import SkillBuilderCapabilityProvider
 from packages.platform_core.application.agent_web import WebSearchCapabilityProvider
+from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.branch_convergence import (
     BranchConvergenceCapabilityProvider,
@@ -56,6 +58,7 @@ from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
     Branch,
     Conversation,
+    FileAttachmentRef,
     GraphNode,
     MessageNode,
     ModelOption,
@@ -372,6 +375,14 @@ class AgentRunService:
         self._branch_convergences = branch_convergences
         self._dispatch = dispatch
         self._vault = vault
+        self._workflow_service: Any = None
+        self._skill_builder_service: Any = None
+
+    def set_workflow_service(self, service: Any) -> None:
+        self._workflow_service = service
+
+    def set_skill_builder_service(self, service: Any) -> None:
+        self._skill_builder_service = service
 
     @staticmethod
     def _ref(run: RunRecord, command: str = "") -> dict[str, str]:
@@ -1286,6 +1297,26 @@ class AgentRunService:
                         resolve_context=self._resolve_context,
                     )
                 )
+            if self._workflow_service and self._resolve_context:
+                providers.append(
+                    WorkflowCapabilityProvider(
+                        workflow_service=self._workflow_service,
+                        workspace_id=conv.workspace_id,
+                        project_id=conv.project_id,
+                        conversation_id=conv.conversation_id,
+                        branch_id=branch.branch_id,
+                        resolve_context=self._resolve_context,
+                    )
+                )
+            if self._skill_builder_service and self._resolve_context:
+                providers.append(
+                    SkillBuilderCapabilityProvider(
+                        skill_builder_service=self._skill_builder_service,
+                        conversation_id=conv.conversation_id,
+                        branch_id=branch.branch_id,
+                        resolve_context=self._resolve_context,
+                    )
+                )
             if self._extra_capability_providers is not None:
                 providers.extend(self._extra_capability_providers(ctx, run, scope))
 
@@ -1494,3 +1525,393 @@ class AgentRunService:
                     runner.close()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("agent_run.runner_close_failed", run_id=run.run_id, error_type=type(exc).__name__)
+
+    def execute_workflow_agent_node(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str,
+        runtime_thread_id: str,
+        workflow_run_id: str,
+        node_id: str,
+        prompt: str,
+        model_id: str = "default",
+        reasoning_effort: str = "quick",
+        knowledge_space_id: str | None = None,
+        permission_mode: str = "allow",
+    ) -> tuple[str, str, list[str]]:
+        """Execute a workflow Agent node strictly through the unified Core AgentRunner in an independent Runtime Thread."""
+        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
+
+        node_sandbox = self._workspace_sandbox_root(ctx.tenant_id, f"wf_{workflow_run_id}_{node_id}")
+        agent_run_id = f"wfa_{uuid.uuid4().hex[:20]}"
+        if self._skill_service:
+            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=None)
+            pins = self._skill_service.materialize_pinned_skills(ctx, pin_map)
+        else:
+            pins = self._builtin_skills
+        scope = RuntimeScope(
+            tenant_id=ctx.tenant_id,
+            principal_id=ctx.principal_id,
+            workspace_id=workspace_id,
+            conversation_id=f"wfconv_{workflow_run_id}",
+            branch_id=f"wfbr_{workflow_run_id}_{node_id}",
+            runtime_thread_id=runtime_thread_id,
+            run_id=agent_run_id,
+            workspace_root=node_sandbox,
+            sandbox_mode="restricted",
+            permission_mode=permission_mode,
+            skill_pins=pins,
+            memory_policy=MemoryPolicy(global_read=True, global_write=False, archive_recall=False, project_memory=True),
+        )
+        model = self._models.build_model(
+            model_id,
+            ctx=ctx,
+            project_id=None,
+            session_id=runtime_thread_id,
+            reasoning_effort=reasoning_effort,
+        )
+        checkpointer = self._checkpointer_factory(ctx) if self._checkpointer_factory else None
+        providers: list[DynamicToolCapabilityProvider] = []
+        if self._knowledge and self._resolve_context:
+            pseudo_run = RunRecord(
+                run_id=agent_run_id,
+                tenant_id=ctx.tenant_id,
+                principal_id=ctx.principal_id,
+                conversation_id=scope.conversation_id,
+                branch_id=scope.branch_id,
+                runtime_thread_id=runtime_thread_id,
+                status=PlatformRunStatus.RUNNING,
+                model_id=model_id,
+                permission_mode=permission_mode,
+                reasoning_effort=reasoning_effort,
+                knowledge_space_id=knowledge_space_id,
+            )
+            providers.append(
+                KnowledgeRagCapabilityProvider(
+                    service=self._knowledge,
+                    run=pseudo_run,
+                    resolve_context=self._resolve_context,
+                    project_id=None,
+                    project_space_resolver=self._project_space_resolver,
+                )
+            )
+        if self._web_search_api_key_resolver and self._resolve_context:
+            providers.append(
+                WebSearchCapabilityProvider(
+                    resolve_context=self._resolve_context,
+                    api_key_resolver=self._web_search_api_key_resolver,
+                    trust_env=self._web_search_trust_env,
+                )
+            )
+        connector_providers: list[Any] = []
+        if self._connector_service and self._resolve_context:
+            connector_providers = build_connector_providers(
+                service=self._connector_service,
+                ctx=ctx,
+                project_id=None,
+                resolve_context=self._resolve_context,
+                runs=self._runs,
+                audits=self._audits,
+            )
+            providers.extend(connector_providers)
+
+        extra_middleware = [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
+        factory = PlatformRunnerFactory(
+            runtime_data_dir=self._runtime_data_dir,
+            lease_provider=None,
+            owner_id=f"wf-worker-{agent_run_id}",
+        )
+        runner = factory.create_runner(
+            extra_middleware=extra_middleware,
+            instructions=model.settings.agent_instructions if model.settings else None,
+            scope=scope,
+            model=model.client,
+            settings=model.settings,
+            checkpointer=checkpointer,
+            extra_read_only_mounts=self._sandbox_toolchain_mounts,
+            sandbox_env_set=self._sandbox_env_set,
+        )
+        baseline = snapshot_workspace_files_hashes(node_sandbox)
+        try:
+            result = runner.invoke(prompt)
+            after = snapshot_workspace_files_hashes(node_sandbox)
+            artifact_file_ids: list[str] = []
+            for rel_path, digest in after.items():
+                if baseline.get(rel_path) == digest:
+                    continue
+                fp = node_sandbox / rel_path
+                if fp.is_file():
+                    stored = self._files.upload_file(
+                        ctx,
+                        workspace_id=workspace_id,
+                        filename=fp.name,
+                        content_type="application/octet-stream",
+                        data=fp.read_bytes(),
+                        source="artifact",
+                    )
+                    artifact_file_ids.append(stored.file_id)
+            return (result.output or ""), agent_run_id, artifact_file_ids
+        finally:
+            for cp in connector_providers:
+                try:
+                    cp.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("workflow_agent_node.connector_close_failed", error=str(exc))
+            runner.close()
+
+    def append_group_message(
+        self,
+        ctx: TenantContext,
+        *,
+        conversation_id: str,
+        branch_id: str,
+        role: str,
+        content: str,
+        run_id: str | None = None,
+        attachment_ids: Sequence[str] = (),
+    ) -> MessageNode:
+        """Append a message node directly onto a group's backing conversation branch."""
+        existing = self._conversations.list_messages(ctx, branch_id, limit=1)
+        parent_id = existing[-1].node_id if existing else None
+        atts: list[FileAttachmentRef] = []
+        for fid in attachment_ids:
+            f = self._files.get_file(ctx, fid)
+            atts.append(
+                FileAttachmentRef(
+                    file_id=f.file_id,
+                    filename=f.filename,
+                    content_type=f.content_type,
+                    size_bytes=f.size_bytes,
+                )
+            )
+        return self._conversations.append_message(
+            ctx,
+            MessageNode(
+                node_id=f"msg_{uuid.uuid4().hex[:20]}",
+                conversation_id=conversation_id,
+                branch_id=branch_id,
+                tenant_id=ctx.tenant_id,
+                role=role,
+                content=content,
+                parent_node_id=parent_id,
+                attachments=tuple(atts),
+                run_id=run_id,
+            ),
+        )
+
+    def list_group_branch_messages(self, ctx: TenantContext, branch_id: str, *, limit: int = 200) -> list[MessageNode]:
+        """List messages for a group's shared branch (caller MUST verify group membership first)."""
+        return self._conversations.list_messages(ctx, branch_id, limit=limit)
+
+    def execute_group_agent_turn(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str,
+        conversation_id: str,
+        branch_id: str,
+        group_id: str,
+        agent_id: str,
+        agent_instructions: str,
+        prompt: str,
+        model_id: str = "default",
+        authorized_knowledge_space_ids: Sequence[str] = (),
+        authorized_connector_ids: Sequence[str] = (),
+        allowed_skill_ids: Sequence[str] = (),
+        group_service: Any = None,
+        parent_task_id: str | None = None,
+    ) -> tuple[str, str, list[str]]:
+        """Execute a persistent Group Agent strictly through unified Core AgentRunner with Group Privacy Isolation."""
+        from packages.platform_core.application.agent_groups import GroupCapabilityProvider
+        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
+        from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY
+
+        sandbox_dir = self._workspace_sandbox_root(ctx.tenant_id, f"grp_{group_id}_{agent_id}")
+        agent_run_id = f"grun_{uuid.uuid4().hex[:20]}"
+        branch = self._conversations.get_branch(ctx, branch_id)
+        db_thread_id = branch.runtime_thread_id if branch is not None else f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
+        runtime_thread_id = f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
+
+        # Filter skills strictly: ONLY built-in skills or explicitly allowed tenant skills (NEVER personal private skills!)
+        if self._skill_service:
+            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=None)
+            all_pins = self._skill_service.materialize_pinned_skills(ctx, pin_map)
+        else:
+            all_pins = self._builtin_skills
+        allowed_set = set(allowed_skill_ids)
+        if allowed_set:
+            pins = tuple(p for p in all_pins if p.skill_id in allowed_set)
+        else:
+            pins = self._builtin_skills
+
+        scope = RuntimeScope(
+            tenant_id=ctx.tenant_id,
+            principal_id=ctx.principal_id,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+            branch_id=branch_id,
+            runtime_thread_id=runtime_thread_id,
+            run_id=agent_run_id,
+            workspace_root=sandbox_dir,
+            sandbox_mode="restricted",
+            permission_mode="allow",
+            skill_pins=pins,
+            memory_policy=GROUP_SAFE_MEMORY_POLICY,
+        )
+        model = self._models.build_model(
+            model_id,
+            ctx=ctx,
+            project_id=None,
+            session_id=runtime_thread_id,
+            reasoning_effort="quick",
+        )
+        resolved_model_id = getattr(getattr(model, "option", None), "model_id", None) or model_id
+        explicit_kb = authorized_knowledge_space_ids[0] if len(authorized_knowledge_space_ids) == 1 else None
+        persisted_run: RunRecord | None = None
+        if branch is not None:
+            persisted_run = self._runs.create_run(
+                ctx,
+                RunRecord(
+                    run_id=agent_run_id,
+                    tenant_id=ctx.tenant_id,
+                    principal_id=ctx.principal_id,
+                    conversation_id=conversation_id,
+                    branch_id=branch_id,
+                    runtime_thread_id=db_thread_id,
+                    status=PlatformRunStatus.RUNNING,
+                    model_id=resolved_model_id,
+                    permission_mode="allow",
+                    reasoning_effort="quick",
+                    prompt_text=prompt[:4000],
+                    knowledge_space_id=explicit_kb,
+                ),
+            )
+            self._runs.update_run_state(ctx, agent_run_id, status=PlatformRunStatus.RUNNING)
+
+        providers: list[DynamicToolCapabilityProvider] = []
+
+        # ONLY enable knowledge retrieval if the group explicitly authorized tenant-shared spaces!
+        # GROUP_SAFE_MEMORY_POLICY.base_library_search=False guarantees personal Base is NEVER reachable.
+        if authorized_knowledge_space_ids and self._knowledge and self._resolve_context:
+            allowed_spaces_tuple = tuple(authorized_knowledge_space_ids)
+            run_for_kb = persisted_run or RunRecord(
+                run_id=agent_run_id,
+                tenant_id=ctx.tenant_id,
+                principal_id=ctx.principal_id,
+                conversation_id=conversation_id,
+                branch_id=branch_id,
+                runtime_thread_id=db_thread_id,
+                status=PlatformRunStatus.RUNNING,
+                model_id=resolved_model_id,
+                permission_mode="allow",
+                reasoning_effort="quick",
+                knowledge_space_id=explicit_kb,
+            )
+            providers.append(
+                KnowledgeRagCapabilityProvider(
+                    service=self._knowledge,
+                    run=run_for_kb,
+                    resolve_context=self._resolve_context,
+                    project_id="__group__" if len(allowed_spaces_tuple) > 1 else None,
+                    project_space_resolver=(lambda _c, _p: allowed_spaces_tuple) if len(allowed_spaces_tuple) > 1 else None,
+                )
+            )
+
+        # ONLY enable explicitly authorized organization connectors! NEVER personal connectors!
+        connector_providers: list[Any] = []
+        if authorized_connector_ids and self._connector_service and self._resolve_context:
+            allowed_conn_set = set(authorized_connector_ids)
+            all_cp = build_connector_providers(
+                service=self._connector_service,
+                ctx=ctx,
+                project_id=None,
+                resolve_context=self._resolve_context,
+                runs=self._runs,
+                audits=self._audits,
+            )
+            for cp in all_cp:
+                if getattr(cp, "installation_id", None) in allowed_conn_set:
+                    connector_providers.append(cp)
+                else:
+                    try:
+                        cp.close()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("group_agent.unused_connector_close", error=str(exc))
+            providers.extend(connector_providers)
+
+        if group_service is not None and self._resolve_context is not None:
+            providers.append(
+                GroupCapabilityProvider(
+                    group_service=group_service,
+                    group_id=group_id,
+                    current_agent_id=agent_id,
+                    parent_task_id=parent_task_id,
+                    resolve_context=self._resolve_context,
+                )
+            )
+
+        extra_middleware = [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
+        base_instr = (model.settings.agent_instructions or "") if model.settings else ""
+        merged_instr = f"{base_instr}\n\n{agent_instructions}".strip() if base_instr else agent_instructions
+
+        factory = PlatformRunnerFactory(
+            runtime_data_dir=self._runtime_data_dir,
+            lease_provider=None,
+            owner_id=f"grp-worker-{agent_run_id}",
+        )
+        runner = factory.create_runner(
+            extra_middleware=extra_middleware,
+            instructions=merged_instr,
+            scope=scope,
+            model=model.client,
+            settings=model.settings,
+            checkpointer=None,
+            extra_read_only_mounts=self._sandbox_toolchain_mounts,
+            sandbox_env_set=self._sandbox_env_set,
+        )
+        baseline = snapshot_workspace_files_hashes(sandbox_dir)
+        try:
+            result = runner.invoke(prompt)
+            after = snapshot_workspace_files_hashes(sandbox_dir)
+            artifact_file_ids: list[str] = []
+            for rel_path, digest in after.items():
+                if baseline.get(rel_path) == digest:
+                    continue
+                fp = sandbox_dir / rel_path
+                if fp.is_file():
+                    stored = self._files.upload_file(
+                        ctx,
+                        workspace_id=workspace_id,
+                        filename=fp.name,
+                        content_type="application/octet-stream",
+                        data=fp.read_bytes(),
+                        source="artifact",
+                    )
+                    artifact_file_ids.append(stored.file_id)
+            out_text = result.output or ""
+            if persisted_run is not None:
+                self._runs.update_run_state(
+                    ctx,
+                    agent_run_id,
+                    status=PlatformRunStatus.FAILED if result.status == "failed" else PlatformRunStatus.COMPLETED,
+                    output_text=out_text,
+                    error_message=result.error or None,
+                )
+            return out_text, agent_run_id, artifact_file_ids
+        except Exception as exc:
+            if persisted_run is not None:
+                self._runs.update_run_state(
+                    ctx,
+                    agent_run_id,
+                    status=PlatformRunStatus.FAILED,
+                    error_message=str(exc)[:300],
+                )
+            raise
+        finally:
+            for cp in connector_providers:
+                try:
+                    cp.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("group_agent.connector_close_failed", error=str(exc))
+            runner.close()

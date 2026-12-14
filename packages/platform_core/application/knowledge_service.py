@@ -3,6 +3,7 @@
 import hashlib
 import re
 import subprocess
+import threading
 from pathlib import Path
 from time import monotonic
 
@@ -68,6 +69,16 @@ class KnowledgeService:
         self.parse = parse
         self.formats = formats
         self.tenancy = tenancy
+        self._index_locks_guard = threading.Lock()
+        self._index_locks: dict[str, threading.Lock] = {}
+
+    def _tenant_index_lock(self, tenant_id: str) -> threading.Lock:
+        with self._index_locks_guard:
+            lock = self._index_locks.get(tenant_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._index_locks[tenant_id] = lock
+            return lock
 
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
         if self.tenancy is not None:
@@ -130,18 +141,19 @@ class KnowledgeService:
             return False
 
     def index_documents(self, ctx, space):
-        skipped = []
-        deadline = monotonic() + 30
-        for doc in self.index.documents(ctx, space):
-            if doc["indexed"]:
-                continue
-            if (
-                monotonic() >= deadline
-                or doc["state"] in {"unreadable", "unsupported"}
-                or not self.index_file(ctx, doc["file_id"])
-            ):
-                skipped.append(doc["filename"])
-        return skipped
+        with self._tenant_index_lock(ctx.tenant_id):
+            skipped = []
+            deadline = monotonic() + 30
+            for doc in self.index.documents(ctx, space):
+                if doc["indexed"]:
+                    continue
+                if (
+                    monotonic() >= deadline
+                    or doc["state"] in {"unreadable", "unsupported"}
+                    or not self.index_file(ctx, doc["file_id"])
+                ):
+                    skipped.append(doc["filename"])
+            return skipped
 
     def ask(self, ctx, space, question):
         skipped = self.index_documents(ctx, space)

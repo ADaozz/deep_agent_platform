@@ -502,18 +502,56 @@ def _preflight_web_url(
         raise ToolException(f"Failed to connect to web video URL ({type(exc).__name__}).") from None
 
 
+def _wrap_bwrap_unshare_net(
+    cmd: list[str],
+    *,
+    rw_dir: Path | None = None,
+    ro_input: Path | None = None,
+) -> list[str]:
+    """Isolate local FFmpeg/ffprobe execution inside a zero-network Bubblewrap namespace when available."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return cmd
+    wrapped = [
+        bwrap,
+        "--die-with-parent",
+        "--unshare-net",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]
+    if ro_input is not None:
+        ro_resolved = str(ro_input.resolve())
+        wrapped.extend(["--ro-bind", ro_resolved, ro_resolved])
+    if rw_dir is not None:
+        resolved = str(rw_dir.resolve())
+        wrapped.extend(["--bind", resolved, resolved])
+    wrapped.extend(["--", *cmd])
+    return wrapped
+
+
 def _run_subprocess(
     cmd: list[str],
     *,
     timeout: float,
     label: str,
+    unshare_net: bool = False,
+    rw_dir: Path | None = None,
+    ro_input: Path | None = None,
 ) -> tuple[int, bytes, bytes]:
     cancel_ctx = get_cancel_context()
     if cancel_ctx is not None and cancel_ctx.cancelled:
         raise ToolException(f"{label} cancelled by user.")
+    effective_cmd = _wrap_bwrap_unshare_net(cmd, rw_dir=rw_dir, ro_input=ro_input) if unshare_net else cmd
     try:
         proc = subprocess.Popen(
-            cmd,
+            effective_cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -590,6 +628,8 @@ def _probe_with_ffprobe(
         ],
         timeout=PROBE_TIMEOUT_SECONDS,
         label="read_video probe",
+        unshare_net=(target.kind == "local"),
+        ro_input=Path(target.ffmpeg_input) if target.kind == "local" else None,
     )
     if rc != 0 or not stdout:
         return None
@@ -767,6 +807,8 @@ def _probe_target(target: _ResolvedVideoTarget, *, ffmpeg_bin: str | None = None
         ],
         timeout=PROBE_TIMEOUT_SECONDS,
         label="read_video probe",
+        unshare_net=(target.kind == "local"),
+        ro_input=Path(target.ffmpeg_input) if target.kind == "local" else None,
     )
     stderr_text = stderr.decode("utf-8", errors="replace")
     info = _parse_ffmpeg_probe_stderr(stderr_text, target.file_size_bytes)
@@ -877,6 +919,9 @@ def _extract_target_frames(
                 cmd,
                 timeout=EXTRACT_TIMEOUT_SECONDS,
                 label="read_video decode",
+                unshare_net=(target.kind == "local"),
+                rw_dir=tmp_dir,
+                ro_input=Path(target.ffmpeg_input) if target.kind == "local" else None,
             )
             stderr_text = stderr.decode("utf-8", errors="replace")
             if rc != 0:

@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
+import structlog
 from temporalio import activity
 from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
@@ -13,8 +14,10 @@ from temporalio.worker import Worker
 from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
 from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
-from packages.platform_core.adapters.temporal_dispatch import AgentTurn
+from packages.platform_core.adapters.temporal_dispatch import AgentTurn, WorkflowExecution
 from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots
+
+logger = structlog.get_logger(__name__)
 
 
 async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
@@ -73,22 +76,50 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
         finally:
             stop.set()
 
+    @activity.defn(name="plan_workflow_wave")
+    async def plan_workflow_wave(ref: dict[str, str]) -> dict[str, Any]:
+        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+        return await asyncio.to_thread(container.workflow_service.plan_next_wave, ctx, ref["workflow_run_id"])
+
+    @activity.defn(name="execute_workflow_node")
+    async def execute_workflow_node(ref: dict[str, str]) -> dict[str, Any]:
+        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+        task = asyncio.create_task(
+            asyncio.to_thread(container.workflow_service.execute_single_node, ctx, ref["workflow_run_id"], ref["node_id"])
+        )
+        while not task.done():
+            activity.heartbeat()
+            await asyncio.wait([task], timeout=5)
+        return await task
+
     runtime_dir = Path(settings.runtime_data_dir).resolve()
     cleanup_stale_snapshots(runtime_dir, max_age_seconds=3600.0)
 
     async def _periodic_cleanup(stop_event: asyncio.Event) -> None:
+        ticks = 0
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=600.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=15.0)
             except TimeoutError:
-                await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
+                ticks += 1
+                try:
+                    await asyncio.to_thread(container.workflow_service.tick_due_schedules)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("worker.schedule_tick_failed", error=str(exc))
+                if ticks % 40 == 0:
+                    await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
 
     stop_cleanup = asyncio.Event()
     cleanup_task = asyncio.create_task(_periodic_cleanup(stop_cleanup))
     try:
         client = await Client.connect(settings.temporal_target)
-        worker = Worker(client, task_queue=settings.agent_queue, workflows=[AgentTurn],
-                        activities=[execute, quarantine], max_concurrent_activities=8)
+        worker = Worker(
+            client,
+            task_queue=settings.agent_queue,
+            workflows=[AgentTurn, WorkflowExecution],
+            activities=[execute, quarantine, plan_workflow_wave, execute_workflow_node],
+            max_concurrent_activities=12,
+        )
         await worker.run()
     finally:
         stop_cleanup.set()

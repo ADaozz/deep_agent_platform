@@ -58,17 +58,15 @@ def test_projector_converts_cumulative_reasoning_and_assistant_deltas(tmp_path: 
     message_events = [e for e in projector.events if e.event_type is PresentationEventType.MESSAGE_DELTA]
     assert "".join(str(e.payload.get("text") or "") for e in message_events) == "Python GIL 是全局解释器锁。"
 
-    # Chronological trace contains the thinking round without empty steps.
+    # Chronological trace contains the thinking round without empty steps (with duration_ms).
     trace = project_run_trace(projector.events, is_active=False)
-    assert trace == [
-        {
-            "kind": "thinking",
-            "round": 1,
-            "sequence": e1.sequence,
-            "text": "先分析用户问题",
-            "active": False,
-        }
-    ]
+    assert len(trace) == 1
+    assert trace[0]["kind"] == "thinking"
+    assert trace[0]["round"] == 1
+    assert trace[0]["sequence"] == e1.sequence
+    assert trace[0]["text"] == "先分析用户问题"
+    assert trace[0]["active"] is False
+    assert isinstance(trace[0]["duration_ms"], int) and trace[0]["duration_ms"] >= 0
 
 
 def test_projector_handles_multi_turn_tools_and_chronological_trace(tmp_path: Path) -> None:
@@ -199,7 +197,15 @@ def test_projector_tracks_per_tool_steps_edit_diffs_and_token_usage(tmp_path: Pa
             },
         )
     )
-    projector.on_event(RunEvent(type="tool_completed", tool_call_id="tc_2", name="edit_file", result={"ok": True}))
+    projector.on_event(
+        RunEvent(
+            type="tool_completed",
+            tool_call_id="tc_2",
+            name="edit_file",
+            result={"ok": True},
+            artifact={"edit_start_lines": [14]},
+        )
+    )
 
     projector.on_event(RunEvent(type="assistant_started"))
     projector.on_event(RunEvent(type="model_metrics", result={"input_tokens": 600, "output_tokens": 80}))
@@ -209,8 +215,15 @@ def test_projector_tracks_per_tool_steps_edit_diffs_and_token_usage(tmp_path: Pa
     assert len(trace) == 2
     assert trace[0]["step_id"] == "tc_1"
     assert trace[0]["summary"] == "已阅读 main.py"
+    assert isinstance(trace[0]["duration_ms"], int) and trace[0]["duration_ms"] >= 0
     assert trace[1]["step_id"] == "tc_2"
-    assert trace[1]["file_diffs"] == [{"filename": "main.py", "added": 3, "removed": 1}]
+    assert len(trace[1]["file_diffs"]) == 1
+    diff_item = trace[1]["file_diffs"][0]
+    assert (diff_item["filename"], diff_item["added"], diff_item["removed"]) == ("main.py", 3, 1)
+    # Reuses Core's edit_start_lines (14) for real 1-based line numbers in expandable diff!
+    assert diff_item["lines"][0]["old_line"] == 14
+    assert any(ln["type"] == "del" and ln["old_line"] == 15 and ln["text"] == "b = 2" for ln in diff_item["lines"])
+    assert any(ln["type"] == "add" and ln["new_line"] == 15 and ln["text"] == "b = 20" for ln in diff_item["lines"])
 
     usage, duration_ms = extract_run_telemetry(projector.events)
     assert usage == {"input_tokens": 1100, "output_tokens": 200, "total_tokens": 1300, "reasoning_tokens": 40}
@@ -235,15 +248,12 @@ def test_projector_handles_retry_reset_and_ignores_duplicate_core_delta_events(t
     assert a_reset is not None and a_reset.payload == {"text": "", "reset": True}
 
     trace = project_run_trace(projector.events, is_active=True)
-    assert trace == [
-        {
-            "kind": "thinking",
-            "round": 1,
-            "sequence": trace[0]["sequence"],
-            "text": "重试思路",
-            "active": False,
-        }
-    ]
+    assert len(trace) == 1
+    assert trace[0]["kind"] == "thinking"
+    assert trace[0]["round"] == 1
+    assert trace[0]["text"] == "重试思路"
+    assert trace[0]["active"] is False
+    assert isinstance(trace[0]["duration_ms"], int) and trace[0]["duration_ms"] >= 0
 
 
 def test_coalescing_sink_orders_thinking_and_message_deltas(tmp_path: Path) -> None:
@@ -409,7 +419,12 @@ def test_projector_merges_consecutive_tools_silences_internal_and_simplifies_com
         ("search", "searching", "已查看 1 个网页"),
         ("step", "branch", "已完成查看分支结论与文件"),
     ]
-    assert trace[2]["file_diffs"] == [{"filename": "a.py", "added": 3, "removed": 1}]
+    assert [(d["filename"], d["added"], d["removed"]) for d in trace[2]["file_diffs"]] == [("a.py", 3, 1)]
+    assert len(trace[2]["file_diffs"][0]["lines"]) >= 3
+    assert len(trace[1]["commands"]) == 2
+    assert trace[1]["commands"][0]["label"] == "运行 Python 测试"
+    assert trace[1]["commands"][0]["status"] == "done"
+    assert isinstance(trace[1]["duration_ms"], int) and trace[1]["duration_ms"] >= 0
     assert trace[4]["search_kind"] == "web"
     assert trace[4]["source_refs"][0]["url"] == "https://example.com"
 

@@ -1,0 +1,772 @@
+"""Pure domain model, versioned Workflow DSL, safe condition evaluator, validator, and repository port.
+
+Clean Architecture invariant: ZERO imports from SQLAlchemy, FastAPI, Temporal, or adapter packages.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import re
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from packages.platform_core.domain.tenancy import TenantContext
+
+WorkflowNodeType = Literal[
+    "input",
+    "agent",
+    "tool",
+    "knowledge",
+    "condition",
+    "parallel",
+    "merge",
+    "human_review",
+    "output",
+]
+
+WorkflowVisibility = Literal["personal", "tenant"]
+WorkflowTriggerType = Literal["manual", "schedule", "test"]
+WorkflowScheduleType = Literal["once", "cron", "interval"]
+
+
+class WorkflowRunStatus(StrEnum):
+    PENDING = "PENDING"
+    READY = "READY"
+    RUNNING = "RUNNING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    WAITING_INPUT = "WAITING_INPUT"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
+    CANCELLING = "CANCELLING"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL_WORKFLOW_STATUSES = frozenset(
+    {
+        WorkflowRunStatus.COMPLETED,
+        WorkflowRunStatus.FAILED,
+        WorkflowRunStatus.SKIPPED,
+        WorkflowRunStatus.CANCELLED,
+    }
+)
+
+
+class WorkflowInputSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["string", "number", "boolean", "date_range", "file", "json"] = "string"
+    required: bool = False
+    default: Any = None
+    description: str = Field(default="", max_length=300)
+
+
+class WorkflowRetryPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_attempts: int = Field(default=2, ge=1, le=5)
+    backoff_seconds: int = Field(default=5, ge=1, le=300)
+    retry_on_side_effect: bool = False
+
+
+class WorkflowFailurePolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    on_error: Literal["fail", "skip", "fallback"] = "fail"
+    fallback_value: Any = None
+
+
+class WorkflowResourceBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_steps: int = Field(default=25, ge=1, le=100)
+    max_tokens: int = Field(default=200_000, ge=1000, le=2_000_000)
+    max_duration_seconds: int = Field(default=1800, ge=10, le=86_400)
+    max_parallel_nodes: int = Field(default=4, ge=1, le=16)
+
+
+_NODE_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
+
+
+class WorkflowNodeSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    type: WorkflowNodeType
+    title: str = Field(default="", max_length=120)
+    instruction: str = Field(default="", max_length=6000)
+    model_id: str | None = Field(default=None, max_length=128)
+    reasoning_effort: Literal["default", "quick", "think", "deep"] = "quick"
+    skill_refs: list[dict[str, str]] = Field(default_factory=list)
+    knowledge_space_ids: list[str] = Field(default_factory=list)
+    connector_id: str | None = Field(default=None, max_length=128)
+    tool_name: str | None = Field(default=None, max_length=128)
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    credential_slot: str | None = Field(default=None, max_length=128)
+    query: str = Field(default="", max_length=1000)
+    expression: str = Field(default="", max_length=500)
+    artifact_type: Literal["text", "markdown", "json", "docx", "xlsx", "pptx"] | None = None
+    artifact_filename: str | None = Field(default=None, max_length=180)
+    review_prompt: str = Field(default="", max_length=1000)
+    review_fields: list[dict[str, Any]] = Field(default_factory=list)
+    input_mapping: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: int = Field(default=300, ge=5, le=7200)
+    retry_policy: WorkflowRetryPolicy = Field(default_factory=WorkflowRetryPolicy)
+    failure_policy: WorkflowFailurePolicy = Field(default_factory=WorkflowFailurePolicy)
+    has_side_effect: bool = False
+    position: dict[str, float] | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        clean = value.strip()
+        if not _NODE_ID_RE.match(clean):
+            raise ValueError(f"Invalid node id {value!r}: must start with a letter and use [a-zA-Z0-9_-]")
+        return clean
+
+
+class WorkflowEdgeSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=128)
+    source: str = Field(min_length=1, max_length=64)
+    target: str = Field(min_length=1, max_length=64)
+    condition_label: str | None = Field(default=None, max_length=32)
+
+
+class WorkflowDSL(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"] = "1.0"
+    name: str = Field(min_length=1, max_length=140)
+    description: str = Field(default="", max_length=1000)
+    inputs: dict[str, WorkflowInputSpec] = Field(default_factory=dict)
+    nodes: list[WorkflowNodeSpec] = Field(min_length=1, max_length=50)
+    edges: list[WorkflowEdgeSpec] = Field(default_factory=list, max_length=150)
+    budget: WorkflowResourceBudget = Field(default_factory=WorkflowResourceBudget)
+    default_trigger: Literal["manual", "schedule"] = "manual"
+    schedule_cron: str | None = Field(default=None, max_length=100)
+    schedule_timezone: str = Field(default="Asia/Shanghai", max_length=64)
+
+    def canonical_hash(self) -> str:
+        payload = json.dumps(self.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Safe Restricted Condition Evaluator (Zero eval/exec; strict AST whitelist)
+# ---------------------------------------------------------------------------
+
+_ALLOWED_COMPARE_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
+_ALLOWED_BOOL_OPS = (ast.And, ast.Or)
+_ALLOWED_UNARY_OPS = (ast.Not, ast.USub, ast.UAdd)
+
+
+class UnsafeExpressionError(ValueError):
+    """Raised when a workflow condition expression violates the safe AST grammar."""
+
+
+def _validate_ast_node(node: ast.AST, depth: int = 0) -> None:
+    if depth > 20:
+        raise UnsafeExpressionError("Expression nesting exceeds maximum allowed depth")
+    if isinstance(node, ast.Expression):
+        _validate_ast_node(node.body, depth + 1)
+    elif isinstance(node, ast.BoolOp):
+        if not isinstance(node.op, _ALLOWED_BOOL_OPS):
+            raise UnsafeExpressionError(f"Unsupported boolean operator: {type(node.op).__name__}")
+        for val in node.values:
+            _validate_ast_node(val, depth + 1)
+    elif isinstance(node, ast.UnaryOp):
+        if not isinstance(node.op, _ALLOWED_UNARY_OPS):
+            raise UnsafeExpressionError(f"Unsupported unary operator: {type(node.op).__name__}")
+        _validate_ast_node(node.operand, depth + 1)
+    elif isinstance(node, ast.Compare):
+        _validate_ast_node(node.left, depth + 1)
+        for op in node.ops:
+            if not isinstance(op, _ALLOWED_COMPARE_OPS):
+                raise UnsafeExpressionError(f"Unsupported comparison operator: {type(op).__name__}")
+        for comp in node.comparators:
+            _validate_ast_node(comp, depth + 1)
+    elif isinstance(node, ast.Constant):
+        if not isinstance(node.value, (str, int, float, bool, type(None))):
+            raise UnsafeExpressionError(f"Unsupported constant type: {type(node.value).__name__}")
+    elif isinstance(node, ast.Name):
+        if node.id.startswith("_"):
+            raise UnsafeExpressionError(f"Private identifier not permitted: {node.id}")
+    elif isinstance(node, ast.Attribute):
+        if node.attr.startswith("_"):
+            raise UnsafeExpressionError(f"Private attribute access not permitted: {node.attr}")
+        _validate_ast_node(node.value, depth + 1)
+    elif isinstance(node, ast.Subscript):
+        _validate_ast_node(node.value, depth + 1)
+        _validate_ast_node(node.slice, depth + 1)
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for elt in node.elts:
+            _validate_ast_node(elt, depth + 1)
+    elif isinstance(node, ast.Dict):
+        for k in node.keys:
+            if k is None:
+                raise UnsafeExpressionError("Dict unpacking not permitted")
+            _validate_ast_node(k, depth + 1)
+        for v in node.values:
+            _validate_ast_node(v, depth + 1)
+    else:
+        raise UnsafeExpressionError(f"Disallowed expression construct: {type(node).__name__}")
+
+
+def _eval_ast_node(node: ast.AST, env: Mapping[str, Any]) -> Any:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id == "true":
+            return True
+        if node.id == "false":
+            return False
+        if node.id == "null":
+            return None
+        return env.get(node.id)
+    if isinstance(node, ast.Attribute):
+        base = _eval_ast_node(node.value, env)
+        if isinstance(base, Mapping):
+            return base.get(node.attr)
+        return None
+    if isinstance(node, ast.Subscript):
+        base = _eval_ast_node(node.value, env)
+        key = _eval_ast_node(node.slice, env)
+        if isinstance(base, Mapping):
+            return base.get(key)
+        if isinstance(base, Sequence) and not isinstance(base, (str, bytes)) and isinstance(key, int):
+            return base[key] if -len(base) <= key < len(base) else None
+        return None
+    if isinstance(node, ast.List):
+        return [_eval_ast_node(e, env) for e in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_ast_node(e, env) for e in node.elts)
+    if isinstance(node, ast.Set):
+        return {_eval_ast_node(e, env) for e in node.elts}
+    if isinstance(node, ast.Dict):
+        return {_eval_ast_node(k, env): _eval_ast_node(v, env) for k, v in zip(node.keys, node.values, strict=True) if k is not None}
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_ast_node(node.operand, env)
+        if isinstance(node.op, ast.Not):
+            return not bool(val)
+        if isinstance(node.op, ast.USub):
+            return -val
+        if isinstance(node.op, ast.UAdd):
+            return +val
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            res: Any = True
+            for v in node.values:
+                res = _eval_ast_node(v, env)
+                if not res:
+                    return False
+            return bool(res)
+        if isinstance(node.op, ast.Or):
+            for v in node.values:
+                res = _eval_ast_node(v, env)
+                if res:
+                    return True
+            return False
+    if isinstance(node, ast.Compare):
+        left = _eval_ast_node(node.left, env)
+        for op, comp in zip(node.ops, node.comparators, strict=True):
+            right = _eval_ast_node(comp, env)
+            ok = False
+            if isinstance(op, ast.Eq):
+                ok = left == right
+            elif isinstance(op, ast.NotEq):
+                ok = left != right
+            elif isinstance(op, ast.Lt):
+                ok = left is not None and right is not None and left < right
+            elif isinstance(op, ast.LtE):
+                ok = left is not None and right is not None and left <= right
+            elif isinstance(op, ast.Gt):
+                ok = left is not None and right is not None and left > right
+            elif isinstance(op, ast.GtE):
+                ok = left is not None and right is not None and left >= right
+            elif isinstance(op, ast.In):
+                ok = right is not None and left in right
+            elif isinstance(op, ast.NotIn):
+                ok = right is None or left not in right
+            if not ok:
+                return False
+            left = right
+        return True
+    raise UnsafeExpressionError(f"Unsupported AST node at runtime: {type(node).__name__}")
+
+
+def validate_safe_condition(expression: str) -> None:
+    clean = expression.strip()
+    if not clean:
+        raise UnsafeExpressionError("Condition expression cannot be empty")
+    try:
+        tree = ast.parse(clean, mode="eval")
+    except SyntaxError as exc:
+        raise UnsafeExpressionError(f"Invalid condition syntax: {exc.msg}") from exc
+    _validate_ast_node(tree)
+
+
+def evaluate_safe_condition(expression: str, context: Mapping[str, Any]) -> bool:
+    clean = expression.strip()
+    validate_safe_condition(clean)
+    tree = ast.parse(clean, mode="eval")
+    return bool(_eval_ast_node(tree, context))
+
+
+_TEMPLATE_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
+
+
+def resolve_context_path(path: str, context: Mapping[str, Any]) -> Any:
+    cur: Any = context
+    for part in path.split("."):
+        if part.startswith("_"):
+            return None
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def resolve_template_string(template: str, context: Mapping[str, Any]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        val = resolve_context_path(match.group(1), context)
+        if val is None:
+            return ""
+        if isinstance(val, (dict, list)):
+            return json.dumps(val, ensure_ascii=False)
+        return str(val)
+
+    return _TEMPLATE_RE.sub(_replace, template)
+
+
+def resolve_templates(value: Any, context: Mapping[str, Any]) -> Any:
+    if isinstance(value, str):
+        exact = _TEMPLATE_RE.fullmatch(value.strip())
+        if exact:
+            resolved = resolve_context_path(exact.group(1), context)
+            if resolved is not None:
+                return resolved
+        return resolve_template_string(value, context)
+    if isinstance(value, list):
+        return [resolve_templates(v, context) for v in value]
+    if isinstance(value, dict):
+        return {k: resolve_templates(v, context) for k, v in value.items()}
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Static Graph, Schema, Template, Permission & Budget Validator
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkflowValidationIssue:
+    code: str
+    severity: Literal["error", "warning"]
+    message: str
+    node_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "node_id": self.node_id,
+        }
+
+
+@dataclass(frozen=True)
+class WorkflowValidationReport:
+    valid: bool
+    issues: tuple[WorkflowValidationIssue, ...]
+    topological_order: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "issues": [i.to_dict() for i in self.issues],
+            "topological_order": list(self.topological_order),
+        }
+
+
+_CRON_FIVE_FIELD_RE = re.compile(r"^\s*(\S+\s+){4}\S+\s*$")
+
+
+def validate_workflow_dsl(
+    raw: WorkflowDSL | Mapping[str, Any],
+    *,
+    authorized_knowledge_spaces: set[str] | None = None,
+    authorized_connectors: set[str] | None = None,
+    authorized_skills: set[str] | None = None,
+) -> tuple[WorkflowDSL | None, WorkflowValidationReport]:
+    issues: list[WorkflowValidationIssue] = []
+    if isinstance(raw, WorkflowDSL):
+        dsl = raw
+    else:
+        try:
+            dsl = WorkflowDSL.model_validate(raw)
+        except Exception as exc:  # noqa: BLE001
+            issues.append(WorkflowValidationIssue("schema_error", "error", str(exc)))
+            return None, WorkflowValidationReport(valid=False, issues=tuple(issues))
+
+    node_by_id: dict[str, WorkflowNodeSpec] = {}
+    for node in dsl.nodes:
+        if node.id in node_by_id:
+            issues.append(WorkflowValidationIssue("duplicate_node_id", "error", f"Duplicate node id '{node.id}'", node.id))
+        node_by_id[node.id] = node
+
+    adj: dict[str, list[str]] = {nid: [] for nid in node_by_id}
+    indegree: dict[str, int] = {nid: 0 for nid in node_by_id}
+    parents: dict[str, set[str]] = {nid: set() for nid in node_by_id}
+    edge_pairs: set[tuple[str, str, str | None]] = set()
+    for edge in dsl.edges:
+        if edge.source not in node_by_id:
+            issues.append(WorkflowValidationIssue("missing_edge_source", "error", f"Edge source '{edge.source}' not found"))
+            continue
+        if edge.target not in node_by_id:
+            issues.append(WorkflowValidationIssue("missing_edge_target", "error", f"Edge target '{edge.target}' not found"))
+            continue
+        if edge.source == edge.target:
+            issues.append(WorkflowValidationIssue("self_loop", "error", f"Self-loop on node '{edge.source}'", edge.source))
+            continue
+        key = (edge.source, edge.target, edge.condition_label)
+        if key in edge_pairs:
+            issues.append(WorkflowValidationIssue("duplicate_edge", "warning", f"Duplicate edge {edge.source}->{edge.target}"))
+            continue
+        edge_pairs.add(key)
+        adj[edge.source].append(edge.target)
+        indegree[edge.target] += 1
+        parents[edge.target].add(edge.source)
+
+    # Topological sort (Kahn) to enforce acyclic DAG.
+    queue: deque[str] = deque(sorted(nid for nid, deg in indegree.items() if deg == 0))
+    topo: list[str] = []
+    while queue:
+        cur = queue.popleft()
+        topo.append(cur)
+        for nxt in adj[cur]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                queue.append(nxt)
+    if len(topo) != len(node_by_id):
+        issues.append(WorkflowValidationIssue("graph_cycle", "error", "Workflow graph contains a cycle; DAG required"))
+
+    # Ancestor map for template reference validation.
+    ancestors: dict[str, set[str]] = {nid: set() for nid in node_by_id}
+    for nid in topo:
+        anc: set[str] = set()
+        for p in parents[nid]:
+            anc.add(p)
+            anc.update(ancestors[p])
+        ancestors[nid] = anc
+
+    # Per-node semantic, expression, template, budget, and capability checks.
+    for node in dsl.nodes:
+        if node.type == "agent" and not node.instruction.strip():
+            issues.append(WorkflowValidationIssue("missing_instruction", "error", "Agent node requires non-empty instruction", node.id))
+        if node.type == "knowledge" and not (node.query.strip() or node.instruction.strip()):
+            issues.append(WorkflowValidationIssue("missing_query", "error", "Knowledge node requires query or instruction", node.id))
+        if node.type == "tool" and not node.tool_name:
+            issues.append(WorkflowValidationIssue("missing_tool_name", "error", "Tool node requires tool_name", node.id))
+        if node.type == "condition":
+            try:
+                validate_safe_condition(node.expression)
+            except UnsafeExpressionError as exc:
+                issues.append(WorkflowValidationIssue("unsafe_condition", "error", str(exc), node.id))
+        if node.has_side_effect and node.retry_policy.retry_on_side_effect and node.retry_policy.max_attempts > 1:
+            issues.append(
+                WorkflowValidationIssue(
+                    "unsafe_side_effect_retry",
+                    "error",
+                    "External side-effect node must not blindly retry without idempotency guard",
+                    node.id,
+                )
+            )
+        # Validate {{inputs.x}} / {{nodes.y...}} references
+        texts_to_scan = [node.instruction, node.query, node.review_prompt, *node.input_mapping.values()]
+        for txt in texts_to_scan:
+            for ref in _TEMPLATE_RE.findall(txt or ""):
+                parts = ref.split(".")
+                if parts[0] == "inputs" and len(parts) >= 2 and dsl.inputs and parts[1] not in dsl.inputs:
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "unknown_input_ref",
+                            "warning",
+                            f"References undeclared input '{parts[1]}'",
+                            node.id,
+                        )
+                    )
+                elif parts[0] == "nodes" and len(parts) >= 2:
+                    ref_nid = parts[1]
+                    if ref_nid not in node_by_id:
+                        issues.append(
+                            WorkflowValidationIssue("unknown_node_ref", "error", f"References unknown node '{ref_nid}'", node.id)
+                        )
+                    elif len(topo) == len(node_by_id) and ref_nid not in ancestors[node.id]:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "non_ancestor_ref",
+                                "error",
+                                f"Node '{node.id}' references '{ref_nid}' which is not an upstream dependency",
+                                node.id,
+                            )
+                        )
+        # Live capability authorization checks when provided.
+        if authorized_knowledge_spaces is not None:
+            for sp in node.knowledge_space_ids:
+                if sp != "base" and sp not in authorized_knowledge_spaces:
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "unauthorized_knowledge_space",
+                            "error",
+                            f"Knowledge space '{sp}' is not authorized in this scope",
+                            node.id,
+                        )
+                    )
+        if authorized_connectors is not None and node.connector_id and node.connector_id not in authorized_connectors:
+            issues.append(
+                WorkflowValidationIssue(
+                    "unauthorized_connector",
+                    "error",
+                    f"Connector '{node.connector_id}' is not authorized in this scope",
+                    node.id,
+                )
+            )
+        if authorized_skills is not None:
+            for sref in node.skill_refs:
+                sid = str(sref.get("skill_id") or "")
+                if sid and sid not in authorized_skills:
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "unauthorized_skill",
+                            "error",
+                            f"Skill '{sid}' is not authorized in this scope",
+                            node.id,
+                        )
+                    )
+
+    if dsl.default_trigger == "schedule" and dsl.schedule_cron and not _CRON_FIVE_FIELD_RE.match(dsl.schedule_cron):
+        issues.append(WorkflowValidationIssue("invalid_cron", "error", f"Invalid 5-field cron expression: {dsl.schedule_cron!r}"))
+
+    if len(dsl.nodes) > dsl.budget.max_steps:
+        issues.append(
+            WorkflowValidationIssue(
+                "budget_exceeded",
+                "error",
+                f"Workflow has {len(dsl.nodes)} nodes, exceeding budget.max_steps ({dsl.budget.max_steps})",
+            )
+        )
+
+    valid = not any(i.severity == "error" for i in issues)
+    return dsl, WorkflowValidationReport(valid=valid, issues=tuple(issues), topological_order=tuple(topo))
+
+
+def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any]]) -> tuple[WorkflowDSL, list[str]]:
+    """Apply structured patch ops to a WorkflowDSL draft without regenerating the entire graph."""
+    data = dsl.model_dump(mode="json")
+    nodes: list[dict[str, Any]] = list(data["nodes"])
+    edges: list[dict[str, Any]] = list(data["edges"])
+    changes: list[str] = []
+
+    for op in operations:
+        kind = str(op.get("op") or "").strip().lower()
+        if kind == "add_node":
+            node_spec = dict(op.get("node") or {})
+            nid = str(node_spec.get("id") or "")
+            if any(n["id"] == nid for n in nodes):
+                raise ValueError(f"Node '{nid}' already exists")
+            nodes.append(node_spec)
+            changes.append(f"新增节点 {node_spec.get('title') or nid}")
+        elif kind == "update_node":
+            nid = str(op.get("node_id") or op.get("id") or "")
+            patch = dict(op.get("patch") or {})
+            matched = next((n for n in nodes if n["id"] == nid), None)
+            if matched is None:
+                raise ValueError(f"Node '{nid}' not found")
+            patch.pop("id", None)
+            matched.update(patch)
+            changes.append(f"更新节点 {matched.get('title') or nid}")
+        elif kind == "remove_node":
+            nid = str(op.get("node_id") or op.get("id") or "")
+            before = len(nodes)
+            nodes = [n for n in nodes if n["id"] != nid]
+            if len(nodes) == before:
+                raise ValueError(f"Node '{nid}' not found")
+            edges = [e for e in edges if e["source"] != nid and e["target"] != nid]
+            changes.append(f"移除节点 {nid}")
+        elif kind == "add_edge":
+            edge_spec = dict(op.get("edge") or {k: op[k] for k in ("source", "target", "condition_label", "id") if k in op})
+            edges.append(edge_spec)
+            changes.append(f"连接 {edge_spec.get('source')} → {edge_spec.get('target')}")
+        elif kind == "remove_edge":
+            src = str(op.get("source") or "")
+            tgt = str(op.get("target") or "")
+            edges = [e for e in edges if not (e["source"] == src and e["target"] == tgt)]
+            changes.append(f"断开 {src} → {tgt}")
+        elif kind == "set_metadata":
+            for fld in ("name", "description"):
+                if fld in op and op[fld] is not None:
+                    data[fld] = str(op[fld])
+            changes.append("更新工作流基本信息")
+        elif kind == "set_schedule":
+            data["default_trigger"] = "schedule" if op.get("cron") else "manual"
+            data["schedule_cron"] = op.get("cron")
+            if op.get("timezone"):
+                data["schedule_timezone"] = str(op["timezone"])
+            changes.append(f"更新触发规则（{op.get('cron') or '手动'}）")
+        elif kind == "set_inputs":
+            data["inputs"] = dict(op.get("inputs") or {})
+            changes.append("更新工作流输入参数")
+        elif kind == "set_budget":
+            data["budget"] = {**data.get("budget", {}), **dict(op.get("budget") or {})}
+            changes.append("更新资源预算")
+        else:
+            raise ValueError(f"Unsupported patch operation: {kind!r}")
+
+    data["nodes"] = nodes
+    data["edges"] = edges
+    return WorkflowDSL.model_validate(data), changes
+
+
+# ---------------------------------------------------------------------------
+# Domain Records & Repository Port
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkflowRecord:
+    workflow_id: str
+    tenant_id: str
+    workspace_id: str
+    project_id: str | None
+    owner_principal_id: str
+    visibility: WorkflowVisibility
+    name: str
+    description: str
+    draft_dsl: dict[str, Any]
+    latest_version_num: int
+    published_version_id: str | None
+    source_conversation_id: str | None
+    source_branch_id: str | None
+    archived: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowVersionRecord:
+    version_id: str
+    tenant_id: str
+    workflow_id: str
+    version_num: int
+    dsl: dict[str, Any]
+    dsl_hash: str
+    created_by: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowRunRecord:
+    workflow_run_id: str
+    tenant_id: str
+    workflow_id: str
+    version_id: str | None
+    workspace_id: str
+    principal_id: str
+    trigger_type: WorkflowTriggerType
+    schedule_id: str | None
+    status: WorkflowRunStatus
+    inputs: dict[str, Any]
+    outputs: dict[str, Any]
+    dsl_snapshot: dict[str, Any]
+    error_message: str | None
+    fencing_token: int
+    temporal_workflow_id: str | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class NodeRunRecord:
+    node_run_id: str
+    tenant_id: str
+    workflow_run_id: str
+    node_id: str
+    node_type: str
+    attempt: int
+    status: WorkflowRunStatus
+    inputs: dict[str, Any]
+    output_text: str
+    output_data: dict[str, Any]
+    artifact_ids: list[str]
+    agent_run_id: str | None
+    runtime_thread_id: str | None
+    pending_interaction: dict[str, Any] | None
+    error_message: str | None
+    side_effect_committed: bool
+    started_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowScheduleRecord:
+    schedule_id: str
+    tenant_id: str
+    workflow_id: str
+    version_id: str
+    workspace_id: str
+    owner_principal_id: str
+    execution_principal_id: str
+    name: str
+    schedule_type: WorkflowScheduleType
+    cron_expr: str | None
+    run_at: datetime | None
+    timezone: str
+    inputs: dict[str, Any]
+    budget_override: dict[str, Any]
+    status: Literal["active", "paused", "cancelled", "revoked"]
+    last_run_id: str | None
+    last_run_at: datetime | None
+    next_run_at: datetime | None
+    temporal_schedule_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowRepositoryPort(Protocol):
+    def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord: ...
+    def get_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowRecord | None: ...
+    def list_workflows(self, ctx: TenantContext, *, workspace_id: str | None = None, include_archived: bool = False) -> list[WorkflowRecord]: ...
+    def update_workflow_draft(self, ctx: TenantContext, workflow_id: str, *, name: str, description: str, draft_dsl: dict[str, Any]) -> WorkflowRecord: ...
+    def set_workflow_archived(self, ctx: TenantContext, workflow_id: str, *, archived: bool) -> WorkflowRecord: ...
+    def publish_version(self, ctx: TenantContext, workflow_id: str, version: WorkflowVersionRecord) -> WorkflowVersionRecord: ...
+    def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None: ...
+    def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]: ...
+    def create_run(self, ctx: TenantContext, run: WorkflowRunRecord) -> WorkflowRunRecord: ...
+    def get_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord | None: ...
+    def list_runs(self, ctx: TenantContext, workflow_id: str, *, limit: int = 30) -> list[WorkflowRunRecord]: ...
+    def list_pending_review_runs(self, ctx: TenantContext) -> list[WorkflowRunRecord]: ...
+    def update_run(self, ctx: TenantContext, workflow_run_id: str, **fields: Any) -> WorkflowRunRecord: ...
+    def upsert_node_run(self, ctx: TenantContext, node_run: NodeRunRecord) -> NodeRunRecord: ...
+    def list_node_runs(self, ctx: TenantContext, workflow_run_id: str) -> list[NodeRunRecord]: ...
+    def create_schedule(self, ctx: TenantContext, sched: WorkflowScheduleRecord) -> WorkflowScheduleRecord: ...
+    def get_schedule(self, ctx: TenantContext, schedule_id: str) -> WorkflowScheduleRecord | None: ...
+    def list_schedules(self, ctx: TenantContext, *, workflow_id: str | None = None) -> list[WorkflowScheduleRecord]: ...
+    def update_schedule(self, ctx: TenantContext, schedule_id: str, **fields: Any) -> WorkflowScheduleRecord: ...
+    def claim_due_schedules(self, now: datetime, *, limit: int = 10) -> list[WorkflowScheduleRecord]: ...

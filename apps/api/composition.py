@@ -24,6 +24,7 @@ from packages.platform_core.adapters.postgres.branch_convergence import Postgres
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.connectors import PostgresConnectorRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.groups import PostgresGroupRepository
 from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
@@ -34,6 +35,7 @@ from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresFileRepository,
     PostgresRunRepository,
 )
+from packages.platform_core.adapters.postgres.quotas import PostgresQuotaRepository
 from packages.platform_core.adapters.postgres.repositories import (
     PostgresAuditRepository,
     PostgresCredentialRepository,
@@ -44,24 +46,29 @@ from packages.platform_core.adapters.postgres.repositories import (
     PostgresWorkspaceRepository,
 )
 from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
+from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowRepository
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
 from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
-from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch
+from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch, TemporalWorkflowDispatch
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
+from packages.platform_core.application.group_service import GroupService
 from packages.platform_core.application.identity_service import IdentityService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
 from packages.platform_core.application.model_catalog_service import ModelCatalogService
+from packages.platform_core.application.quota_service import QuotaService
 from packages.platform_core.application.rag import HybridQA
+from packages.platform_core.application.skill_builder_service import SkillBuilderService
 from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.storage_service import TenantStorageService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.application.workflow_service import WorkflowService
 from packages.platform_core.domain.ports import ModelFactoryPort
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.runtime_adapter.skills_mount import skill_version
@@ -100,6 +107,10 @@ class PlatformContainer:
     memory_service: MemoryService
     artifact_service: ArtifactService
     agent_run_service: AgentRunService
+    workflow_service: WorkflowService
+    group_service: GroupService
+    skill_builder_service: SkillBuilderService
+    quota_service: QuotaService
 
     def close(self) -> None:
         self.event_bus.close()
@@ -271,6 +282,41 @@ def build_container(
         branch_convergences=PostgresBranchConvergenceRepository(db),
     )
 
+    workflow_service = WorkflowService(
+        repo=PostgresWorkflowRepository(db),
+        tenancy=tenancy,
+        audits=audits,
+        agent_run_service=agent_run_service,
+        file_service=file_service,
+        knowledge_service=knowledge,
+        skill_service=skill_service,
+        connector_service=connector_service,
+        resolve_context=identity.worker_context,
+        dispatch_workflow=TemporalWorkflowDispatch(cfg.temporal_target, cfg.agent_queue),
+    )
+    agent_run_service.set_workflow_service(workflow_service)
+
+    quota_service = QuotaService(repo=PostgresQuotaRepository(db), audits=audits)
+    group_service = GroupService(
+        repo=PostgresGroupRepository(db),
+        tenancy=tenancy,
+        agent_runs=agent_run_service,
+        identity=identity,
+        audits=audits,
+        knowledge=knowledge,
+        connectors=connector_service,
+        skills=skill_service,
+        files=file_service,
+        quota_check=quota_service.enforce,
+    )
+    skill_builder_service = SkillBuilderService(
+        skill_service=skill_service,
+        agent_runs=agent_run_service,
+        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
+        audits=audits,
+    )
+    agent_run_service.set_skill_builder_service(skill_builder_service)
+
     return PlatformContainer(
         settings=cfg,
         db=db,
@@ -293,4 +339,8 @@ def build_container(
         file_service=file_service,
         artifact_service=artifact_service,
         agent_run_service=agent_run_service,
+        workflow_service=workflow_service,
+        group_service=group_service,
+        skill_builder_service=skill_builder_service,
+        quota_service=quota_service,
     )

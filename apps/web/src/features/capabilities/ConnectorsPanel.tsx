@@ -337,7 +337,39 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {defn.auth_type !== "none" && !connected && (
+                    {defn.auth_type === "oauth" && !connected && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          try {
+                            const redirectUri = `${window.location.origin}/oauth/callback`;
+                            const started = await connectorsApi(session).startOAuth(inst.installation_id, redirectUri);
+                            window.sessionStorage.setItem(
+                              "dap.oauth.pending",
+                              JSON.stringify({
+                                installationId: inst.installation_id,
+                                state: started.state,
+                                tenantId: session.tenantId,
+                                token: session.token,
+                                principalId: session.principalId,
+                                workspaceId: session.workspaceId,
+                                displayName: session.displayName,
+                                email: session.email,
+                              }),
+                            );
+                            window.location.assign(started.authorization_url);
+                          } catch (err) {
+                            setFeedback(err instanceof Error ? err.message : "OAuth 授权启动失败");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted disabled:opacity-50"
+                      >
+                        <Link2 className="size-3" />
+                        OAuth 授权
+                      </button>
+                    )}
+                    {defn.auth_type !== "none" && defn.auth_type !== "oauth" && !connected && (
                       <button
                         type="button"
                         onClick={() => setConnectingId(connectingId === inst.installation_id ? null : inst.installation_id)}

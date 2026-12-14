@@ -642,3 +642,81 @@ def revoke_connector_grant(grant_id: str, ctx: TenantCtxDep, container: Containe
     if not container.connector_service.revoke_grant(ctx, grant_id):
         raise HTTPException(status_code=404, detail="Connector grant not found")
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------
+# Skill Builder & Experience Distillation (Stage 4)
+# ---------------------------------------------------------------------------
+
+
+class SkillBuilderExtractRequest(BaseModel):
+    conversation_id: str = Field(min_length=1)
+    branch_id: str | None = None
+    focus_hint: str = ""
+
+
+class SkillBuilderValidateRequest(BaseModel):
+    slug: str = Field(min_length=2, max_length=64)
+    description: str = Field(min_length=1, max_length=1024)
+    instructions: str = Field(min_length=1)
+    scripts: dict[str, str] = Field(default_factory=dict)
+    references: dict[str, str] = Field(default_factory=dict)
+    license_text: str = "MIT"
+    test_command: str | None = None
+
+
+class SkillBuilderPublishRequest(SkillBuilderValidateRequest):
+    scope: str = "personal"
+    confirmed_by_user: bool = False
+
+
+@router.post("/skills/builder/extract")
+def extract_skill_blueprint(
+    body: SkillBuilderExtractRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.skill_builder_service.extract_from_conversation(
+        ctx,
+        conversation_id=body.conversation_id,
+        branch_id=body.branch_id,
+        focus_hint=body.focus_hint,
+    )
+
+
+@router.post("/skills/builder/validate")
+def validate_skill_draft(
+    body: SkillBuilderValidateRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.skill_builder_service.validate_and_test_draft(
+        ctx,
+        slug=body.slug,
+        description=body.description,
+        instructions=body.instructions,
+        scripts=body.scripts,
+        references=body.references,
+        license_text=body.license_text,
+        test_command=body.test_command,
+    )
+
+
+@router.post("/skills/builder/publish", status_code=201)
+def publish_skill_draft(
+    body: SkillBuilderPublishRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.skill_builder_service.publish_draft(
+        ctx,
+        slug=body.slug,
+        description=body.description,
+        instructions=body.instructions,
+        scope=body.scope,
+        scripts=body.scripts,
+        references=body.references,
+        license_text=body.license_text,
+        test_command=body.test_command,
+        confirmed_by_user=body.confirmed_by_user,
+    )

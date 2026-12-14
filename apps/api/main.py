@@ -12,11 +12,14 @@ from fastapi.responses import JSONResponse
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.routers.capabilities import router as capabilities_router
+from apps.api.routers.groups import router as groups_router
 from apps.api.routers.knowledge import router as knowledge_router
 from apps.api.routers.memory import router as memory_router
 from apps.api.routers.v1 import router as v1_router
 from apps.api.routers.v1_agent import dev_router
 from apps.api.routers.v1_agent import router as v1_agent_router
+from apps.api.routers.workflows import router as workflows_router
+from packages.platform_core.application.quota_service import QuotaExceededError
 from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
     AuthenticationError,
@@ -70,6 +73,10 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
     async def _conflict(_req: Request, exc: RunConflictError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
+    @app.exception_handler(QuotaExceededError)
+    async def _quota_exceeded(_req: Request, exc: QuotaExceededError) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
     @app.exception_handler(ValueError)
     async def _value_error(_req: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
@@ -79,6 +86,8 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
     app.include_router(knowledge_router)
     app.include_router(memory_router)
     app.include_router(v1_agent_router)
+    app.include_router(workflows_router)
+    app.include_router(groups_router)
     if resolved_container.settings.dev_token_enabled:
         app.include_router(dev_router)
     return app

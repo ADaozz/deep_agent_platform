@@ -35,6 +35,7 @@ import { Shimmer, WebSearch, type WebSource } from "@/components/ui/web-search";
 import {
   type AuthSession,
   type FileDiffSummary,
+  type RunTraceCommandItem,
   type RunTraceItem,
   type RunTraceSearch,
   fetchRunTraceDetail,
@@ -118,6 +119,100 @@ function toCitationRef(source: WebSource, index: number): CitationRef {
     snippet: source.snippet || "",
     url: source.url,
   };
+}
+
+function StepDuration({ durationMs }: { durationMs?: number | null }) {
+  const formatted = formatDurationMs(durationMs);
+  if (!formatted) return null;
+  return (
+    <span className="ml-1.5 text-[11px] tabular-nums text-muted-foreground/75" data-testid="trace-item-duration">
+      {formatted}
+    </span>
+  );
+}
+
+function FileDiffExpanded({ diffs }: { diffs: FileDiffSummary[] }) {
+  return (
+    <div className="space-y-2 py-1" data-testid="file-diff-expanded">
+      {diffs.map((d) => {
+        const lines = d.lines ?? [];
+        if (lines.length === 0) return null;
+        return (
+          <div
+            key={d.filename}
+            className="overflow-hidden rounded-md border border-border/70 bg-muted/25 font-mono text-[11px] leading-5"
+          >
+            <div className="flex items-center justify-between border-b border-border/60 bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
+              <span className="truncate font-medium text-foreground/85">{d.filename}</span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums">
+                {d.added > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{d.added}</span>}
+                {d.removed > 0 && <span className="text-rose-600 dark:text-rose-400">-{d.removed}</span>}
+              </span>
+            </div>
+            <div className="max-h-60 overflow-auto">
+              {lines.map((ln, idx) => {
+                const isAdd = ln.type === "add";
+                const isDel = ln.type === "del";
+                return (
+                  <div
+                    key={`${d.filename}-${idx}`}
+                    className={
+                      isAdd
+                        ? "flex bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                        : isDel
+                          ? "flex bg-rose-500/10 text-rose-800 dark:text-rose-200"
+                          : "flex text-muted-foreground"
+                    }
+                  >
+                    <span className="w-9 shrink-0 select-none border-r border-border/40 px-1.5 text-right text-[10px] tabular-nums opacity-65">
+                      {ln.old_line ?? ""}
+                    </span>
+                    <span className="w-9 shrink-0 select-none border-r border-border/40 px-1.5 text-right text-[10px] tabular-nums opacity-65">
+                      {ln.new_line ?? ""}
+                    </span>
+                    <span className="w-4 shrink-0 select-none text-center font-semibold">
+                      {isAdd ? "+" : isDel ? "-" : " "}
+                    </span>
+                    <span className="min-w-0 flex-1 whitespace-pre pr-2">{ln.text}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function CommandListExpanded({ commands }: { commands: RunTraceCommandItem[] }) {
+  return (
+    <div
+      className="space-y-1 rounded-md border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]"
+      data-testid="run-trace-commands-expanded"
+    >
+      {commands.map((cmd, idx) => {
+        const dur = formatDurationMs(cmd.duration_ms);
+        return (
+          <div key={cmd.id || idx} className="flex items-center justify-between gap-2 text-muted-foreground">
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+              <span
+                className={
+                  cmd.status === "error"
+                    ? "size-1.5 shrink-0 rounded-full bg-rose-500"
+                    : cmd.status === "running"
+                      ? "size-1.5 shrink-0 animate-pulse rounded-full bg-amber-500"
+                      : "size-1.5 shrink-0 rounded-full bg-emerald-500"
+                }
+              />
+              <span className="truncate text-foreground/85">{cmd.label}</span>
+            </span>
+            {dur && <span className="shrink-0 tabular-nums text-muted-foreground/75">{dur}</span>}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function FileDiffInline({
@@ -271,6 +366,7 @@ export function RunTrace({
                         </TraceIcon>
                         <TraceTitle>
                           {item.active ? <Shimmer reduced={reduced}>{label}</Shimmer> : label}
+                          {!item.active && <StepDuration durationMs={item.duration_ms} />}
                         </TraceTitle>
                       </TraceLine>
                     </TraceCollapsibleTrigger>
@@ -286,13 +382,15 @@ export function RunTrace({
               if (item.kind === "search") {
                 const webSources = toWebSources(item);
                 const siblingRefs = webSources.map((s, idx) => toCitationRef(s, idx));
+                const searchDur = !item.active ? formatDurationMs(item.duration_ms) : null;
+                const searchLabel = searchDur ? `${item.summary} · ${searchDur}` : item.summary;
                 return (
                   <div key={`search-${item.search_id}`} data-testid={`run-trace-search-${item.search_kind}`}>
                     <WebSearch
                       compact
                       searchKind={item.search_kind}
                       status={item.status}
-                      label={item.summary}
+                      label={searchLabel}
                       sources={webSources}
                       defaultOpen={false}
                       onSourceSelect={
@@ -310,12 +408,13 @@ export function RunTrace({
               }
 
               const hasDiffs = Boolean(item.file_diffs && item.file_diffs.length > 0);
-              return (
-                <TraceLine
-                  key={item.step_id ? `step-${item.step_id}` : `step-${item.sequence}-${item.summary}`}
-                  status={item.active ? "running" : undefined}
-                  className="text-xs"
-                >
+              const hasExpandableDiff = Boolean(
+                item.file_diffs && item.file_diffs.some((d) => Array.isArray(d.lines) && d.lines.length > 0),
+              );
+              const hasExpandableCommands = Boolean(item.commands && item.commands.length > 0);
+              const stepKey = item.step_id ? `step-${item.step_id}` : `step-${item.sequence}-${item.summary}`;
+              const stepRow = (
+                <TraceLine status={item.active ? "running" : undefined} className="text-xs">
                   <TraceIcon>
                     {item.active ? (
                       <AiStatusIcon state={mapPhaseToIconState(item.phase)} />
@@ -331,9 +430,34 @@ export function RunTrace({
                     ) : (
                       item.summary
                     )}
+                    {!item.active && <StepDuration durationMs={item.duration_ms} />}
                   </TraceTitle>
                 </TraceLine>
               );
+
+              if (hasExpandableDiff && item.file_diffs) {
+                return (
+                  <TraceCollapsible key={stepKey} defaultOpen={false}>
+                    <TraceCollapsibleTrigger hideChevron>{stepRow}</TraceCollapsibleTrigger>
+                    <TraceCollapsibleContent>
+                      <FileDiffExpanded diffs={item.file_diffs} />
+                    </TraceCollapsibleContent>
+                  </TraceCollapsible>
+                );
+              }
+
+              if (hasExpandableCommands && item.commands) {
+                return (
+                  <TraceCollapsible key={stepKey} defaultOpen={false}>
+                    <TraceCollapsibleTrigger hideChevron>{stepRow}</TraceCollapsibleTrigger>
+                    <TraceCollapsibleContent>
+                      <CommandListExpanded commands={item.commands} />
+                    </TraceCollapsibleContent>
+                  </TraceCollapsible>
+                );
+              }
+
+              return <React.Fragment key={stepKey}>{stepRow}</React.Fragment>;
             })}
           </Trace>
         </div>

@@ -138,9 +138,27 @@ def add_member(
 
 @router.get("/tenants/members")
 def list_members(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, str]]:
+    members = container.tenancy_service.list_members(ctx)
+    if not members:
+        return []
+    pids = [m.principal_id for m in members]
+    users: dict[str, tuple[str, str]] = {}
+    with container.db.tenant_transaction(ctx) as conn:
+        rows = conn.execute(
+            text("SELECT principal_id, display_name, email FROM identity.users WHERE principal_id = ANY(:pids)"),
+            {"pids": pids},
+        ).mappings().all()
+        for r in rows:
+            users[str(r["principal_id"])] = (str(r["display_name"] or ""), str(r["email"] or ""))
     return [
-        {"tenant_id": m.tenant_id, "principal_id": m.principal_id, "role": m.role.value}
-        for m in container.tenancy_service.list_members(ctx)
+        {
+            "tenant_id": m.tenant_id,
+            "principal_id": m.principal_id,
+            "role": m.role.value,
+            "display_name": users.get(m.principal_id, ("", ""))[0],
+            "email": users.get(m.principal_id, ("", ""))[1],
+        }
+        for m in members
     ]
 
 
@@ -558,3 +576,81 @@ def list_audit_events(
         }
         for e in container.tenancy_service.list_audit_events(ctx, limit=limit)
     ]
+
+
+class UpdateQuotaRequest(BaseModel):
+    principal_id: str | None = None
+    max_active_runs: int | None = None
+    max_subagent_concurrency: int | None = None
+    max_workflow_concurrency: int | None = None
+    max_group_concurrency: int | None = None
+    daily_token_budget: int | None = None
+    max_storage_bytes: int | None = None
+    max_knowledge_spaces: int | None = None
+    daily_connector_calls: int | None = None
+
+
+@router.get("/quotas")
+def get_quota_policy(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    principal_id: str | None = None,
+) -> dict[str, object]:
+    p = container.quota_service.get_policy(ctx, principal_id=principal_id)
+    return {
+        "tenant_id": p.tenant_id,
+        "principal_id": p.principal_id,
+        "max_active_runs": p.max_active_runs,
+        "max_subagent_concurrency": p.max_subagent_concurrency,
+        "max_workflow_concurrency": p.max_workflow_concurrency,
+        "max_group_concurrency": p.max_group_concurrency,
+        "daily_token_budget": p.daily_token_budget,
+        "max_storage_bytes": p.max_storage_bytes,
+        "max_knowledge_spaces": p.max_knowledge_spaces,
+        "daily_connector_calls": p.daily_connector_calls,
+    }
+
+
+@router.put("/quotas")
+def update_quota_policy(
+    body: UpdateQuotaRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    p = container.quota_service.set_policy(ctx, **body.model_dump(exclude_unset=True))
+    return {
+        "tenant_id": p.tenant_id,
+        "principal_id": p.principal_id,
+        "max_active_runs": p.max_active_runs,
+        "max_subagent_concurrency": p.max_subagent_concurrency,
+        "max_workflow_concurrency": p.max_workflow_concurrency,
+        "max_group_concurrency": p.max_group_concurrency,
+        "daily_token_budget": p.daily_token_budget,
+        "max_storage_bytes": p.max_storage_bytes,
+        "max_knowledge_spaces": p.max_knowledge_spaces,
+        "daily_connector_calls": p.daily_connector_calls,
+    }
+
+
+@router.get("/quotas/usage")
+def get_quota_usage(ctx: TenantCtxDep, container: ContainerDep) -> dict[str, object]:
+    u = container.quota_service.get_usage(ctx)
+    p = container.quota_service.get_policy(ctx)
+    return {
+        "usage": {
+            "active_runs": u.active_runs,
+            "workflow_concurrency": u.workflow_concurrency,
+            "group_concurrency": u.group_concurrency,
+            "storage_bytes": u.storage_bytes,
+            "knowledge_spaces": u.knowledge_spaces,
+        },
+        "limits": {
+            "max_active_runs": p.max_active_runs,
+            "max_workflow_concurrency": p.max_workflow_concurrency,
+            "max_group_concurrency": p.max_group_concurrency,
+            "max_storage_bytes": p.max_storage_bytes,
+            "max_knowledge_spaces": p.max_knowledge_spaces,
+            "daily_token_budget": p.daily_token_budget,
+            "daily_connector_calls": p.daily_connector_calls,
+        },
+    }
