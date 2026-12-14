@@ -46,6 +46,11 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
+  --wf-canvas-bg: #F7F7F8;
+  --wf-canvas-dot-base: rgba(0, 0, 0, 0.16);
+  --wf-canvas-dot-highlight: rgba(0, 0, 0, 0.78);
+  --wf-floating-panel-bg: rgba(244, 245, 248, 0.72);
+  --wf-floating-panel-border: rgba(0, 0, 0, 0.09);
 }
 
 .dark {
@@ -83,6 +88,11 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
+  --wf-canvas-bg: #1E1F21;
+  --wf-canvas-dot-base: rgba(255, 255, 255, 0.18);
+  --wf-canvas-dot-highlight: rgba(255, 255, 255, 0.80);
+  --wf-floating-panel-bg: rgba(24, 25, 28, 0.68);
+  --wf-floating-panel-border: rgba(255, 255, 255, 0.11);
 }
 
 html,
@@ -212,7 +222,7 @@ body {
 }
 
 @container (max-width: 32rem) {
-  .prompt-effort { display: none; }
+  .prompt-effort:not(:has([data-slot="prompt-box-effort"])) { display: none; }
 }
 
 @container (max-width: 24rem) {
@@ -221,6 +231,40 @@ body {
   [data-slot="model-picker"] > button { gap: 0.25rem; padding-inline: 0.25rem; }
 }
 
+@container (max-width: 22rem) {
+  [data-slot="model-picker"] { max-width: 100%; }
+  [data-slot="model-picker"] > button { max-width: 100%; overflow: hidden; }
+  [data-slot="prompt-box"][data-expanded="true"] > [data-slot="prompt-box-actions"] { gap: 0.25rem; }
+}
+
 @container (max-width: 19rem) {
   [data-slot="model-picker"] > button > span:nth-child(2) { display: none; }
+}
+
+/* Stitch-style dual-layer workflow canvas dot grid with radial pointer highlight */
+.workflow-grid-base,
+.workflow-grid-highlight {
+  pointer-events: none;
+  contain: strict;
+  transform: translateZ(0);
+}
+
+.workflow-grid-highlight {
+  opacity: var(--wf-pointer-active, 0);
+  -webkit-mask-image: radial-gradient(
+    circle 110px at var(--wf-pointer-x, -999px) var(--wf-pointer-y, -999px),
+    #000 0%,
+    rgba(0, 0, 0, 0.85) 20%,
+    rgba(0, 0, 0, 0.35) 60%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    circle 110px at var(--wf-pointer-x, -999px) var(--wf-pointer-y, -999px),
+    #000 0%,
+    rgba(0, 0, 0, 0.85) 20%,
+    rgba(0, 0, 0, 0.35) 60%,
+    transparent 100%
+  );
+  transition: opacity 180ms ease-out;
+  will-change: opacity;
 }

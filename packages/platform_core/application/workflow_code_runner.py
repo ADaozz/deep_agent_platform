@@ -37,8 +37,18 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         raise ImportError(f"Module {name!r} is not allowed in workflow code node")
     return _bi.__import__(name, globals, locals, fromlist, 0)
 
+_CODE_LOGS = []
+
+def _safe_print(*args, sep=" ", end=""):
+    if len(_CODE_LOGS) >= 40:
+        return
+    line = sep.join(str(a) for a in args) + str(end)
+    if line:
+        _CODE_LOGS.append(line[:400])
+
 _SAFE_BUILTINS = {
     "__import__": _safe_import,
+    "print": _safe_print,
     "abs": abs,
     "all": all,
     "any": any,
@@ -91,7 +101,7 @@ main_fn = ns.get("main")
 if not callable(main_fn):
     raise RuntimeError("Code node must define callable main(inputs, nodes, state)")
 result = main_fn(inputs, nodes, state)
-sys.stdout.write(json.dumps({"ok": True, "result": result}, ensure_ascii=False, default=str))
+sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _CODE_LOGS}, ensure_ascii=False, default=str))
 """
 
 
@@ -143,16 +153,24 @@ def execute_safe_python_code(
         raise RuntimeError(f"Code node returned non-JSON stdout: {raw_out[:200]}") from exc
 
     result = envelope.get("result")
+    raw_logs = envelope.get("logs")
+    stdout_logs = [str(line)[:400] for line in raw_logs[:40]] if isinstance(raw_logs, list) else []
     if isinstance(result, dict):
         out_text = (
             str(result["output"])
             if "output" in result and result["output"] is not None
             else json.dumps(result, ensure_ascii=False)
         )
-        return out_text, result
+        out_dict = dict(result)
+        if stdout_logs:
+            out_dict["_stdout_logs"] = stdout_logs
+        return out_text, out_dict
     if result is None:
-        return "", {}
-    return str(result), {"result": result}
+        return "", ({"_stdout_logs": stdout_logs} if stdout_logs else {})
+    out_dict = {"result": result}
+    if stdout_logs:
+        out_dict["_stdout_logs"] = stdout_logs
+    return str(result), out_dict
 
 
 __all__ = ["UnsafeCodeError", "execute_safe_python_code"]

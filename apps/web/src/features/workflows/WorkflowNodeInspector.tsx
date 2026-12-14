@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Check,
   Code2,
+  Copy,
   Database,
   Download,
   FileCode2,
@@ -16,6 +17,7 @@ import {
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -52,11 +54,19 @@ import {
   conditionBranchesOf,
   connectSteps,
   directBranches,
+  formatDurationMs,
+  formatNodeMetricSummary,
+  formatTokenCount,
   groupInputs,
+  nodeInputBindings,
   nodeLabels,
+  nodeNextSteps,
+  nodeOutputConsumers,
+  nodeOutputFields,
   removeEdge,
   upstreamIds,
   type StepLocation,
+  type WorkflowHoverFocus,
   type WorkflowVariable,
 } from "./workflowGraph";
 import type { LocalizedNodeIssue } from "./workflowValidation";
@@ -325,7 +335,7 @@ function ConditionRuleGroupEditor({
     <div className="rounded-xl border border-border/80 bg-muted/25 p-2.5">
       <div className="mb-2 flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="shrink-0 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground/85">
             {badge}
           </span>
           {onTitleChange ? (
@@ -607,51 +617,14 @@ function ConditionVisualEditor({
       <button
         type="button"
         onClick={handleAddElifBranch}
-        className={`${smallButton} w-full border border-dashed border-indigo-500/40 bg-indigo-500/[0.04] py-1.5 text-[11px] text-indigo-700 hover:bg-indigo-500/10 dark:text-indigo-300`}
+        className={`${smallButton} w-full border border-dashed border-border bg-muted/30 py-1.5 text-[11px] text-foreground/85 hover:bg-muted`}
       >
         <Plus className="size-3.5" /> 添加 ELIF 多路分支
       </button>
 
-      {/* Branch exits */}
-      <div className="space-y-1.5">
-        {ports.map((port) => {
-          const targets = branchTargets.get(port.id) ?? [];
-          return (
-            <div
-              key={port.id}
-              className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 ${
-                port.isElse
-                  ? "border-amber-500/25 bg-amber-500/[0.05]"
-                  : "border-emerald-500/25 bg-emerald-500/[0.05]"
-              }`}
-            >
-              <div className="min-w-0 flex-1">
-                <div
-                  className={`text-[11px] font-medium ${
-                    port.isElse ? "text-amber-700 dark:text-amber-300" : "text-emerald-700 dark:text-emerald-300"
-                  }`}
-                >
-                  {port.label}
-                  {port.isElse ? "（ELSE）" : ""}
-                </div>
-                <div className="truncate text-[10px] text-muted-foreground">
-                  {targets.length ? `→ ${targets.join("、")}` : port.isElse ? "其余情况执行" : "暂未连接下游步骤"}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onAddBranch(port.id)}
-                className={`inline-flex shrink-0 items-center gap-0.5 rounded-lg border bg-background px-2 py-1 text-[11px] font-medium ${
-                  port.isElse
-                    ? "border-amber-500/30 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
-                    : "border-emerald-500/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
-                }`}
-              >
-                <Plus className="size-3" /> 添加步骤
-              </button>
-            </div>
-          );
-        })}
+      <div className="rounded-lg bg-muted/35 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-muted-foreground">
+        <span className="mr-1.5 font-mono font-semibold text-foreground/80">ELSE</span>
+        以上条件均不满足时执行默认分支，可在下方「下一步」连接对应节点。
       </div>
     </div>
   );
@@ -1083,9 +1056,11 @@ export function WorkflowNodeInspector({
   incomingSources,
   nodeIssues,
   selectedRunNode,
+  selectedRunId,
   onUpdateNode,
   onCommitDsl,
   onSelectNode,
+  onHoverFocus,
   onCloseDetails,
   onDeleteNode,
   onOpenStepPicker,
@@ -1101,9 +1076,11 @@ export function WorkflowNodeInspector({
   incomingSources: WorkflowNodeSpec[];
   nodeIssues: LocalizedNodeIssue[];
   selectedRunNode: WorkflowNodeRunItem | null;
+  selectedRunId?: string | null;
   onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
   onCommitDsl: (next: WorkflowDSL) => void;
   onSelectNode: (nodeId: string) => void;
+  onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
   onCloseDetails: () => void;
   onDeleteNode: (nodeId: string) => void;
   onOpenStepPicker: (loc: StepLocation) => void;
@@ -1153,7 +1130,15 @@ export function WorkflowNodeInspector({
   }, [nodeIssues]);
 
   const errorIssues = nodeIssues.filter((i) => i.severity === "error");
-  const outputs = useMemo(() => outputVariablesFor(spec, dsl), [spec, dsl]);
+  const outputs = useMemo(() => nodeOutputFields(dsl, spec), [dsl, spec]);
+  const inputBindings = useMemo(() => nodeInputBindings(dsl, spec), [dsl, spec]);
+  const outputConsumers = useMemo(() => nodeOutputConsumers(dsl, spec.id), [dsl, spec.id]);
+  const nextStepGroups = useMemo(() => nodeNextSteps(dsl, spec), [dsl, spec]);
+  const metricSummary = useMemo(() => formatNodeMetricSummary(selectedRunNode), [selectedRunNode]);
+  const hasLoopEdges = useMemo(
+    () => dsl.edges.some((e) => e.source === spec.id && e.edge_kind === "loop_back"),
+    [dsl.edges, spec.id],
+  );
   const selectedSpaceIds = useMemo(() => new Set(spec.knowledge_space_ids ?? []), [spec.knowledge_space_ids]);
 
   const selectedToolObj = useMemo(
@@ -1229,25 +1214,18 @@ export function WorkflowNodeInspector({
             </div>
           </div>
 
-          {/* Missing required fields / validation issue callout */}
+          {/* Concise validation summary (no large repeated warning cards) */}
           {errorIssues.length > 0 && (
             <div
               data-testid="workflow-node-issues-banner"
               role="alert"
-              className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px]"
+              className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300"
             >
-              <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
-                <AlertTriangle className="size-3.5 shrink-0" />
-                <span>还有 {errorIssues.length} 项必填配置待完善</span>
-              </div>
-              <ul className="mt-1.5 list-disc space-y-1 pl-5 text-amber-900/90 dark:text-amber-200/90">
-                {errorIssues.map((issue) => (
-                  <li key={`${issue.code}-${issue.message}`}>
-                    {issue.fieldLabel ? <strong className="font-medium">{issue.fieldLabel}：</strong> : null}
-                    {issue.message}
-                  </li>
-                ))}
-              </ul>
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span className="font-medium">还有 {errorIssues.length} 项必填配置待完善：</span>
+              <span className="text-amber-900/85 dark:text-amber-200/85">
+                {errorIssues.map((i) => i.fieldLabel || i.message).join("、")}
+              </span>
             </div>
           )}
 
@@ -1255,14 +1233,14 @@ export function WorkflowNodeInspector({
           {incomingSources.length >= 2 && spec.type !== "merge" && (
             <div
               data-testid="workflow-convergence-panel"
-              className="space-y-2 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-2.5"
+              className="space-y-2 rounded-xl border border-border/75 bg-muted/35 p-2.5"
             >
               <div className="text-[11px] text-foreground/85">
                 已汇合 {incomingSources.length} 条上游分支：
                 <span className="font-medium">{incomingSources.map((s) => s.title || s.id).join("、")}</span>
               </div>
-              <p className="text-[10px] leading-relaxed text-muted-foreground">
-                点击下方「插入变量」即可同时选用所有汇入分支的结果，或先按来源分组汇总。
+              <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+                可在下方直接插入任意汇入分支变量，或先按来源分组汇总。
               </p>
               <button
                 type="button"
@@ -1278,6 +1256,43 @@ export function WorkflowNodeInspector({
               >
                 <GitMerge className="size-3.5" /> 按来源分组汇总
               </button>
+            </div>
+          )}
+
+          {/* Input Variable References (click to jump, hover to highlight source path) */}
+          {spec.type !== "input" && inputBindings.length > 0 && (
+            <div data-testid="workflow-inspector-bindings" className="space-y-1.5 border-b border-border/50 pb-3">
+              <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                <span>引用的上游变量</span>
+                <span className="text-[10px] font-normal">点击定位来源</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {inputBindings.map((b, idx) => (
+                  <button
+                    key={`${b.path}-${idx}`}
+                    type="button"
+                    onMouseEnter={() =>
+                      onHoverFocus?.({
+                        kind: "var",
+                        path: b.path,
+                        sourceNodeId: b.sourceNodeId,
+                        consumerNodeId: spec.id,
+                      })
+                    }
+                    onMouseLeave={() => onHoverFocus?.(null)}
+                    onClick={() => {
+                      if (b.sourceNodeId) onSelectNode(b.sourceNodeId);
+                    }}
+                    title={b.sourceNodeId ? `定位到「${b.sourceNodeTitle}」` : b.path}
+                    className={`inline-flex max-w-full items-center gap-1 rounded-md border border-border/75 bg-muted/45 px-2 py-1 text-[10.5px] transition-colors ${
+                      b.sourceNodeId ? "cursor-pointer hover:border-indigo-500/50 hover:bg-muted" : "cursor-default"
+                    }`}
+                  >
+                    {b.paramName && <span className="font-mono text-muted-foreground">{b.paramName} ←</span>}
+                    <span className="truncate font-medium text-foreground">{b.displaySource}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1635,11 +1650,11 @@ export function WorkflowNodeInspector({
                         onClick={() => onUpdateNode({ artifact_type: value })}
                         className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors ${
                           active
-                            ? "border-teal-500/60 bg-teal-500/10 text-foreground"
+                            ? "border-indigo-500/60 bg-indigo-500/[0.07] text-foreground"
                             : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
                         }`}
                       >
-                        <FormatIcon className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                        <FormatIcon className="size-3.5 shrink-0 text-muted-foreground" />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-[11px] font-medium text-foreground">{label}</span>
                           <span className="block text-[10px] text-muted-foreground">{ext}</span>
@@ -1702,19 +1717,149 @@ export function WorkflowNodeInspector({
             </div>
           )}
 
-          {/* ===================== BOUNDED LOOP-BACK EDGE ===================== */}
-          {spec.type !== "input" && (
-            <LoopBackEdgeEditor
-              dsl={dsl}
-              spec={spec}
-              variables={scopedVariables}
-              onCommitDsl={onCommitDsl}
-            />
+          {/* ===================== OUTPUT VARIABLES & DOWNSTREAM CONSUMERS ===================== */}
+          <div className="border-t border-border/60 pt-3">
+            <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <span>输出变量</span>
+              <span className="text-[10px] font-normal">
+                {outputConsumers.length > 0 ? `${outputConsumers.length} 处下游引用` : "下游节点可引用"}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {outputs.map((item) => {
+                const usedBy = outputConsumers.filter(
+                  (c) => c.fieldName === item.name || c.fieldName.startsWith(`${item.name}.`),
+                );
+                return (
+                  <div
+                    key={item.name}
+                    onMouseEnter={() =>
+                      onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: item.name })
+                    }
+                    onMouseLeave={() => onHoverFocus?.(null)}
+                    className="rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px] transition-colors hover:bg-muted/65"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-mono font-medium text-foreground">{item.name}</span>
+                        <span className="ml-1.5 text-[10px] text-muted-foreground">{item.desc}</span>
+                      </div>
+                      <span className="shrink-0 rounded bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        {item.type}
+                      </span>
+                    </div>
+                    {usedBy.length > 0 && (
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-muted-foreground">引用者：</span>
+                        {usedBy.map((u) => (
+                          <button
+                            key={`${u.targetNodeId}-${u.fieldName}`}
+                            type="button"
+                            onClick={() => onSelectNode(u.targetNodeId)}
+                            className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-background px-1.5 py-0.5 text-[10px] text-foreground/85 hover:text-indigo-600 dark:hover:text-indigo-300"
+                          >
+                            {u.targetNodeTitle}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* ===================== DIFY SIGNATURE: NEXT STEP TREE ===================== */}
+          {spec.type !== "output" && (
+            <div data-testid="workflow-next-step-section" className="border-t border-border/60 pt-3">
+              <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                <span>下一步</span>
+                <span className="text-[10px] font-normal">执行依赖流向</span>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <div
+                  className={`mt-1 flex size-6 shrink-0 items-center justify-center rounded-lg ${NODE_ICON_TONES[spec.type]}`}
+                >
+                  <Icon className="size-3.5" />
+                </div>
+                <div className="min-w-0 flex-1 space-y-2 border-l border-border/80 pl-3">
+                  {nextStepGroups.map((group, gIdx) => (
+                    <div
+                      key={group.branchId ?? `default-${gIdx}`}
+                      onMouseEnter={() =>
+                        group.branchId
+                          ? onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: group.branchId })
+                          : undefined
+                      }
+                      onMouseLeave={() => (group.branchId ? onHoverFocus?.(null) : undefined)}
+                      className="space-y-1"
+                    >
+                      {group.branchLabel && (
+                        <div className="flex items-center justify-between text-[10px] font-medium text-muted-foreground">
+                          <span className="font-mono">
+                            {group.isElse ? "ELSE" : gIdx === 0 ? "IF" : `ELIF ${gIdx}`}
+                            {group.branchLabel !== "IF" &&
+                            group.branchLabel !== "满足" &&
+                            group.branchLabel !== "否则"
+                              ? ` · ${group.branchLabel}`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+                      {group.targets.map((t) => {
+                        const TargetIcon = nodeTypeIcon(t.node.type);
+                        return (
+                          <button
+                            key={`${t.edgeIndex}-${t.node.id}`}
+                            type="button"
+                            onClick={() => onSelectNode(t.node.id)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/75 bg-background px-2 py-1.5 text-left text-[11px] transition-colors hover:border-indigo-500/50 hover:bg-muted/40"
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <span
+                                className={`flex size-5 shrink-0 items-center justify-center rounded-md ${NODE_ICON_TONES[t.node.type]}`}
+                              >
+                                <TargetIcon className="size-3" />
+                              </span>
+                              <span className="truncate font-medium text-foreground">{t.node.title || t.node.id}</span>
+                            </span>
+                            {t.edgeKind === "loop_back" && (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-violet-500/12 px-1.5 py-0.5 text-[9.5px] text-violet-700 dark:text-violet-300">
+                                <Repeat className="size-2.5" /> ≤{t.maxIterations ?? 3}次
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenStepPicker(
+                              group.branchId ? { source: spec.id, branch: group.branchId } : { source: spec.id },
+                            )
+                          }
+                          className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg border border-dashed border-border/80 py-1 text-[10.5px] text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-muted/40 hover:text-foreground"
+                        >
+                          <Plus className="size-3" /> 添加步骤
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
 
-          {/* ===================== ADVANCED SETTINGS ===================== */}
+          {/* ===================== COLLAPSIBLE ADVANCED SETTINGS ===================== */}
           {spec.type !== "input" && (
-            <Disclosure title="高级设置">
+            <Disclosure title="高级设置" defaultOpen={hasLoopEdges}>
+              <LoopBackEdgeEditor
+                dsl={dsl}
+                spec={spec}
+                variables={scopedVariables}
+                onCommitDsl={onCommitDsl}
+              />
               {spec.type === "llm" && (
                 <Section title="采样温度（Temperature）" hint="留空使用模型默认；0 更确定，1 更有创造性">
                   <input
@@ -1794,58 +1939,260 @@ export function WorkflowNodeInspector({
               )}
             </Disclosure>
           )}
-
-          {/* ===================== DIFY SIGNATURE: OUTPUT VARIABLES ===================== */}
-          <div className="border-t border-border/60 pt-3">
-            <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-              <span>输出变量</span>
-              <span className="text-[10px] font-normal">下游节点可引用</span>
-            </div>
-            <div className="space-y-1">
-              {outputs.map((item) => (
-                <div
-                  key={item.name}
-                  className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <span className="font-mono font-medium text-foreground">{item.name}</span>
-                    <span className="ml-1.5 text-[10px] text-muted-foreground">{item.desc}</span>
-                  </div>
-                  <span className="shrink-0 rounded bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                    {item.type}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       </fieldset>
 
-      {/* Latest Run Status Card */}
-      {selectedRunNode && (
-        <div className="rounded-xl border border-border bg-muted/30 p-3">
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>最近一次运行状态：{workflowStatusMeta(selectedRunNode.status).label}</span>
-            {selectedRunNode.artifact_ids.length > 0 && (
-              <button
-                type="button"
-                onClick={() => onDownloadFile(selectedRunNode.artifact_ids[0])}
-                className="inline-flex items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
-              >
-                <Download className="size-3" /> 下载成果文件
-              </button>
+      {/* ===================== COLLAPSIBLE REAL EXECUTION DETAILS ===================== */}
+      {selectedRunNode &&
+        (selectedRunNode.status !== "PENDING" ||
+          selectedRunNode.attempt > 0 ||
+          (selectedRunNode.logs?.length ?? 0) > 0) && (
+          <NodeExecutionDetailsSection
+            selectedRunNode={selectedRunNode}
+            selectedRunId={selectedRunId}
+            metricSummary={metricSummary}
+            onDownloadFile={onDownloadFile}
+          />
+        )}
+    </div>
+  );
+}
+
+function formatNodeLogTime(iso: string): string {
+  if (!iso) return "--:--:--";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "--:--:--";
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+const LOG_LEVEL_DOT: Record<"info" | "success" | "warn" | "error", string> = {
+  info: "bg-muted-foreground/60",
+  success: "bg-emerald-500",
+  warn: "bg-amber-500",
+  error: "bg-rose-500",
+};
+
+function NodeExecutionDetailsSection({
+  selectedRunNode,
+  selectedRunId,
+  metricSummary,
+  onDownloadFile,
+}: {
+  selectedRunNode: WorkflowNodeRunItem;
+  selectedRunId?: string | null;
+  metricSummary: string | null;
+  onDownloadFile: (fileId: string) => void;
+}) {
+  const [copiedLogs, setCopiedLogs] = useState(false);
+  const logs = selectedRunNode.logs ?? [];
+
+  const handleCopyLogs = async () => {
+    if (!logs.length || typeof navigator === "undefined" || !navigator.clipboard) return;
+    const text = logs
+      .map(
+        (entry) =>
+          `[${formatNodeLogTime(entry.ts)}] [${entry.level.toUpperCase()}] ${entry.message}${
+            entry.detail ? `\n  ${entry.detail}` : ""
+          }`,
+      )
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLogs(true);
+      window.setTimeout(() => setCopiedLogs(false), 1500);
+    } catch {
+      // Ignore clipboard permission failures.
+    }
+  };
+
+  return (
+    <div data-testid="workflow-node-execution-details">
+      <Disclosure
+        title={`执行详情 · ${workflowStatusMeta(selectedRunNode.status).label}${
+          selectedRunNode.attempt > 1 ? ` · 第 ${selectedRunNode.attempt} 轮` : ""
+        }`}
+        defaultOpen={
+          selectedRunNode.status === "FAILED" ||
+          selectedRunNode.status === "RUNNING" ||
+          selectedRunNode.status === "WAITING_APPROVAL" ||
+          selectedRunNode.status === "WAITING_INPUT"
+        }
+      >
+        <div className="space-y-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-muted-foreground">
+            <span className="font-mono">
+              {selectedRunId ? `Run #${selectedRunId.slice(-6)}` : `Attempt #${selectedRunNode.attempt}`}
+            </span>
+            {metricSummary && <span className="tabular-nums text-foreground/90">{metricSummary}</span>}
+          </div>
+
+          {/* Structured telemetry grid (only real available metrics) */}
+          {selectedRunNode.metrics && (
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted/40 p-2 text-[10.5px]">
+              {typeof selectedRunNode.metrics.duration_ms === "number" && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">执行耗时</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {formatDurationMs(selectedRunNode.metrics.duration_ms)}
+                  </div>
+                </div>
+              )}
+              {typeof selectedRunNode.metrics.wait_duration_ms === "number" &&
+                selectedRunNode.metrics.wait_duration_ms > 0 && (
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">人工等待</div>
+                    <div className="font-medium tabular-nums text-foreground">
+                      {formatDurationMs(selectedRunNode.metrics.wait_duration_ms)}
+                    </div>
+                  </div>
+                )}
+              {typeof selectedRunNode.metrics.result_count === "number" && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground">检索命中</div>
+                  <div className="font-medium tabular-nums text-foreground">
+                    {selectedRunNode.metrics.result_count} 条
+                  </div>
+                </div>
+              )}
+              {selectedRunNode.metrics.model && (
+                <div className="col-span-2">
+                  <div className="text-[10px] text-muted-foreground">实际模型</div>
+                  <div className="truncate font-mono text-foreground">{selectedRunNode.metrics.model}</div>
+                </div>
+              )}
+              {selectedRunNode.metrics.usage && (
+                <>
+                  {typeof selectedRunNode.metrics.usage.input_tokens === "number" && (
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">输入 Tokens</div>
+                      <div className="font-medium tabular-nums text-foreground">
+                        {formatTokenCount(selectedRunNode.metrics.usage.input_tokens)}
+                      </div>
+                    </div>
+                  )}
+                  {typeof selectedRunNode.metrics.usage.output_tokens === "number" && (
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">输出 Tokens</div>
+                      <div className="font-medium tabular-nums text-foreground">
+                        {formatTokenCount(selectedRunNode.metrics.usage.output_tokens)}
+                      </div>
+                    </div>
+                  )}
+                  {typeof selectedRunNode.metrics.usage.cached_tokens === "number" &&
+                    selectedRunNode.metrics.usage.cached_tokens > 0 && (
+                      <div>
+                        <div className="text-[10px] text-muted-foreground">缓存 Tokens</div>
+                        <div className="font-medium tabular-nums text-foreground">
+                          {formatTokenCount(selectedRunNode.metrics.usage.cached_tokens)}
+                        </div>
+                      </div>
+                    )}
+                  {typeof selectedRunNode.metrics.usage.total_tokens === "number" && (
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">总 Tokens</div>
+                      <div className="font-medium tabular-nums text-foreground">
+                        {formatTokenCount(selectedRunNode.metrics.usage.total_tokens)}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Node Execution Logs */}
+          <div className="space-y-1.5" data-testid="workflow-node-logs">
+            <div className="flex items-center justify-between">
+              <div className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground">
+                <Terminal className="size-3" />
+                <span>运行日志</span>
+                {logs.length > 0 && (
+                  <span className="rounded bg-muted px-1 text-[9.5px] tabular-nums text-muted-foreground">
+                    {logs.length}
+                  </span>
+                )}
+              </div>
+              {logs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLogs()}
+                  aria-label="复制运行日志"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  {copiedLogs ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+                  <span>{copiedLogs ? "已复制" : "复制"}</span>
+                </button>
+              )}
+            </div>
+            {logs.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border/60 px-2.5 py-2 text-[10.5px] text-muted-foreground">
+                暂无运行日志
+              </div>
+            ) : (
+              <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-lg border border-border/60 bg-muted/25 p-2 font-mono text-[10.5px] leading-relaxed">
+                {logs.map((entry, idx) => (
+                  <div key={`${entry.ts}-${idx}`} className="flex items-start gap-1.5">
+                    <span
+                      className={`mt-1.5 size-1.5 shrink-0 rounded-full ${LOG_LEVEL_DOT[entry.level] ?? LOG_LEVEL_DOT.info}`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-1.5">
+                        <span className="shrink-0 text-[9.5px] tabular-nums text-muted-foreground/80">
+                          {formatNodeLogTime(entry.ts)}
+                        </span>
+                        <span
+                          className={
+                            entry.level === "error"
+                              ? "text-destructive"
+                              : entry.level === "warn"
+                                ? "text-amber-600 dark:text-amber-400"
+                                : entry.level === "success"
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : "text-foreground/90"
+                          }
+                        >
+                          {entry.message}
+                        </span>
+                      </div>
+                      {entry.detail && (
+                        <div className="mt-0.5 whitespace-pre-wrap break-all text-[10px] text-muted-foreground">
+                          {entry.detail}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
-          {selectedRunNode.error_message && (
-            <p className="mt-1.5 text-[11px] text-destructive">{selectedRunNode.error_message}</p>
+
+          {selectedRunNode.artifact_ids.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onDownloadFile(selectedRunNode.artifact_ids[0])}
+              className="inline-flex items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
+            >
+              <Download className="size-3" /> 下载成果文件
+            </button>
           )}
-          {selectedRunNode.output_text && (
-            <p className="mt-1.5 whitespace-pre-wrap text-[11px] text-foreground/90">
-              {selectedRunNode.output_text.slice(0, 600)}
+
+          {selectedRunNode.error_message && (
+            <p className="rounded-lg bg-destructive/10 p-2 text-[11px] text-destructive">
+              {selectedRunNode.error_message}
             </p>
           )}
+
+          {selectedRunNode.output_text && (
+            <div className="space-y-1">
+              <div className="text-[10px] text-muted-foreground">输出摘要</div>
+              <p className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted/35 p-2 font-mono text-[10.5px] text-foreground/90">
+                {selectedRunNode.output_text.slice(0, 800)}
+              </p>
+            </div>
+          )}
         </div>
-      )}
+      </Disclosure>
     </div>
   );
 }

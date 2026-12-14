@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -78,6 +78,7 @@ class ScopedAgentRunner:
         skill_snapshot_dir: Path | None = None,
         skill_snapshot_lock: Any | None = None,
         archive_sink: ContextArchiveSink | None = None,
+        on_event_callback: Callable[[Any], None] | None = None,
     ) -> None:
         self.scope = scope
         self.archive_sink = archive_sink
@@ -85,6 +86,7 @@ class ScopedAgentRunner:
         self.session_store = session_store
         self.lease = lease
         self.projector = projector
+        self._on_event = on_event_callback or projector.on_event
         self.skill_snapshot_dir = skill_snapshot_dir
         self._skill_snapshot_lock = skill_snapshot_lock
         self._status = PlatformRunStatus.PREPARING
@@ -100,7 +102,7 @@ class ScopedAgentRunner:
         result: RunResult = fn(
             *args,
             on_delta=self.projector.on_delta,
-            on_event=self.projector.on_event,
+            on_event=self._on_event,
             **kwargs,
         )
         self.sync_archives()
@@ -178,7 +180,7 @@ class ScopedAgentRunner:
     def deliver_notifications(self) -> RunResult | None:
         return self.runner.deliver_notifications(
             on_delta=self.projector.on_delta,
-            on_event=self.projector.on_event,
+            on_event=self._on_event,
         )
 
     def close(self) -> None:
@@ -232,6 +234,7 @@ class PlatformRunnerFactory:
         env_overrides: Mapping[str, str] | None = None,
         extra_read_only_mounts: tuple[BindMount, ...] = (),
         sandbox_env_set: Mapping[str, str] | None = None,
+        on_session_summary_requested: Callable[[Any], None] | None = None,
     ) -> ScopedAgentRunner:
         lease = self._lease_provider.try_acquire(scope.runtime_thread_id, owner_id=self._owner_id)
         if lease is None:
@@ -295,13 +298,24 @@ class PlatformRunnerFactory:
             projector = PresentationProjector(scope=scope, sink=event_sink)
             effective_secrets = secret_store or SecretStore(isolated_config_dir, environ=dict(env_overrides or {}))
 
+            def _on_event(event: Any) -> None:
+                if (
+                    on_session_summary_requested is not None
+                    and getattr(event, "type", None) == "session_summary_requested"
+                ):
+                    try:
+                        on_session_summary_requested(getattr(event, "result", None))
+                    except Exception:  # noqa: BLE001
+                        pass
+                projector.on_event(event)
+
             runner = AgentRunner(
                 prepared=prepared,
                 model=model,
                 checkpointer=effective_saver,
                 thread_id=scope.runtime_thread_id,
                 on_delta=projector.on_delta,
-                on_event=projector.on_event,
+                on_event=_on_event,
                 session_store=session_store,
                 workspace=scope.workspace_root,
                 settings=effective_settings,
@@ -318,6 +332,7 @@ class PlatformRunnerFactory:
                 archive_sink=archive_sink,
                 skill_snapshot_dir=skill_snapshot_dir,
                 skill_snapshot_lock=skill_snapshot_lock,
+                on_event_callback=_on_event,
             )
         except BaseException:
             lease.release()

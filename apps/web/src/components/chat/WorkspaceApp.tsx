@@ -52,6 +52,7 @@ import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/Attachme
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
 import { RunTrace } from "@/components/chat/RunTrace";
+import { SidebarConversationItem } from "@/components/chat/SidebarConversationItem";
 import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
 import {
   ImageAttachment,
@@ -98,6 +99,7 @@ import {
   createConversation,
   createProject,
   createTenantSpace,
+  deleteConversation,
   deleteLibraryFile,
   dismissAttention,
   fetchArtifacts,
@@ -114,6 +116,7 @@ import {
   streamRunPresentationEvents,
   submitApprovalDecisions,
   submitHumanInput,
+  updateConversation,
   updateConversationMemoryPolicy,
   uploadLibraryFile,
   workflowsApi,
@@ -265,6 +268,7 @@ export function WorkspaceApp() {
   const [navPrefs, setNavPrefs] = useState<NavPreferences>({
     pinnedGroupIds: [],
     pinnedWorkflowIds: [],
+    pinnedConversationIds: [],
     recentGroupVisits: {},
     recentWorkflowVisits: {},
   });
@@ -319,6 +323,93 @@ export function WorkspaceApp() {
       });
     },
     [updateNavPrefs],
+  );
+
+  const handleTogglePinConversation = useCallback(
+    (conversationId: string) => {
+      updateNavPrefs((prev) => {
+        const exists = prev.pinnedConversationIds.includes(conversationId);
+        return {
+          ...prev,
+          pinnedConversationIds: exists
+            ? prev.pinnedConversationIds.filter((id) => id !== conversationId)
+            : [conversationId, ...prev.pinnedConversationIds],
+        };
+      });
+    },
+    [updateNavPrefs],
+  );
+
+  const invalidateConversations = useCallback(() => {
+    if (!session) return;
+    void queryClient.invalidateQueries({
+      queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+    });
+  }, [queryClient, session]);
+
+  const handleRenameConversation = useCallback(
+    async (conversationId: string, title: string) => {
+      if (!session) return;
+      await updateConversation(session, conversationId, { title });
+      invalidateConversations();
+    },
+    [session, invalidateConversations],
+  );
+
+  const handleMoveConversationToProject = useCallback(
+    async (conversationId: string, projectId: string | null) => {
+      if (!session) return;
+      await updateConversation(session, conversationId, { project_id: projectId });
+      invalidateConversations();
+    },
+    [session, invalidateConversations],
+  );
+
+  const handleArchiveConversation = useCallback(
+    async (conversationId: string) => {
+      if (!session) return;
+      await updateConversation(session, conversationId, { status: "archived" });
+      updateNavPrefs((prev) => ({
+        ...prev,
+        pinnedConversationIds: prev.pinnedConversationIds.filter((id) => id !== conversationId),
+      }));
+      invalidateConversations();
+      if (route.kind === "chat" && route.conversationId === conversationId) {
+        navigateTo({ kind: "chat-new" }, true);
+      }
+    },
+    [session, updateNavPrefs, invalidateConversations, route, navigateTo],
+  );
+
+  const handleDeleteConversation = useCallback(
+    async (conversationId: string) => {
+      if (!session) return;
+      const list =
+        queryClient.getQueryData<ConversationItem[]>([
+          "conversations",
+          session.tenantId,
+          session.principalId,
+          session.workspaceId,
+        ]) ?? [];
+      const target = list.find((c) => c.conversation_id === conversationId);
+      const ok = await modal.confirm({
+        title: "删除此对话？",
+        description: target?.title || "删除后将无法在近期对话中恢复。",
+        action: "删除",
+        destructive: true,
+      });
+      if (!ok) return;
+      await deleteConversation(session, conversationId);
+      updateNavPrefs((prev) => ({
+        ...prev,
+        pinnedConversationIds: prev.pinnedConversationIds.filter((id) => id !== conversationId),
+      }));
+      invalidateConversations();
+      if (route.kind === "chat" && route.conversationId === conversationId) {
+        navigateTo({ kind: "chat-new" }, true);
+      }
+    },
+    [session, queryClient, modal, updateNavPrefs, invalidateConversations, route, navigateTo],
   );
 
   useEffect(() => {
@@ -1206,6 +1297,16 @@ export function WorkspaceApp() {
         reasoning_effort: effort?.id,
       });
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
+      void queryClient.invalidateQueries({
+        queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+      });
+      // Core's session summary runs asynchronously on the first turn; refresh the sidebar title shortly after.
+      if (!activeConversationId) {
+        const convQueryKey = ["conversations", session.tenantId, session.principalId, session.workspaceId] as const;
+        window.setTimeout(() => {
+          void queryClient.invalidateQueries({ queryKey: convQueryKey });
+        }, 3000);
+      }
       setKnowledge(prev => prev === selectedSpace ? null : prev);
       if (useWorkspaceStore.getState().activeBranchId === branchId) clearAttachments();
       beginRun(branchId, run.run_id);
@@ -1709,19 +1810,27 @@ export function WorkspaceApp() {
                     !(c.title || "").startsWith("群组 · ") &&
                     !(c.title || "").startsWith("工作流 · "),
                 );
-                const visibleConvs = (
-                  activeProjectId
-                    ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
-                    : nonGroupConvs
-                ).slice(0, 15);
+                const filteredConvs = activeProjectId
+                  ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
+                  : nonGroupConvs;
+                const pinnedOrder = navPrefs.pinnedConversationIds;
+                const pinnedSet = new Set(pinnedOrder);
+                const pinnedConvs = pinnedOrder
+                  .map((id) => filteredConvs.find((c) => c.conversation_id === id))
+                  .filter((c): c is ConversationItem => Boolean(c));
+                const unpinnedConvs = filteredConvs.filter((c) => !pinnedSet.has(c.conversation_id));
+                const visibleConvs = [...pinnedConvs, ...unpinnedConvs].slice(0, 15);
                 return visibleConvs.map((conv) => {
                   const hasFailed = failedConvIds.has(conv.conversation_id);
                   return (
-                    <button
+                    <SidebarConversationItem
                       key={conv.conversation_id}
-                      type="button"
-                      data-conversation-failed={hasFailed ? "true" : undefined}
-                      onClick={() => {
+                      conversation={conv}
+                      isActive={route.kind === "chat" && route.conversationId === conv.conversation_id}
+                      isPinned={pinnedSet.has(conv.conversation_id)}
+                      hasFailed={hasFailed}
+                      projects={projects}
+                      onSelect={() => {
                         setNavOpen(false);
                         setSendError(null);
                         navigateTo({
@@ -1730,20 +1839,13 @@ export function WorkspaceApp() {
                           branchId: conv.default_branch_id,
                         });
                       }}
-                      className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                        route.kind === "chat" && route.conversationId === conv.conversation_id
-                          ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                          : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{conv.title}</span>
-                      {hasFailed && (
-                        <AlertCircle
-                          aria-label="消息发送失败"
-                          className="size-3.5 shrink-0 text-rose-500"
-                        />
-                      )}
-                    </button>
+                      onTogglePin={handleTogglePinConversation}
+                      onRename={handleRenameConversation}
+                      onMoveToProject={handleMoveConversationToProject}
+                      onArchive={handleArchiveConversation}
+                      onDelete={handleDeleteConversation}
+                      onCreateProject={() => void handleCreateProject()}
+                    />
                   );
                 });
               })()}

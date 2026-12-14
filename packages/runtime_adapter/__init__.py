@@ -11,6 +11,11 @@ from packages.runtime_adapter.event_projector import PresentationProjector, map_
 from packages.runtime_adapter.leases import InMemoryExecutionLease, InMemoryExecutionLeaseProvider, LeaseConflictError
 from packages.runtime_adapter.runner_factory import PlatformRunnerFactory, ScopedAgentRunner
 from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
+from packages.runtime_adapter.session_summary import (
+    extract_summary_profile,
+    fallback_conversation_title,
+    generate_core_conversation_title,
+)
 from packages.runtime_adapter.skills_mount import (
     PLATFORM_SKILLS_MOUNT_POINT,
     SkillSnapshotError,
@@ -32,6 +37,9 @@ __all__ = [
     "ScopedAgentRunner",
     "SkillSnapshotError",
     "SkillSnapshotMaterializer",
+    "extract_summary_profile",
+    "fallback_conversation_title",
+    "generate_core_conversation_title",
     "map_run_result_status",
     "project_run_trace",
     "sync_archives",

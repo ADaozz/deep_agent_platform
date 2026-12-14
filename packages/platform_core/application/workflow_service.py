@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +56,23 @@ from packages.platform_core.domain.workflows import (
 )
 
 logger = structlog.get_logger(__name__)
+
+
+def _node_log(
+    level: str,
+    message: str,
+    *,
+    detail: str | None = None,
+    ts: datetime | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "ts": (ts or datetime.now(UTC)).isoformat(),
+        "level": level if level in {"info", "success", "warn", "error"} else "info",
+        "message": str(message)[:240],
+    }
+    if detail:
+        entry["detail"] = str(detail).strip()[:500]
+    return entry
 
 
 # ---------------------------------------------------------------------------
@@ -688,8 +706,43 @@ class WorkflowService:
         if target.status not in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
             raise RunConflictError(f"Node '{node_id}' is not awaiting human review (status={target.status.value})")
         now = datetime.now(UTC)
+        t_resp = time.perf_counter()
+        prior_metrics = dict((target.output_data or {}).get("_metrics") or {}) if isinstance(target.output_data, dict) else {}
+        prior_history = list((target.output_data or {}).get("_history") or []) if isinstance(target.output_data, dict) else []
+        prior_logs = list((target.output_data or {}).get("_logs") or []) if isinstance(target.output_data, dict) else []
+        wait_since_raw = prior_metrics.get("waiting_since")
+        wait_since: datetime | None = None
+        if isinstance(wait_since_raw, str):
+            try:
+                wait_since = datetime.fromisoformat(wait_since_raw)
+            except ValueError:
+                wait_since = None
+        if wait_since is None:
+            wait_since = target.updated_at or target.started_at
+        wait_duration_ms = max(0, round((now - wait_since).total_seconds() * 1000)) if wait_since else 0
+        prior_exec_ms = int(prior_metrics.get("exec_duration_ms") or 0)
+
         resolved_action = (action or ("approve" if approved else "reject")).strip().lower()
         if resolved_action == "reject" or (not approved and resolved_action != "skip"):
+            exec_duration_ms = prior_exec_ms + max(0, round((time.perf_counter() - t_resp) * 1000))
+            prior_logs.append(
+                _node_log(
+                    "warn",
+                    f"人工审核已拒绝（等待 {wait_duration_ms}ms）",
+                    detail=comment or None,
+                    ts=now,
+                )
+            )
+            reject_data: dict[str, Any] = {
+                "approved": False,
+                "action": "reject",
+                "comment": comment,
+                "values": dict(values or {}),
+                "_metrics": {"duration_ms": exec_duration_ms, "wait_duration_ms": wait_duration_ms},
+                "_logs": prior_logs[-40:],
+            }
+            if prior_history:
+                reject_data["_history"] = prior_history
             self._repo.upsert_node_run(
                 ctx,
                 NodeRunRecord(
@@ -697,12 +750,7 @@ class WorkflowService:
                         **target.__dict__,
                         "status": WorkflowRunStatus.CANCELLED,
                         "output_text": comment or "用户已拒绝",
-                        "output_data": {
-                            "approved": False,
-                            "action": "reject",
-                            "comment": comment,
-                            "values": dict(values or {}),
-                        },
+                        "output_data": reject_data,
                         "pending_interaction": None,
                         "completed_at": now,
                         "updated_at": now,
@@ -725,12 +773,25 @@ class WorkflowService:
             approved_text = upstream_text or comment or "用户已跳过"
         else:
             approved_text = edited or upstream_text or comment or "已确认通过"
-        out_data = {
+        exec_duration_ms = prior_exec_ms + max(0, round((time.perf_counter() - t_resp) * 1000))
+        prior_logs.append(
+            _node_log(
+                "success",
+                f"人工审核已{'跳过' if resolved_action == 'skip' else '通过'}（等待 {wait_duration_ms}ms）",
+                detail=comment or (f"已提交表单字段: {', '.join(values.keys())}" if values else None),
+                ts=now,
+            )
+        )
+        out_data: dict[str, Any] = {
             "approved": True,
             "action": "skip" if resolved_action == "skip" else "submit",
             "comment": comment,
             "values": dict(values or {}),
+            "_metrics": {"duration_ms": exec_duration_ms, "wait_duration_ms": wait_duration_ms},
+            "_logs": prior_logs[-40:],
         }
+        if prior_history:
+            out_data["_history"] = prior_history
         self._repo.upsert_node_run(
             ctx,
             NodeRunRecord(
@@ -1008,6 +1069,8 @@ class WorkflowService:
                                     "attempt": nr.attempt,
                                     "output_text": nr.output_text[:500],
                                     "output_data": {k: v for k, v in archived_data.items() if not str(k).startswith("_")},
+                                    **({"metrics": archived_data["_metrics"]} if isinstance(archived_data.get("_metrics"), dict) else {}),
+                                    **({"logs": archived_data["_logs"]} if isinstance(archived_data.get("_logs"), list) else {}),
                                 }
                             )
                         reset_data = {"_history": history[-10:]} if history else {}
@@ -1168,6 +1231,22 @@ class WorkflowService:
         node_run_id = existing.node_run_id if existing else f"wfn_{uuid.uuid4().hex[:20]}"
         runtime_thread_id = (existing.runtime_thread_id if existing else None) or f"wfth_{uuid.uuid4().hex[:16]}"
 
+        node_logs: list[dict[str, Any]] = [
+            _node_log(
+                "info",
+                f"开始执行节点（第 {attempt} 轮 · {spec.type}）",
+                detail=(
+                    f"解析输入变量: {', '.join(str(k) for k in resolved_inputs.keys())}"
+                    if isinstance(resolved_inputs, dict) and resolved_inputs
+                    else None
+                ),
+                ts=now,
+            )
+        ]
+        running_output_data: dict[str, Any] = {"_logs": list(node_logs)}
+        if prior_history:
+            running_output_data["_history"] = prior_history
+
         running_nr = self._repo.upsert_node_run(
             ctx,
             NodeRunRecord(
@@ -1180,7 +1259,7 @@ class WorkflowService:
                 status=WorkflowRunStatus.RUNNING,
                 inputs=resolved_inputs if isinstance(resolved_inputs, dict) else {"value": resolved_inputs},
                 output_text="",
-                output_data={"_history": prior_history} if prior_history else {},
+                output_data=running_output_data,
                 artifact_ids=[],
                 agent_run_id=existing.agent_run_id if existing else None,
                 runtime_thread_id=runtime_thread_id,
@@ -1194,6 +1273,7 @@ class WorkflowService:
             ),
         )
 
+        t0 = time.perf_counter()
         try:
             out_text, out_data, art_ids, llm_rid, wait_payload, side_effect_done = self._run_node_body(
                 ctx,
@@ -1204,14 +1284,30 @@ class WorkflowService:
                 resolved_inputs=resolved_inputs if isinstance(resolved_inputs, dict) else {},
                 runtime_thread_id=runtime_thread_id,
                 node_runs=node_runs,
+                node_logs=node_logs,
             )
+            exec_duration_ms = max(0, round((time.perf_counter() - t0) * 1000))
             done_at = datetime.now(UTC)
             stored_data = dict(out_data)
+            node_metrics = dict(stored_data.pop("_metrics", None) or {})
             if prior_history:
                 stored_data["_history"] = prior_history
 
             if wait_payload is not None:
                 wait_status = WorkflowRunStatus.WAITING_INPUT if spec.review_fields else WorkflowRunStatus.WAITING_APPROVAL
+                node_logs.append(
+                    _node_log(
+                        "warn",
+                        "节点已挂起，等待人工确认" if wait_status == WorkflowRunStatus.WAITING_APPROVAL else "节点已挂起，等待人工补充信息",
+                        ts=done_at,
+                    )
+                )
+                stored_data["_metrics"] = {
+                    **node_metrics,
+                    "exec_duration_ms": exec_duration_ms,
+                    "waiting_since": done_at.isoformat(),
+                }
+                stored_data["_logs"] = node_logs[-40:]
                 self._repo.upsert_node_run(
                     ctx,
                     NodeRunRecord(
@@ -1227,6 +1323,25 @@ class WorkflowService:
                 )
                 return {"node_id": node_id, "status": wait_status.value}
 
+            if spec.state_updates:
+                self._apply_node_state_updates(ctx, run, dsl, spec, context, out_text, out_data)
+                node_logs.append(
+                    _node_log(
+                        "info",
+                        f"已写入共享状态字段：{', '.join(spec.state_updates.keys())}",
+                        ts=done_at,
+                    )
+                )
+            node_logs.append(
+                _node_log(
+                    "success",
+                    f"节点执行完成（耗时 {exec_duration_ms}ms）",
+                    detail=(f"输出 {len(out_text)} 字符" if out_text else None),
+                    ts=done_at,
+                )
+            )
+            stored_data["_metrics"] = {"duration_ms": exec_duration_ms, **node_metrics}
+            stored_data["_logs"] = node_logs[-40:]
             self._repo.upsert_node_run(
                 ctx,
                 NodeRunRecord(
@@ -1243,17 +1358,41 @@ class WorkflowService:
                     }
                 ),
             )
-            if spec.state_updates:
-                self._apply_node_state_updates(ctx, run, dsl, spec, context, out_text, out_data)
             return {"node_id": node_id, "status": WorkflowRunStatus.COMPLETED.value}
         except Exception as exc:  # noqa: BLE001
             err_msg = str(exc)[:400] or type(exc).__name__
+            exec_duration_ms = max(0, round((time.perf_counter() - t0) * 1000))
             fail_at = datetime.now(UTC)
+            node_logs.append(
+                _node_log(
+                    "error",
+                    f"执行异常（耗时 {exec_duration_ms}ms）：{type(exc).__name__}",
+                    detail=err_msg,
+                    ts=fail_at,
+                )
+            )
+            if spec.failure_policy.on_error == "skip":
+                node_logs.append(_node_log("warn", "按失败策略跳过此节点（on_error=skip）", ts=fail_at))
+            elif spec.failure_policy.on_error == "fallback":
+                node_logs.append(_node_log("warn", "按失败策略返回兜底输出（on_error=fallback）", ts=fail_at))
+            fail_meta: dict[str, Any] = {
+                "_metrics": {"duration_ms": exec_duration_ms},
+                "_logs": node_logs[-40:],
+            }
+            if prior_history:
+                fail_meta["_history"] = prior_history
             if spec.failure_policy.on_error == "skip":
                 self._repo.upsert_node_run(
                     ctx,
                     NodeRunRecord(
-                        **{**running_nr.__dict__, "status": WorkflowRunStatus.SKIPPED, "error_message": err_msg, "completed_at": fail_at, "updated_at": fail_at}
+                        **{
+                            **running_nr.__dict__,
+                            "status": WorkflowRunStatus.SKIPPED,
+                            "output_data": fail_meta,
+                            "error_message": err_msg,
+                            "completed_at": fail_at,
+                            "updated_at": fail_at,
+                        }
                     ),
                 )
                 return {"node_id": node_id, "status": WorkflowRunStatus.SKIPPED.value}
@@ -1266,7 +1405,7 @@ class WorkflowService:
                             **running_nr.__dict__,
                             "status": WorkflowRunStatus.COMPLETED,
                             "output_text": str(fb if fb is not None else ""),
-                            "output_data": {"fallback": True, "value": fb, "error": err_msg},
+                            "output_data": {"fallback": True, "value": fb, "error": err_msg, **fail_meta},
                             "error_message": err_msg,
                             "completed_at": fail_at,
                             "updated_at": fail_at,
@@ -1278,7 +1417,14 @@ class WorkflowService:
             self._repo.upsert_node_run(
                 ctx,
                 NodeRunRecord(
-                    **{**running_nr.__dict__, "status": WorkflowRunStatus.FAILED, "error_message": err_msg, "completed_at": fail_at, "updated_at": fail_at}
+                    **{
+                        **running_nr.__dict__,
+                        "status": WorkflowRunStatus.FAILED,
+                        "output_data": fail_meta,
+                        "error_message": err_msg,
+                        "completed_at": fail_at,
+                        "updated_at": fail_at,
+                    }
                 ),
             )
             return {"node_id": node_id, "status": WorkflowRunStatus.FAILED.value, "error": err_msg}
@@ -1294,8 +1440,17 @@ class WorkflowService:
         resolved_inputs: dict[str, Any],
         runtime_thread_id: str,
         node_runs: Sequence[NodeRunRecord],
+        node_logs: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
         if spec.type == "input":
+            keys = list((run.inputs or {}).keys())
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"已加载工作流输入参数（{len(keys)} 个字段）",
+                    detail=(", ".join(str(k) for k in keys) if keys else "无显式入参"),
+                )
+            )
             return (
                 json.dumps(run.inputs, ensure_ascii=False),
                 dict(run.inputs or {}),
@@ -1307,8 +1462,17 @@ class WorkflowService:
 
         if spec.type == "condition":
             if spec.cases:
-                for case in spec.cases:
-                    if evaluate_safe_condition(case.expression, context):
+                for idx, case in enumerate(spec.cases, 1):
+                    hit = evaluate_safe_condition(case.expression, context)
+                    node_logs.append(
+                        _node_log(
+                            "info",
+                            f"评估分支 {case.label or case.id}（CASE {idx}）：{'命中' if hit else '未命中'}",
+                            detail=case.expression,
+                        )
+                    )
+                    if hit:
+                        node_logs.append(_node_log("success", f"条件路由流向：{case.label or case.id}"))
                         return (
                             case.id,
                             {
@@ -1322,6 +1486,7 @@ class WorkflowService:
                             None,
                             False,
                         )
+                node_logs.append(_node_log("info", "全部条件分支未命中，走默认 ELSE 分支"))
                 return (
                     "else",
                     {"matched": False, "branch": "else", "matched_case": None},
@@ -1332,6 +1497,13 @@ class WorkflowService:
                 )
             matched = evaluate_safe_condition(spec.expression, context)
             branch_val = "true" if matched else "false"
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"条件表达式求值结果：{branch_val}",
+                    detail=spec.expression,
+                )
+            )
             return (
                 branch_val,
                 {"matched": matched, "branch": branch_val, "expression": spec.expression},
@@ -1343,6 +1515,13 @@ class WorkflowService:
 
         if spec.type == "code":
             code_inputs = {**dict(run.inputs or {}), **resolved_inputs}
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"启动隔离 Python 沙箱执行 main()（超时 {min(spec.timeout_seconds, 15)}s）",
+                    detail=(f"入参字段: {', '.join(str(k) for k in code_inputs.keys())}" if code_inputs else None),
+                )
+            )
             out_text, out_data = execute_safe_python_code(
                 spec.code,
                 inputs=code_inputs,
@@ -1350,9 +1529,22 @@ class WorkflowService:
                 state=context.get("state") or {},
                 timeout_seconds=min(spec.timeout_seconds, 15),
             )
+            stdout_lines = out_data.pop("_stdout_logs", None)
+            if isinstance(stdout_lines, list):
+                for line in stdout_lines[:20]:
+                    node_logs.append(_node_log("info", f"[stdout] {line}"))
+            pub_keys = [str(k) for k in out_data.keys() if not str(k).startswith("_")]
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"沙箱执行返回 {len(pub_keys)} 个结构化字段",
+                    detail=(", ".join(pub_keys) if pub_keys else None),
+                )
+            )
             return (out_text, out_data, [], None, None, False)
 
         if spec.type == "parallel":
+            node_logs.append(_node_log("info", "分发并行分支任务"))
             return ("并行分支已启动", {"inputs": resolved_inputs}, [], None, None, False)
 
         if spec.type == "merge":
@@ -1368,12 +1560,20 @@ class WorkflowService:
                 merged_arts.extend(src_nr.artifact_ids)
                 if src_nr.output_text:
                     merged_parts.append(f"## {src_id}\n{src_nr.output_text}")
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"已汇合 {len(merged_data)}/{len(incoming_ids)} 个上游分支结果",
+                    detail=(", ".join(merged_data.keys()) if merged_data else None),
+                )
+            )
             return ("\n\n".join(merged_parts), merged_data, list(dict.fromkeys(merged_arts)), None, None, False)
 
         if spec.type == "human_review":
             prompt_text = resolve_templates(spec.review_prompt or spec.title or "请确认工作流下一步执行", context)
             upstream_text, upstream_arts = self._collect_upstream_content(dsl, spec.id, node_runs)
             if run.trigger_type == "test":
+                node_logs.append(_node_log("info", "试运行模式自动通过人工确认节点", detail=str(prompt_text)[:200]))
                 return (
                     upstream_text or f"[测试模式自动通过人工审核] {prompt_text}",
                     {"approved": True, "test_mode": True},
@@ -1399,6 +1599,13 @@ class WorkflowService:
                 "allow_skip": bool(spec.allow_skip),
                 "upstream_preview": upstream_preview,
             }
+            node_logs.append(
+                _node_log(
+                    "info",
+                    "准备人工审核上下文",
+                    detail=str(prompt_text)[:200],
+                )
+            )
             return (str(prompt_text), {"upstream_preview": upstream_preview}, [], None, wait_payload, False)
 
         if spec.type == "knowledge":
@@ -1408,15 +1615,35 @@ class WorkflowService:
 
             query_text = str(resolve_templates(spec.query or spec.instruction, context)).strip()
             spaces = tuple(spec.knowledge_space_ids or ["base"])
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"检索知识库空间（{', '.join(spaces)}）",
+                    detail=(f"查询语句: {query_text[:200]}" if query_text else "空查询"),
+                )
+            )
             self._knowledge.index_documents(ctx, spaces)
             hits = _retrieve(self._knowledge, ctx, spaces, query_text, exact=False)[:6]
+            hit_files = list(dict.fromkeys(str(h.get("filename") or "") for h in hits if h.get("filename")))
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"知识检索完成，命中 {len(hits)} 条片段",
+                    detail=(f"来源文件: {', '.join(hit_files[:5])}" if hit_files else "未命中相关片段"),
+                )
+            )
             formatted = "\n".join(
                 f"[{i}] {h.get('filename')} ({h.get('location')}): {h.get('text')}"
                 for i, h in enumerate(hits, 1)
             )
             return (
                 formatted or "未检索到相关依据。",
-                {"query": query_text, "hits": hits, "count": len(hits)},
+                {
+                    "query": query_text,
+                    "hits": hits,
+                    "count": len(hits),
+                    "_metrics": {"result_count": len(hits)},
+                },
                 [],
                 None,
                 None,
@@ -1426,6 +1653,13 @@ class WorkflowService:
         if spec.type == "tool":
             resolved_args = resolve_templates(spec.tool_args, context)
             if run.trigger_type == "test" and spec.has_side_effect:
+                node_logs.append(
+                    _node_log(
+                        "warn",
+                        f"试运行安全拦截副作用工具：{spec.tool_name}（dry-run）",
+                        detail=json.dumps(resolved_args, ensure_ascii=False)[:240],
+                    )
+                )
                 return (
                     f"[安全测试模式] 已拦截外部副作用工具 {spec.tool_name} 的真实写入调用（dry-run）",
                     {"dry_run": True, "tool_name": spec.tool_name, "args": resolved_args},
@@ -1435,12 +1669,20 @@ class WorkflowService:
                     False,
                 )
             if spec.connector_id and self._connectors is not None:
+                node_logs.append(
+                    _node_log(
+                        "info",
+                        f"调用连接器工具：{spec.tool_name}",
+                        detail=json.dumps(resolved_args, ensure_ascii=False)[:240],
+                    )
+                )
                 res = self._connectors.invoke_installation_tool(
                     ctx,
                     installation_id=spec.connector_id,
                     tool_name=spec.tool_name or "",
                     arguments=resolved_args if isinstance(resolved_args, dict) else {},
                 )
+                node_logs.append(_node_log("info", f"工具 {spec.tool_name} 返回结果"))
                 return (
                     json.dumps(res, ensure_ascii=False) if not isinstance(res, str) else res,
                     {"result": res, "tool_name": spec.tool_name},
@@ -1468,6 +1710,12 @@ class WorkflowService:
                 body_text = "\n\n".join(parts)
             art_ids = list(dict.fromkeys(inherited_arts))
             out_data: dict[str, Any] = {"artifact_type": spec.artifact_type or "text", "upstream": upstream_data}
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"汇总最终输出（来源 {len(upstream_data)} 个节点，格式 {spec.artifact_type or 'text'}）",
+                )
+            )
             if spec.artifact_type in {"docx", "xlsx", "markdown", "json", "text"} and self._files is not None:
                 raw_bytes, fname, ctype = _build_output_artifact_bytes(
                     spec.artifact_type,
@@ -1486,6 +1734,7 @@ class WorkflowService:
                 art_ids.append(stored.file_id)
                 out_data["file_id"] = stored.file_id
                 out_data["filename"] = stored.filename
+                node_logs.append(_node_log("info", f"已生成成果文件：{stored.filename}（{len(raw_bytes)} bytes）"))
             return (body_text, out_data, art_ids, None, None, False)
 
         if spec.type == "llm":
@@ -1498,6 +1747,7 @@ class WorkflowService:
                 resolved_inputs=resolved_inputs,
                 runtime_thread_id=runtime_thread_id,
                 node_runs=node_runs,
+                node_logs=node_logs,
             )
 
         raise ValueError(f"Unsupported node type: {spec.type!r}")
@@ -1513,6 +1763,7 @@ class WorkflowService:
         resolved_inputs: dict[str, Any],
         runtime_thread_id: str,
         node_runs: Sequence[NodeRunRecord],
+        node_logs: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
         """Run a lightweight workflow LLM node with optional System Prompt and Structured JSON Output Schema."""
         rendered_system = str(resolve_templates(spec.system_prompt, context)).strip() if spec.system_prompt.strip() else ""
@@ -1532,6 +1783,14 @@ class WorkflowService:
             if structured_upstream:
                 prompt_sections.append("【上游节点输出】\n" + json.dumps(structured_upstream, ensure_ascii=False))
         full_user_prompt = "\n\n".join(p for p in prompt_sections if p)
+        node_logs.append(
+            _node_log(
+                "info",
+                f"请求模型 {spec.model_id or 'default'}（格式 {spec.response_format}）",
+                detail=f"提示词长度 {len(full_user_prompt)} 字符"
+                + (f"，系统提示 {len(rendered_system)} 字符" if rendered_system else ""),
+            )
+        )
 
         out_text, structured_data, llm_run_id = self._agent_runs.execute_workflow_llm_node(
             ctx,
@@ -1546,10 +1805,36 @@ class WorkflowService:
             response_format=spec.response_format,
             output_schema=spec.output_schema or None,
         )
+        raw_structured = dict(structured_data or {})
+        llm_usage = raw_structured.pop("_usage", None)
+        llm_model = raw_structured.pop("_model", None)
+        llm_metrics: dict[str, Any] = {}
+        if isinstance(llm_model, str) and llm_model:
+            llm_metrics["model"] = llm_model
+        if isinstance(llm_usage, dict) and llm_usage:
+            llm_metrics["usage"] = llm_usage
+        usage_detail = None
+        if isinstance(llm_usage, dict) and llm_usage:
+            usage_parts = []
+            if llm_usage.get("input_tokens") is not None:
+                usage_parts.append(f"输入 {llm_usage['input_tokens']}")
+            if llm_usage.get("output_tokens") is not None:
+                usage_parts.append(f"输出 {llm_usage['output_tokens']}")
+            if llm_usage.get("total_tokens") is not None:
+                usage_parts.append(f"总计 {llm_usage['total_tokens']} tokens")
+            usage_detail = " · ".join(usage_parts) if usage_parts else None
+        node_logs.append(
+            _node_log(
+                "info",
+                f"模型 {llm_model or spec.model_id or 'default'} 响应完成（{len(out_text)} 字符）",
+                detail=usage_detail,
+            )
+        )
         out_data = {
-            **dict(structured_data or {}),
+            **raw_structured,
             "llm_run_id": llm_run_id,
             "runtime_thread_id": runtime_thread_id,
+            **({"_metrics": llm_metrics} if llm_metrics else {}),
         }
         return (
             out_text,

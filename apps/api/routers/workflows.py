@@ -126,7 +126,155 @@ def _ser_run(run: Any) -> dict[str, Any]:
     }
 
 
+def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
+    if nr.status.value in {"PENDING", "READY"} and nr.attempt == 0:
+        return None
+    raw_out = nr.output_data if isinstance(nr.output_data, dict) else {}
+    raw_metrics = raw_out.get("_metrics") if isinstance(raw_out.get("_metrics"), dict) else {}
+    metrics: dict[str, Any] = {}
+    if isinstance(raw_metrics.get("duration_ms"), (int, float)):
+        metrics["duration_ms"] = int(raw_metrics["duration_ms"])
+    elif (
+        nr.started_at is not None
+        and nr.completed_at is not None
+        and nr.node_type != "human_review"
+    ):
+        metrics["duration_ms"] = max(0, round((nr.completed_at - nr.started_at).total_seconds() * 1000))
+    if isinstance(raw_metrics.get("exec_duration_ms"), (int, float)):
+        metrics["exec_duration_ms"] = int(raw_metrics["exec_duration_ms"])
+    if isinstance(raw_metrics.get("wait_duration_ms"), (int, float)):
+        metrics["wait_duration_ms"] = int(raw_metrics["wait_duration_ms"])
+    if isinstance(raw_metrics.get("waiting_since"), str):
+        metrics["waiting_since"] = raw_metrics["waiting_since"]
+    if isinstance(raw_metrics.get("result_count"), int):
+        metrics["result_count"] = raw_metrics["result_count"]
+    elif nr.node_type == "knowledge" and isinstance(raw_out.get("count"), int):
+        metrics["result_count"] = raw_out["count"]
+    if isinstance(raw_metrics.get("model"), str) and raw_metrics["model"]:
+        metrics["model"] = raw_metrics["model"]
+    if isinstance(raw_metrics.get("usage"), dict) and raw_metrics["usage"]:
+        metrics["usage"] = dict(raw_metrics["usage"])
+    history = raw_out.get("_history")
+    if isinstance(history, list) and history:
+        metrics["rounds"] = [
+            {
+                "attempt": int(h.get("attempt") or idx + 1),
+                **({"metrics": h["metrics"]} if isinstance(h.get("metrics"), dict) else {}),
+            }
+            for idx, h in enumerate(history)
+            if isinstance(h, dict)
+        ]
+    return metrics or None
+
+
+def _ser_node_logs(nr: Any, metrics: dict[str, Any] | None) -> list[dict[str, Any]]:
+    raw_out = nr.output_data if isinstance(nr.output_data, dict) else {}
+    stored = raw_out.get("_logs")
+    if isinstance(stored, list) and stored:
+        out: list[dict[str, Any]] = []
+        for item in stored:
+            if not isinstance(item, dict):
+                continue
+            msg = str(item.get("message") or "").strip()
+            if not msg:
+                continue
+            lvl = str(item.get("level") or "info")
+            entry: dict[str, Any] = {
+                "ts": str(item.get("ts") or (nr.started_at.isoformat() if nr.started_at else "")),
+                "level": lvl if lvl in {"info", "success", "warn", "error"} else "info",
+                "message": msg,
+            }
+            if item.get("detail"):
+                entry["detail"] = str(item["detail"])
+            out.append(entry)
+        if out:
+            return out
+
+    # Derive strictly factual lifecycle logs from persisted DB fields for earlier historical runs.
+    if nr.status.value in {"PENDING", "READY"} and nr.attempt == 0:
+        return []
+    logs: list[dict[str, Any]] = []
+    start_ts = nr.started_at.isoformat() if nr.started_at else ""
+    end_ts = nr.completed_at.isoformat() if nr.completed_at else start_ts
+    input_keys = list(nr.inputs.keys()) if isinstance(nr.inputs, dict) else []
+    logs.append(
+        {
+            "ts": start_ts,
+            "level": "info",
+            "message": f"开始执行节点（第 {max(1, nr.attempt)} 轮 · {nr.node_type}）",
+            **({"detail": f"输入变量: {', '.join(str(k) for k in input_keys)}"} if input_keys else {}),
+        }
+    )
+    if nr.node_type == "condition" and raw_out.get("branch"):
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "info",
+                "message": f"条件路由命中分支：{raw_out.get('matched_label') or raw_out.get('branch')}",
+            }
+        )
+    elif nr.node_type == "knowledge" and isinstance(raw_out.get("count"), int):
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "info",
+                "message": f"知识检索命中 {raw_out['count']} 条片段",
+                **({"detail": f"查询: {str(raw_out.get('query') or '')[:160]}"} if raw_out.get("query") else {}),
+            }
+        )
+    elif nr.node_type == "llm" and metrics and metrics.get("model"):
+        usage = metrics.get("usage") if isinstance(metrics.get("usage"), dict) else {}
+        detail_parts = []
+        if usage.get("input_tokens") is not None:
+            detail_parts.append(f"输入 {usage['input_tokens']}")
+        if usage.get("output_tokens") is not None:
+            detail_parts.append(f"输出 {usage['output_tokens']}")
+        if usage.get("total_tokens") is not None:
+            detail_parts.append(f"总计 {usage['total_tokens']} tokens")
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "info",
+                "message": f"模型 {metrics['model']} 响应完成",
+                **({"detail": " · ".join(detail_parts)} if detail_parts else {}),
+            }
+        )
+    elif nr.node_type == "output" and raw_out.get("filename"):
+        logs.append({"ts": end_ts, "level": "info", "message": f"已生成成果文件：{raw_out['filename']}"})
+    if nr.status.value == "FAILED":
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "error",
+                "message": "节点执行失败",
+                **({"detail": nr.error_message} if nr.error_message else {}),
+            }
+        )
+    elif nr.status.value in {"WAITING_APPROVAL", "WAITING_INPUT"}:
+        logs.append({"ts": end_ts, "level": "warn", "message": "节点已挂起，等待人工处理"})
+    elif nr.status.value == "CANCELLED":
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "warn",
+                "message": "节点已取消",
+                **({"detail": nr.output_text[:200]} if nr.output_text else {}),
+            }
+        )
+    elif nr.status.value == "COMPLETED":
+        dur = metrics.get("duration_ms") if isinstance(metrics, dict) else None
+        logs.append(
+            {
+                "ts": end_ts,
+                "level": "success",
+                "message": f"节点执行完成（耗时 {dur}ms）" if isinstance(dur, int) else "节点执行完成",
+            }
+        )
+    return logs
+
+
 def _ser_node_run(nr: Any) -> dict[str, Any]:
+    metrics = _ser_node_metrics(nr)
     return {
         "node_run_id": nr.node_run_id,
         "workflow_run_id": nr.workflow_run_id,
@@ -145,6 +293,8 @@ def _ser_node_run(nr: Any) -> dict[str, Any]:
         "side_effect_committed": nr.side_effect_committed,
         "started_at": nr.started_at.isoformat() if nr.started_at else None,
         "completed_at": nr.completed_at.isoformat() if nr.completed_at else None,
+        "metrics": metrics,
+        "logs": _ser_node_logs(nr, metrics),
     }
 
 

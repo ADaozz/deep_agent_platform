@@ -488,6 +488,26 @@ export function createConversation(
   });
 }
 
+export function updateConversation(
+  session: AuthSession,
+  conversationId: string,
+  patch: { title?: string; project_id?: string | null; status?: "active" | "archived" },
+): Promise<ConversationItem> {
+  return jsonRequest<ConversationItem>(`${API_BASE}/conversations/${conversationId}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteConversation(session: AuthSession, conversationId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/conversations/${conversationId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
 export function updateConversationMemoryPolicy(
   session: AuthSession,
   conversationId: string,
@@ -1619,6 +1639,31 @@ export interface WorkflowVersionItem {
   created_at: string;
 }
 
+export interface WorkflowNodeTokenUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  cached_tokens?: number;
+}
+
+export interface WorkflowNodeRunMetrics {
+  duration_ms?: number;
+  exec_duration_ms?: number;
+  wait_duration_ms?: number;
+  waiting_since?: string;
+  result_count?: number;
+  model?: string;
+  usage?: WorkflowNodeTokenUsage;
+  rounds?: Array<{ attempt: number; metrics?: Omit<WorkflowNodeRunMetrics, "rounds"> }>;
+}
+
+export interface WorkflowNodeLogEntry {
+  ts: string;
+  level: "info" | "success" | "warn" | "error";
+  message: string;
+  detail?: string;
+}
+
 export interface WorkflowNodeRunItem {
   node_run_id: string;
   workflow_run_id: string;
@@ -1637,6 +1682,8 @@ export interface WorkflowNodeRunItem {
   side_effect_committed: boolean;
   started_at: string | null;
   completed_at: string | null;
+  metrics?: WorkflowNodeRunMetrics | null;
+  logs?: WorkflowNodeLogEntry[];
 }
 
 export interface WorkflowRunItem {

@@ -3,23 +3,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   addEdge,
-  Background,
-  BackgroundVariant,
   BaseEdge,
   ConnectionLineType,
   Controls,
   EdgeLabelRenderer,
   getBezierPath,
-  Handle,
-  Position,
   ReactFlow,
   type Connection,
   type Edge,
   type EdgeProps,
   type Node,
-  type NodeProps,
   type NodeChange,
   type NodePositionChange,
+  type ReactFlowInstance,
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
@@ -49,16 +45,18 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { createPortal } from "react-dom";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { alignDrag, AlignmentGuides, type Guide } from "./WorkflowAlignment";
+import { WorkflowCanvasBackground } from "./WorkflowCanvasBackground";
 import { FitWorkflow, WorkflowOverview } from "./WorkflowViewport";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { collectInputs } from "./WorkflowInputs";
+import { WorkflowHighlightContext, WorkflowNodeCard, type FlowNodeData } from "./WorkflowNodeCard";
 import { WorkflowNodeInspector } from "./WorkflowNodeInspector";
-import { buildWorkflowValidationSummary, type LocalizedNodeIssue } from "./workflowValidation";
+import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
   addStep,
   availableTypes,
@@ -66,6 +64,7 @@ import {
   branchLabels,
   branchOf,
   canConnect,
+  computeHoverHighlight,
   conditionBranchesOf,
   connectSteps,
   fallbackPosition,
@@ -76,34 +75,23 @@ import {
   type Branch,
   type NewNodeType,
   type StepLocation,
+  type WorkflowHoverFocus,
 } from "./workflowGraph";
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
+  fetchModels,
+  knowledgeApi,
   type WorkflowDSL,
   type WorkflowEdgeKind,
   type WorkflowNodeRunItem,
   type WorkflowNodeSpec,
   type WorkflowNodeType,
-  type WorkflowRunStatus,
   type WorkflowStateFieldSpec,
   workflowsApi,
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
 import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
-
-const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
-  input: "bg-sky-500 text-white",
-  llm: "bg-indigo-500 text-white",
-  code: "bg-cyan-600 text-white",
-  knowledge: "bg-emerald-500 text-white",
-  tool: "bg-blue-500 text-white",
-  condition: "bg-violet-500 text-white",
-  parallel: "bg-cyan-500 text-white",
-  merge: "bg-purple-500 text-white",
-  human_review: "bg-amber-500 text-white",
-  output: "bg-teal-500 text-white",
-};
 
 const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   input: "#0ea5e9",
@@ -118,181 +106,22 @@ const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   output: "#14b8a6",
 };
 
-interface FlowNodeData extends Record<string, unknown> {
-  spec: WorkflowNodeSpec;
-  nodeStatus?: WorkflowRunStatus;
-  issues?: LocalizedNodeIssue[];
-  readOnly?: boolean;
-  onQuickAdd?: (location: StepLocation) => void;
-}
-
 interface FlowEdgeData extends Record<string, unknown> {
   edgeIndex: number;
   branch?: Branch;
   branchLabel?: string;
   edgeKind?: WorkflowEdgeKind;
   maxIterations?: number;
+  highlighted?: boolean;
+  dimmed?: boolean;
   readOnly?: boolean;
   onInsert?: (edgeIndex: number) => void;
   onRemove?: (edgeIndex: number) => void;
 }
 
-/**
- * Dify-inspired calm tactile workflow node card with unified chat-surface tone,
- * prominent Bezier curve handles, per-node missing-config alert icons,
- * dynamic multi-way condition branch ports, and one-click fan-out quick-add triggers.
- */
-function WorkflowNodeCard({ data, selected }: NodeProps<Node<FlowNodeData>>) {
-  const spec = data.spec;
-  const status = data.nodeStatus;
-  const Icon = nodeTypeIcon(spec.type);
-  const isCondition = spec.type === "condition";
-  const isInput = spec.type === "input";
-  const conditionPorts = isCondition ? conditionBranchesOf(spec) : [];
-  const errorIssues = (data.issues ?? []).filter((i) => i.severity === "error");
-  const issueTooltip = errorIssues
-    .map((i) => `${i.fieldLabel ? `${i.fieldLabel}：` : ""}${i.message}`)
-    .join("\n");
-
-  const ringClass =
-    status === "RUNNING"
-      ? "border-indigo-500 ring-2 ring-indigo-500/25"
-      : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
-        ? "border-amber-500/80 ring-2 ring-amber-500/20"
-        : status === "FAILED"
-          ? "border-destructive ring-2 ring-destructive/20"
-          : selected
-            ? "border-indigo-500/80 ring-2 ring-indigo-500/15"
-            : errorIssues.length > 0
-              ? "border-amber-500/75 hover:border-amber-500 dark:border-amber-400/70"
-              : "border-black/[0.08] hover:border-black/20 dark:border-white/[0.1] dark:hover:border-white/25";
-
-  return (
-    <div
-      data-testid={`wf-node-${spec.id}`}
-      style={isCondition ? { minHeight: Math.max(70, conditionPorts.length * 32) } : undefined}
-      className={`group/wfnode relative flex w-[228px] items-center gap-2.5 rounded-2xl border bg-[#ebebeb] px-3.5 py-3 shadow-xs transition-all dark:bg-[color-mix(in_oklab,var(--muted)_60%,var(--background))] ${ringClass} ${
-        status === "SKIPPED" ? "opacity-50" : ""
-      }`}
-    >
-      {!isInput && (
-        <Handle
-          type="target"
-          position={Position.Left}
-          className="!-left-[6px] !size-3 !border-2 !border-[#ebebeb] !bg-indigo-500 transition-transform hover:scale-125 dark:!border-[color-mix(in_oklab,var(--muted)_60%,var(--background))]"
-        />
-      )}
-      <div
-        className={`flex size-8 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
-      >
-        <Icon className="size-4" />
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-medium text-foreground">{spec.title || spec.id}</div>
-        <div className="truncate text-[11px] text-muted-foreground">{nodeLabels[spec.type]}</div>
-      </div>
-      <div className={`flex shrink-0 items-center gap-1 ${isCondition ? "mr-8" : ""}`}>
-        {errorIssues.length > 0 && (
-          <span
-            data-testid={`wf-node-issue-${spec.id}`}
-            title={issueTooltip}
-            aria-label={`待完善配置：${errorIssues.map((i) => i.fieldLabel || i.message).join("、")}`}
-            className="inline-flex size-5 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400"
-          >
-            <AlertTriangle className="size-3.5" />
-          </span>
-        )}
-        {status === "RUNNING" ? (
-          <Loader2 className="size-3.5 animate-spin text-indigo-500" aria-label="执行中" />
-        ) : status === "COMPLETED" ? (
-          <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-label="已完成" />
-        ) : status === "WAITING_APPROVAL" || status === "WAITING_INPUT" ? (
-          <ShieldCheck className="size-3.5 text-amber-500" aria-label="等待确认" />
-        ) : status === "FAILED" ? (
-          <AlertCircle className="size-3.5 text-destructive" aria-label="执行失败" />
-        ) : null}
-      </div>
-
-      {isCondition ? (
-        <>
-          {conditionPorts.map((port, idx) => {
-            const topPct =
-              conditionPorts.length === 2
-                ? idx === 0
-                  ? "28%"
-                  : "72%"
-                : `${Math.round(((idx + 1) / (conditionPorts.length + 1)) * 100)}%`;
-            return (
-              <React.Fragment key={port.id}>
-                <div
-                  style={{ top: topPct }}
-                  className={`pointer-events-none absolute right-2.5 max-w-[54px] -translate-y-1/2 truncate text-[9px] font-medium ${
-                    port.isElse ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"
-                  }`}
-                >
-                  {port.label}
-                </div>
-                <Handle
-                  id={port.id}
-                  type="source"
-                  position={Position.Right}
-                  style={{ top: topPct }}
-                  className={`!-right-[6px] !size-3 !border-2 !border-[#ebebeb] transition-transform hover:scale-125 dark:!border-[color-mix(in_oklab,var(--muted)_60%,var(--background))] ${
-                    port.isElse ? "!bg-amber-500" : "!bg-emerald-500"
-                  }`}
-                />
-                {!data.readOnly && data.onQuickAdd && (
-                  <button
-                    type="button"
-                    title={`在「${port.label}」分支添加步骤`}
-                    aria-label={`在 ${spec.title || spec.id} ${port.label}分支添加步骤`}
-                    style={{ top: topPct }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      data.onQuickAdd?.({ source: spec.id, branch: port.id });
-                    }}
-                    className={`nodrag nopan absolute -right-7 flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border bg-background opacity-0 shadow-xs transition-opacity hover:text-white group-hover/wfnode:opacity-100 ${
-                      port.isElse
-                        ? "border-amber-500/40 text-amber-600 hover:bg-amber-500 dark:text-amber-400"
-                        : "border-emerald-500/40 text-emerald-600 hover:bg-emerald-500 dark:text-emerald-400"
-                    }`}
-                  >
-                    <Plus className="size-3" />
-                  </button>
-                )}
-              </React.Fragment>
-            );
-          })}
-        </>
-      ) : (
-        <>
-          <Handle
-            type="source"
-            position={Position.Right}
-            className="!-right-[6px] !size-3 !border-2 !border-[#ebebeb] !bg-indigo-500 transition-transform hover:scale-125 dark:!border-[color-mix(in_oklab,var(--muted)_60%,var(--background))]"
-          />
-          {!data.readOnly && data.onQuickAdd && (
-            <button
-              type="button"
-              title="添加下游分支步骤"
-              aria-label={`在 ${spec.title || spec.id} 后添加步骤`}
-              onClick={(e) => {
-                e.stopPropagation();
-                data.onQuickAdd?.({ source: spec.id });
-              }}
-              className="nodrag nopan absolute -right-7 top-1/2 flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground opacity-0 shadow-xs transition-opacity hover:border-indigo-500 hover:bg-indigo-500 hover:text-white group-hover/wfnode:opacity-100"
-            >
-              <Plus className="size-3" />
-            </button>
-          )}
-        </>
-      )}
-    </div>
-  );
-}
-
 function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   const edgeData = props.data;
+  const highlightSet = useContext(WorkflowHighlightContext);
   const isLoopBack = edgeData?.edgeKind === "loop_back";
   const [bezierPath, bezierX, bezierY] = getBezierPath({
     sourceX: props.sourceX,
@@ -305,7 +134,7 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   });
 
   // Render bounded loop_back edges as a clean arching curve below the nodes so it never collides with forward edges.
-  const arcDepth = Math.max(90, Math.abs(props.sourceX - props.targetX) * 0.28);
+  const arcDepth = Math.max(96, Math.abs(props.sourceX - props.targetX) * 0.28);
   const controlY = Math.max(props.sourceY, props.targetY) + arcDepth;
   const edgePath = isLoopBack
     ? `M ${props.sourceX} ${props.sourceY} C ${props.sourceX + 40} ${controlY}, ${props.targetX - 40} ${controlY}, ${props.targetX} ${props.targetY}`
@@ -313,7 +142,20 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   const labelX = isLoopBack ? (props.sourceX + props.targetX) / 2 : bezierX;
   const labelY = isLoopBack ? controlY - 22 : bezierY;
 
-  const edgeStyle = props.selected ? { ...props.style, stroke: "#6366f1", strokeWidth: 2.5 } : props.style;
+  const edgeHighlighted = Boolean(
+    highlightSet && edgeData && highlightSet.edgeIndices.has(edgeData.edgeIndex),
+  );
+  const edgeDimmed = Boolean(
+    highlightSet && edgeData && !highlightSet.edgeIndices.has(edgeData.edgeIndex),
+  );
+  const isHighlighted = Boolean(edgeHighlighted || props.selected);
+  const edgeStyle = {
+    ...props.style,
+    ...(isHighlighted ? { stroke: "#6366f1", strokeWidth: 2.25 } : {}),
+    ...(edgeDimmed ? { opacity: 0.2 } : {}),
+  };
+  // Condition CASE labels already live inside the aligned CASE rows on the card;
+  // only show explicit edge pill for loop_back or when selected/hovered.
   const displayLabel = isLoopBack
     ? `循环 · 最多 ${edgeData?.maxIterations ?? 3} 次`
     : edgeData?.branchLabel
@@ -323,7 +165,6 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
         : props.label
           ? String(props.label)
           : null;
-  const isElseBranch = edgeData?.branch === "false" || edgeData?.branch === "else";
 
   return (
     <>
@@ -335,18 +176,18 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
             transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             pointerEvents: "all",
           }}
-          className="nodrag nopan group/edge flex items-center gap-1"
+          className={`nodrag nopan group/edge flex items-center gap-1 transition-opacity ${
+            edgeDimmed ? "opacity-25" : "opacity-100"
+          }`}
         >
-          {displayLabel && (
+          {displayLabel && (isLoopBack || isHighlighted) && (
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-2xs ${
                 isLoopBack
                   ? "border-violet-500/40 bg-violet-50 text-violet-700 dark:bg-violet-950/90 dark:text-violet-300"
-                  : edgeData?.branch && !isElseBranch
-                    ? "border-emerald-500/35 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300"
-                    : isElseBranch
-                      ? "border-amber-500/35 bg-amber-50 text-amber-700 dark:bg-amber-950/80 dark:text-amber-300"
-                      : "border-border bg-background/95 text-muted-foreground"
+                  : isHighlighted
+                    ? "border-indigo-500/40 bg-background/95 text-indigo-600 dark:text-indigo-300"
+                    : "border-border bg-background/95 text-muted-foreground"
               }`}
             >
               {isLoopBack && <Repeat className="size-2.5" />}
@@ -396,18 +237,45 @@ function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
 const nodeTypes = { workflowNode: WorkflowNodeCard };
 const edgeTypes = { workflowEdge: WorkflowDataEdge };
 
-async function runElkLayout(dsl: WorkflowDSL): Promise<Map<string, { x: number; y: number }>> {
+function estimateNodeHeight(dsl: WorkflowDSL, spec: WorkflowNodeSpec): number {
+  if (spec.type === "condition") {
+    return 56 + conditionBranchesOf(spec).length * 46;
+  }
+  if (spec.type === "input") {
+    const count = Math.min(4, Object.keys(dsl.inputs ?? {}).length);
+    return 62 + Math.max(1, count) * 28;
+  }
+  if (spec.type === "llm" || spec.type === "knowledge" || spec.type === "output" || spec.type === "code") {
+    return 144;
+  }
+  return 116;
+}
+
+async function runElkLayout(
+  dsl: WorkflowDSL,
+  measured?: Map<string, { width: number; height: number }>,
+): Promise<Map<string, { x: number; y: number }>> {
   const elk = new ELK();
+  const forwardEdges = dsl.edges
+    .map((e, i) => ({ e, i }))
+    .filter(({ e }) => e.edge_kind !== "loop_back");
   const graph = await elk.layout({
     id: "workflow-root",
     layoutOptions: {
       "elk.algorithm": "layered",
       "elk.direction": "RIGHT",
-      "elk.spacing.nodeNode": "36",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "64",
+      "elk.spacing.nodeNode": "44",
+      "elk.layered.spacing.nodeNodeBetweenLayers": "76",
     },
-    children: dsl.nodes.map((n) => ({ id: n.id, width: 228, height: 62 })),
-    edges: dsl.edges.map((e, i) => ({ id: `e_${i}`, sources: [e.source], targets: [e.target] })),
+    children: dsl.nodes.map((n) => {
+      const m = measured?.get(n.id);
+      return {
+        id: n.id,
+        width: m?.width || 264,
+        height: m?.height || estimateNodeHeight(dsl, n),
+      };
+    }),
+    edges: forwardEdges.map(({ e, i }) => ({ id: `e_${i}`, sources: [e.source], targets: [e.target] })),
   });
   const map = new Map<string, { x: number; y: number }>();
   for (const child of graph.children ?? []) {
@@ -421,8 +289,11 @@ export function WorkflowCanvasDrawer({
   workflowId,
   initialRunId = null,
   embedded = false,
+  focusMode = false,
   statusHost,
   actionHost,
+  leftOverlayInset = 0,
+  topLeftInset = 0,
   onPendingChange,
   agentBusy = false,
   onClose,
@@ -432,8 +303,14 @@ export function WorkflowCanvasDrawer({
   workflowId: string;
   initialRunId?: string | null;
   embedded?: boolean;
+  /** Whether the workspace is currently in canvas focus mode (floating AI panel). */
+  focusMode?: boolean;
   statusHost?: HTMLElement | null;
   actionHost?: HTMLElement | null;
+  /** Horizontal pixel inset occupied by an expanded left floating panel over the canvas. */
+  leftOverlayInset?: number;
+  /** Horizontal pixel offset for top-left canvas controls so they clear both expanded panel and collapsed toggle. */
+  topLeftInset?: number;
   onPendingChange?: (pending: boolean) => void;
   agentBusy?: boolean;
   onClose?: () => void;
@@ -442,6 +319,9 @@ export function WorkflowCanvasDrawer({
   const { theme } = useTheme();
   const modal = useModalHost();
   const queryClient = useQueryClient();
+  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const reactFlowRef = useRef<ReactFlowInstance<Node<FlowNodeData>, Edge<FlowEdgeData>> | null>(null);
+  const [hoverFocus, setHoverFocus] = useState<WorkflowHoverFocus | null>(null);
 
   const [dsl, setDsl] = useState<WorkflowDSL | null>(null);
   const [undoStack, setUndoStack] = useState<WorkflowDSL[]>([]);
@@ -530,6 +410,59 @@ export function WorkflowCanvasDrawer({
     queryKey: ["workflow-schedules", session.tenantId, workflowId],
     queryFn: () => workflowsApi(session).listSchedules(workflowId),
   });
+
+  const hasLlmNodes = Boolean(dsl?.nodes.some((n) => n.type === "llm"));
+  const hasKnowledgeNodes = Boolean(dsl?.nodes.some((n) => n.type === "knowledge"));
+
+  const { data: catalogModels } = useQuery({
+    queryKey: ["workflow-inspector-models", session.tenantId],
+    queryFn: () => fetchModels(session).catch(() => []),
+    enabled: hasLlmNodes,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const { data: catalogSpaces } = useQuery({
+    queryKey: ["workflow-inspector-spaces", session.tenantId],
+    queryFn: () => knowledgeApi(session).spaces().catch(() => []),
+    enabled: hasKnowledgeNodes,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const modelNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of catalogModels ?? []) map[m.model_id] = m.label || m.model_id;
+    return map;
+  }, [catalogModels]);
+
+  const spaceNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const s of catalogSpaces ?? []) map[s.space_id] = s.name;
+    return map;
+  }, [catalogSpaces]);
+
+  const highlightSet = useMemo(
+    () => (dsl ? computeHoverHighlight(dsl, hoverFocus) : null),
+    [dsl, hoverFocus],
+  );
+
+  const handleFocusNode = useCallback((nodeId: string) => {
+    setStepPicker(null);
+    setHoverFocus(null);
+    setSelectedNodeId(nodeId);
+    setActiveTab("inspector");
+    const rf = reactFlowRef.current;
+    const node = rf?.getNode(nodeId);
+    if (rf && node) {
+      const nw = node.measured?.width ?? 264;
+      const nh = node.measured?.height ?? 116;
+      void rf.setCenter(node.position.x + nw / 2, node.position.y + nh / 2, {
+        zoom: Math.max(rf.getZoom(), 0.78),
+        duration: 220,
+      });
+    }
+  }, []);
 
   // Initialize or live-refresh local draft DSL from server (when user hasn't made unsaved manual edits)
   useEffect(() => {
@@ -643,23 +576,28 @@ export function WorkflowCanvasDrawer({
     [commitDsl],
   );
 
+  const handleQuickAdd = useCallback((location: StepLocation) => setStepPicker(location), []);
+
   // Build React Flow nodes & edges whenever DSL or run overlay updates.
-  // Never force auto-layout: preserve every node's existing coordinates and only seed brand-new unpositioned nodes.
+  // Preserve existing React Flow node internals (measured, dragging) so updates NEVER flash/re-measure.
   useEffect(() => {
     if (!dsl) return;
     setRfNodes((prevNodes) => {
-      const prevPos = new Map(prevNodes.map((n) => [n.id, n.position]));
+      const prevById = new Map(prevNodes.map((n) => [n.id, n]));
       return dsl.nodes.map((spec, idx) => {
+        const prev = prevById.get(spec.id);
         const persisted =
           spec.position && typeof spec.position.x === "number" && typeof spec.position.y === "number"
             ? { x: spec.position.x, y: spec.position.y }
             : null;
         const position =
+          (prev?.dragging ? prev.position : null) ??
           persisted ??
           (seed?.key === graphKey ? seed.positions.get(spec.id) : null) ??
-          prevPos.get(spec.id) ??
+          prev?.position ??
           fallbackPosition(idx);
         return {
+          ...(prev ?? {}),
           id: spec.id,
           type: "workflowNode",
           selected: spec.id === selectedNodeId && activeTab === "inspector",
@@ -667,16 +605,23 @@ export function WorkflowCanvasDrawer({
           position,
           data: {
             spec,
-            nodeStatus: nodeRunMap.get(spec.id)?.status,
+            dsl,
+            nodeRun: nodeRunMap.get(spec.id),
+            runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
             issues: validationSummary.byNode.get(spec.id),
             readOnly,
-            onQuickAdd: (location: StepLocation) => setStepPicker(location),
+            modelNameMap,
+            spaceNameMap,
+            onQuickAdd: handleQuickAdd,
+            onFocusNode: handleFocusNode,
+            onHoverFocus: setHoverFocus,
           },
         };
       });
     });
 
     const nodeById = new Map(dsl.nodes.map((n) => [n.id, n]));
+    const defaultEdgeStroke = theme === "dark" ? "#64748b" : "#94a3b8";
     const nextEdges: Edge<FlowEdgeData>[] = dsl.edges.map((e, idx) => {
       const srcNode = nodeById.get(e.source);
       const srcStatus = nodeRunMap.get(e.source)?.status;
@@ -688,7 +633,6 @@ export function WorkflowCanvasDrawer({
           ? (branchOf(e.condition_label) ?? conditionBranchesOf(srcNode)[0]?.id ?? "true")
           : undefined;
       const labelText = branch ? branchLabelFor(srcNode, branch) : (e.condition_label ?? undefined);
-      const isElse = branch === "false" || branch === "else";
       return {
         id: e.id || `${e.source}->${e.target}#${idx}`,
         source: e.source,
@@ -714,12 +658,8 @@ export function WorkflowCanvasDrawer({
               ? "#6366f1"
               : tgtStatus === "SKIPPED"
                 ? "#a3a3a3"
-                : branch && !isElse
-                  ? "#10b981"
-                  : isElse
-                    ? "#f59e0b"
-                    : "#94a3b8",
-          strokeWidth: activeFlow ? 2.5 : 1.75,
+                : defaultEdgeStroke,
+          strokeWidth: activeFlow ? 2.25 : 1.75,
           strokeDasharray: isLoopBack ? "6 4" : tgtStatus === "SKIPPED" ? "4 4" : undefined,
         },
       };
@@ -733,8 +673,14 @@ export function WorkflowCanvasDrawer({
     selectedNodeId,
     activeTab,
     nodeRunMap,
+    resolvedRunId,
     validationSummary,
     readOnly,
+    modelNameMap,
+    spaceNameMap,
+    theme,
+    handleQuickAdd,
+    handleFocusNode,
     handleRemoveEdgeAt,
     setRfEdges,
     setRfNodes,
@@ -742,7 +688,13 @@ export function WorkflowCanvasDrawer({
 
   const handleAutoLayout = async () => {
     if (!dsl) return;
-    const positions = await runElkLayout(dsl).catch(() => null);
+    const measured = new Map<string, { width: number; height: number }>();
+    for (const n of reactFlowRef.current?.getNodes() ?? []) {
+      if (n.measured?.width && n.measured?.height) {
+        measured.set(n.id, { width: n.measured.width, height: n.measured.height });
+      }
+    }
+    const positions = await runElkLayout(dsl, measured).catch(() => null);
     if (!positions) {
       setStatusMessage("自动布局失败，请重试");
       return;
@@ -835,8 +787,18 @@ export function WorkflowCanvasDrawer({
     const active = moves.some((move) => move.dragging);
     const drag = active || dragging.current;
     dragging.current = active;
-    const { positions, guides } = alignDrag(rfNodes, moves, drag ? zoom.current : null);
-    setGuides(active ? guides : []);
+    const { positions, guides: nextGuides } = alignDrag(rfNodes, moves, drag ? zoom.current : null);
+    const resolvedGuides = active ? nextGuides : [];
+    setGuides((prev) => {
+      if (prev.length === 0 && resolvedGuides.length === 0) return prev;
+      if (
+        prev.length === resolvedGuides.length &&
+        prev.every((g, i) => g.axis === resolvedGuides[i].axis && g.coordinate === resolvedGuides[i].coordinate && g.snapped === resolvedGuides[i].snapped)
+      ) {
+        return prev;
+      }
+      return resolvedGuides;
+    });
     onRfNodesChange(
       changes.map((change) =>
         change.type === "position" && positions.has(change.id)
@@ -854,6 +816,19 @@ export function WorkflowCanvasDrawer({
       }),
     });
   };
+
+  const fitViewOptions = useMemo(
+    () => ({
+      padding: {
+        top: "60px" as const,
+        bottom: "54px" as const,
+        left: `${Math.max(24, leftOverlayInset + 24)}px` as `${number}px`,
+        right: "24px" as const,
+      },
+      maxZoom: 1.05,
+    }),
+    [leftOverlayInset],
+  );
 
   const handleAddNode = (type: NewNodeType, location?: StepLocation) => {
     if (!dsl) return;
@@ -1206,10 +1181,10 @@ export function WorkflowCanvasDrawer({
       aria-label="流程画布与调试"
       className={
         isFullscreen
-          ? "fixed inset-3 z-50 flex flex-col overflow-hidden rounded-2xl border border-border bg-[#ebebeb] shadow-2xl dark:bg-[#18181b]"
+          ? "fixed inset-3 z-50 flex flex-col overflow-hidden rounded-2xl border border-border bg-[var(--wf-canvas-bg)] shadow-2xl"
           : embedded
             ? "flex h-full min-h-0 min-w-0 flex-1 flex-col bg-transparent"
-            : "flex h-full w-full shrink-0 flex-col border-l border-border bg-[#ebebeb] dark:bg-[#18181b] lg:w-[min(54vw,660px)] xl:w-[min(52vw,760px)]"
+            : "flex h-full w-full shrink-0 flex-col border-l border-border bg-[var(--wf-canvas-bg)] lg:w-[min(54vw,660px)] xl:w-[min(52vw,760px)]"
       }
     >
       {embedded ? (
@@ -1224,7 +1199,9 @@ export function WorkflowCanvasDrawer({
       {waitingNode && (
         <div
           data-testid="workflow-human-review-banner"
-          className="max-h-[40%] overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs"
+          data-wf-canvas-overlay="true"
+          style={leftOverlayInset ? { paddingLeft: `${leftOverlayInset + 12}px` } : undefined}
+          className="max-h-[40%] overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs transition-[padding] duration-200 ease-out"
         >
           <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
             <ShieldCheck className="size-4" />
@@ -1272,11 +1249,20 @@ export function WorkflowCanvasDrawer({
       )}
 
       <div className="@container relative flex min-h-0 flex-1 overflow-hidden">
-        <div className="relative min-w-0 flex-1 overflow-hidden rounded-xl bg-background">
-          <div className="absolute inset-x-2 top-2 z-10 flex flex-wrap items-center justify-between gap-1 text-xs pointer-events-none">
+        <div
+          ref={canvasContainerRef}
+          data-testid="workflow-canvas-surface"
+          className="relative min-w-0 flex-1 overflow-hidden rounded-xl bg-[var(--wf-canvas-bg)]"
+        >
+          <div
+            data-testid="workflow-canvas-toolbar"
+            style={topLeftInset ? { left: `${topLeftInset}px` } : undefined}
+            className="pointer-events-none absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-between gap-1.5 text-xs transition-[left] duration-200 ease-out"
+          >
             <fieldset
               disabled={readOnly}
-              className="pointer-events-auto flex items-center gap-1 rounded-xl border border-border/70 bg-background/95 p-1 shadow-sm disabled:opacity-60"
+              data-wf-canvas-overlay="true"
+              className="pointer-events-auto flex h-10 items-center gap-1 rounded-xl border border-border/70 bg-background/95 px-1.5 shadow-sm disabled:opacity-60"
             >
               <div
                 className="relative"
@@ -1388,7 +1374,10 @@ export function WorkflowCanvasDrawer({
                 <Redo2 className="size-3.5" />
               </button>
             </fieldset>
-            <div className="pointer-events-auto flex items-center rounded-xl border border-border/70 bg-background/95 p-1 shadow-sm">
+            <div
+              data-wf-canvas-overlay="true"
+              className="pointer-events-auto flex h-10 items-center gap-0.5 rounded-xl border border-border/70 bg-background/95 px-1.5 shadow-sm"
+            >
               <button
                 title="小地图"
                 aria-label="小地图"
@@ -1424,58 +1413,84 @@ export function WorkflowCanvasDrawer({
               <Loader2 className="size-4 animate-spin" />
             </div>
           ) : (
-            <ReactFlow
-              nodes={rfNodes}
-              nodesDraggable={!readOnly}
-              nodesConnectable={!readOnly}
-              deleteKeyCode={readOnly ? null : "Backspace"}
-              onPaneClick={closeDetails}
-              minZoom={0.02}
-              edges={rfEdges}
-              onNodesChange={handleNodesChange}
-              onInit={(instance) => {
-                zoom.current = instance.getZoom();
-              }}
-              onMove={(_, viewport) => {
-                zoom.current = viewport.zoom;
-              }}
-              onEdgesChange={onRfEdgesChange}
-              onEdgesDelete={handleEdgesDelete}
-              isValidConnection={handleIsValidConnection}
-              onConnect={handleConnect}
-              onNodeClick={(_, node) => {
-                setStepPicker(null);
-                setSelectedNodeId(node.id);
-                setActiveTab("inspector");
-              }}
-              nodeTypes={nodeTypes}
-              edgeTypes={edgeTypes}
-              connectionLineType={ConnectionLineType.Bezier}
-              connectionLineStyle={{ stroke: "#6366f1", strokeWidth: 2 }}
-              style={{ background: "transparent" }}
-              colorMode={theme}
-              fitView
-              fitViewOptions={{ padding: 0.25, maxZoom: 1.05 }}
-            >
-              <Background
-                variant={BackgroundVariant.Dots}
-                gap={20}
-                size={1.65}
-                color={theme === "dark" ? "rgba(255, 255, 255, 0.30)" : "rgba(0, 0, 0, 0.26)"}
-              />
-              {guides.length > 0 && <AlignmentGuides guides={guides} />}
-              <Controls showInteractive={false} />
-              <FitWorkflow
-                layoutKey={layoutRevision + ":" + (seed?.key ?? "") + ":" + rfNodes.map((node) => node.id).join(",")}
-              />
-              {showMap && <WorkflowOverview colors={NODE_MINIMAP_COLORS} />}
-            </ReactFlow>
+            <WorkflowHighlightContext.Provider value={highlightSet}>
+              <ReactFlow
+                nodes={rfNodes}
+                nodesDraggable={!readOnly}
+                nodesConnectable={!readOnly}
+                deleteKeyCode={readOnly ? null : "Backspace"}
+                onPaneClick={closeDetails}
+                minZoom={0.02}
+                edges={rfEdges}
+                onNodesChange={handleNodesChange}
+                onInit={(instance) => {
+                  reactFlowRef.current = instance;
+                  zoom.current = instance.getZoom();
+                }}
+                onMove={(_, viewport) => {
+                  zoom.current = viewport.zoom;
+                }}
+                onEdgesChange={onRfEdgesChange}
+                onEdgesDelete={handleEdgesDelete}
+                isValidConnection={handleIsValidConnection}
+                onConnect={handleConnect}
+                onNodeClick={(_, node) => {
+                  setStepPicker(null);
+                  setSelectedNodeId(node.id);
+                  setActiveTab("inspector");
+                  // Preserve current zoom strictly; only pan horizontally if the node becomes occluded by panels.
+                  requestAnimationFrame(() => {
+                    const rf = reactFlowRef.current;
+                    const containerEl = canvasContainerRef.current;
+                    const liveNode = rf?.getNode(node.id);
+                    if (!rf || !containerEl || !liveNode) return;
+                    const rect = containerEl.getBoundingClientRect();
+                    if (!rect.width) return;
+                    const { x, y, zoom: curZoom } = rf.getViewport();
+                    const nw = liveNode.measured?.width ?? 264;
+                    const screenLeft = liveNode.position.x * curZoom + x;
+                    const screenRight = screenLeft + nw * curZoom;
+                    const safeRight = rect.width - 20;
+                    const safeLeft = Math.min(leftOverlayInset + 20, Math.max(20, rect.width - nw * curZoom - 20));
+                    if (screenRight > safeRight) {
+                      void rf.setViewport({ x: x - (screenRight - safeRight), y, zoom: curZoom }, { duration: 180 });
+                    } else if (screenLeft < safeLeft) {
+                      void rf.setViewport({ x: x + (safeLeft - screenLeft), y, zoom: curZoom }, { duration: 180 });
+                    }
+                  });
+                }}
+                nodeTypes={nodeTypes}
+                edgeTypes={edgeTypes}
+                connectionLineType={ConnectionLineType.Bezier}
+                connectionLineStyle={{ stroke: "#6366f1", strokeWidth: 2 }}
+                style={{ background: "transparent" }}
+                colorMode={theme}
+                fitView
+                fitViewOptions={fitViewOptions}
+              >
+                <WorkflowCanvasBackground containerRef={canvasContainerRef} />
+                {guides.length > 0 && <AlignmentGuides guides={guides} />}
+                <Controls
+                  showInteractive={false}
+                  fitViewOptions={fitViewOptions}
+                  style={leftOverlayInset ? { marginLeft: `${leftOverlayInset}px` } : undefined}
+                  className="transition-[margin] duration-200 ease-out"
+                />
+                <FitWorkflow
+                  layoutKey={layoutRevision + ":" + (seed?.key ?? "")}
+                  modeKey={focusMode ? "focus" : "split"}
+                  leftInset={leftOverlayInset}
+                />
+                {showMap && <WorkflowOverview colors={NODE_MINIMAP_COLORS} />}
+              </ReactFlow>
+            </WorkflowHighlightContext.Provider>
           )}
         </div>
 
         {activeTab && (activeTab !== "inspector" || selectedSpec) && (
           <section
             aria-label="工作流详情"
+            data-wf-canvas-overlay="true"
             className="absolute inset-y-0 right-0 z-20 flex w-[min(23rem,92%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[340px]"
           >
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-2 text-sm font-medium">
@@ -1633,9 +1648,11 @@ export function WorkflowCanvasDrawer({
                   incomingSources={incomingSources}
                   nodeIssues={validationSummary.byNode.get(selectedSpec.id) ?? []}
                   selectedRunNode={selectedRunNode}
+                  selectedRunId={resolvedRunId}
                   onUpdateNode={updateSelectedNode}
                   onCommitDsl={commitDsl}
-                  onSelectNode={setSelectedNodeId}
+                  onSelectNode={handleFocusNode}
+                  onHoverFocus={setHoverFocus}
                   onCloseDetails={closeDetails}
                   onDeleteNode={handleDeleteNode}
                   onOpenStepPicker={(loc) => {
@@ -1648,39 +1665,85 @@ export function WorkflowCanvasDrawer({
               )}
 
               {activeTab === "runs" && (
-                <div className="space-y-2">
-                  {runs.length === 0 ? (
-                    <p className="py-6 text-center text-muted-foreground">暂无执行历史，点击右上角试运行或运行。</p>
-                  ) : (
-                    runs.map((r) => {
-                      const st = workflowStatusMeta(r.status);
-                      return (
-                        <button
-                          key={r.workflow_run_id}
-                          type="button"
-                          onClick={() => setActiveRunId(r.workflow_run_id)}
-                          className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors ${
-                            resolvedRunId === r.workflow_run_id
-                              ? "border-indigo-500/50 bg-indigo-500/5"
-                              : "border-border hover:bg-muted/50"
-                          }`}
-                        >
-                          <div>
-                            <div className="font-medium text-foreground">
-                              {r.trigger_type === "test"
-                                ? "试运行"
-                                : r.trigger_type === "schedule"
-                                  ? "定时触发"
-                                  : "手动运行"}
+                <div className="space-y-3">
+                  <div className="space-y-2">
+                    {runs.length === 0 ? (
+                      <p className="py-6 text-center text-muted-foreground">暂无执行历史，点击右上角试运行或运行。</p>
+                    ) : (
+                      runs.map((r) => {
+                        const st = workflowStatusMeta(r.status);
+                        return (
+                          <button
+                            key={r.workflow_run_id}
+                            type="button"
+                            onClick={() => setActiveRunId(r.workflow_run_id)}
+                            className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors ${
+                              resolvedRunId === r.workflow_run_id
+                                ? "border-indigo-500/50 bg-indigo-500/5"
+                                : "border-border hover:bg-muted/50"
+                            }`}
+                          >
+                            <div>
+                              <div className="font-medium text-foreground">
+                                {r.trigger_type === "test"
+                                  ? "试运行"
+                                  : r.trigger_type === "schedule"
+                                    ? "定时触发"
+                                    : "手动运行"}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground">
+                                {new Date(r.created_at).toLocaleString()}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-muted-foreground">
-                              {new Date(r.created_at).toLocaleString()}
-                            </div>
-                          </div>
-                          <span className={`font-medium ${st.tone}`}>{st.label}</span>
-                        </button>
-                      );
-                    })
+                            <span className={`font-medium ${st.tone}`}>{st.label}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {runDetail && (runDetail.nodes?.length ?? 0) > 0 && (
+                    <div className="space-y-2 border-t border-border/60 pt-3" data-testid="workflow-run-node-logs">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                        <span>节点运行日志</span>
+                        <span className="font-mono text-[10px]">Run #{runDetail.workflow_run_id.slice(-6)}</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {(runDetail.nodes ?? []).map((nr) => {
+                          const nodeSpec = dsl?.nodes.find((n) => n.id === nr.node_id);
+                          const st = workflowStatusMeta(nr.status);
+                          const lastLog = nr.logs && nr.logs.length > 0 ? nr.logs[nr.logs.length - 1] : null;
+                          return (
+                            <button
+                              key={nr.node_run_id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedNodeId(nr.node_id);
+                                setActiveTab("inspector");
+                              }}
+                              className="w-full cursor-pointer rounded-xl border border-border/70 bg-muted/20 px-2.5 py-2 text-left transition-colors hover:border-indigo-500/40 hover:bg-muted/40"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-medium text-foreground">
+                                  {nodeSpec?.title || nr.node_id}
+                                </span>
+                                <span className={`shrink-0 text-[10.5px] font-medium ${st.tone}`}>{st.label}</span>
+                              </div>
+                              {lastLog && (
+                                <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
+                                  {lastLog.message}
+                                </div>
+                              )}
+                              {nr.logs && nr.logs.length > 0 && (
+                                <div className="mt-0.5 text-[10px] text-muted-foreground/75">
+                                  共 {nr.logs.length} 条日志 · 点击查看详情
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
                 </div>
               )}

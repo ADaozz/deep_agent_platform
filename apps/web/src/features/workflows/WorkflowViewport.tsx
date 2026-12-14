@@ -12,31 +12,59 @@ import {
 } from "@xyflow/react";
 import type { WorkflowNodeSpec } from "@/lib/api";
 
-export function FitWorkflow({ layoutKey }: { layoutKey: string }) {
+export function FitWorkflow({
+  layoutKey,
+  modeKey = "",
+  leftInset = 0,
+  rightInset = 0,
+}: {
+  layoutKey: string;
+  modeKey?: string;
+  leftInset?: number;
+  rightInset?: number;
+}) {
   const flow = useReactFlow();
   const ready = useNodesInitialized();
   const width = useStore((state) => state.width);
   const height = useStore((state) => state.height);
-  const previous = useRef({ layoutKey: "", width: 0, height: 0 });
+  const previous = useRef({ layoutKey: "", modeKey: "" });
   useEffect(() => {
     if (!ready || !width || !height) return;
+    const last = previous.current;
+    const layoutChanged = last.layoutKey !== layoutKey;
+    const modeChanged = last.modeKey !== "" && last.modeKey !== modeKey;
+    if (!layoutChanged && !modeChanged) return;
+
     const timer = window.setTimeout(() => {
-      const last = previous.current;
-      if (last.layoutKey === layoutKey && width === last.width && height === last.height) return;
-      previous.current = { layoutKey, width, height };
+      previous.current = { layoutKey, modeKey };
       const nodes = flow.getNodes();
+      if (!nodes.length) return;
       const bounds = flow.getNodesBounds(nodes);
       const { x, y, zoom } = flow.getViewport();
       const left = bounds.x * zoom + x;
       const top = bounds.y * zoom + y;
+      const maxInset = Math.max(0, Math.floor(width - 160));
+      const clampedLeft = Math.min(Math.max(0, leftInset), maxInset);
+      const clampedRight = Math.min(Math.max(0, rightInset), Math.max(0, maxInset - clampedLeft));
+      const safeLeft = clampedLeft + 8;
+      const safeRight = clampedRight + 8;
       const fits =
-        left >= 8 && top >= 50 && left + bounds.width * zoom <= width - 8 && top + bounds.height * zoom <= height - 40;
-      if (last.layoutKey !== layoutKey || !fits) {
-        void flow.fitView({ padding: { top: "60px", bottom: "54px", left: "24px", right: "24px" }, maxZoom: 1.05 });
+        left >= safeLeft &&
+        top >= 50 &&
+        left + bounds.width * zoom <= width - safeRight &&
+        top + bounds.height * zoom <= height - 40;
+      if (layoutChanged || (modeChanged && (!fits || zoom < 0.5))) {
+        const padLeft = Math.min(clampedLeft + 24, Math.max(24, Math.floor(width - 140)));
+        const padRight = Math.min(clampedRight + 24, Math.max(24, Math.floor(width - padLeft - 120)));
+        void flow.fitView({
+          padding: { top: "60px", bottom: "54px", left: `${padLeft}px`, right: `${padRight}px` },
+          maxZoom: 1.05,
+          duration: layoutChanged && last.layoutKey === "" ? 0 : 200,
+        });
       }
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [width, height, ready, flow, layoutKey]);
+  }, [width, height, ready, flow, layoutKey, modeKey, leftInset, rightInset]);
   return null;
 }
 
@@ -86,10 +114,13 @@ export function WorkflowOverview({ colors }: { colors: Record<string, string> })
           const target = byId.get(edge.target);
           if (!source || !target) return null;
           const isLoopBack = (edge.data as { edgeKind?: string } | undefined)?.edgeKind === "loop_back";
-          const sx = source.position.x + (source.measured?.width ?? 228);
-          const sy = source.position.y + (source.measured?.height ?? 62) / 2;
+          const sw = source.measured?.width ?? 264;
+          const sh = source.measured?.height ?? 108;
+          const th = target.measured?.height ?? 108;
+          const sx = source.position.x + sw;
+          const sy = source.position.y + sh / 2;
           const tx = target.position.x;
-          const ty = target.position.y + (target.measured?.height ?? 62) / 2;
+          const ty = target.position.y + th / 2;
           const [path] = getBezierPath({
             sourceX: sx,
             sourceY: sy,
@@ -115,27 +146,29 @@ export function WorkflowOverview({ colors }: { colors: Record<string, string> })
           const spec = node.data.spec as WorkflowNodeSpec;
           const label = spec.title || spec.id;
           const color = colors[spec.type] ?? "#6366f1";
+          const nw = node.measured?.width ?? 264;
+          const nh = node.measured?.height ?? 108;
           return (
             <g
               key={node.id}
               transform={`translate(${node.position.x} ${node.position.y})`}
               onDoubleClick={() =>
-                void flow.setCenter(node.position.x + 114, node.position.y + 31, { zoom: 1, duration: 160 })
+                void flow.setCenter(node.position.x + nw / 2, node.position.y + nh / 2, { zoom: 1, duration: 160 })
               }
             >
               <title>{label}</title>
               <rect
-                width={228}
-                height={62}
-                rx={12}
+                width={nw}
+                height={nh}
+                rx={16}
                 className="fill-background"
                 stroke={color}
                 strokeWidth={node.selected ? 12 : 6}
               />
-              <rect x={5} y={5} width={14} height={52} rx={6} fill={color} />
+              <rect x={6} y={8} width={14} height={Math.max(24, nh - 16)} rx={6} fill={color} />
               <text
-                x={121}
-                y={31}
+                x={nw / 2 + 6}
+                y={nh / 2}
                 dominantBaseline="central"
                 textAnchor="middle"
                 fontSize={34}

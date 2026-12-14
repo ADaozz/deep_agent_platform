@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 import jwt
@@ -77,6 +77,12 @@ class CreateConversationRequest(BaseModel):
     permission_mode: str = "ask"
     project_id: str | None = None
     memory_policy: MemoryPolicyPayload | None = None
+
+
+class UpdateConversationRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    project_id: str | None = None
+    status: Literal["active", "archived"] | None = None
 
 
 class CompareRequest(BaseModel):
@@ -395,8 +401,14 @@ def list_conversations(
     workspace_id: str | None = None,
     limit: int = 50,
     include_internal: bool = False,
+    include_archived: bool = False,
 ) -> list[dict[str, Any]]:
-    convs = container.agent_run_service.list_conversations(ctx, workspace_id=workspace_id, limit=limit)
+    convs = container.agent_run_service.list_conversations(
+        ctx,
+        workspace_id=workspace_id,
+        limit=limit,
+        include_archived=include_archived,
+    )
     if not include_internal:
         excluded_ids: set[str] = set()
         try:
@@ -417,6 +429,7 @@ def list_conversations(
             "workspace_id": c.workspace_id,
             "project_id": c.project_id,
             "title": c.title,
+            "status": c.status,
             "default_branch_id": c.default_branch_id,
             "model_id": c.model_id,
             "permission_mode": c.permission_mode,
@@ -435,6 +448,7 @@ def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: Contain
         "workspace_id": conv.workspace_id,
         "project_id": conv.project_id,
         "title": conv.title,
+        "status": conv.status,
         "default_branch_id": conv.default_branch_id,
         "model_id": conv.model_id,
         "permission_mode": conv.permission_mode,
@@ -452,6 +466,46 @@ def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: Contain
             for b in branches
         ],
     }
+
+
+@router.patch("/conversations/{conversation_id}")
+def update_conversation(
+    conversation_id: str,
+    body: UpdateConversationRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    update_project_id = "project_id" in body.model_fields_set
+    conv = container.agent_run_service.update_conversation(
+        ctx,
+        conversation_id,
+        title=body.title,
+        project_id=body.project_id,
+        update_project_id=update_project_id,
+        status=body.status,
+    )
+    return {
+        "conversation_id": conv.conversation_id,
+        "workspace_id": conv.workspace_id,
+        "project_id": conv.project_id,
+        "title": conv.title,
+        "status": conv.status,
+        "default_branch_id": conv.default_branch_id,
+        "model_id": conv.model_id,
+        "permission_mode": conv.permission_mode,
+        "memory_policy": _serialize_memory_policy(conv.memory_policy),
+        "updated_at": conv.updated_at.isoformat(),
+    }
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+def delete_conversation(
+    conversation_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> Response:
+    container.agent_run_service.delete_conversation(ctx, conversation_id)
+    return Response(status_code=204)
 
 
 @router.patch("/conversations/{conversation_id}/memory-policy")

@@ -147,8 +147,20 @@ class ConversationRepository(Protocol):
         *,
         workspace_id: str | None = None,
         limit: int = 50,
+        include_archived: bool = False,
     ) -> list[Conversation]: ...
     def update_conversation_title(self, ctx: TenantContext, conversation_id: str, title: str) -> None: ...
+    def update_conversation(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+        update_project_id: bool = False,
+        status: str | None = None,
+    ) -> Conversation: ...
+    def delete_conversation(self, ctx: TenantContext, conversation_id: str) -> None: ...
     def update_conversation_memory_policy(
         self, ctx: TenantContext, conversation_id: str, policy: MemoryPolicy
     ) -> Conversation: ...

@@ -390,3 +390,112 @@ def test_human_review_allow_skip_routes_downstream() -> None:
     assert resumed.status == WorkflowRunStatus.COMPLETED
     assert "skip_out" in resumed.outputs["nodes"]
     assert "normal_out" not in resumed.outputs["nodes"]
+
+    # Verify real execution metrics: human_review separates wait_duration_ms vs duration_ms,
+    # un-executed branch node (normal_out) has no fake metrics
+    from apps.api.routers.workflows import _ser_node_run
+
+    _, node_runs = svc.get_run_detail(_ctx(), run.workflow_run_id)
+    by_nid = {nr.node_id: _ser_node_run(nr) for nr in node_runs}
+    assert isinstance(by_nid["review"]["metrics"]["wait_duration_ms"], int)
+    assert isinstance(by_nid["review"]["metrics"]["duration_ms"], int)
+    assert by_nid["skip_out"]["metrics"]["duration_ms"] >= 0
+    assert by_nid["normal_out"]["metrics"] is None
+
+
+def test_llm_node_projects_real_token_usage_metrics() -> None:
+    def _llm_with_usage(kw: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+        return (
+            "总结完毕",
+            {
+                "_model": "gpt-4o-mini",
+                "_usage": {
+                    "input_tokens": 820,
+                    "output_tokens": 380,
+                    "total_tokens": 1200,
+                    "cached_tokens": 200,
+                },
+            },
+            "wfl_tok_1",
+        )
+
+    from apps.api.routers.workflows import _ser_node_run
+
+    svc, _, _ = _make_service(_llm_with_usage)
+    dsl = {
+        "schema_version": "1.0",
+        "name": "llm-metrics-flow",
+        "nodes": [
+            {"id": "inp", "type": "input", "title": "输入"},
+            {"id": "llm1", "type": "llm", "title": "模型分析", "instruction": "分析"},
+            {"id": "out", "type": "output", "title": "输出", "instruction": "{{nodes.llm1.output}}"},
+        ],
+        "edges": [
+            {"source": "inp", "target": "llm1"},
+            {"source": "llm1", "target": "out"},
+        ],
+    }
+    wf, report = svc.create_workflow(_ctx(), workspace_id="ws_1", dsl=dsl)
+    assert report.valid is True
+    run = svc.start_run(_ctx(), wf.workflow_id, inputs={}, trigger_type="test", execute_inline=True)
+    _, node_runs = svc.get_run_detail(_ctx(), run.workflow_run_id)
+    llm_ser = next(_ser_node_run(nr) for nr in node_runs if nr.node_id == "llm1")
+    assert llm_ser["metrics"]["model"] == "gpt-4o-mini"
+    assert llm_ser["metrics"]["duration_ms"] >= 0
+    assert llm_ser["metrics"]["usage"] == {
+        "input_tokens": 820,
+        "output_tokens": 380,
+        "total_tokens": 1200,
+        "cached_tokens": 200,
+    }
+    # Ensure internal _usage / _model keys did not leak into run outputs
+    assert "_usage" not in run.outputs["nodes"]["llm1"]["data"]
+    assert "_model" not in run.outputs["nodes"]["llm1"]["data"]
+    # Verify real timestamped execution logs were persisted for LLM node
+    assert len(llm_ser["logs"]) >= 3
+    assert any("gpt-4o-mini" in entry["message"] for entry in llm_ser["logs"])
+    assert llm_ser["logs"][-1]["level"] == "success"
+
+
+def test_node_execution_persists_structured_logs_including_code_stdout() -> None:
+    from apps.api.routers.workflows import _ser_node_run
+
+    svc, _, _ = _make_service(lambda kw: ("ok", {}, "wfl_1"))
+    dsl = {
+        "schema_version": "1.0",
+        "name": "code-stdout-logs-flow",
+        "nodes": [
+            {"id": "inp", "type": "input", "title": "输入"},
+            {
+                "id": "calc",
+                "type": "code",
+                "title": "数据处理",
+                "code": (
+                    "def main(inputs, nodes, state):\n"
+                    "    print('start calc', inputs.get('n'))\n"
+                    "    val = int(inputs.get('n', 0)) * 2\n"
+                    "    print('computed', val)\n"
+                    "    return {'doubled': val, 'output': str(val)}\n"
+                ),
+            },
+            {"id": "out", "type": "output", "title": "输出", "instruction": "{{nodes.calc.output}}"},
+        ],
+        "edges": [
+            {"source": "inp", "target": "calc"},
+            {"source": "calc", "target": "out"},
+        ],
+    }
+    wf, report = svc.create_workflow(_ctx(), workspace_id="ws_1", dsl=dsl)
+    assert report.valid is True
+    run = svc.start_run(_ctx(), wf.workflow_id, inputs={"n": 21}, trigger_type="test", execute_inline=True)
+    assert run.status == WorkflowRunStatus.COMPLETED
+    _, node_runs = svc.get_run_detail(_ctx(), run.workflow_run_id)
+    by_nid = {nr.node_id: _ser_node_run(nr) for nr in node_runs}
+
+    calc_logs = by_nid["calc"]["logs"]
+    assert any("[stdout] start calc 21" in e["message"] for e in calc_logs)
+    assert any("[stdout] computed 42" in e["message"] for e in calc_logs)
+    assert calc_logs[-1]["level"] == "success"
+    assert "_stdout_logs" not in run.outputs["nodes"]["calc"]["data"]
+    assert len(by_nid["inp"]["logs"]) >= 2
+    assert len(by_nid["out"]["logs"]) >= 2

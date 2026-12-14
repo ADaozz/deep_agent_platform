@@ -106,6 +106,7 @@ export function getPrimaryNavSection(route: WorkspaceRoute): PrimaryNavSection {
 export interface NavPreferences {
   pinnedGroupIds: string[];
   pinnedWorkflowIds: string[];
+  pinnedConversationIds: string[];
   recentGroupVisits: Record<string, number>;
   recentWorkflowVisits: Record<string, number>;
 }
@@ -113,6 +114,7 @@ export interface NavPreferences {
 const EMPTY_PREFS: NavPreferences = {
   pinnedGroupIds: [],
   pinnedWorkflowIds: [],
+  pinnedConversationIds: [],
   recentGroupVisits: {},
   recentWorkflowVisits: {},
 };
@@ -130,6 +132,7 @@ export function loadNavPreferences(tenantId: string, principalId: string): NavPr
     return {
       pinnedGroupIds: Array.isArray(parsed.pinnedGroupIds) ? parsed.pinnedGroupIds : [],
       pinnedWorkflowIds: Array.isArray(parsed.pinnedWorkflowIds) ? parsed.pinnedWorkflowIds : [],
+      pinnedConversationIds: Array.isArray(parsed.pinnedConversationIds) ? parsed.pinnedConversationIds : [],
       recentGroupVisits: parsed.recentGroupVisits && typeof parsed.recentGroupVisits === "object" ? parsed.recentGroupVisits : {},
       recentWorkflowVisits: parsed.recentWorkflowVisits && typeof parsed.recentWorkflowVisits === "object" ? parsed.recentWorkflowVisits : {},
     };

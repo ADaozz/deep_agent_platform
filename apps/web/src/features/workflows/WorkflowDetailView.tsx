@@ -6,9 +6,11 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  Bot,
   Maximize2,
   Minimize2,
   Loader2,
+  PanelLeftClose,
   PanelRightClose,
   PanelRightOpen,
   Pin,
@@ -59,9 +61,9 @@ function isForbiddenError(err: unknown): boolean {
 }
 
 const SUGGESTIONS = [
-  "帮我拆解成多步骤并在发布前加入人工确认节点",
-  "增加条件分支，根据分析结果走不同输出路径",
-  "配置为每周五 17:00 自动定时执行",
+  { label: "拆为多步骤并加人工确认", prompt: "帮我拆解成多步骤并在发布前加入人工确认节点" },
+  { label: "按结果添加条件分支", prompt: "增加条件分支，根据分析结果走不同输出路径" },
+  { label: "每周五 17:00 定时运行", prompt: "配置为每周五 17:00 自动定时执行" },
 ] as const;
 
 export function WorkflowDetailView({
@@ -97,6 +99,7 @@ export function WorkflowDetailView({
     useWorkspaceStore();
 
   const [mode, setMode] = useState<"split" | "chat" | "canvas">("split");
+  const [floatingChatOpen, setFloatingChatOpen] = useState(true);
   const [statusHost, setStatusHost] = useState<HTMLDivElement | null>(null);
   const [actionHost, setActionHost] = useState<HTMLDivElement | null>(null);
   const [draftPending, setDraftPending] = useState(false);
@@ -124,9 +127,25 @@ export function WorkflowDetailView({
     return () => onFocusChange?.(false);
   }, [mode, onFocusChange]);
   const narrow = width > 0 && width < 700;
+  const isFocusMode = mode === "canvas";
   const split = mode === "split" && !narrow;
-  const showCanvas = split || mode === "canvas";
+  const showCanvas = split || isFocusMode;
   const chatWidth = Math.max(320, Math.min(width - 365, (width * ratio) / 100));
+  const floatingPanelWidth = width > 0 ? Math.min(400, Math.max(280, Math.min(360, width - 24))) : 360;
+  const leftOverlayInset = isFocusMode
+    ? floatingChatOpen
+      ? floatingPanelWidth + 24
+      : 0
+    : split
+      ? chatWidth
+      : 0;
+  const topLeftInset = isFocusMode
+    ? floatingChatOpen
+      ? floatingPanelWidth + 24
+      : 64
+    : split
+      ? chatWidth + 12
+      : 0;
   const resize = (pixels: number, persist: boolean) => {
     const value = (Math.max(320, Math.min(width - 365, pixels)) * 100) / width;
     setRatio(value);
@@ -209,6 +228,17 @@ export function WorkflowDetailView({
     activeRunStatus === "PREPARING" ||
     activeRunStatus === "RECOVERING" ||
     activeRunStatus === "RUNNING";
+  const needsUserAttention =
+    activeRunStatus === "WAITING_APPROVAL" ||
+    activeRunStatus === "WAITING_INPUT" ||
+    Boolean(pendingInteraction);
+
+  // Auto-expand the collapsed floating AI panel whenever Agent requests approval or human input
+  useEffect(() => {
+    if (isFocusMode && needsUserAttention && !floatingChatOpen) {
+      setFloatingChatOpen(true);
+    }
+  }, [isFocusMode, needsUserAttention, floatingChatOpen]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -632,11 +662,80 @@ export function WorkflowDetailView({
           </div>
         </div>
       </header>
-      <div ref={workspace} className="flex min-h-0 flex-1">
+      <div ref={workspace} className="relative flex min-h-0 flex-1 overflow-hidden">
+        {isFocusMode && !floatingChatOpen && (
+          <button
+            type="button"
+            data-testid="workflow-floating-chat-toggle"
+            data-wf-canvas-overlay="true"
+            aria-label="展开 AI 助手"
+            title="展开 AI 助手"
+            onClick={() => setFloatingChatOpen(true)}
+            className="absolute top-3 left-3 z-20 inline-flex size-10 cursor-pointer items-center justify-center rounded-xl border border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] text-foreground shadow-[0_6px_20px_-8px_rgba(0,0,0,0.22)] backdrop-blur-md backdrop-saturate-150 transition-colors hover:bg-muted/80 dark:shadow-[0_8px_24px_-10px_rgba(0,0,0,0.6)]"
+          >
+            <Bot className="size-4" />
+            {(isRunning || needsUserAttention) && (
+              <span
+                className={`absolute top-1.5 right-1.5 size-2 rounded-full ${
+                  needsUserAttention ? "bg-amber-500" : "animate-pulse bg-indigo-500"
+                }`}
+              />
+            )}
+          </button>
+        )}
+
         <div
-          className={mode === "canvas" ? "hidden" : "flex min-h-0 min-w-0 flex-col"}
-          style={{ width: split ? chatWidth : "100%" }}
+          data-testid="workflow-chat-panel"
+          data-layout={isFocusMode ? "floating" : split ? "split" : "full"}
+          data-collapsed={isFocusMode && !floatingChatOpen ? "true" : "false"}
+          data-wf-canvas-overlay={showCanvas ? "true" : undefined}
+          aria-hidden={isFocusMode && !floatingChatOpen ? true : undefined}
+          className={
+            isFocusMode
+              ? `absolute top-3 bottom-3 left-3 z-20 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] shadow-[0_8px_28px_-12px_rgba(0,0,0,0.22)] backdrop-blur-md backdrop-saturate-150 transition-[opacity,transform,visibility] duration-200 ease-out dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.55)] ${
+                  floatingChatOpen
+                    ? "translate-x-0 opacity-100"
+                    : "pointer-events-none -translate-x-2 opacity-0"
+                }`
+              : split
+                ? "absolute inset-y-0 left-0 z-20 flex min-h-0 flex-col overflow-hidden rounded-l-xl border-r border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] backdrop-blur-md backdrop-saturate-150"
+                : "flex min-h-0 min-w-0 flex-col"
+          }
+          style={
+            isFocusMode
+              ? {
+                  width: floatingPanelWidth,
+                  visibility: floatingChatOpen ? "visible" : "hidden",
+                }
+              : { width: split ? chatWidth : "100%" }
+          }
         >
+          {isFocusMode && (
+            <div
+              data-testid="workflow-floating-chat-header"
+              className="flex shrink-0 items-center justify-between px-3 pt-2.5 pb-1"
+            >
+              <div className="flex items-center gap-1.5 text-muted-foreground">
+                <span className="relative inline-flex size-6 items-center justify-center rounded-lg bg-foreground/[0.05] text-foreground/80">
+                  <Bot className="size-3.5" />
+                  {isRunning && (
+                    <span className="absolute -top-0.5 -right-0.5 size-1.5 animate-pulse rounded-full bg-indigo-500" />
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="workflow-floating-chat-collapse"
+                aria-label="折叠 AI 助手"
+                title="折叠 AI 助手"
+                onClick={() => setFloatingChatOpen(false)}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <PanelLeftClose className="size-4" />
+              </button>
+            </div>
+          )}
+
           <div
             data-testid="workflow-scroll-fade-mask"
             className="min-h-0 flex-1 overflow-hidden"
@@ -653,31 +752,53 @@ export function WorkflowDetailView({
                 const el = e.currentTarget;
                 setIsAwayFromBottom(el.scrollHeight - el.scrollTop - el.clientHeight >= 72);
               }}
-              className="size-full overflow-y-auto px-4 pt-8 pb-8"
+              className={`size-full overflow-y-auto ${isFocusMode ? "px-3 pt-3 pb-4" : "px-4 pt-8 pb-8"}`}
             >
-              <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col gap-5">
+              <div className={`mx-auto flex min-h-full w-full max-w-2xl flex-col ${isFocusMode ? "gap-3.5" : "gap-5"}`}>
                 {branchId && !messagesLoading && !workflow.archived && messages.length === 0 && !activeRunId && (
                   <div
                     data-testid="workflow-empty-guide"
-                    className="flex flex-1 flex-col items-center justify-center py-8 text-center"
+                    className={`flex flex-1 flex-col items-center justify-center text-center ${
+                      isFocusMode ? "px-2 py-6" : "py-8"
+                    }`}
                   >
-                    <div className="mb-3 flex size-10 items-center justify-center rounded-2xl border border-border/70 bg-muted/40 text-indigo-500">
-                      <Sparkles className="size-5" />
+                    <div
+                      className={`mb-2.5 flex items-center justify-center rounded-2xl border border-border/70 bg-muted/40 text-indigo-500 ${
+                        isFocusMode ? "size-9" : "size-10"
+                      }`}
+                    >
+                      <Sparkles className={isFocusMode ? "size-4" : "size-5"} />
                     </div>
-                    <h2 className="text-[15px] font-medium text-foreground">通过自然语言完善此工作流</h2>
-                    <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-muted-foreground">
-                      直接描述你想增删的步骤、条件分支或定时规则，AI 会同步更新右侧画布草稿。
+                    <h2 className={isFocusMode ? "text-sm font-medium text-foreground" : "text-[15px] font-medium text-foreground"}>
+                      通过自然语言完善此工作流
+                    </h2>
+                    <p
+                      className={`mt-1.5 text-xs leading-relaxed text-muted-foreground ${
+                        isFocusMode ? "max-w-[260px]" : "max-w-sm"
+                      }`}
+                    >
+                      {isFocusMode
+                        ? "描述步骤、条件分支或定时规则，实时同步到画布。"
+                        : "直接描述你想增删的步骤、条件分支或定时规则，AI 会同步更新右侧画布草稿。"}
                     </p>
-                    <div className="mt-5 flex max-w-md flex-wrap items-center justify-center gap-2">
+                    <div
+                      className={`mt-4 flex flex-wrap items-center justify-center gap-2 ${
+                        isFocusMode ? "max-w-[300px]" : "max-w-md"
+                      }`}
+                    >
                       {SUGGESTIONS.map((s) => (
                         <button
-                          key={s}
+                          key={s.label}
                           type="button"
                           disabled={draftPending || !branchId || sending || workflow.archived}
-                          onClick={() => void handleSendInstruction(s)}
-                          className="cursor-pointer rounded-full border border-border/80 bg-background px-3.5 py-1.5 text-xs text-foreground/85 transition-colors hover:bg-muted disabled:opacity-40"
+                          onClick={() => void handleSendInstruction(s.prompt)}
+                          className={`cursor-pointer rounded-full border border-border/80 px-3.5 py-1.5 text-xs text-foreground/85 transition-colors disabled:opacity-40 ${
+                            showCanvas
+                              ? "bg-background/50 backdrop-blur-sm hover:bg-background/75"
+                              : "bg-background/90 hover:bg-muted"
+                          }`}
                         >
-                          {s}
+                          {s.label}
                         </button>
                       ))}
                     </div>
@@ -770,7 +891,7 @@ export function WorkflowDetailView({
           </div>
 
           {/* Unified Global PromptBox Composer */}
-          <div className="shrink-0 px-2 pb-2 pt-1">
+          <div className={isFocusMode ? "shrink-0 px-2.5 pb-2.5 pt-1" : "shrink-0 px-2 pb-2 pt-1"}>
             <div className="relative mx-auto w-full max-w-2xl">
               <ScrollToBottomButton
                 visible={isAwayFromBottom}
@@ -798,6 +919,7 @@ export function WorkflowDetailView({
                 </div>
               ) : (
                 <PromptBox
+                  className={showCanvas ? "bg-white/60 backdrop-blur-md dark:bg-[#2a2a2d]/55" : undefined}
                   disabled={
                     draftPending ||
                     !branchId ||
@@ -811,7 +933,9 @@ export function WorkflowDetailView({
                   onStop={() => {
                     if (activeRunId) void sendRunCommand(session, activeRunId, "cancel");
                   }}
-                  placeholder="用自然语言描述你想如何调整此工作流的步骤、分支或定时…"
+                  placeholder={
+                    isFocusMode ? "描述你想调整的工作流…" : "用自然语言描述你想如何调整此工作流的步骤、分支或定时…"
+                  }
                   hint="长按选择思考深度"
                   actions={
                     <div className="flex w-full min-w-0 items-center gap-1">
@@ -850,7 +974,9 @@ export function WorkflowDetailView({
             aria-valuenow={Math.round(chatWidth)}
             aria-valuemin={320}
             aria-valuemax={Math.max(320, width - 365)}
-            className="w-2 shrink-0 touch-none cursor-col-resize"
+            data-wf-canvas-overlay="true"
+            style={{ left: chatWidth }}
+            className="absolute inset-y-0 z-20 w-2 -translate-x-1 touch-none cursor-col-resize"
             onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
             onPointerMove={(e) => {
               if (e.currentTarget.hasPointerCapture(e.pointerId))
@@ -871,8 +997,11 @@ export function WorkflowDetailView({
             workflowId={workflowId}
             initialRunId={initialRunId}
             embedded
+            focusMode={isFocusMode}
             statusHost={statusHost}
             actionHost={actionHost}
+            leftOverlayInset={leftOverlayInset}
+            topLeftInset={topLeftInset}
             onPendingChange={setDraftPending}
             agentBusy={sending || isRunning || !!pendingInteraction}
             onWorkflowChanged={refreshWorkflowSurface}

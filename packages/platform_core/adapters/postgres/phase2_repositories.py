@@ -141,7 +141,8 @@ class PostgresConversationRepository:
                     "title, default_branch_id, model_id, permission_mode, status, "
                     "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
                     "created_at, updated_at "
-                    "FROM conversation.conversations WHERE conversation_id = :cid"
+                    "FROM conversation.conversations "
+                    "WHERE conversation_id = :cid AND status != 'deleted'"
                 ),
                 {"cid": conversation_id},
             ).mappings().first()
@@ -153,7 +154,9 @@ class PostgresConversationRepository:
         *,
         workspace_id: str | None = None,
         limit: int = 50,
+        include_archived: bool = False,
     ) -> list[Conversation]:
+        status_clause = "status != 'deleted'" if include_archived else "status = 'active'"
         with self._db.tenant_transaction(ctx) as conn:
             if workspace_id is not None:
                 rows = conn.execute(
@@ -162,7 +165,7 @@ class PostgresConversationRepository:
                         "title, default_branch_id, model_id, permission_mode, status, "
                         "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
                         "created_at, updated_at "
-                        "FROM conversation.conversations WHERE workspace_id = :wid "
+                        f"FROM conversation.conversations WHERE workspace_id = :wid AND {status_clause} "
                         "ORDER BY updated_at DESC LIMIT :lim"
                     ),
                     {"wid": workspace_id, "lim": limit},
@@ -174,7 +177,8 @@ class PostgresConversationRepository:
                         "title, default_branch_id, model_id, permission_mode, status, "
                         "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
                         "created_at, updated_at "
-                        "FROM conversation.conversations ORDER BY updated_at DESC LIMIT :lim"
+                        f"FROM conversation.conversations WHERE {status_clause} "
+                        "ORDER BY updated_at DESC LIMIT :lim"
                     ),
                     {"lim": limit},
                 ).mappings().all()
@@ -185,9 +189,55 @@ class PostgresConversationRepository:
             conn.execute(
                 text(
                     "UPDATE conversation.conversations SET title = :title, updated_at = NOW() "
-                    "WHERE conversation_id = :cid"
+                    "WHERE conversation_id = :cid AND status != 'deleted'"
                 ),
                 {"title": title, "cid": conversation_id},
+            )
+
+    def update_conversation(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+        update_project_id: bool = False,
+        status: str | None = None,
+    ) -> Conversation:
+        sets: list[str] = []
+        params: dict[str, Any] = {"cid": conversation_id}
+        if title is not None:
+            sets.append("title = :title")
+            params["title"] = title
+        if update_project_id:
+            sets.append("project_id = :project_id")
+            params["project_id"] = project_id
+        if status is not None:
+            sets.append("status = :status")
+            params["status"] = status
+        sets.append("updated_at = NOW()")
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    f"UPDATE conversation.conversations SET {', '.join(sets)} "
+                    "WHERE conversation_id = :cid AND status != 'deleted' "
+                    "RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
+                    "          title, default_branch_id, model_id, permission_mode, status, "
+                    "          memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+                    "          created_at, updated_at"
+                ),
+                params,
+            ).mappings().one()
+        return self._to_conv(row)
+
+    def delete_conversation(self, ctx: TenantContext, conversation_id: str) -> None:
+        with self._db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text(
+                    "UPDATE conversation.conversations SET status = 'deleted', updated_at = NOW() "
+                    "WHERE conversation_id = :cid AND status != 'deleted'"
+                ),
+                {"cid": conversation_id},
             )
 
     def update_conversation_memory_policy(

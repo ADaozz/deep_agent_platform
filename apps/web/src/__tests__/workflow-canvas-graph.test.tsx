@@ -124,9 +124,9 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     // Sibling branch A MUST NOT be selectable from branch B
     expect(screen.queryByTitle("nodes.a.output")).toBeNull();
     expect(detailPanel).not.toHaveTextContent("左侧分析");
-    // Downstream node MUST NOT be selectable from branch B
+    // Downstream node MUST NOT be selectable as a variable, though it IS shown in NEXT STEP execution flow
     expect(screen.queryByTitle("nodes.out.output")).toBeNull();
-    expect(detailPanel).not.toHaveTextContent("汇总输出");
+    expect(screen.getByTestId("workflow-next-step-section")).toHaveTextContent("汇总输出");
 
     // Close picker and select converged node `out`
     fireEvent.click(screen.getByRole("button", { name: "插入变量" }));
@@ -266,9 +266,9 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     mockWorkflowApi(wf);
     renderCanvas(wf);
 
-    // Node card uses unified chat surface color and displays an alert icon badge
+    // Node card uses unified neutral theme card surface and displays an alert icon badge
     const llmCard = await screen.findByTestId("wf-node-llm1");
-    expect(llmCard.className).toContain("bg-[#ebebeb]");
+    expect(llmCard.className).toContain("bg-card");
     expect(screen.getByTestId("wf-node-issue-llm1")).toBeInTheDocument();
     // Raw English backend message must never be dumped in the UI
     expect(screen.queryByText(/LLM node requires non-empty instruction/)).toBeNull();
@@ -335,6 +335,170 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       const gateNode = latest?.nodes.find((n) => n.id === "gate");
       expect(gateNode?.cases?.length).toBe(2);
     });
+  });
+
+  it("displays Dify/Coze node parameters, variable bindings, hover highlights, NEXT STEP tree, and real execution metrics only for executed nodes", async () => {
+    const dsl: WorkflowDSL = {
+      schema_version: "1.0",
+      name: "全节点信息表达验收",
+      inputs: {
+        question: { type: "string", description: "用户问题", required: true },
+      },
+      nodes: [
+        { id: "start", type: "input", title: "输入", position: { x: 20, y: 120 } },
+        { id: "kb", type: "knowledge", title: "知识检索", query: "{{inputs.question}}", knowledge_space_ids: ["base"], position: { x: 350, y: 120 } },
+        { id: "llm1", type: "llm", title: "智能分析", model_id: "gpt-4o-mini", instruction: "回答 {{inputs.question}} 参考 {{nodes.kb.output}}", position: { x: 680, y: 120 } },
+        { id: "out", type: "output", title: "最终输出", artifact_type: "markdown", instruction: "{{nodes.llm1.output}}", position: { x: 1010, y: 120 } },
+      ],
+      edges: [
+        { source: "start", target: "kb" },
+        { source: "kb", target: "llm1" },
+        { source: "llm1", target: "out" },
+      ],
+    };
+
+    const wf = makeWorkflow(dsl);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith(`/workflows/${wf.workflow_id}`)) return Response.json(wf);
+      if (url.endsWith(`/workflows/${wf.workflow_id}/runs?limit=20`)) {
+        return Response.json([
+          {
+            workflow_run_id: "wfr_real_metrics_1",
+            workflow_id: wf.workflow_id,
+            version_id: null,
+            workspace_id: "ws_1",
+            principal_id: "usr_1",
+            trigger_type: "test",
+            schedule_id: null,
+            status: "COMPLETED",
+            inputs: { question: "Q1 进展" },
+            outputs: {},
+            error_message: null,
+            fencing_token: 1,
+            started_at: "2026-12-14T08:00:00Z",
+            completed_at: "2026-12-14T08:00:02Z",
+            created_at: "2026-12-14T08:00:00Z",
+            updated_at: "2026-12-14T08:00:02Z",
+          },
+        ]);
+      }
+      if (url.endsWith("/workflow-runs/wfr_real_metrics_1")) {
+        return Response.json({
+          workflow_run_id: "wfr_real_metrics_1",
+          workflow_id: wf.workflow_id,
+          version_id: null,
+          workspace_id: "ws_1",
+          principal_id: "usr_1",
+          trigger_type: "test",
+          schedule_id: null,
+          status: "COMPLETED",
+          inputs: { question: "Q1 进展" },
+          outputs: {},
+          error_message: null,
+          fencing_token: 1,
+          started_at: "2026-12-14T08:00:00Z",
+          completed_at: "2026-12-14T08:00:02Z",
+          created_at: "2026-12-14T08:00:00Z",
+          updated_at: "2026-12-14T08:00:02Z",
+          nodes: [
+            {
+              node_run_id: "nr_kb",
+              workflow_run_id: "wfr_real_metrics_1",
+              node_id: "kb",
+              node_type: "knowledge",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "命中 5 条依据",
+              output_data: { count: 5 },
+              artifact_ids: [],
+              agent_run_id: null,
+              runtime_thread_id: null,
+              pending_interaction: null,
+              error_message: null,
+              side_effect_committed: false,
+              started_at: "2026-12-14T08:00:00Z",
+              completed_at: "2026-12-14T08:00:00Z",
+              metrics: { duration_ms: 210, result_count: 5 },
+            },
+            {
+              node_run_id: "nr_llm",
+              workflow_run_id: "wfr_real_metrics_1",
+              node_id: "llm1",
+              node_type: "llm",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "Q1 总结完成",
+              output_data: {},
+              artifact_ids: [],
+              agent_run_id: "wfl_1",
+              runtime_thread_id: null,
+              pending_interaction: null,
+              error_message: null,
+              side_effect_committed: false,
+              started_at: "2026-12-14T08:00:00Z",
+              completed_at: "2026-12-14T08:00:01Z",
+              metrics: {
+                duration_ms: 842,
+                model: "gpt-4o-mini",
+                usage: { input_tokens: 800, output_tokens: 400, total_tokens: 1200, cached_tokens: 150 },
+              },
+            },
+            {
+              node_run_id: "nr_out",
+              workflow_run_id: "wfr_real_metrics_1",
+              node_id: "out",
+              node_type: "output",
+              attempt: 0,
+              status: "PENDING",
+              inputs: {},
+              output_text: "",
+              output_data: {},
+              artifact_ids: [],
+              agent_run_id: null,
+              runtime_thread_id: null,
+              pending_interaction: null,
+              error_message: null,
+              side_effect_committed: false,
+              started_at: null,
+              completed_at: null,
+              metrics: null,
+            },
+          ],
+        });
+      }
+      return Response.json([]);
+    });
+
+    renderCanvas(wf);
+
+    // Input node displays variable name, type, and required badge directly on card
+    const startCard = await screen.findByTestId("wf-node-start");
+    expect(startCard).toHaveTextContent("question");
+    expect(startCard).toHaveTextContent("必填");
+
+    // LLM card shows model & real compact metrics footer; KB shows hit count + duration; un-run output node has NO metrics footer
+    await waitFor(() => {
+      expect(screen.getByTestId("wf-node-metrics-llm1")).toHaveTextContent("1.2k tokens · 842ms");
+      expect(screen.getByTestId("wf-node-metrics-kb")).toHaveTextContent("5 条结果 · 210ms");
+    });
+    expect(screen.queryByTestId("wf-node-metrics-out")).toBeNull();
+
+    // Hovering a variable binding on KB highlights source (start) & consumer (kb) while dimming unrelated node (out)
+    const kbBinding = screen.getByTestId("wf-var-binding-kb");
+    expect(kbBinding).toHaveTextContent("输入.question");
+    fireEvent.mouseEnter(kbBinding);
+    expect(screen.getByTestId("wf-node-start")).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByTestId("wf-node-out")).toHaveAttribute("data-dimmed", "true");
+    fireEvent.mouseLeave(kbBinding);
+
+    // Clicking LLM node opens inspector showing upstream bindings, NEXT STEP tree, and collapsible execution details
+    fireEvent.click(screen.getByTestId("wf-node-llm1"));
+    expect(await screen.findByTestId("workflow-inspector-bindings")).toHaveTextContent("知识检索.output");
+    expect(screen.getByTestId("workflow-next-step-section")).toHaveTextContent("最终输出");
+    expect(screen.getByTestId("workflow-node-execution-details")).toHaveTextContent("1.2k tokens · 842ms");
   });
 
   it("round-trips Dify-style visual condition rules to safe Python AST expressions", () => {

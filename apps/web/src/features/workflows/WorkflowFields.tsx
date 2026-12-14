@@ -51,8 +51,8 @@ export function Section({
   );
 }
 
-export function Disclosure({title,children}:{title:string; children:React.ReactNode}) {
-  return <details className="group/details min-w-0 border-t border-border/60">
+export function Disclosure({title,defaultOpen,children}:{title:string; defaultOpen?:boolean; children:React.ReactNode}) {
+  return <details open={defaultOpen} className="group/details min-w-0 border-t border-border/60">
     <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-3 font-medium [&::-webkit-details-marker]:hidden">
       {title}<ChevronDown className="size-3.5 text-muted-foreground transition-transform group-open/details:rotate-180"/>
     </summary>
