@@ -347,6 +347,7 @@ class AgentRunService:
         archive_sink_factory: Callable[[TenantContext], ContextArchiveSink] | None = None,
         lease_provider_factory: Callable[[TenantContext], Any] | None = None,
         branch_convergences: BranchConvergenceRepositoryPort | None = None,
+        policy_service: Any = None,
         dispatch: Callable[[dict[str, str]], None],
         vault: CredentialVaultPort,
     ) -> None:
@@ -354,6 +355,7 @@ class AgentRunService:
         self._memory = memory_service
         self._skill_service = skill_service
         self._connector_service = connector_service
+        self._policy_service = policy_service
         self._resolve_context = resolve_context
         self._project_space_resolver = project_space_resolver
         self._web_search_api_key_resolver = web_search_api_key_resolver
@@ -1334,6 +1336,51 @@ class AgentRunService:
             memory_policy = (
                 self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
             )
+            from packages.platform_core.domain.rbac import AuthorizationResolver
+            from packages.platform_core.domain.scope import (
+                ExecutionAuthContext,
+                ExecutionSource,
+                ResourceScope,
+            )
+
+            proj_member = None
+            if conv.project_id:
+                proj_member = self._tenancy.get_project_member(ctx, conv.project_id, ctx.principal_id)
+                if proj_member is None:
+                    raise AuthorizationError("Project membership revoked; cannot execute run in this project")
+                res_scope = ResourceScope.project(ctx.tenant_id, conv.project_id, owner_principal_id=conv.owner_principal_id)
+            else:
+                res_scope = ResourceScope.personal(ctx.tenant_id, conv.owner_principal_id)
+            org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
+            proj_pol = (
+                self._policy_service.get_project_policy(ctx, conv.project_id)
+                if (self._policy_service is not None and conv.project_id)
+                else None
+            )
+            exec_auth = ExecutionAuthContext(
+                tenant_id=ctx.tenant_id,
+                initiator_principal_id=ctx.principal_id,
+                executor_principal_id=ctx.principal_id,
+                resource_scope=res_scope,
+                execution_source=ExecutionSource.CHAT,
+                conversation_id=conv.conversation_id,
+                permission_mode=run.permission_mode,
+            )
+            envelope = AuthorizationResolver.resolve_effective_envelope(
+                ctx,
+                execution_ctx=exec_auth,
+                project_membership=proj_member,
+                org_policy=org_pol,
+                project_policy=proj_pol,
+            )
+            if (
+                envelope.allowed_model_ids is not None
+                and run.model_id
+                and run.model_id != "default"
+                and run.model_id not in envelope.allowed_model_ids
+            ):
+                raise AuthorizationError(f"Model '{run.model_id}' is not allowed by organization/project security policy")
+
             scope = RuntimeScope(
                 tenant_id=ctx.tenant_id,
                 principal_id=ctx.principal_id,
@@ -1347,6 +1394,13 @@ class AgentRunService:
                 permission_mode=run.permission_mode,
                 skill_pins=pins,
                 memory_policy=memory_policy,
+                scope_type=res_scope.scope_type.value,
+                project_id=conv.project_id,
+                execution_source=ExecutionSource.CHAT.value,
+                initiator_principal_id=ctx.principal_id,
+                blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
+                require_approval_tool_patterns=tuple(sorted(envelope.require_approval_tool_patterns)),
+                allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
             )
             model = self._models.build_model(
                 run.model_id,
@@ -1999,13 +2053,84 @@ class AgentRunService:
         allowed_skill_ids: Sequence[str] = (),
         group_service: Any = None,
         parent_task_id: str | None = None,
+        project_id: str | None = None,
+        group_scope: str = "organization",
+        initiator_principal_id: str | None = None,
+        parent_run_id: str | None = None,
+        parent_envelope: Any = None,
         on_run_created: Callable[[str], None] | None = None,
         on_activity_event: Callable[[PresentationEvent], None] | None = None,
     ) -> tuple[str, str, list[str], str, str | None]:
-        """Execute a persistent Group Agent strictly through unified Core AgentRunner with Group Privacy Isolation."""
+        """Execute a persistent Group Agent strictly through unified Core AgentRunner with Group Privacy & Attenuation."""
         from packages.platform_core.application.agent_groups import GroupCapabilityProvider
         from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
         from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY
+        from packages.platform_core.domain.rbac import AuthorizationResolver
+        from packages.platform_core.domain.scope import (
+            ExecutionAuthContext,
+            ExecutionSource,
+            ResourceScope,
+        )
+
+        # Build server-trusted ResourceScope & attenuated EffectiveCapabilityEnvelope
+        proj_member = None
+        if group_scope == "project" or project_id:
+            if not project_id:
+                raise AuthorizationError("Project group execution missing project_id; fail-closed")
+            proj_member = self._tenancy.get_project_member(ctx, project_id, ctx.principal_id)
+            if proj_member is None:
+                raise AuthorizationError("Project membership revoked; cannot execute group agent in this project")
+            res_scope = ResourceScope.project(ctx.tenant_id, project_id)
+        elif group_scope == "personal":
+            res_scope = ResourceScope.personal(ctx.tenant_id, ctx.principal_id)
+        else:
+            res_scope = ResourceScope.organization(ctx.tenant_id)
+
+        org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
+        proj_pol = (
+            self._policy_service.get_project_policy(ctx, project_id)
+            if (self._policy_service is not None and project_id)
+            else None
+        )
+        exec_auth = ExecutionAuthContext(
+            tenant_id=ctx.tenant_id,
+            initiator_principal_id=initiator_principal_id or ctx.principal_id,
+            executor_principal_id=ctx.principal_id,
+            resource_scope=res_scope,
+            execution_source=ExecutionSource.GROUP,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            group_id=group_id,
+            parent_run_id=parent_run_id,
+            parent_envelope=parent_envelope,
+            permission_mode="allow",
+        )
+        envelope = AuthorizationResolver.resolve_effective_envelope(
+            ctx,
+            execution_ctx=exec_auth,
+            project_membership=proj_member,
+            org_policy=org_pol,
+            project_policy=proj_pol,
+            allowed_knowledge_space_ids=authorized_knowledge_space_ids,
+            allowed_connector_ids=authorized_connector_ids,
+        )
+        if (
+            envelope.allowed_model_ids is not None
+            and model_id
+            and model_id != "default"
+            and model_id not in envelope.allowed_model_ids
+        ):
+            raise AuthorizationError(f"Model '{model_id}' is not allowed by organization/project security policy")
+
+        # Intersect spaces & connectors with attenuated parent envelope (downstream NEVER widens upstream!)
+        if envelope.allowed_knowledge_space_ids is not None:
+            authorized_knowledge_space_ids = [
+                sid for sid in authorized_knowledge_space_ids if sid in envelope.allowed_knowledge_space_ids
+            ]
+        if envelope.allowed_connector_ids is not None:
+            authorized_connector_ids = [
+                cid for cid in authorized_connector_ids if cid in envelope.allowed_connector_ids
+            ]
 
         sandbox_dir = self._workspace_sandbox_root(ctx.tenant_id, f"grp_{group_id}_{agent_id}")
         agent_run_id = f"grun_{uuid.uuid4().hex[:20]}"
@@ -2040,9 +2165,9 @@ class AgentRunService:
                 db_thread_id = lane_branch.runtime_thread_id
         runtime_thread_id = f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
 
-        # Filter skills strictly: ONLY built-in skills or explicitly allowed tenant skills (NEVER personal private skills!)
+        # Filter skills strictly: ONLY built-in skills or explicitly allowed tenant/project skills (NEVER personal private skills!)
         if self._skill_service:
-            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=None)
+            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=project_id)
             all_pins = self._skill_service.materialize_pinned_skills(ctx, pin_map)
         else:
             all_pins = self._builtin_skills
@@ -2065,11 +2190,20 @@ class AgentRunService:
             permission_mode="allow",
             skill_pins=pins,
             memory_policy=GROUP_SAFE_MEMORY_POLICY,
+            scope_type=res_scope.scope_type.value,
+            project_id=project_id,
+            execution_source=ExecutionSource.GROUP.value,
+            initiator_principal_id=initiator_principal_id or ctx.principal_id,
+            agent_id=agent_id,
+            parent_run_id=parent_run_id,
+            blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
+            require_approval_tool_patterns=tuple(sorted(envelope.require_approval_tool_patterns)),
+            allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
         )
         model = self._models.build_model(
             model_id,
             ctx=ctx,
-            project_id=None,
+            project_id=project_id,
             session_id=runtime_thread_id,
             reasoning_effort="quick",
         )
@@ -2154,14 +2288,14 @@ class AgentRunService:
                 )
             )
 
-        # ONLY enable explicitly authorized organization connectors! NEVER personal connectors!
+        # ONLY enable explicitly authorized organization/project connectors! NEVER personal connectors!
         connector_providers: list[Any] = []
         if authorized_connector_ids and self._connector_service and self._resolve_context:
             allowed_conn_set = set(authorized_connector_ids)
             all_cp = build_connector_providers(
                 service=self._connector_service,
                 ctx=ctx,
-                project_id=None,
+                project_id=project_id,
                 resolve_context=self._resolve_context,
                 runs=self._runs,
                 audits=self._audits,
@@ -2191,7 +2325,7 @@ class AgentRunService:
                 WorkflowCapabilityProvider(
                     workflow_service=self._workflow_service,
                     workspace_id=workspace_id,
-                    project_id=None,
+                    project_id=project_id,
                     conversation_id=conversation_id,
                     branch_id=branch_id,
                     resolve_context=self._resolve_context,

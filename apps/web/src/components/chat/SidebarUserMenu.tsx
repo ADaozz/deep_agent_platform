@@ -22,16 +22,23 @@ import type { AuthSession, TenantSpace } from "@/lib/api";
 export interface SidebarUserMenuProps {
   session: AuthSession | null;
   spaceLabel?: string;
+  isOrgSpace?: boolean;
   onSwitchSpace?: (space: TenantSpace) => void;
   onCreateSpace?: (name: string) => Promise<void> | void;
   onOpenProfile?: () => void;
+  onOpenScopeManagement?: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenAbout: () => void;
   onLogout?: () => void;
 }
 
+function isPersonalTenantSpace(space: TenantSpace, index: number): boolean {
+  if (typeof space.is_personal === "boolean") return space.is_personal;
+  return index === 0 && (space.tenant_slug.startsWith("ws-") || space.tenant_name.endsWith("Workspace"));
+}
+
 function formatSpaceDisplayName(space: TenantSpace, index: number): string {
-  if (index === 0 && (space.tenant_slug.startsWith("ws-") || space.tenant_name.endsWith("Workspace"))) {
+  if (isPersonalTenantSpace(space, index)) {
     return "个人空间";
   }
   return space.tenant_name || "工作空间";
@@ -40,9 +47,11 @@ function formatSpaceDisplayName(space: TenantSpace, index: number): string {
 export function SidebarUserMenu({
   session,
   spaceLabel,
+  isOrgSpace,
   onSwitchSpace,
   onCreateSpace,
   onOpenProfile,
+  onOpenScopeManagement,
   onOpenSettings,
   onOpenAbout,
   onLogout,
@@ -168,7 +177,7 @@ export function SidebarUserMenu({
       <div className="max-h-56 space-y-0.5 overflow-y-auto">
         {renderedSpaces.map((sp, idx) => {
           const isCurrent = sp.tenant_id === session?.tenantId;
-          const isPersonal = idx === 0 && (sp.tenant_slug.startsWith("ws-") || sp.tenant_name.endsWith("Workspace"));
+          const isPersonal = isPersonalTenantSpace(sp, idx);
           const label = isPersonal ? "个人账户" : sp.tenant_name;
           return (
             <button
@@ -337,6 +346,21 @@ export function SidebarUserMenu({
             <SlidersHorizontal className="size-4 shrink-0 text-neutral-500 dark:text-neutral-300" />
             <span>个性化</span>
           </button>
+          {onOpenScopeManagement && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="sidebar-open-scope-management"
+              onClick={() => {
+                closeAll();
+                onOpenScopeManagement();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-white/10"
+            >
+              <Building2 className="size-4 shrink-0 text-neutral-500 dark:text-neutral-300" />
+              <span>{isOrgSpace ? "组织与项目设置" : "空间与权限设置"}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

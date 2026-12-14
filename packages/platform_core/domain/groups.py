@@ -149,6 +149,8 @@ class GroupRecord:
     created_by: str
     created_at: datetime
     updated_at: datetime
+    scope: str = "organization"
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)

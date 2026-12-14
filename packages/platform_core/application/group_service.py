@@ -67,6 +67,8 @@ class GroupService:
         files: Any = None,
         event_bus: Any = None,
         quota_check: Callable[[TenantContext, str], None] | None = None,
+        resource_links: Any = None,
+        policy_service: Any = None,
     ) -> None:
         self._repo = repo
         self._tenancy = tenancy
@@ -79,6 +81,8 @@ class GroupService:
         self._files = files
         self._event_bus = event_bus
         self._quota_check = quota_check
+        self._resource_links = resource_links
+        self._policy_service = policy_service
         self._turn_lock = threading.Lock()
         self._turn_handled_agents: dict[str, set[str]] = {}
         self._task_turn_token: dict[str, str] = {}
@@ -181,18 +185,34 @@ class GroupService:
         *,
         require_owner_or_admin: bool = False,
     ) -> tuple[GroupRecord, GroupMemberRecord]:
+        from packages.platform_core.domain.tenancy import ProjectRole
+
         group = self._repo.get_group(ctx, group_id)
         if group is None:
             raise ResourceNotFoundError(f"Group '{group_id}' not found")
         member = self._repo.get_member(ctx, group_id, ctx.principal_id)
         if member is None:
             raise AuthorizationError("You are not a member of this group")
-        if require_owner_or_admin and member.role != "owner" and ctx.role is not TenantRole.ORG_ADMIN:
-            raise AuthorizationError("Group management requires group owner or org_admin")
+        if require_owner_or_admin and member.role != "owner":
+            if group.scope == "project" and group.project_id:
+                pm = self._tenancy.get_project_member(ctx, group.project_id, ctx.principal_id)
+                if pm is None or pm.role not in {ProjectRole.PROJECT_OWNER, ProjectRole.PROJECT_ADMIN}:
+                    raise AuthorizationError("Project group management requires group owner or project admin/owner")
+            elif group.scope == "organization":
+                if not ctx.is_org_admin_or_owner:
+                    raise AuthorizationError("Group management requires group owner or org admin/owner")
+            else:
+                raise AuthorizationError("Personal group management requires group owner")
         return group, member
 
-    def _validate_org_knowledge_spaces(self, ctx: TenantContext, space_ids: Sequence[str]) -> list[str]:
-        """Privacy Gate (Section 11): ONLY `visibility='tenant'` spaces may enter a group. NEVER `base` or personal spaces."""
+    def _validate_org_knowledge_spaces(
+        self,
+        ctx: TenantContext,
+        space_ids: Sequence[str],
+        *,
+        project_id: str | None = None,
+    ) -> list[str]:
+        """Privacy Gate: ONLY `tenant` or matching `project` spaces may enter a group. NEVER `base` or personal spaces."""
         clean: list[str] = []
         if not space_ids:
             return clean
@@ -208,16 +228,27 @@ class GroupService:
             meta = visible_spaces.get(sid)
             if meta is None:
                 raise AuthorizationError(f"Knowledge space '{sid}' is not accessible in this organization")
-            if meta.get("visibility") != "tenant":
+            vis = meta.get("visibility")
+            if vis == "tenant":
+                pass
+            elif vis == "project" and project_id and meta.get("project_id") == project_id:
+                pass
+            else:
                 raise AuthorizationError(
-                    f"Personal knowledge space '{sid}' cannot be shared into a group; use an organization-shared space"
+                    f"Personal or unrelated knowledge space '{sid}' cannot be shared into this group"
                 )
             if sid not in clean:
                 clean.append(sid)
         return clean
 
-    def _validate_org_connectors(self, ctx: TenantContext, connector_ids: Sequence[str]) -> list[str]:
-        """Privacy Gate (Section 11): ONLY organization-scoped connectors may be attached to a group."""
+    def _validate_org_connectors(
+        self,
+        ctx: TenantContext,
+        connector_ids: Sequence[str],
+        *,
+        project_id: str | None = None,
+    ) -> list[str]:
+        """Privacy Gate: ONLY organization or matching project connectors may be attached to a group."""
         clean: list[str] = []
         if not connector_ids:
             return clean
@@ -230,23 +261,38 @@ class GroupService:
             inst = self._connectors._repo.get_installation(ctx, cid)
             if inst is None or inst.revoked_at is not None or not inst.enabled:
                 raise AuthorizationError(f"Connector '{cid}' is unavailable or revoked")
-            if str(inst.scope) != "organization":
+            inst_scope = str(inst.scope)
+            if inst_scope == "organization":
+                pass
+            elif inst_scope == "project" and project_id and inst.project_id == project_id:
+                pass
+            else:
                 raise AuthorizationError(
-                    f"Personal connector '{cid}' cannot be attached to a group; use an organization connector"
+                    f"Personal or unrelated connector '{cid}' cannot be attached to this group"
                 )
             if cid not in clean:
                 clean.append(cid)
         return clean
 
-    def _resolve_live_group_spaces(self, ctx: TenantContext, space_ids: Sequence[str]) -> list[str]:
-        """Re-check live authorization at execution time; drop any revoked or non-org spaces silently."""
+    def _resolve_live_group_spaces(
+        self,
+        ctx: TenantContext,
+        space_ids: Sequence[str],
+        *,
+        project_id: str | None = None,
+    ) -> list[str]:
+        """Re-check live authorization at execution time; drop any revoked or non-shared spaces silently."""
         if not space_ids or self._knowledge is None:
             return []
         visible = {s["space_id"]: s for s in self._knowledge.index.spaces(ctx)}
         out: list[str] = []
         for sid in space_ids:
             meta = visible.get(sid)
-            if meta and meta.get("visibility") == "tenant" and sid not in out:
+            if not meta or sid in out:
+                continue
+            if meta.get("visibility") == "tenant" or (
+                meta.get("visibility") == "project" and project_id and meta.get("project_id") == project_id
+            ):
                 out.append(sid)
         return out
 
@@ -291,6 +337,8 @@ class GroupService:
         name: str,
         workspace_id: str | None = None,
         description: str = "",
+        scope: str | None = None,
+        project_id: str | None = None,
         member_principal_ids: Sequence[str] = (),
         knowledge_space_ids: Sequence[str] = (),
         connector_ids: Sequence[str] = (),
@@ -299,18 +347,33 @@ class GroupService:
         max_delegation_depth: int = 2,
         token_budget: int = 120000,
     ) -> GroupRecord:
+        from packages.platform_core.domain.tenancy import ProjectRole
+
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("Group name is required")
-        ws_id = self._resolve_org_workspace(ctx, workspace_id)
-        safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids)
-        safe_connectors = self._validate_org_connectors(ctx, connector_ids)
+        clean_pid = project_id.strip() if project_id and project_id.strip() else None
+        resolved_scope = (scope or ("project" if clean_pid else "organization")).strip().lower()
+        if resolved_scope not in {"personal", "project", "organization"}:
+            raise ValueError("Group scope must be 'personal', 'project', or 'organization'")
+        if resolved_scope == "project":
+            if not clean_pid:
+                raise ValueError("Project-scoped group requires project_id")
+            proj = self._tenancy.require_project_access(ctx, clean_pid, minimum_role=ProjectRole.EDITOR)
+            ws_id = proj.workspace_id
+        else:
+            clean_pid = None
+            ws_id = self._resolve_org_workspace(ctx, workspace_id)
+
+        safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids, project_id=clean_pid)
+        safe_connectors = self._validate_org_connectors(ctx, connector_ids, project_id=clean_pid)
 
         # Reuse unified Conversation + Branch so group shares DAG, attachments, artifacts, citations!
         conv, default_branch = self._agent_runs.create_conversation(
             ctx,
             workspace_id=ws_id,
             title=f"群组 · {clean_name}",
+            project_id=clean_pid,
             memory_policy=GROUP_SAFE_MEMORY_POLICY,
         )
         now = datetime.now(UTC)
@@ -333,6 +396,8 @@ class GroupService:
             created_by=ctx.principal_id,
             created_at=now,
             updated_at=now,
+            scope=resolved_scope,
+            project_id=clean_pid,
         )
         created = self._repo.create_group(ctx, group)
         self._repo.add_member(
@@ -346,20 +411,26 @@ class GroupService:
             ),
         )
         for pid in member_principal_ids:
-            clean_pid = str(pid).strip()
-            if clean_pid and clean_pid != ctx.principal_id:
-                self._verify_tenant_member(ctx, clean_pid)
+            clean_member_pid = str(pid).strip()
+            if clean_member_pid and clean_member_pid != ctx.principal_id:
+                self._verify_tenant_member(ctx, clean_member_pid)
                 self._repo.add_member(
                     ctx,
                     GroupMemberRecord(
                         group_id=created.group_id,
                         tenant_id=ctx.tenant_id,
-                        principal_id=clean_pid,
+                        principal_id=clean_member_pid,
                         role="member",
                         joined_at=now,
                     ),
                 )
-        self._audit(ctx, "group.create", "group", created.group_id, {"name": created.name})
+        self._audit(
+            ctx,
+            "group.create",
+            "group",
+            created.group_id,
+            {"name": created.name, "scope": created.scope, "project_id": created.project_id},
+        )
         return created
 
     def _verify_tenant_member(self, ctx: TenantContext, principal_id: str) -> None:
@@ -367,11 +438,62 @@ class GroupService:
         if not any(m.principal_id == principal_id for m in members):
             raise AuthorizationError(f"Principal '{principal_id}' is not a member of this organization")
 
-    def list_groups(self, ctx: TenantContext, *, include_archived: bool = False) -> list[GroupRecord]:
-        return self._repo.list_groups_for_principal(ctx, include_archived=include_archived)
-
-    def list_group_summaries(self, ctx: TenantContext, *, include_archived: bool = False) -> list[dict[str, Any]]:
+    def list_groups(
+        self,
+        ctx: TenantContext,
+        *,
+        include_archived: bool = False,
+        project_id: str | None = None,
+        scope: str | None = None,
+    ) -> list[GroupRecord]:
         groups = self._repo.list_groups_for_principal(ctx, include_archived=include_archived)
+        if scope:
+            groups = [g for g in groups if g.scope == scope]
+        if project_id:
+            linked_ids: set[str] = set()
+            if self._resource_links is not None:
+                from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+                visible_actions = frozenset(
+                    {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
+                )
+                for lk in self._resource_links.list_links(
+                    ctx, resource_type=ResourceType.GROUP, target_project_id=project_id
+                ):
+                    if lk.granted_actions & visible_actions:
+                        linked_ids.add(lk.resource_id)
+            groups = [g for g in groups if g.project_id == project_id or g.group_id in linked_ids]
+        return groups
+
+    def list_group_summaries(
+        self,
+        ctx: TenantContext,
+        *,
+        include_archived: bool = False,
+        project_id: str | None = None,
+        scope: str | None = None,
+    ) -> list[dict[str, Any]]:
+        groups = self.list_groups(ctx, include_archived=include_archived, project_id=project_id, scope=scope)
+        proj_names: dict[str, str] = {}
+        try:
+            for p in self._tenancy.list_projects(ctx, include_archived=True):
+                proj_names[p.project_id] = p.name
+        except Exception:  # noqa: BLE001
+            pass
+        links_by_group: dict[str, list[str]] = {}
+        if self._resource_links is not None:
+            from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+            visible_actions = frozenset(
+                {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
+            )
+            try:
+                for lk in self._resource_links.list_links(ctx, resource_type=ResourceType.GROUP):
+                    if lk.granted_actions & visible_actions:
+                        links_by_group.setdefault(lk.resource_id, []).append(lk.target_project_id)
+            except Exception:  # noqa: BLE001
+                pass
+
         summaries: list[dict[str, Any]] = []
         for g in groups:
             members = self._repo.list_members(ctx, g.group_id)
@@ -406,9 +528,20 @@ class GroupService:
                 if t.updated_at and t.updated_at > last_activity_at:
                     last_activity_at = t.updated_at
 
+            linked_pids = sorted(set(links_by_group.get(g.group_id, [])))
             summaries.append(
                 {
                     "group": g,
+                    "scope": g.scope,
+                    "project_id": g.project_id,
+                    "project_name": proj_names.get(g.project_id, None) if g.project_id else None,
+                    "linked_project_ids": linked_pids,
+                    "linked_project_names": [proj_names.get(pid, pid) for pid in linked_pids],
+                    "execution_source_summary": (
+                        f"{len(running_tasks)} 个 Agent 执行中"
+                        if running_tasks
+                        else (f"最近任务：{tasks[0].status}" if tasks else "暂无执行记录")
+                    ),
                     "agent_count": len(enabled_agents),
                     "member_count": len(members),
                     "last_message_preview": last_preview,
@@ -1385,6 +1518,12 @@ class GroupService:
                 turn_kwargs["on_run_created"] = _on_run_created
             if "on_activity_event" in sig.parameters:
                 turn_kwargs["on_activity_event"] = _on_activity_event
+            if "project_id" in sig.parameters:
+                turn_kwargs["project_id"] = group.project_id
+            if "group_scope" in sig.parameters:
+                turn_kwargs["group_scope"] = group.scope
+            if "initiator_principal_id" in sig.parameters:
+                turn_kwargs["initiator_principal_id"] = task.initiator_principal_id
 
             turn_res = self._agent_runs.execute_group_agent_turn(ctx, **turn_kwargs)
             if len(turn_res) == 5:

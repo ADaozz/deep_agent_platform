@@ -14,7 +14,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 
 import { ListPagination } from "@/components/ui/list-pagination";
 import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
-import { type AuthSession, type GroupItem, groupsApi } from "@/lib/api";
+import { SelectMenu } from "@/components/ui/select-menu";
+import { type AuthSession, type GroupItem, type ProjectItem, groupsApi } from "@/lib/api";
 import {
   formatRelativeActivity,
   getListViewMemory,
@@ -31,16 +32,20 @@ function isForbiddenError(err: unknown): boolean {
 
 export function GroupsHomeView({
   session,
+  projects = [],
+  activeProjectId = null,
   pinnedGroupIds,
   onTogglePin,
   onSelectGroup,
   onCreateGroup,
 }: {
   session: AuthSession;
+  projects?: ProjectItem[];
+  activeProjectId?: string | null;
   pinnedGroupIds: readonly string[];
   onTogglePin: (groupId: string) => void;
   onSelectGroup: (groupId: string) => void;
-  onCreateGroup: () => void;
+  onCreateGroup: (context?: { scope?: "personal" | "project" | "organization"; projectId?: string | null }) => void;
 }) {
   const queryClient = useQueryClient();
   const memoryKey = `groups:${session.tenantId}:${session.principalId}`;
@@ -51,6 +56,9 @@ export function GroupsHomeView({
     initialMemory.filter === "pinned" || initialMemory.filter === "archived"
       ? initialMemory.filter
       : "all",
+  );
+  const [scopeFilter, setScopeFilter] = useState<string>(
+    activeProjectId ? `project:${activeProjectId}` : "all",
   );
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -63,6 +71,12 @@ export function GroupsHomeView({
   const renameInputRef = useRef<HTMLInputElement>(null);
   const restoredScrollRef = useRef(false);
 
+  const selectedProjectFilterId = scopeFilter.startsWith("project:")
+    ? scopeFilter.slice("project:".length)
+    : null;
+  const selectedScopeTypeFilter =
+    scopeFilter === "personal" || scopeFilter === "organization" ? scopeFilter : null;
+
   const {
     data: groups = [],
     isLoading,
@@ -70,8 +84,18 @@ export function GroupsHomeView({
     error,
     refetch,
   } = useQuery({
-    queryKey: ["groups-list-all", session.tenantId, session.principalId],
-    queryFn: () => groupsApi(session).list(true),
+    queryKey: [
+      "groups-list-all",
+      session.tenantId,
+      session.principalId,
+      selectedProjectFilterId ?? "all",
+      selectedScopeTypeFilter ?? "all",
+    ],
+    queryFn: () =>
+      groupsApi(session).list(true, {
+        project_id: selectedProjectFilterId,
+        scope: selectedScopeTypeFilter,
+      }),
     refetchInterval: 8000,
   });
 
@@ -132,7 +156,7 @@ export function GroupsHomeView({
 
   useEffect(() => {
     setPage(1);
-  }, [query, filter, pageSize]);
+  }, [query, filter, scopeFilter, pageSize]);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -223,7 +247,15 @@ export function GroupsHomeView({
           <button
             type="button"
             data-testid="groups-home-create-btn"
-            onClick={onCreateGroup}
+            onClick={() =>
+              onCreateGroup(
+                selectedProjectFilterId
+                  ? { scope: "project", projectId: selectedProjectFilterId }
+                  : selectedScopeTypeFilter
+                    ? { scope: selectedScopeTypeFilter, projectId: null }
+                    : undefined,
+              )
+            }
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-neutral-900 px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 dark:bg-neutral-100 dark:text-neutral-900"
           >
             <Plus className="size-4" />
@@ -231,28 +263,43 @@ export function GroupsHomeView({
           </button>
         </div>
 
-        {/* Search + Lightweight Filters */}
+        {/* Search + Scope/Project Filter + Lightweight Status Filters */}
         <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative flex-1 sm:max-w-sm">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索群聊名称或最近消息…"
-              aria-label="搜索群聊"
-              className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
-            )}
+          <div className="flex flex-1 flex-wrap items-center gap-2">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索群聊名称或最近消息…"
+                aria-label="搜索群聊"
+                className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="w-40 shrink-0" data-testid="groups-scope-filter">
+              <SelectMenu
+                ariaLabel="按作用域或项目筛选群聊"
+                value={scopeFilter}
+                onChange={setScopeFilter}
+                options={[
+                  { value: "all", label: "全部范围" },
+                  { value: "organization", label: "组织群聊" },
+                  { value: "personal", label: "个人群聊" },
+                  ...projects.map((p) => ({ value: `project:${p.project_id}`, label: `项目 · ${p.name}` })),
+                ]}
+              />
+            </div>
           </div>
 
           <div className="flex items-center gap-1 text-xs" role="tablist" aria-label="群聊筛选">
@@ -394,7 +441,7 @@ export function GroupsHomeView({
                       />
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           {isRenaming ? (
                             <input
                               ref={renameInputRef}
@@ -422,6 +469,28 @@ export function GroupsHomeView({
                               {group.name}
                             </span>
                           )}
+                          <span
+                            data-testid={`group-scope-badge-${group.group_id}`}
+                            className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            {group.scope === "project"
+                              ? `项目 · ${group.project_name || "未命名项目"}`
+                              : group.scope === "organization"
+                                ? "组织"
+                                : "个人"}
+                          </span>
+                          {(group.linked_project_names?.length ?? 0) > 0 && (
+                            <span
+                              data-testid={`group-linked-badge-${group.group_id}`}
+                              className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                              title={`关联至项目：${group.linked_project_names!.join("、")}`}
+                            >
+                              关联 {group.linked_project_names!.slice(0, 2).join("、")}
+                              {group.linked_project_names!.length > 2
+                                ? ` +${group.linked_project_names!.length - 2}`
+                                : ""}
+                            </span>
+                          )}
                           {runningCount > 0 && (
                             <span className="inline-flex shrink-0 items-center gap-1 text-xs text-sky-600 dark:text-sky-400">
                               <Loader2 className="size-3 animate-spin" />
@@ -433,7 +502,10 @@ export function GroupsHomeView({
                             </span>
                           )}
                         </div>
-                        <p className="mt-0.5 truncate text-xs text-muted-foreground">{excerpt}</p>
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                          {excerpt}
+                          {group.execution_source_summary ? ` · ${group.execution_source_summary}` : ""}
+                        </p>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-3">

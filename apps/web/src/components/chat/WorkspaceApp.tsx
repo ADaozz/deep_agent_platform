@@ -38,6 +38,11 @@ import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
 import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
 import { ProfileModal, type ProfileTab } from "@/features/profile/ProfileModal";
+import {
+  ScopeManagementModal,
+  type ScopeManagementModalProps,
+  type ScopeManagementTab,
+} from "@/features/management/ScopeManagementModal";
 import { SettingsModal, type AdvancedSubTab, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
 import { WorkflowCanvasDrawer } from "@/features/workflows/WorkflowCanvasDrawer";
 import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
@@ -455,28 +460,6 @@ export function WorkspaceApp() {
     [modal, queryClient, session, setSession],
   );
 
-  const openSettings = useCallback(
-    (opts?: { initialTab?: SettingsTab; initialExtensionsTab?: ExtensionsSubTab; initialAdvancedTab?: AdvancedSubTab }) => {
-      setNavOpen(false);
-      void modal.open(
-        SettingsModal,
-        {
-          session,
-          initialTab: opts?.initialTab,
-          initialExtensionsTab: opts?.initialExtensionsTab,
-          initialAdvancedTab: opts?.initialAdvancedTab,
-        onSettingsChange: (next: UserSettings) => {
-          setSavedDefaults(next);
-          if (!useWorkspaceStore.getState().activeConversationId) {
-            setDraftGlobalMemory(next.defaultGlobalMemory);
-            setPermissionMode(next.defaultPermissionMode);
-          }
-        },
-      },
-      { wide: true },
-    );
-  }, [modal, session, setPermissionMode]);
-
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
@@ -536,13 +519,76 @@ export function WorkspaceApp() {
     enabled: !!session,
   });
 
-  // Determine whether the active space is an Organization space (non-personal tenant slug/name).
+  // Determine whether the active space is an Organization space (using server is_personal flag when available).
   const isOrgSpace = useMemo(() => {
     if (!session) return false;
     const current = session.spaces?.find((s) => s.tenant_id === session.tenantId);
+    if (typeof current?.is_personal === "boolean") return !current.is_personal;
     const slug = (current?.tenant_slug ?? "").toLowerCase();
-    return slug.startsWith("org-") || (session.spaces?.length ?? 0) > 1 && !slug.startsWith("personal");
+    return slug.startsWith("org-") || ((session.spaces?.length ?? 0) > 1 && !slug.startsWith("ws-") && !slug.startsWith("personal"));
   }, [session]);
+
+  const openScopeManagement = useCallback(
+    (opts?: {
+      scopeType?: "organization" | "personal" | "project";
+      projectId?: string | null;
+      initialTab?: ScopeManagementTab;
+    }) => {
+      if (!session) return;
+      setNavOpen(false);
+      void modal.open<ScopeManagementModalProps, void>(
+        ScopeManagementModal,
+        {
+          session,
+          projects,
+          isOrgSpace,
+          initialScopeType: opts?.scopeType,
+          initialProjectId: opts?.projectId ?? null,
+          initialTab: opts?.initialTab,
+          onSelectGroup: (gid) => navigateTo({ kind: "group", groupId: gid }),
+          onSelectWorkflow: (wfId) => navigateTo({ kind: "workflow", workflowId: wfId, runId: null }),
+          onDataChanged: () => {
+            void refetchProjects();
+            void refetchGroups();
+            void refetchWorkflows();
+            void queryClient.invalidateQueries({ queryKey: ["groups-list-all"] });
+            void queryClient.invalidateQueries({ queryKey: ["workflows-list-all"] });
+          },
+          onTenantDeleted: () => {
+            window.localStorage.removeItem("dap.activeSpaceId");
+            window.location.reload();
+          },
+        },
+        { wide: true },
+      );
+    },
+    [isOrgSpace, modal, navigateTo, projects, queryClient, refetchGroups, refetchProjects, refetchWorkflows, session],
+  );
+
+  const openSettings = useCallback(
+    (opts?: { initialTab?: SettingsTab; initialExtensionsTab?: ExtensionsSubTab; initialAdvancedTab?: AdvancedSubTab }) => {
+      setNavOpen(false);
+      void modal.open(
+        SettingsModal,
+        {
+          session,
+          initialTab: opts?.initialTab,
+          initialExtensionsTab: opts?.initialExtensionsTab,
+          initialAdvancedTab: opts?.initialAdvancedTab,
+          onOpenScopeManagement: session ? () => openScopeManagement() : undefined,
+          onSettingsChange: (next: UserSettings) => {
+            setSavedDefaults(next);
+            if (!useWorkspaceStore.getState().activeConversationId) {
+              setDraftGlobalMemory(next.defaultGlobalMemory);
+              setPermissionMode(next.defaultPermissionMode);
+            }
+          },
+        },
+        { wide: true },
+      );
+    },
+    [modal, openScopeManagement, session, setPermissionMode],
+  );
 
   const activeProject: ProjectItem | null = useMemo(
     () => projects.find((p) => p.project_id === activeProjectId) ?? null,
@@ -584,27 +630,43 @@ export function WorkspaceApp() {
     setGroupDrawerOpen(true);
   }, [setInspectedArtifact, setInspectedCitation]);
 
-  const handleCreateGroup = useCallback(async () => {
-    if (!session) return;
-    setNavOpen(false);
-    const result = await modal.open(CreateGroupModal, { session });
-    if (!result) return;
-    const created = await groupsApi(session).create({ name: result.name });
-    if (result.teamId) {
-      await groupsApi(session).applyTeamPreset(created.group_id, result.teamId);
-    }
-    await Promise.all([
-      refetchGroups(),
-      queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId, session.principalId] }),
-    ]);
-    setActiveGroupId(created.group_id);
-    navigateTo({ kind: "group", groupId: created.group_id });
-    if (!result.teamId) {
-      openGroupDrawer();
-    } else {
-      setGroupDrawerOpen(false);
-    }
-  }, [modal, navigateTo, openGroupDrawer, queryClient, refetchGroups, session]);
+  const handleCreateGroup = useCallback(
+    async (context?: { scope?: "personal" | "project" | "organization"; projectId?: string | null }) => {
+      if (!session) return;
+      setNavOpen(false);
+      const inheritedProjectId = context?.projectId !== undefined ? context.projectId : activeProjectId;
+      const inheritedScope =
+        context?.scope ?? (inheritedProjectId ? "project" : isOrgSpace ? "organization" : "personal");
+      const result = await modal.open(CreateGroupModal, {
+        session,
+        projects,
+        isOrgSpace,
+        defaultScope: inheritedScope,
+        defaultProjectId: inheritedProjectId,
+      });
+      if (!result) return;
+      const created = await groupsApi(session).create({
+        name: result.name,
+        scope: result.scope,
+        project_id: result.scope === "project" ? result.projectId : null,
+      });
+      if (result.teamId) {
+        await groupsApi(session).applyTeamPreset(created.group_id, result.teamId);
+      }
+      await Promise.all([
+        refetchGroups(),
+        queryClient.invalidateQueries({ queryKey: ["groups-list-all"] }),
+      ]);
+      setActiveGroupId(created.group_id);
+      navigateTo({ kind: "group", groupId: created.group_id });
+      if (!result.teamId) {
+        openGroupDrawer();
+      } else {
+        setGroupDrawerOpen(false);
+      }
+    },
+    [activeProjectId, isOrgSpace, modal, navigateTo, openGroupDrawer, projects, queryClient, refetchGroups, session],
+  );
 
   const handleCreateProject = useCallback(async () => {
     if (!session) return;
@@ -1859,12 +1921,14 @@ export function WorkspaceApp() {
 
         <SidebarUserMenu
           session={session}
+          isOrgSpace={isOrgSpace}
           onSwitchSpace={(sp) => {
             setNavOpen(false);
             handleSwitchSpace(sp);
           }}
           onCreateSpace={handleCreateSpace}
           onOpenProfile={() => openProfile("profile")}
+          onOpenScopeManagement={() => openScopeManagement()}
           onOpenSettings={(tab) => {
             setNavOpen(false);
             openSettings(tab ? { initialTab: tab } : undefined);
@@ -1925,10 +1989,12 @@ export function WorkspaceApp() {
         {route.kind === "groups" && session ? (
           <GroupsHomeView
             session={session}
+            projects={projects}
+            activeProjectId={activeProjectId}
             pinnedGroupIds={navPrefs.pinnedGroupIds}
             onTogglePin={handleTogglePinGroup}
             onSelectGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
-            onCreateGroup={() => void handleCreateGroup()}
+            onCreateGroup={(ctx) => void handleCreateGroup(ctx)}
           />
         ) : route.kind === "group" && session ? (
           <GroupChatView
@@ -1951,6 +2017,8 @@ export function WorkspaceApp() {
         ) : route.kind === "workflows" && session ? (
           <WorkflowsHomeView
             session={session}
+            projects={projects}
+            activeProjectId={activeProjectId}
             pinnedWorkflowIds={navPrefs.pinnedWorkflowIds}
             onTogglePin={handleTogglePinWorkflow}
             onSelectWorkflow={(wfId, opts) => {
@@ -2682,6 +2750,10 @@ export function WorkspaceApp() {
           onProjectArchived={(pid) => {
             if (activeProjectId === pid) setActiveProjectId(null);
             void refetchProjects();
+          }}
+          onOpenProjectSettings={(pid) => {
+            setProjectDrawerId(null);
+            openScopeManagement({ scopeType: "project", projectId: pid, initialTab: "overview" });
           }}
         />
       )}

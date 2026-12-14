@@ -74,7 +74,7 @@ class LibraryFileService:
         source: str = "upload",
     ) -> StoredFile:
         workspace = self._check_workspace(ctx, workspace_id, write=True)
-        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and ctx.role is not TenantRole.ORG_ADMIN:
+        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and not ctx.is_org_admin_or_owner:
             raise AuthorizationError("Private knowledge requires a personal workspace")
         if isinstance(data, bytes):
             size = len(data)

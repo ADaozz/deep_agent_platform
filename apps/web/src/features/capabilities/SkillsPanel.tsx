@@ -17,9 +17,23 @@ description: 按规范整理发布说明并检查遗漏项
 2. 按影响范围分组输出简明结论。
 `;
 
-export function SkillsPanel({ session }: { session: AuthSession | null }) {
+export interface PanelScopeContext {
+  scopeType: "organization" | "personal" | "project";
+  projectId?: string | null;
+  canManage?: boolean;
+}
+
+export function SkillsPanel({
+  session,
+  scopeContext,
+}: {
+  session: AuthSession | null;
+  scopeContext?: PanelScopeContext;
+}) {
   const [mode, setMode] = useState<"none" | "zip" | "upload" | "git">("none");
-  const [scope, setScope] = useState<"personal" | "organization">("personal");
+  const [scope, setScope] = useState<"personal" | "project" | "organization">(
+    scopeContext?.scopeType ?? "personal",
+  );
   const [skillMd, setSkillMd] = useState(SAMPLE_SKILL_MD);
   const [repoUrl, setRepoUrl] = useState("");
   const [gitRef, setGitRef] = useState("");
@@ -30,11 +44,29 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
   const [feedback, setFeedback] = useState<string | null>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
 
-  const { data: skills = [], isLoading, refetch } = useQuery({
-    queryKey: ["skills", session?.tenantId],
-    queryFn: () => skillsApi(session!).list(),
+  const effectiveScope: "personal" | "project" | "organization" = scopeContext?.scopeType ?? scope;
+  const effectiveProjectId = scopeContext?.scopeType === "project" ? (scopeContext.projectId ?? null) : null;
+  const canManage = scopeContext?.canManage ?? true;
+
+  const { data: rawSkills = [], isLoading, refetch } = useQuery({
+    queryKey: ["skills", session?.tenantId, scopeContext?.scopeType ?? "all", effectiveProjectId ?? "none"],
+    queryFn: () =>
+      skillsApi(session!).list(
+        scopeContext
+          ? { scope: scopeContext.scopeType, project_id: effectiveProjectId }
+          : undefined,
+      ),
     enabled: !!session,
   });
+
+  const skills = scopeContext
+    ? rawSkills.filter((s) => {
+        if (scopeContext.scopeType === "project") {
+          return s.scope === "project" && s.project_id === effectiveProjectId;
+        }
+        return s.scope === scopeContext.scopeType;
+      })
+    : rawSkills;
 
   if (!session) return <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>;
 
@@ -52,7 +84,11 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await skillsApi(session).upload({ scope, files: { "SKILL.md": skillMd } });
+      const res = await skillsApi(session).upload({
+        scope: effectiveScope,
+        project_id: effectiveProjectId,
+        files: { "SKILL.md": skillMd },
+      });
       setMode("none");
       await refetch();
       await autoSandboxVerify(res.skill.skill_id, `技能「${res.skill.name}」`);
@@ -68,7 +104,7 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await skillsApi(session).importZip(file, scope);
+      const res = await skillsApi(session).importZip(file, effectiveScope, effectiveProjectId);
       setMode("none");
       await refetch();
       await autoSandboxVerify(res.skill.skill_id, `技能「${res.skill.name}」`);
@@ -85,7 +121,8 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
     setFeedback(null);
     try {
       const res = await skillsApi(session).importGit({
-        scope,
+        scope: effectiveScope,
+        project_id: effectiveProjectId,
         repo_url: repoUrl.trim(),
         ref: gitRef.trim(),
         subpath: subpath.trim(),
@@ -140,32 +177,34 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
     <div className="min-w-0 space-y-3" data-testid="skills-panel">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">启用后的技能会由助手按任务自动识别使用</div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setMode(mode === "zip" ? "none" : "zip")}
-            className="inline-flex items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
-          >
-            <FileArchive className="size-3.5" />
-            导入技能包
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode(mode === "upload" ? "none" : "upload")}
-            className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
-          >
-            <Upload className="size-3.5" />
-            编写规范
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode(mode === "git" ? "none" : "git")}
-            className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
-          >
-            <GitBranch className="size-3.5" />
-            Git
-          </button>
-        </div>
+        {canManage && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMode(mode === "zip" ? "none" : "zip")}
+              className="inline-flex items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
+            >
+              <FileArchive className="size-3.5" />
+              导入技能包
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode(mode === "upload" ? "none" : "upload")}
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
+            >
+              <Upload className="size-3.5" />
+              编写规范
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode(mode === "git" ? "none" : "git")}
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
+            >
+              <GitBranch className="size-3.5" />
+              Git
+            </button>
+          </div>
+        )}
       </div>
 
       {feedback && (
@@ -174,23 +213,33 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
         </div>
       )}
 
-      {mode !== "none" && (
+      {canManage && mode !== "none" && (
         <div className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium">
               {mode === "zip" ? "导入 ZIP 技能包" : mode === "upload" ? "编写技能说明" : "从 Git 固定版本导入"}
             </span>
-            <div className="flex shrink-0 justify-end">
-              <SelectMenu
-                ariaLabel="技能作用域"
-                value={scope}
-                onChange={(v) => setScope(v as "personal" | "organization")}
-                options={[
-                  { value: "personal", label: "仅本人" },
-                  { value: "organization", label: "组织共享" },
-                ]}
-              />
-            </div>
+            {!scopeContext ? (
+              <div className="flex shrink-0 justify-end">
+                <SelectMenu
+                  ariaLabel="技能作用域"
+                  value={scope}
+                  onChange={(v) => setScope(v as "personal" | "organization")}
+                  options={[
+                    { value: "personal", label: "仅本人" },
+                    { value: "organization", label: "组织共享" },
+                  ]}
+                />
+              </div>
+            ) : (
+              <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                {scopeContext.scopeType === "organization"
+                  ? "组织作用域"
+                  : scopeContext.scopeType === "project"
+                    ? "项目作用域"
+                    : "个人作用域"}
+              </span>
+            )}
           </div>
 
           {mode === "zip" && (
@@ -268,6 +317,10 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
 
       {isLoading ? (
         <div className="py-6 text-center text-xs text-muted-foreground">加载中...</div>
+      ) : skills.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+          当前作用域暂无技能
+        </div>
       ) : (
         <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
           {skills.map((skill) => {
@@ -280,12 +333,18 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
                       <Boxes className="size-3.5 shrink-0 text-muted-foreground" />
                       <span className="truncate text-sm font-medium">{skill.name}</span>
                       <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {skill.scope === "builtin" ? "内置" : skill.scope === "organization" ? "组织" : "个人"}
+                        {skill.scope === "builtin"
+                          ? "内置"
+                          : skill.scope === "organization"
+                            ? "组织"
+                            : skill.scope === "project"
+                              ? "项目"
+                              : "个人"}
                       </span>
                     </div>
                     <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{skill.description}</div>
                   </div>
-                  {skill.scope !== "builtin" && (
+                  {skill.scope !== "builtin" && canManage && (
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"

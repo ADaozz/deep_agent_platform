@@ -29,6 +29,8 @@ from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
 from packages.platform_core.adapters.postgres.model_configs import PostgresModelConfigRepository
+from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
+from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
 from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresArtifactRepository,
     PostgresConversationRepository,
@@ -53,6 +55,7 @@ from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
 from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch, TemporalWorkflowDispatch
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.browser_session_service import BrowserSessionService
 from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
@@ -61,6 +64,8 @@ from packages.platform_core.application.identity_service import IdentityService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
 from packages.platform_core.application.model_catalog_service import ModelCatalogService
+from packages.platform_core.application.policy_service import PolicyService
+from packages.platform_core.application.resource_link_service import ResourceLinkService
 from packages.platform_core.application.quota_service import QuotaService
 from packages.platform_core.application.rag import HybridQA
 from packages.platform_core.application.skill_builder_service import SkillBuilderService
@@ -96,11 +101,14 @@ class PlatformContainer:
     thread_registry: PostgresRuntimeThreadRegistry
     identity_service: IdentityService
     tenancy_service: TenancyService
+    policy_service: PolicyService
+    resource_link_service: ResourceLinkService
     storage_service: TenantStorageService
     vault_service: CredentialVaultService
     model_catalog_service: ModelCatalogService
     skill_service: SkillService
     connector_service: ConnectorService
+    browser_session_service: BrowserSessionService
     cache_service: TenantCacheService
     file_service: LibraryFileService
     knowledge_service: KnowledgeService
@@ -210,9 +218,21 @@ def build_container(
             toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
             sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
 
-    tenancy = TenancyService(tenants=tenants, workspaces=workspaces, projects=projects, audits=audits)
+    policy_service = PolicyService(repo=PostgresPolicyRepository(db), projects=projects, audits=audits)
+    tenancy = TenancyService(
+        tenants=tenants,
+        workspaces=workspaces,
+        projects=projects,
+        audits=audits,
+        policy_service=policy_service,
+    )
+    resource_link_service = ResourceLinkService(
+        repo=PostgresResourceLinkRepository(db), tenancy=tenancy, audits=audits
+    )
     identity = IdentityService(token_verifier=verifier, principals=principals, tenants=tenants)
-    vault_service = CredentialVaultService(credentials=credentials, vault=vault_adapter, audits=audits)
+    vault_service = CredentialVaultService(
+        credentials=credentials, vault=vault_adapter, audits=audits, tenancy=tenancy
+    )
     model_catalog_service = ModelCatalogService(
         repo=PostgresModelConfigRepository(db),
         vault_service=vault_service,
@@ -243,6 +263,7 @@ def build_container(
         builtin_skills=builtin_skills,
         tenancy=tenancy,
         audits=audits,
+        resource_links=resource_link_service,
     )
     connector_service = ConnectorService(
         repo=PostgresConnectorRepository(db),
@@ -250,8 +271,16 @@ def build_container(
         vault_port=vault_adapter,
         tenancy=tenancy,
         audits=audits,
+        policy_service=policy_service,
+        resource_links=resource_link_service,
         allow_stdio_exec=allow_stdio_mcp,
     )
+    browser_session_service = BrowserSessionService(
+        vault_service=vault_service,
+        connector_service=connector_service,
+        audits=audits,
+    )
+    connector_service.set_browser_session_service(browser_session_service)
     agent_run_service = AgentRunService(
         knowledge=knowledge,
         memory_service=memory_service,
@@ -280,6 +309,7 @@ def build_container(
         archive_sink_factory=lambda ctx: PostgresArchiveSink(db, ctx),
         lease_provider_factory=_make_lease_provider,
         branch_convergences=PostgresBranchConvergenceRepository(db),
+        policy_service=policy_service,
     )
 
     workflow_service = WorkflowService(
@@ -293,6 +323,8 @@ def build_container(
         connector_service=connector_service,
         resolve_context=identity.worker_context,
         dispatch_workflow=TemporalWorkflowDispatch(cfg.temporal_target, cfg.agent_queue),
+        policy_service=policy_service,
+        resource_links=resource_link_service,
     )
     agent_run_service.set_workflow_service(workflow_service)
 
@@ -309,6 +341,8 @@ def build_container(
         files=file_service,
         event_bus=event_bus,
         quota_check=quota_service.enforce,
+        resource_links=resource_link_service,
+        policy_service=policy_service,
     )
     skill_builder_service = SkillBuilderService(
         skill_service=skill_service,
@@ -329,11 +363,14 @@ def build_container(
         thread_registry=thread_registry,
         identity_service=identity,
         tenancy_service=tenancy,
+        policy_service=policy_service,
+        resource_link_service=resource_link_service,
         storage_service=TenantStorageService(storage=s3_adapter, workspaces=workspaces, audits=audits),
         vault_service=vault_service,
         model_catalog_service=model_catalog_service,
         skill_service=skill_service,
         connector_service=connector_service,
+        browser_session_service=browser_session_service,
         cache_service=TenantCacheService(cache=redis_adapter),
         knowledge_service=knowledge,
         memory_service=memory_service,

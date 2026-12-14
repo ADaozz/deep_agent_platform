@@ -24,10 +24,20 @@ function autoSlug(displayName: string): string {
   return `svc_${Date.now().toString(36).slice(-6)}`;
 }
 
-export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
+import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
+
+export function ConnectorsPanel({
+  session,
+  scopeContext,
+}: {
+  session: AuthSession | null;
+  scopeContext?: PanelScopeContext;
+}) {
   const [creating, setCreating] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [scope, setScope] = useState<"personal" | "organization">("personal");
+  const [scope, setScope] = useState<"personal" | "project" | "organization">(
+    scopeContext?.scopeType ?? "personal",
+  );
   const [slug, setSlug] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [description, setDescription] = useState("");
@@ -43,11 +53,24 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const { data: bundles = [], isLoading, refetch } = useQuery({
+  const effectiveScope: "personal" | "project" | "organization" = scopeContext?.scopeType ?? scope;
+  const effectiveProjectId = scopeContext?.scopeType === "project" ? (scopeContext.projectId ?? null) : null;
+  const canManage = scopeContext?.canManage ?? true;
+
+  const { data: rawBundles = [], isLoading, refetch } = useQuery({
     queryKey: ["connectors", session?.tenantId],
     queryFn: () => connectorsApi(session!).listInstallations(),
     enabled: !!session,
   });
+
+  const bundles = scopeContext
+    ? rawBundles.filter((b) => {
+        if (scopeContext.scopeType === "project") {
+          return b.installation.scope === "project" && b.installation.project_id === effectiveProjectId;
+        }
+        return b.installation.scope === scopeContext.scopeType;
+      })
+    : rawBundles;
 
   if (!session) return <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>;
 
@@ -57,7 +80,8 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
     setFeedback(null);
     try {
       const def = await connectorsApi(session).createDefinition({
-        scope,
+        scope: effectiveScope,
+        project_id: effectiveProjectId,
         slug: slug.trim() || autoSlug(displayName.trim()),
         display_name: displayName.trim(),
         description: description.trim(),
@@ -67,10 +91,15 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
         auth_type: authType,
       });
       const effectiveMode: ConnectorInstallationItem["auth_mode"] =
-        authType === "none" ? "none" : scope === "organization" ? "member_personal" : "personal_secret";
+        authType === "none"
+          ? "none"
+          : effectiveScope === "organization" || effectiveScope === "project"
+            ? "member_personal"
+            : "personal_secret";
       const inst = await connectorsApi(session).createInstallation({
         definition_id: def.definition_id,
-        scope,
+        scope: effectiveScope,
+        project_id: effectiveProjectId,
         auth_mode: effectiveMode,
       });
       if (initialToken.trim() && authType !== "none") {
@@ -172,14 +201,16 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
     <div className="space-y-3" data-testid="connectors-panel">
       <div className="flex items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">连接外部服务后，助手仅在任务需要时按需调用</div>
-        <button
-          type="button"
-          onClick={() => setCreating((v) => !v)}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
-        >
-          <Plus className="size-3.5" />
-          {creating ? "取消" : "添加服务"}
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => setCreating((v) => !v)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
+          >
+            <Plus className="size-3.5" />
+            {creating ? "取消" : "添加服务"}
+          </button>
+        )}
       </div>
 
       {feedback && (
@@ -188,7 +219,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
         </div>
       )}
 
-      {creating && (
+      {canManage && creating && (
         <form onSubmit={handleCreate} className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <input
@@ -256,16 +287,18 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
           </button>
 
           {showAdvanced && (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <SelectMenu
-                ariaLabel="作用域"
-                value={scope}
-                onChange={(v) => setScope(v as "personal" | "organization")}
-                options={[
-                  { value: "personal", label: "仅本人" },
-                  { value: "organization", label: "组织安装" },
-                ]}
-              />
+            <div className={`grid grid-cols-1 gap-2 ${scopeContext ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+              {!scopeContext && (
+                <SelectMenu
+                  ariaLabel="作用域"
+                  value={scope}
+                  onChange={(v) => setScope(v as "personal" | "organization")}
+                  options={[
+                    { value: "personal", label: "仅本人" },
+                    { value: "organization", label: "组织安装" },
+                  ]}
+                />
+              )}
               <SelectMenu
                 ariaLabel="连接协议"
                 value={transport}
@@ -316,7 +349,7 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                       <Plug className="size-3.5 shrink-0 text-muted-foreground" />
                       <span className="truncate text-sm font-medium">{defn.display_name}</span>
                       <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {inst.scope === "organization" ? "组织" : "个人"}
+                        {inst.scope === "organization" ? "组织" : inst.scope === "project" ? "项目" : "个人"}
                       </span>
                       {connected && (
                         <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
@@ -402,14 +435,16 @@ export function ConnectorsPanel({ session }: { session: AuthSession | null }) {
                       )}
                       测试
                     </button>
-                    <button
-                      type="button"
-                      aria-label={`移除 ${defn.display_name}`}
-                      onClick={() => void handleRevokeInstall(inst.installation_id)}
-                      className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                    >
-                      <Trash2 className="size-3.5" />
-                    </button>
+                    {canManage && (
+                      <button
+                        type="button"
+                        aria-label={`移除 ${defn.display_name}`}
+                        onClick={() => void handleRevokeInstall(inst.installation_id)}
+                        className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 

@@ -39,8 +39,8 @@ class QuotaService:
         max_knowledge_spaces: int | None = None,
         daily_connector_calls: int | None = None,
     ) -> Any:
-        if ctx.role is not TenantRole.ORG_ADMIN:
-            raise AuthorizationError("Updating tenant or user quotas requires org_admin")
+        if not ctx.is_org_admin_or_owner:
+            raise AuthorizationError("Updating tenant or user quotas requires org_owner or org_admin")
         current = self._repo.get_effective_policy(ctx, principal_id=principal_id)
         updated = type(current)(
             tenant_id=ctx.tenant_id,

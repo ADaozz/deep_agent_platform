@@ -19,6 +19,7 @@ from packages.platform_core.domain.tenancy import TenantContext
 class ConnectorTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
     STDIO = "stdio"
+    HTTP_SESSION = "http_session"
 
 
 class ConnectorAuthType(StrEnum):
@@ -26,10 +27,12 @@ class ConnectorAuthType(StrEnum):
     API_KEY = "api_key"
     BEARER = "bearer"
     OAUTH = "oauth"
+    BROWSER_SESSION = "browser_session"
 
 
 class ConnectorScope(StrEnum):
     PERSONAL = "personal"
+    PROJECT = "project"
     ORGANIZATION = "organization"
 
 
@@ -69,6 +72,7 @@ class ConnectorDefinition:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,11 @@ class ConnectorInstallation:
     last_test_error: str | None
     created_at: datetime
     updated_at: datetime
+    tool_policies: dict[str, str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.tool_policies is None:
+            object.__setattr__(self, "tool_policies", {})
 
 
 @dataclass(frozen=True)
@@ -125,13 +134,13 @@ class ConnectorGrant:
 
 
 _DEF_COLS = (
-    "definition_id, tenant_id, owner_principal_id, scope, slug, display_name, description, "
+    "definition_id, tenant_id, owner_principal_id, scope, project_id, slug, display_name, description, "
     "transport, endpoint_url, stdio_command, stdio_args, stdio_env_allowlist, "
     "auth_type, api_key_header, oauth_config, enabled, deleted_at, created_at, updated_at"
 )
 _INST_COLS = (
     "installation_id, tenant_id, definition_id, owner_principal_id, scope, project_id, "
-    "auth_mode, service_credential_id, enabled, revoked_at, cached_tools, "
+    "auth_mode, service_credential_id, tool_policies, enabled, revoked_at, cached_tools, "
     "last_tested_at, last_test_status, last_test_error, created_at, updated_at"
 )
 _CONN_COLS = (
@@ -150,6 +159,7 @@ def _to_def(row: Mapping[str, Any]) -> ConnectorDefinition:
         tenant_id=str(row["tenant_id"]),
         owner_principal_id=str(row["owner_principal_id"]),
         scope=ConnectorScope(str(row["scope"])),
+        project_id=row.get("project_id"),
         slug=str(row["slug"]),
         display_name=str(row["display_name"]),
         description=str(row["description"] or ""),
@@ -179,6 +189,7 @@ def _to_inst(row: Mapping[str, Any]) -> ConnectorInstallation:
         project_id=row["project_id"],
         auth_mode=ConnectorAuthMode(str(row["auth_mode"])),
         service_credential_id=row["service_credential_id"],
+        tool_policies={str(k): str(v) for k, v in (row.get("tool_policies") or {}).items()},
         enabled=bool(row["enabled"]),
         revoked_at=row["revoked_at"],
         cached_tools=tuple(dict(t) for t in raw_tools if isinstance(t, Mapping)),
@@ -238,6 +249,7 @@ class PostgresConnectorRepository:
         ctx: TenantContext,
         *,
         scope: ConnectorScope,
+        project_id: str | None = None,
         slug: str,
         display_name: str,
         description: str,
@@ -252,16 +264,17 @@ class PostgresConnectorRepository:
         enabled: bool = True,
     ) -> ConnectorDefinition:
         def_id = f"cdef_{uuid.uuid4().hex[:20]}"
+        clean_pid = project_id.strip() if scope is ConnectorScope.PROJECT and project_id else None
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(
                     f"""
                     INSERT INTO capability.connector_definitions (
-                        definition_id, tenant_id, owner_principal_id, scope, slug, display_name,
+                        definition_id, tenant_id, owner_principal_id, scope, project_id, slug, display_name,
                         description, transport, endpoint_url, stdio_command, stdio_args,
                         stdio_env_allowlist, auth_type, api_key_header, oauth_config, enabled
                     ) VALUES (
-                        :did, :tid, :owner, :scope, :slug, :dname,
+                        :did, :tid, :owner, :scope, :pid, :slug, :dname,
                         :desc, :transport, :url, :cmd, :args,
                         :env_allow, :atype, :header, CAST(:oauth AS jsonb), :enabled
                     )
@@ -273,6 +286,7 @@ class PostgresConnectorRepository:
                     "tid": ctx.tenant_id,
                     "owner": ctx.principal_id,
                     "scope": scope.value,
+                    "pid": clean_pid,
                     "slug": slug,
                     "dname": display_name,
                     "desc": description,
@@ -387,6 +401,7 @@ class PostgresConnectorRepository:
         auth_mode: ConnectorAuthMode | None = None,
         service_credential_id: str | None = None,
         clear_service_credential: bool = False,
+        tool_policies: Mapping[str, str] | None = None,
     ) -> ConnectorInstallation | None:
         sets: list[str] = ["updated_at = NOW()"]
         params: dict[str, Any] = {"iid": installation_id}
@@ -401,6 +416,9 @@ class PostgresConnectorRepository:
         elif service_credential_id is not None:
             sets.append("service_credential_id = :scred")
             params["scred"] = service_credential_id
+        if tool_policies is not None:
+            sets.append("tool_policies = CAST(:tpol AS jsonb)")
+            params["tpol"] = json.dumps(dict(tool_policies), ensure_ascii=False)
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(

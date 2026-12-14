@@ -155,6 +155,8 @@ class ConnectorService:
         vault_port: CredentialVaultPort,
         tenancy: TenancyService | None = None,
         audits: AuditRepository | None = None,
+        policy_service: Any = None,
+        resource_links: Any = None,
         allow_stdio_exec: bool = False,
         connect_timeout: float = 15.0,
         call_timeout: float = 30.0,
@@ -164,9 +166,31 @@ class ConnectorService:
         self._vault_port = vault_port
         self._tenancy = tenancy
         self._audits = audits
+        self._policy_service = policy_service
+        self._resource_links = resource_links
+        self._browser_session_service: Any = None
         self._allow_stdio_exec = allow_stdio_exec
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
+
+    def set_browser_session_service(self, browser_session_service: Any) -> None:
+        self._browser_session_service = browser_session_service
+
+    def mark_connection_status(
+        self,
+        ctx: TenantContext,
+        connection_id: str,
+        *,
+        status: ConnectionStatus,
+    ) -> None:
+        self._repo.update_connection_status(ctx, connection_id, status=status)
+
+    def _effective_policy(self, ctx: TenantContext, project_id: str | None = None) -> Any:
+        if self._policy_service is not None:
+            return self._policy_service.get_effective_policy(ctx, project_id=project_id)
+        from packages.platform_core.domain.scope import SecurityPolicy, merge_policies
+
+        return merge_policies(SecurityPolicy.default_org(ctx.tenant_id))
 
     def _audit(
         self,
@@ -195,8 +219,16 @@ class ConnectorService:
 
     @staticmethod
     def _require_org_admin(ctx: TenantContext, message: str) -> None:
-        if ctx.role is not TenantRole.ORG_ADMIN:
+        if not ctx.is_org_admin_or_owner:
             raise AuthorizationError(message)
+
+    def _require_project_connector_admin(self, ctx: TenantContext, project_id: str | None) -> str:
+        if not project_id or not project_id.strip():
+            raise ValueError("Project-scoped connector requires project_id")
+        clean_pid = project_id.strip()
+        if self._tenancy is not None:
+            self._tenancy.require_project_access(ctx, clean_pid, minimum_role=ProjectRole.PROJECT_ADMIN)
+        return clean_pid
 
     # ------------------------------------------------------------------
     # 1. Definitions
@@ -207,6 +239,7 @@ class ConnectorService:
         ctx: TenantContext,
         *,
         scope: ConnectorScope,
+        project_id: str | None = None,
         slug: str,
         display_name: str,
         description: str = "",
@@ -219,8 +252,21 @@ class ConnectorService:
         api_key_header: str = "X-API-Key",
         oauth_config: Mapping[str, Any] | None = None,
     ) -> ConnectorDefinition:
+        clean_pid: str | None = None
+        if transport is ConnectorTransport.HTTP_SESSION or auth_type is ConnectorAuthType.BROWSER_SESSION:
+            if scope is not ConnectorScope.PERSONAL:
+                raise AuthorizationError(
+                    "Browser session / HTTP session connectors are strictly restricted to personal scope "
+                    "and cannot be shared with organizations or projects"
+                )
         if scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can create organization connectors")
+            self._require_org_admin(ctx, "Only organization admins or owners can create organization connectors")
+        elif scope is ConnectorScope.PROJECT:
+            clean_pid = self._require_project_connector_admin(ctx, project_id)
+        else:
+            eff_policy = self._effective_policy(ctx)
+            if not eff_policy.allow_personal_connectors:
+                raise AuthorizationError("Personal connectors are disabled by organization security policy")
         clean_slug = slug.strip()
         if not valid_server_name(clean_slug):
             raise ValueError("Connector slug must start with a letter and contain only letters, digits, '_' or '-' (no '__')")
@@ -232,7 +278,7 @@ class ConnectorService:
         clean_cmd: str | None = None
         clean_args: list[str] = []
         clean_env: list[str] = []
-        if transport is ConnectorTransport.STREAMABLE_HTTP:
+        if transport in {ConnectorTransport.STREAMABLE_HTTP, ConnectorTransport.HTTP_SESSION}:
             clean_url = validate_outbound_http_url(
                 endpoint_url or "", purpose="Connector endpoint_url", allow_query=True
             )
@@ -268,6 +314,7 @@ class ConnectorService:
         created = self._repo.create_definition(
             ctx,
             scope=scope,
+            project_id=clean_pid,
             slug=clean_slug,
             display_name=clean_name,
             description=description.strip(),
@@ -280,7 +327,7 @@ class ConnectorService:
             api_key_header=clean_header,
             oauth_config=oauth_cfg,
         )
-        self._audit(ctx, "connector.definition.create", "connector_definition", created.definition_id, metadata={"slug": clean_slug, "transport": transport.value})
+        self._audit(ctx, "connector.definition.create", "connector_definition", created.definition_id, metadata={"slug": clean_slug, "transport": transport.value, "scope": scope.value, "project_id": clean_pid})
         return created
 
     def list_definitions(self, ctx: TenantContext) -> list[ConnectorDefinition]:
@@ -291,7 +338,9 @@ class ConnectorService:
         if existing is None:
             return False
         if existing.scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can delete organization connectors")
+            self._require_org_admin(ctx, "Only organization admins or owners can delete organization connectors")
+        elif existing.scope is ConnectorScope.PROJECT:
+            self._require_project_connector_admin(ctx, existing.project_id)
         elif existing.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot delete another user's connector definition")
         deleted = self._repo.delete_definition(ctx, definition_id)
@@ -316,12 +365,22 @@ class ConnectorService:
         defn = self._repo.get_definition(ctx, definition_id)
         if defn is None:
             raise ResourceNotFoundError(f"Connector definition '{definition_id}' not found")
+        if defn.transport is ConnectorTransport.HTTP_SESSION or defn.auth_type is ConnectorAuthType.BROWSER_SESSION:
+            if scope is not ConnectorScope.PERSONAL:
+                raise AuthorizationError(
+                    "Browser session / HTTP session connectors can only be installed in personal scope"
+                )
+        clean_pid = project_id.strip() if project_id and project_id.strip() else None
         if scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can install organization connectors")
+            self._require_org_admin(ctx, "Only organization admins or owners can install organization connectors")
             if defn.scope is ConnectorScope.PERSONAL:
                 raise AuthorizationError("Cannot install a personal connector definition at organization scope")
-        if project_id and self._tenancy is not None:
-            self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        elif scope is ConnectorScope.PROJECT:
+            clean_pid = self._require_project_connector_admin(ctx, clean_pid)
+            if defn.scope is ConnectorScope.PERSONAL:
+                raise AuthorizationError("Cannot install a personal connector definition at project scope")
+        elif clean_pid and self._tenancy is not None:
+            self._tenancy.require_project_access(ctx, clean_pid, minimum_role=ProjectRole.PROJECT_ADMIN)
 
         if auth_mode is None:
             if defn.auth_type is ConnectorAuthType.NONE:
@@ -336,7 +395,12 @@ class ConnectorService:
             eff_mode = auth_mode
 
         if eff_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
-            self._require_org_admin(ctx, "Only organization admins can configure organization service identity")
+            if scope is ConnectorScope.ORGANIZATION:
+                self._require_org_admin(ctx, "Only organization admins or owners can configure organization service identity")
+            elif scope is ConnectorScope.PROJECT:
+                self._require_project_connector_admin(ctx, clean_pid)
+            else:
+                raise AuthorizationError("Personal connector installations cannot use org_service_identity")
             if not service_credential_id:
                 raise ValueError("org_service_identity requires service_credential_id")
             self._vault_service.authorize_binding(ctx, service_credential_id)
@@ -348,7 +412,7 @@ class ConnectorService:
             ctx,
             definition_id=definition_id,
             scope=scope,
-            project_id=project_id,
+            project_id=clean_pid,
             auth_mode=eff_mode,
             service_credential_id=service_credential_id if eff_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY else None,
         )
@@ -385,15 +449,27 @@ class ConnectorService:
         installation_id: str,
         *,
         enabled: bool | None = None,
+        tool_policies: Mapping[str, str] | None = None,
     ) -> ConnectorInstallation:
         inst = self._repo.get_installation(ctx, installation_id)
         if inst is None or inst.revoked_at is not None:
             raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
         if inst.scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can modify organization installations")
+            self._require_org_admin(ctx, "Only organization admins or owners can modify organization installations")
+        elif inst.scope is ConnectorScope.PROJECT:
+            self._require_project_connector_admin(ctx, inst.project_id)
         elif inst.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot modify another user's installation")
-        updated = self._repo.update_installation(ctx, installation_id, enabled=enabled)
+        clean_policies: dict[str, str] | None = None
+        if tool_policies is not None:
+            clean_policies = {}
+            for k, v in tool_policies.items():
+                if v not in {"allow", "ask", "deny"}:
+                    raise ValueError(f"Invalid tool policy for {k!r}: {v!r}")
+                clean_policies[str(k)] = v
+        updated = self._repo.update_installation(
+            ctx, installation_id, enabled=enabled, tool_policies=clean_policies
+        )
         assert updated is not None
         self._audit(ctx, "connector.installation.update", "connector_installation", installation_id, metadata={"enabled": updated.enabled})
         return updated
@@ -403,7 +479,9 @@ class ConnectorService:
         if inst is None:
             return False
         if inst.scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can revoke organization installations")
+            self._require_org_admin(ctx, "Only organization admins or owners can revoke organization installations")
+        elif inst.scope is ConnectorScope.PROJECT:
+            self._require_project_connector_admin(ctx, inst.project_id)
         elif inst.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot revoke another user's installation")
         revoked = self._repo.revoke_installation(ctx, installation_id)
@@ -480,7 +558,7 @@ class ConnectorService:
         existing = self._repo.get_connection(ctx, connection_id)
         if existing is None:
             return False
-        if existing.principal_id != ctx.principal_id and ctx.role is not TenantRole.ORG_ADMIN:
+        if existing.principal_id != ctx.principal_id and not ctx.is_org_admin_or_owner:
             raise AuthorizationError("Cannot revoke another user's connector connection")
         revoked = self._repo.revoke_connection(ctx, connection_id)
         if revoked:
@@ -739,11 +817,13 @@ class ConnectorService:
         if inst is None or inst.revoked_at is not None:
             raise ResourceNotFoundError(f"Connector installation '{installation_id}' not found")
         if inst.scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can manage grants on organization connectors")
+            self._require_org_admin(ctx, "Only organization admins or owners can manage grants on organization connectors")
+        elif inst.scope is ConnectorScope.PROJECT:
+            self._require_project_connector_admin(ctx, inst.project_id)
         elif inst.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot manage grants on another user's installation")
         if project_id and self._tenancy is not None:
-            self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+            self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         clean_policies: dict[str, str] = {}
         for k, v in (tool_policies or {}).items():
             if v not in {"allow", "ask", "deny"}:
@@ -774,7 +854,9 @@ class ConnectorService:
         if inst is None:
             return False
         if inst.scope is ConnectorScope.ORGANIZATION:
-            self._require_org_admin(ctx, "Only organization admins can revoke grants on organization connectors")
+            self._require_org_admin(ctx, "Only organization admins or owners can revoke grants on organization connectors")
+        elif inst.scope is ConnectorScope.PROJECT:
+            self._require_project_connector_admin(ctx, inst.project_id)
         elif inst.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Cannot revoke grant on another user's installation")
         revoked = self._repo.revoke_grant(ctx, grant_id)
@@ -793,7 +875,10 @@ class ConnectorService:
         *,
         project_id: str | None = None,
     ) -> AuthorizedConnectorContext | None:
-        """Return live authorization context, or None if unauthorized/revoked/disconnected."""
+        """Return live authorization context, or None if unauthorized/revoked/disconnected/blocked by policy."""
+        from packages.platform_core.domain.rbac import AuthorizationResolver
+        from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
         inst = self._repo.get_installation(ctx, installation_id)
         if inst is None or not inst.enabled or inst.revoked_at is not None:
             return None
@@ -801,22 +886,50 @@ class ConnectorService:
         if defn is None or not defn.enabled or defn.deleted_at is not None:
             return None
 
-        # Installation scope & project check
+        # Effective security policy check (org mandatory + project monotonic tightening)
+        effective_policy = self._effective_policy(ctx, project_id=project_id or inst.project_id)
+        if inst.scope is ConnectorScope.PERSONAL and not effective_policy.allow_personal_connectors:
+            return None
+        if defn.transport is ConnectorTransport.STDIO and not effective_policy.allow_stdio_mcp:
+            return None
+        for hint in (defn.slug, defn.display_name, defn.endpoint_url or "", defn.stdio_command or ""):
+            if AuthorizationResolver.is_connector_target_blocked(hint, effective_policy):
+                return None
+
+        # Installation scope, project RBAC, & multi-project ResourceLink check
         if inst.scope is ConnectorScope.PERSONAL and inst.owner_principal_id != ctx.principal_id:
             return None
-        if inst.project_id is not None and inst.project_id != project_id:
-            return None
-        if inst.project_id is not None and self._tenancy is not None:
-            try:
-                self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.VIEWER)
-            except (AuthorizationError, ResourceNotFoundError):
-                return None
+        if inst.project_id is not None:
+            if inst.project_id == project_id:
+                if self._tenancy is not None:
+                    try:
+                        # Using a project connector to execute tasks requires EDITOR+ (VIEWER is read-only)
+                        self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.VIEWER)
+                    except (AuthorizationError, ResourceNotFoundError):
+                        return None
+            else:
+                # Cross-project access is ONLY allowed via an explicit active ResourceLink granting USE!
+                if not project_id or self._resource_links is None:
+                    return None
+                links = self._resource_links.list_links(
+                    ctx,
+                    resource_type=ResourceType.CONNECTOR,
+                    resource_id=inst.installation_id,
+                    target_project_id=project_id,
+                )
+                if not any(ResourceAction.USE in lk.granted_actions for lk in links):
+                    return None
+                if self._tenancy is not None:
+                    try:
+                        self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+                    except (AuthorizationError, ResourceNotFoundError):
+                        return None
 
         # Resolve grants: if ANY grants (active or revoked) exist for this installation,
         # require an active matching grant so revoking a grant immediately blocks execution!
         all_grants = self._repo.list_grants(ctx, installation_id=installation_id, include_revoked=True)
         allowed_tools: tuple[str, ...] | None = None
-        tool_policies: dict[str, str] = {}
+        tool_policies: dict[str, str] = dict(inst.tool_policies or {})
         max_calls = 12
 
         if all_grants:
@@ -830,12 +943,22 @@ class ConnectorService:
             ]
             if not matching:
                 return None
-            # Prefer user-specific + project-specific grant
             matching.sort(key=lambda g: (g.principal_id is not None, g.project_id is not None), reverse=True)
             chosen = matching[0]
             allowed_tools = chosen.allowed_tools if chosen.allowed_tools else None
-            tool_policies = dict(chosen.tool_policies)
+            tool_policies.update(chosen.tool_policies)
             max_calls = chosen.max_calls_per_run
+
+        # Overlay mandatory effective security policy tool rules onto cached tools (policy can only tighten!)
+        for cached in inst.cached_tools:
+            tname = str(cached.get("name") or "")
+            if not tname:
+                continue
+            if AuthorizationResolver.is_tool_blocked(tname, effective_policy):
+                tool_policies[tname] = "deny"
+            elif AuthorizationResolver.does_tool_require_approval(tname, effective_policy):
+                if tool_policies.get(tname) != "deny":
+                    tool_policies[tname] = "ask"
 
         # Resolve credential STRICTLY by auth_mode — NEVER fallback from personal auth to org service identity!
         connection: ConnectorConnection | None = None
@@ -885,11 +1008,14 @@ class ConnectorService:
             return {}, []
         if auth_ctx.installation.auth_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
             meta = self._vault_service.get_credential(ctx, auth_ctx.credential_id)
-            if meta.is_revoked or meta.tenant_id != ctx.tenant_id or meta.scope is not CredentialScope.ORGANIZATION:
-                raise AuthorizationError("Organization service credential is revoked or invalid")
+            allowed_scopes = {CredentialScope.ORGANIZATION}
+            if auth_ctx.installation.scope is ConnectorScope.PROJECT:
+                allowed_scopes.add(CredentialScope.PROJECT)
+            if meta.is_revoked or meta.tenant_id != ctx.tenant_id or meta.scope not in allowed_scopes:
+                raise AuthorizationError("Service credential is revoked or invalid for connector scope")
             raw = self._vault_port.get_secret(meta.vault_path)
             if raw is None:
-                raise AuthorizationError("Organization service credential secret missing in OpenBao")
+                raise AuthorizationError("Service credential secret missing in OpenBao")
             secret = {str(k): str(v) for k, v in raw.items()}
             self._audit(ctx, "connector.service_credential.use", "credential", meta.credential_id, metadata={"installation_id": auth_ctx.installation.installation_id})
         else:
@@ -1045,6 +1171,59 @@ class ConnectorService:
         if auth_ctx is None:
             raise AuthorizationError("Connector is not authorized or user has not connected an account")
 
+        if defn.transport is ConnectorTransport.HTTP_SESSION:
+            if self._browser_session_service is None or not auth_ctx.credential_id:
+                raise AuthorizationError("Browser session credential is not connected for this HTTP session connector")
+            discovered = [
+                {
+                    "name": external_tool_name(defn.slug, "http_session_get"),
+                    "remote_name": "http_session_get",
+                    "description": f"使用个人浏览器登录态以 GET 访问 {defn.display_name} 白名单域名接口",
+                    "mutating": False,
+                },
+                {
+                    "name": external_tool_name(defn.slug, "http_session_request"),
+                    "remote_name": "http_session_request",
+                    "description": f"使用个人浏览器登录态向 {defn.display_name} 白名单域名发送写入/变更 HTTP 请求",
+                    "mutating": True,
+                },
+            ]
+            try:
+                probe = self._browser_session_service.execute_http_session_request(
+                    ctx,
+                    credential_id=auth_ctx.credential_id,
+                    url=defn.endpoint_url or "",
+                    method="GET",
+                    connection_id=auth_ctx.connection.connection_id if auth_ctx.connection else None,
+                )
+            except AuthorizationError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)[:240]
+                self._repo.record_test_result(ctx, installation_id, status="error", error=err)
+                return {"ok": False, "installation_id": installation_id, "error": err, "tools": []}
+            if not probe.get("ok"):
+                err = str(probe.get("message") or f"HTTP {probe.get('status_code')}")[:240]
+                self._repo.record_test_result(ctx, installation_id, status="error", error=err, cached_tools=discovered)
+                return {
+                    "ok": False,
+                    "installation_id": installation_id,
+                    "session_expired": bool(probe.get("session_expired")),
+                    "status_code": probe.get("status_code"),
+                    "error": err,
+                    "tools": discovered,
+                }
+            self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
+            self._audit(ctx, "connector.test", "connector_installation", installation_id, metadata={"tool_count": len(discovered), "transport": "http_session"})
+            return {
+                "ok": True,
+                "installation_id": installation_id,
+                "slug": defn.slug,
+                "status_code": probe.get("status_code"),
+                "tool_count": len(discovered),
+                "tools": discovered,
+            }
+
         try:
             session = self.open_mcp_session(ctx, auth_ctx)
             try:
@@ -1148,6 +1327,32 @@ class ConnectorService:
             )
             if match_meta is None:
                 raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
+
+        if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
+            if self._browser_session_service is None or not auth_ctx.credential_id:
+                raise AuthorizationError("Browser session credential is not connected or has been revoked")
+            args = dict(arguments or {})
+            req_url = str(args.get("url") or auth_ctx.definition.endpoint_url or "").strip()
+            req_method = "GET" if tool_name.endswith("http_session_get") else str(args.get("method") or "GET").upper()
+            result = self._browser_session_service.execute_http_session_request(
+                ctx,
+                credential_id=auth_ctx.credential_id,
+                url=req_url,
+                method=req_method,
+                headers=args.get("headers") if isinstance(args.get("headers"), Mapping) else None,
+                params=args.get("params") if isinstance(args.get("params"), Mapping) else None,
+                body=str(args["body"]) if args.get("body") is not None else None,
+                json_body=args.get("json_body"),
+                connection_id=auth_ctx.connection.connection_id if auth_ctx.connection else None,
+            )
+            self._audit(
+                ctx,
+                "connector.tool.invoke",
+                "connector_installation",
+                installation_id,
+                metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "http_session"},
+            )
+            return result
 
         session = self.open_mcp_session(ctx, auth_ctx)
         try:

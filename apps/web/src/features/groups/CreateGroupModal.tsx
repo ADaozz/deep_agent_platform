@@ -5,24 +5,58 @@ import { Check, MessageSquarePlus, Sparkles } from "lucide-react";
 import React, { useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
+import { SelectMenu } from "@/components/ui/select-menu";
 import { FALLBACK_GROUP_TEAMS } from "@/features/groups/presets";
-import { type AuthSession, groupsApi } from "@/lib/api";
+import { type AuthSession, type ProjectItem, groupsApi } from "@/lib/api";
 
 export interface CreateGroupResult {
   name: string;
   teamId: string | null;
+  scope: "personal" | "project" | "organization";
+  projectId: string | null;
 }
 
 export function CreateGroupModal({
   session,
+  projects = [],
+  isOrgSpace = false,
+  defaultScope,
+  defaultProjectId = null,
   resolve,
   dismiss,
 }: {
   session?: AuthSession | null;
+  projects?: ProjectItem[];
+  isOrgSpace?: boolean;
+  defaultScope?: "personal" | "project" | "organization";
+  defaultProjectId?: string | null;
 } & ModalComponentProps<CreateGroupResult>) {
+  const initialScope: "personal" | "project" | "organization" =
+    defaultScope ?? (defaultProjectId ? "project" : isOrgSpace ? "organization" : "personal");
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>("engineering");
   const [name, setName] = useState("研发团队");
   const [nameEdited, setNameEdited] = useState(false);
+  const [scopeChoice, setScopeChoice] = useState<string>(
+    initialScope === "project" && defaultProjectId
+      ? `project:${defaultProjectId}`
+      : initialScope,
+  );
+
+  const scopeOptions = [
+    ...(isOrgSpace ? [{ value: "organization", label: "组织范围（跨部门协作群）" }] : []),
+    { value: "personal", label: "个人范围（仅个人 Agent 团队）" },
+    ...projects.map((p) => ({ value: `project:${p.project_id}`, label: `项目 · ${p.name}` })),
+  ];
+
+  const resolvedScope = (): { scope: "personal" | "project" | "organization"; projectId: string | null } => {
+    if (scopeChoice.startsWith("project:")) {
+      return { scope: "project", projectId: scopeChoice.slice("project:".length) };
+    }
+    if (scopeChoice === "organization") {
+      return { scope: "organization", projectId: null };
+    }
+    return { scope: "personal", projectId: null };
+  };
 
   const { data: presets } = useQuery({
     queryKey: ["group-presets", session?.tenantId],
@@ -52,7 +86,10 @@ export function CreateGroupModal({
       onSubmit={(e) => {
         e.preventDefault();
         const clean = name.trim();
-        if (clean) resolve({ name: clean, teamId: selectedTeamId });
+        if (clean) {
+          const { scope, projectId } = resolvedScope();
+          resolve({ name: clean, teamId: selectedTeamId, scope, projectId });
+        }
       }}
     >
       <div className="pr-8">
@@ -73,6 +110,18 @@ export function CreateGroupModal({
           className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm outline-none focus:border-foreground/40"
         />
       </div>
+
+      {scopeOptions.length > 1 && (
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium text-muted-foreground">归属范围</label>
+          <SelectMenu
+            ariaLabel="群聊归属范围"
+            value={scopeChoice}
+            onChange={setScopeChoice}
+            options={scopeOptions}
+          />
+        </div>
+      )}
 
       <div className="space-y-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">

@@ -272,6 +272,8 @@ class WorkflowService:
         resolve_context: Callable[[str, str], TenantContext] | None = None,
         dispatch_workflow: Callable[[dict[str, str]], None] | None = None,
         quota_service: Any = None,
+        policy_service: Any = None,
+        resource_links: Any = None,
     ) -> None:
         self._repo = repo
         self._tenancy = tenancy
@@ -284,6 +286,8 @@ class WorkflowService:
         self._resolve_context = resolve_context
         self._dispatch_workflow = dispatch_workflow
         self._quotas = quota_service
+        self._policy_service = policy_service
+        self._resource_links = resource_links
 
     def _audit(self, ctx: TenantContext, action: str, resource_type: str, resource_id: str, metadata: dict[str, Any] | None = None) -> None:
         self._audits.append(
@@ -301,11 +305,56 @@ class WorkflowService:
         )
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
-        if wf.owner_principal_id == ctx.principal_id:
+        from packages.platform_core.domain.tenancy import ProjectRole
+
+        if wf.visibility == "personal":
+            if wf.owner_principal_id == ctx.principal_id:
+                return
+            raise AuthorizationError("Personal workflow can only be modified by its owner")
+        if wf.visibility == "tenant":
+            if wf.owner_principal_id == ctx.principal_id or ctx.is_org_admin_or_owner:
+                return
+            raise AuthorizationError("Organization workflow requires workflow owner or org admin/owner to modify")
+        if wf.visibility == "project":
+            if not wf.project_id:
+                raise AuthorizationError("Project workflow missing project_id; fail-closed")
+            self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.EDITOR)
             return
-        if wf.visibility == "tenant" and ctx.role is TenantRole.ORG_ADMIN:
+        raise AuthorizationError(f"Unsupported workflow visibility '{wf.visibility}'; fail-closed")
+
+    def _authorize_workflow_execute(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
+        from packages.platform_core.domain.scope import ResourceAction, ResourceType
+        from packages.platform_core.domain.tenancy import ProjectRole
+
+        if wf.visibility == "personal":
+            if wf.owner_principal_id == ctx.principal_id:
+                return
+            raise AuthorizationError("Personal workflow can only be executed by its owner")
+        if wf.visibility == "tenant":
             return
-        raise AuthorizationError("Only workflow owner or organization admin may modify this workflow")
+        if wf.visibility == "project":
+            if not wf.project_id:
+                raise AuthorizationError("Project workflow missing project_id; fail-closed")
+            try:
+                self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.EDITOR)
+                return
+            except AuthorizationError:
+                pass
+            if self._resource_links is not None:
+                links = self._resource_links.list_links(
+                    ctx, resource_type=ResourceType.WORKFLOW, resource_id=wf.workflow_id
+                )
+                for lk in links:
+                    if ResourceAction.USE in lk.granted_actions:
+                        try:
+                            self._tenancy.require_project_access(
+                                ctx, lk.target_project_id, minimum_role=ProjectRole.EDITOR
+                            )
+                            return
+                        except AuthorizationError:
+                            continue
+            raise AuthorizationError("Executing a project workflow requires Editor or higher project role")
+        raise AuthorizationError(f"Unsupported workflow visibility '{wf.visibility}'; fail-closed")
 
     def list_workflow_tools(self, ctx: TenantContext) -> list[dict[str, Any]]:
         """Only expose tools authorized for direct execution, without secrets or connection metadata."""
@@ -390,10 +439,21 @@ class WorkflowService:
         source_conversation_id: str | None = None,
         source_branch_id: str | None = None,
     ) -> tuple[WorkflowRecord, WorkflowValidationReport]:
-        ws = self._tenancy.get_workspace(ctx, workspace_id)
-        authorize_workspace_access(ctx, ws, write=True)
-        if visibility == "tenant" and ctx.role is not TenantRole.ORG_ADMIN:
-            raise AuthorizationError("Publishing organization-shared workflows requires org_admin")
+        from packages.platform_core.domain.tenancy import ProjectRole
+
+        clean_pid = project_id.strip() if project_id and project_id.strip() else None
+        if visibility == "project":
+            if not clean_pid:
+                raise ValueError("Project-scoped workflow requires project_id")
+            proj = self._tenancy.require_project_access(ctx, clean_pid, minimum_role=ProjectRole.EDITOR)
+            workspace_id = proj.workspace_id
+        else:
+            ws = self._tenancy.get_workspace(ctx, workspace_id)
+            authorize_workspace_access(ctx, ws, write=True)
+            if visibility == "tenant" and not ctx.is_org_admin_or_owner:
+                raise AuthorizationError("Publishing organization-shared workflows requires org_owner or org_admin")
+            if clean_pid:
+                self._tenancy.require_project_access(ctx, clean_pid, minimum_role=ProjectRole.EDITOR)
         parsed, report = self.validate_dsl(ctx, dsl)
         if parsed is None:
             raise ValueError("; ".join(i.message for i in report.issues if i.severity == "error") or "Invalid workflow DSL")
@@ -402,7 +462,7 @@ class WorkflowService:
             workflow_id=f"wf_{uuid.uuid4().hex[:20]}",
             tenant_id=ctx.tenant_id,
             workspace_id=workspace_id,
-            project_id=project_id,
+            project_id=clean_pid,
             owner_principal_id=ctx.principal_id,
             visibility=visibility,
             name=parsed.name,
@@ -417,7 +477,13 @@ class WorkflowService:
             updated_at=now,
         )
         created = self._repo.create_workflow(ctx, rec)
-        self._audit(ctx, "workflow.create", "workflow", created.workflow_id, {"name": created.name, "valid": report.valid})
+        self._audit(
+            ctx,
+            "workflow.create",
+            "workflow",
+            created.workflow_id,
+            {"name": created.name, "valid": report.valid, "visibility": visibility, "project_id": clean_pid},
+        )
         return created, report
 
     def get_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowRecord:
@@ -431,18 +497,64 @@ class WorkflowService:
         ctx: TenantContext,
         *,
         workspace_id: str | None = None,
+        project_id: str | None = None,
+        visibility: str | None = None,
         include_archived: bool = False,
     ) -> list[WorkflowRecord]:
-        return self._repo.list_workflows(ctx, workspace_id=workspace_id, include_archived=include_archived)
+        workflows = self._repo.list_workflows(ctx, workspace_id=workspace_id, include_archived=include_archived)
+        if visibility:
+            workflows = [w for w in workflows if w.visibility == visibility]
+        if project_id:
+            linked_ids: set[str] = set()
+            if self._resource_links is not None:
+                from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+                visible_actions = frozenset(
+                    {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
+                )
+                for lk in self._resource_links.list_links(
+                    ctx, resource_type=ResourceType.WORKFLOW, target_project_id=project_id
+                ):
+                    if lk.granted_actions & visible_actions:
+                        linked_ids.add(lk.resource_id)
+            workflows = [w for w in workflows if w.project_id == project_id or w.workflow_id in linked_ids]
+        return workflows
 
     def list_workflow_summaries(
         self,
         ctx: TenantContext,
         *,
         workspace_id: str | None = None,
+        project_id: str | None = None,
+        visibility: str | None = None,
         include_archived: bool = False,
     ) -> list[dict[str, Any]]:
-        workflows = self._repo.list_workflows(ctx, workspace_id=workspace_id, include_archived=include_archived)
+        workflows = self.list_workflows(
+            ctx,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            visibility=visibility,
+            include_archived=include_archived,
+        )
+        proj_names: dict[str, str] = {}
+        try:
+            for p in self._tenancy.list_projects(ctx, include_archived=True):
+                proj_names[p.project_id] = p.name
+        except Exception:  # noqa: BLE001
+            pass
+        links_by_wf: dict[str, list[str]] = {}
+        if self._resource_links is not None:
+            from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+            visible_actions = frozenset(
+                {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
+            )
+            try:
+                for lk in self._resource_links.list_links(ctx, resource_type=ResourceType.WORKFLOW):
+                    if lk.granted_actions & visible_actions:
+                        links_by_wf.setdefault(lk.resource_id, []).append(lk.target_project_id)
+            except Exception:  # noqa: BLE001
+                pass
         all_schedules = self.list_schedules(ctx)
         schedules_by_wf: dict[str, list[WorkflowScheduleRecord]] = {}
         for sc in all_schedules:
@@ -473,13 +585,19 @@ class WorkflowService:
             latest_run_at_dt = (
                 (latest_run.started_at or latest_run.created_at) if latest_run is not None else None
             )
+            linked_pids = sorted(set(links_by_wf.get(wf.workflow_id, [])))
             summaries.append(
                 {
                     "workflow": wf,
+                    "project_id": wf.project_id,
+                    "project_name": proj_names.get(wf.project_id, None) if wf.project_id else None,
+                    "linked_project_ids": linked_pids,
+                    "linked_project_names": [proj_names.get(pid, pid) for pid in linked_pids],
                     "definition_status": definition_status,
                     "node_count": node_count,
                     "schedule_status": schedule_status,
                     "trigger_type": trigger_type,
+                    "latest_trigger_type": latest_run.trigger_type if latest_run else None,
                     "cron_expr": primary_sc.cron_expr if primary_sc else None,
                     "next_run_at": active_sc.next_run_at.isoformat() if (active_sc and active_sc.next_run_at) else None,
                     "latest_run_id": latest_run.workflow_run_id if latest_run else None,
@@ -580,18 +698,46 @@ class WorkflowService:
         if parsed is None or not report.valid:
             errs = "; ".join(i.message for i in report.issues if i.severity == "error")
             raise ValueError(f"Workflow validation failed before publish: {errs}")
+        dsl_snapshot = parsed.model_dump(mode="json")
+        # Pin immutable skill versions on publish so org skill updates never silently alter published workflows!
+        pinned_skills: dict[str, str] = {}
+        if self._skills is not None:
+            try:
+                active_pins = self._skills.resolve_active_skill_pins(ctx, project_id=wf.project_id)
+                catalog = {str(s["skill_id"]): s for s in self._skills.list_skills(ctx)}
+                for node in parsed.nodes:
+                    for raw_sk in (getattr(node, "skill_ids", None) or ()):
+                        sk_meta = catalog.get(str(raw_sk))
+                        if sk_meta and sk_meta.get("slug"):
+                            slug = str(sk_meta["slug"])
+                            pinned_skills[slug] = active_pins.get(slug) or str(sk_meta.get("active_version") or "")
+                        elif str(raw_sk) in active_pins:
+                            pinned_skills[str(raw_sk)] = active_pins[str(raw_sk)]
+            except Exception:  # noqa: BLE001
+                pass
+        if pinned_skills:
+            meta = dict(dsl_snapshot.get("metadata") or {})
+            meta["pinned_skill_versions"] = pinned_skills
+            dsl_snapshot["metadata"] = meta
+
         version = WorkflowVersionRecord(
             version_id=f"wfv_{uuid.uuid4().hex[:20]}",
             tenant_id=ctx.tenant_id,
             workflow_id=workflow_id,
             version_num=wf.latest_version_num + 1,
-            dsl=parsed.model_dump(mode="json"),
+            dsl=dsl_snapshot,
             dsl_hash=parsed.canonical_hash(),
             created_by=ctx.principal_id,
             created_at=datetime.now(UTC),
         )
         published = self._repo.publish_version(ctx, workflow_id, version)
-        self._audit(ctx, "workflow.publish", "workflow_version", published.version_id, {"version_num": published.version_num})
+        self._audit(
+            ctx,
+            "workflow.publish",
+            "workflow_version",
+            published.version_id,
+            {"version_num": published.version_num, "pinned_skill_count": len(pinned_skills)},
+        )
         return published
 
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
@@ -614,6 +760,7 @@ class WorkflowService:
         execute_inline: bool = False,
     ) -> WorkflowRunRecord:
         wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_execute(ctx, wf)
         if wf.archived:
             raise AuthorizationError("Workflow is archived")
         if self._quotas is not None:
@@ -1885,6 +2032,17 @@ class WorkflowService:
             if spec.connector_id and self._connectors is not None:
                 wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
                 project_id = wf_record.project_id if wf_record is not None else None
+                # Pre-side-effect live authorization & policy re-verification!
+                if wf_record is not None:
+                    self._authorize_workflow_execute(ctx, wf_record)
+                if self._policy_service is not None:
+                    from packages.platform_core.domain.rbac import AuthorizationResolver
+
+                    eff_policy = self._policy_service.get_effective_policy(ctx, project_id=project_id)
+                    if spec.tool_name and AuthorizationResolver.is_tool_blocked(spec.tool_name, eff_policy):
+                        raise AuthorizationError(
+                            f"工具 {spec.tool_name} 已被组织或项目安全策略禁止执行"
+                        )
                 node_logs.append(
                     _node_log(
                         "info",
@@ -2169,8 +2327,15 @@ class WorkflowService:
         sched = self._repo.get_schedule(ctx, schedule_id)
         if sched is None:
             raise ResourceNotFoundError(f"Schedule '{schedule_id}' not found")
-        if sched.owner_principal_id != ctx.principal_id and ctx.role is not TenantRole.ORG_ADMIN:
-            raise AuthorizationError("Cannot modify another user's workflow schedule")
+        if sched.owner_principal_id != ctx.principal_id and not ctx.is_org_admin_or_owner:
+            # Also allow project_owner/project_admin to manage schedules belonging to their project workflow
+            wf = self._repo.get_workflow(ctx, sched.workflow_id)
+            if wf is not None and wf.visibility == "project" and wf.project_id:
+                from packages.platform_core.domain.tenancy import ProjectRole
+
+                self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+            else:
+                raise AuthorizationError("Cannot modify another user's workflow schedule")
         if status not in {"active", "paused", "cancelled"}:
             raise ValueError(f"Unsupported schedule status: {status!r}")
         extra: dict[str, Any] = {}
@@ -2199,6 +2364,7 @@ class WorkflowService:
                 ws = self._tenancy.get_workspace(exec_ctx, sched.workspace_id)
                 authorize_workspace_access(exec_ctx, ws, write=False)
                 wf = self.get_workflow(exec_ctx, sched.workflow_id)
+                self._authorize_workflow_execute(exec_ctx, wf)
                 if wf.archived:
                     raise AuthorizationError("Workflow archived")
             except (AuthenticationError, AuthorizationError, ResourceNotFoundError) as exc:

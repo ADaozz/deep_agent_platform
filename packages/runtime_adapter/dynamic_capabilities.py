@@ -38,6 +38,24 @@ DYNAMIC_CAPABILITIES_STATE_KEY = "_dynamic_capabilities"
 DISCOVER_TOOLS_NAME = "discover_tools"
 logger = logging.getLogger(__name__)
 
+
+def _matches_blocked_tool(tool_name: str, patterns: Sequence[str]) -> bool:
+    import fnmatch
+
+    clean = (tool_name or "").strip().lower()
+    if not clean:
+        return False
+    for raw in patterns:
+        pat = (raw or "").strip().lower()
+        if not pat:
+            continue
+        if "*" in pat or "?" in pat:
+            if fnmatch.fnmatch(clean, pat):
+                return True
+        elif pat == clean or pat in clean:
+            return True
+    return False
+
 _EN_STOPWORDS = frozenset(
     {
         "a",
@@ -567,8 +585,11 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
                 state_updates[cap_id] = updated_record.to_dict()
 
             active_cap_ids.add(cap_id)
+            blocked_pats = getattr(self._scope, "blocked_tool_patterns", ()) or ()
             for tool_obj in provider.build_tools(self._scope, updated_record):
                 name = _tool_name(tool_obj)
+                if name and blocked_pats and _matches_blocked_tool(name, blocked_pats):
+                    continue
                 if name and name not in existing_names:
                     injected_tools.append(tool_obj)
                     existing_names.add(name)
@@ -618,6 +639,19 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
         call = getattr(request, "tool_call", None) or {}
         tool_name = str(call.get("name") or "")
         call_id = str(call.get("id") or tool_name)
+        blocked_pats = getattr(self._scope, "blocked_tool_patterns", ()) or ()
+        if tool_name and blocked_pats and _matches_blocked_tool(tool_name, blocked_pats):
+            return (
+                None,
+                None,
+                None,
+                ToolMessage(
+                    content=f"工具 {tool_name} 已被组织或项目安全策略禁止执行。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                    status="error",
+                ),
+            )
         provider = self._discovery.provider_for_tool(tool_name)
         if provider is None:
             return None, None, None, None

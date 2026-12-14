@@ -155,6 +155,7 @@ def _serialize_skill(s: SkillRecord) -> dict[str, Any]:
     return {
         "skill_id": s.skill_id,
         "scope": s.scope.value,
+        "project_id": s.project_id,
         "slug": s.slug,
         "name": s.name,
         "description": s.description,
@@ -174,6 +175,7 @@ def _serialize_skill_version(v: SkillVersionRecord) -> dict[str, Any]:
         "skill_id": v.skill_id,
         "version_sha256": v.version_sha256,
         "scope": v.scope.value,
+        "project_id": v.project_id,
         "source_type": v.source_type,
         "source_ref": v.source_ref,
         "size_bytes": v.size_bytes,
@@ -185,12 +187,14 @@ def _serialize_skill_version(v: SkillVersionRecord) -> dict[str, Any]:
 
 class UploadSkillRequest(BaseModel):
     scope: SkillScope = SkillScope.PERSONAL
+    project_id: str | None = None
     files: dict[str, str] = Field(min_length=1)
     source_ref: str | None = None
 
 
 class ImportGitSkillRequest(BaseModel):
     scope: SkillScope = SkillScope.PERSONAL
+    project_id: str | None = None
     repo_url: str = Field(min_length=4, max_length=512)
     ref: str = Field(min_length=1, max_length=128)
     subpath: str = ""
@@ -210,8 +214,13 @@ class BindProjectSkillRequest(BaseModel):
 
 
 @router.get("/skills")
-def list_skills(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
-    return container.skill_service.list_skills(ctx)
+def list_skills(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    scope: SkillScope | None = None,
+    project_id: str | None = None,
+) -> list[dict[str, Any]]:
+    return container.skill_service.list_skills(ctx, scope=scope, project_id=project_id)
 
 
 @router.post("/skills", status_code=201)
@@ -220,6 +229,7 @@ def upload_skill(body: UploadSkillRequest, ctx: TenantCtxDep, container: Contain
     skill, ver = container.skill_service.upload_files(
         ctx,
         scope=body.scope,
+        project_id=body.project_id,
         files=encoded,
         source_type="upload",
         source_ref=body.source_ref,
@@ -233,11 +243,13 @@ async def import_skill_zip(
     container: ContainerDep,
     file: Annotated[UploadFile, File(...)],
     scope: Annotated[SkillScope, Form()] = SkillScope.PERSONAL,
+    project_id: Annotated[str | None, Form()] = None,
 ) -> dict[str, Any]:
     data = await file.read()
     skill, ver = container.skill_service.import_zip(
         ctx,
         scope=scope,
+        project_id=project_id,
         zip_bytes=data,
         source_ref=file.filename,
     )
@@ -249,6 +261,7 @@ def import_skill_git(body: ImportGitSkillRequest, ctx: TenantCtxDep, container: 
     skill, ver = container.skill_service.import_git(
         ctx,
         scope=body.scope,
+        project_id=body.project_id,
         repo_url=body.repo_url,
         ref=body.ref,
         subpath=body.subpath,
@@ -336,6 +349,7 @@ def _serialize_connector_def(d: ConnectorDefinition) -> dict[str, Any]:
     return {
         "definition_id": d.definition_id,
         "scope": d.scope.value,
+        "project_id": d.project_id,
         "slug": d.slug,
         "display_name": d.display_name,
         "description": d.description,
@@ -361,6 +375,7 @@ def _serialize_connector_inst(i: ConnectorInstallation) -> dict[str, Any]:
         "project_id": i.project_id,
         "auth_mode": i.auth_mode.value,
         "service_credential_id": i.service_credential_id,
+        "tool_policies": dict(i.tool_policies or {}),
         "enabled": i.enabled,
         "revoked_at": i.revoked_at.isoformat() if i.revoked_at else None,
         "cached_tools": list(i.cached_tools),
@@ -407,6 +422,7 @@ def _serialize_connector_grant(g: ConnectorGrant) -> dict[str, Any]:
 
 class CreateConnectorDefinitionRequest(BaseModel):
     scope: ConnectorScope = ConnectorScope.PERSONAL
+    project_id: str | None = None
     slug: str = Field(min_length=1, max_length=33)
     display_name: str = Field(min_length=1, max_length=120)
     description: str = ""
@@ -430,6 +446,7 @@ class CreateConnectorInstallationRequest(BaseModel):
 
 class UpdateConnectorInstallationRequest(BaseModel):
     enabled: bool | None = None
+    tool_policies: dict[str, str] | None = None
 
 
 class ConnectPersonalRequest(BaseModel):
@@ -473,6 +490,7 @@ def create_connector_definition(
     created = container.connector_service.create_definition(
         ctx,
         scope=body.scope,
+        project_id=body.project_id,
         slug=body.slug,
         display_name=body.display_name,
         description=body.description,
@@ -532,7 +550,9 @@ def update_connector_installation(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    updated = container.connector_service.update_installation(ctx, installation_id, enabled=body.enabled)
+    updated = container.connector_service.update_installation(
+        ctx, installation_id, enabled=body.enabled, tool_policies=body.tool_policies
+    )
     return _serialize_connector_inst(updated)
 
 
@@ -543,9 +563,41 @@ def revoke_connector_installation(installation_id: str, ctx: TenantCtxDep, conta
     return Response(status_code=204)
 
 
+class HttpSessionRequestBody(BaseModel):
+    url: str = Field(min_length=4, max_length=2048)
+    method: str = Field(default="GET", max_length=12)
+    headers: dict[str, str] | None = None
+    params: dict[str, Any] | None = None
+    body: str | None = None
+    json_body: Any = None
+
+
 @router.post("/connectors/installations/{installation_id}/test")
 def test_connector_installation(installation_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     return container.connector_service.test_installation(ctx, installation_id)
+
+
+@router.post("/connectors/installations/{installation_id}/http-session/request")
+def invoke_http_session_connector(
+    installation_id: str,
+    body: HttpSessionRequestBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    tool_name = "http_session_get" if body.method.strip().upper() == "GET" else "http_session_request"
+    return container.connector_service.invoke_installation_tool(
+        ctx,
+        installation_id=installation_id,
+        tool_name=tool_name,
+        arguments={
+            "url": body.url,
+            "method": body.method,
+            "headers": body.headers,
+            "params": body.params,
+            "body": body.body,
+            "json_body": body.json_body,
+        },
+    )
 
 
 @router.post("/connectors/installations/{installation_id}/connect", status_code=201)

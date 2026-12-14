@@ -153,6 +153,11 @@ describe("GroupDrawer & CreateGroupModal progressive disclosure", () => {
     expect(nameInput.value).toBe("研究团队");
 
     fireEvent.click(screen.getByRole("button", { name: "开始对话" }));
-    expect(resolve).toHaveBeenCalledWith({ name: "研究团队", teamId: "research" });
+    expect(resolve).toHaveBeenCalledWith({
+      name: "研究团队",
+      teamId: "research",
+      scope: "personal",
+      projectId: null,
+    });
   });
 });

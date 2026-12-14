@@ -37,12 +37,15 @@ export function SettingsModal({
   initialExtensionsTab = "skills",
   initialAdvancedTab = "models",
   onSettingsChange,
+  onOpenScopeManagement,
+  dismiss,
 }: {
   session: AuthSession | null;
   initialTab?: SettingsTab;
   initialExtensionsTab?: ExtensionsSubTab;
   initialAdvancedTab?: AdvancedSubTab;
   onSettingsChange?: (settings: UserSettings) => void;
+  onOpenScopeManagement?: () => void;
 } & ModalComponentProps<void>) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [extTab, setExtTab] = useState<ExtensionsSubTab>(initialExtensionsTab);
@@ -71,9 +74,24 @@ export function SettingsModal({
       className="flex h-[min(74dvh,600px)] min-w-0 w-full flex-col gap-4"
       data-testid="settings-modal"
     >
-      <div className="flex shrink-0 items-center gap-2 pr-8">
-        <Settings className="size-4 text-muted-foreground" />
-        <h2 className="text-base font-semibold">设置</h2>
+      <div className="flex shrink-0 items-center justify-between gap-2 pr-8">
+        <div className="flex items-center gap-2">
+          <Settings className="size-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">设置</h2>
+        </div>
+        {onOpenScopeManagement && (
+          <button
+            type="button"
+            onClick={() => {
+              dismiss();
+              onOpenScopeManagement();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+          >
+            <Shield className="size-3.5 text-muted-foreground" />
+            <span>组织与项目权限</span>
+          </button>
+        )}
       </div>
 
       <div

@@ -16,8 +16,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 
 import { ListPagination } from "@/components/ui/list-pagination";
 import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
+import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
+  type ProjectItem,
   type WorkflowDSL,
   type WorkflowItem,
   workflowsApi,
@@ -85,11 +87,15 @@ function formatScheduleBrief(wf: WorkflowItem): string {
 
 export function WorkflowsHomeView({
   session,
+  projects = [],
+  activeProjectId = null,
   pinnedWorkflowIds,
   onTogglePin,
   onSelectWorkflow,
 }: {
   session: AuthSession;
+  projects?: ProjectItem[];
+  activeProjectId?: string | null;
   pinnedWorkflowIds: readonly string[];
   onTogglePin: (workflowId: string) => void;
   onSelectWorkflow: (workflowId: string, options?: { initialPrompt?: string }) => void;
@@ -107,6 +113,9 @@ export function WorkflowsHomeView({
       ? initialMemory.filter
       : "all",
   );
+  const [scopeFilter, setScopeFilter] = useState<string>(
+    activeProjectId ? `project:${activeProjectId}` : "all",
+  );
   const [creating, setCreating] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -119,6 +128,12 @@ export function WorkflowsHomeView({
   const renameInputRef = useRef<HTMLInputElement>(null);
   const restoredScrollRef = useRef(false);
 
+  const selectedProjectFilterId = scopeFilter.startsWith("project:")
+    ? scopeFilter.slice("project:".length)
+    : null;
+  const selectedVisibilityFilter =
+    scopeFilter === "personal" || scopeFilter === "tenant" ? scopeFilter : null;
+
   const {
     data: workflows = [],
     isLoading,
@@ -126,8 +141,19 @@ export function WorkflowsHomeView({
     error,
     refetch,
   } = useQuery({
-    queryKey: ["workflows-list-all", session.tenantId, session.principalId, session.workspaceId],
-    queryFn: () => workflowsApi(session).list(true),
+    queryKey: [
+      "workflows-list-all",
+      session.tenantId,
+      session.principalId,
+      session.workspaceId,
+      selectedProjectFilterId ?? "all",
+      selectedVisibilityFilter ?? "all",
+    ],
+    queryFn: () =>
+      workflowsApi(session).list(true, {
+        project_id: selectedProjectFilterId,
+        visibility: selectedVisibilityFilter,
+      }),
     refetchInterval: 8000,
   });
 
@@ -212,7 +238,12 @@ export function WorkflowsHomeView({
       ? cleanPrompt.replace(/\s+/g, " ").slice(0, 22) + (cleanPrompt.length > 22 ? "…" : "")
       : `新建工作流 ${new Date().getMonth() + 1}/${new Date().getDate()}`;
     try {
+      const inheritedProjectId = selectedProjectFilterId ?? activeProjectId ?? null;
+      const inheritedVisibility: "personal" | "project" | "tenant" =
+        selectedVisibilityFilter ?? (inheritedProjectId ? "project" : "personal");
       const created = await workflowsApi(session).create({
+        visibility: inheritedVisibility,
+        project_id: inheritedVisibility === "project" ? inheritedProjectId : null,
         dsl: buildStarterWorkflowDsl(title, cleanPrompt || "通过自然语言描述节点，自动构建可执行工作流"),
       });
       await Promise.all([
@@ -235,7 +266,7 @@ export function WorkflowsHomeView({
 
   useEffect(() => {
     setPage(1);
-  }, [query, filter, pageSize]);
+  }, [query, filter, scopeFilter, pageSize]);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -335,28 +366,43 @@ export function WorkflowsHomeView({
           </button>
         </div>
 
-        {/* Search + Lightweight Filters */}
+        {/* Search + Scope/Project Filter + Lightweight Filters */}
         <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative flex-1 sm:max-w-sm">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索工作流名称或描述…"
-              aria-label="搜索工作流"
-              className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
-            )}
+          <div className="flex flex-1 flex-wrap items-center gap-2">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索工作流名称或描述…"
+                aria-label="搜索工作流"
+                className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="w-40 shrink-0" data-testid="workflows-scope-filter">
+              <SelectMenu
+                ariaLabel="按作用域或项目筛选工作流"
+                value={scopeFilter}
+                onChange={setScopeFilter}
+                options={[
+                  { value: "all", label: "全部范围" },
+                  { value: "tenant", label: "组织工作流" },
+                  { value: "personal", label: "个人工作流" },
+                  ...projects.map((p) => ({ value: `project:${p.project_id}`, label: `项目 · ${p.name}` })),
+                ]}
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1 text-xs" role="tablist" aria-label="工作流筛选">
@@ -525,6 +571,29 @@ export function WorkflowsHomeView({
                           ) : (
                             <span className="truncate text-[15px] font-medium text-foreground">{wf.name}</span>
                           )}
+                          {/* Ownership path badge */}
+                          <span
+                            data-testid={`workflow-scope-badge-${wf.workflow_id}`}
+                            className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            {wf.visibility === "project"
+                              ? `项目 · ${wf.project_name || "未命名项目"}`
+                              : wf.visibility === "tenant"
+                                ? "组织"
+                                : "个人"}
+                          </span>
+                          {(wf.linked_project_names?.length ?? 0) > 0 && (
+                            <span
+                              data-testid={`workflow-linked-badge-${wf.workflow_id}`}
+                              className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                              title={`关联至项目：${wf.linked_project_names!.join("、")}`}
+                            >
+                              关联 {wf.linked_project_names!.slice(0, 2).join("、")}
+                              {wf.linked_project_names!.length > 2
+                                ? ` +${wf.linked_project_names!.length - 2}`
+                                : ""}
+                            </span>
+                          )}
                           {/* Definition status (distinct from schedule & run status) */}
                           <span className="text-[11px] text-muted-foreground">
                             {defStatus === "archived"
@@ -563,7 +632,13 @@ export function WorkflowsHomeView({
                             <>
                               <span aria-hidden="true">·</span>
                               <span className={latestRunInfo.tone}>
-                                最近执行：{latestRunInfo.label}
+                                最近执行
+                                {wf.latest_trigger_type === "schedule"
+                                  ? "（定时）"
+                                  : wf.latest_trigger_type === "test"
+                                    ? "（试运行）"
+                                    : ""}
+                                ：{latestRunInfo.label}
                                 {latestRunTime ? ` (${latestRunTime})` : ""}
                               </span>
                             </>

@@ -297,10 +297,10 @@ class SkillBuilderService:
         confirmed_by_user: bool = False,
     ) -> dict[str, Any]:
         """Publish a verified Skill draft as an immutable S3 archive version ONLY after explicit user confirmation."""
-        if scope == "organization" and ctx.role is not TenantRole.ORG_ADMIN:
-            raise AuthorizationError("Publishing organization-shared skills requires org_admin; never auto-escalate privileges")
-        if scope not in {"personal", "organization"}:
-            raise ValueError("scope must be 'personal' or 'organization'")
+        if scope == "organization" and not ctx.is_org_admin_or_owner:
+            raise AuthorizationError("Publishing organization-shared skills requires org_owner or org_admin; never auto-escalate privileges")
+        if scope not in {"personal", "project", "organization"}:
+            raise ValueError("scope must be 'personal', 'project', or 'organization'")
 
         check = self.validate_and_test_draft(
             ctx,

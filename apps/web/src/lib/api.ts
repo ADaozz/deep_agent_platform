@@ -6,6 +6,7 @@ export interface TenantSpace {
   tenant_name: string;
   tenant_slug: string;
   workspace_id: string;
+  is_personal?: boolean;
 }
 
 export interface AuthSession {
@@ -27,12 +28,97 @@ export interface ProjectItem {
   name: string;
   description: string;
   archived?: boolean;
+  pending_owner_reassignment?: boolean;
+  my_role?: "project_owner" | "project_admin" | "editor" | "viewer" | null;
 }
 
 export interface ProjectMemberItem {
   project_id: string;
   principal_id: string;
-  role: "project_admin" | "editor" | "viewer";
+  role: "project_owner" | "project_admin" | "editor" | "viewer";
+  display_name?: string;
+  email?: string;
+}
+
+export type ResourceScopeType = "organization" | "personal" | "project";
+
+export type ResourceLinkAction = "discover" | "read" | "use" | "edit" | "manage" | "share";
+
+export type LinkableResourceType =
+  | "knowledge_space"
+  | "skill"
+  | "connector"
+  | "workflow"
+  | "group";
+
+export interface SecurityPolicyItem {
+  policy_id: string;
+  tenant_id: string;
+  scope_type: "organization" | "project";
+  project_id: string | null;
+  allow_member_project_creation: boolean | null;
+  allow_personal_connectors: boolean | null;
+  allow_stdio_mcp: boolean | null;
+  allowed_model_ids: string[] | null;
+  blocked_tool_patterns: string[];
+  require_approval_tool_patterns: string[];
+  blocked_connector_targets: string[];
+  max_workflow_loop_iterations: number | null;
+  enforce_credential_reveal_ban: boolean;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface EffectiveSecurityPolicy {
+  tenant_id: string;
+  project_id: string | null;
+  allow_member_project_creation: boolean;
+  allow_personal_connectors: boolean;
+  allow_stdio_mcp: boolean;
+  allowed_model_ids: string[] | null;
+  blocked_tool_patterns: string[];
+  require_approval_tool_patterns: string[];
+  blocked_connector_targets: string[];
+  max_workflow_loop_iterations: number;
+  enforce_credential_reveal_ban: boolean;
+}
+
+export interface EffectiveAuthz {
+  tenant_id: string;
+  principal_id: string;
+  org_role: "org_owner" | "org_admin" | "member" | string;
+  org_permissions: Record<string, boolean>;
+  project_id: string | null;
+  project_role: "project_owner" | "project_admin" | "editor" | "viewer" | null;
+  project_permissions: Record<string, boolean>;
+  effective_policy: EffectiveSecurityPolicy;
+}
+
+export interface GovernanceProjectDirectoryItem {
+  project_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  name: string;
+  description: string;
+  archived: boolean;
+  pending_owner_reassignment: boolean;
+  member_count: number;
+  owner_count: number;
+}
+
+export interface ResourceLinkItem {
+  link_id: string;
+  tenant_id: string;
+  resource_type: LinkableResourceType;
+  resource_id: string;
+  source_scope_type: ResourceScopeType;
+  source_project_id: string | null;
+  target_project_id: string;
+  granted_actions: ResourceLinkAction[];
+  pinned_version: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ModelItem {
@@ -308,6 +394,7 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
       role: string;
       tenant_name?: string;
       tenant_slug?: string;
+      is_personal?: boolean;
       workspace_id?: string;
     }>;
   }>(`${API_BASE}/me`, {
@@ -320,6 +407,7 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     tenant_name: m.tenant_name || m.tenant_id,
     tenant_slug: m.tenant_slug || "",
     workspace_id: m.workspace_id || "",
+    is_personal: Boolean(m.is_personal),
   }));
 
   let activeSpace = spaces[0];
@@ -332,7 +420,7 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
   let tenantId = activeSpace?.tenant_id;
   let workspaceId = activeSpace?.workspace_id || "";
   let tenantName = activeSpace?.tenant_name || "个人空间";
-  let role = activeSpace?.role || "org_admin";
+  let role = activeSpace?.role || "org_owner";
 
   if (!tenantId) {
     const slug = `ws-${me.principal_id.slice(-8).toLowerCase()}`;
@@ -344,8 +432,8 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     tenantId = created.tenant_id;
     workspaceId = created.personal_workspace_id;
     tenantName = created.name;
-    role = "org_admin";
-    spaces = [{ tenant_id: tenantId, role, tenant_name: tenantName, tenant_slug: created.slug, workspace_id: workspaceId }];
+    role = "org_owner";
+    spaces = [{ tenant_id: tenantId, role, tenant_name: tenantName, tenant_slug: created.slug, workspace_id: workspaceId, is_personal: true }];
   } else if (!workspaceId) {
     const workspaces = await jsonRequest<Array<{ workspace_id: string; kind: string }>>(`${API_BASE}/workspaces`, {
       headers: { Authorization: `Bearer ${token}`, "X-Tenant-Id": tenantId },
@@ -376,10 +464,11 @@ export async function createTenantSpace(session: AuthSession, name: string): Pro
   });
   return {
     tenant_id: created.tenant_id,
-    role: "org_admin",
+    role: "org_owner",
     tenant_name: created.name,
     tenant_slug: created.slug,
     workspace_id: created.personal_workspace_id,
+    is_personal: false,
   };
 }
 
@@ -433,12 +522,280 @@ export function fetchProjectMembers(session: AuthSession, projectId: string): Pr
   return jsonRequest<ProjectMemberItem[]>(`${API_BASE}/projects/${projectId}/members`, { headers: authHeaders(session) });
 }
 
+export function addProjectMember(
+  session: AuthSession,
+  projectId: string,
+  principalId: string,
+  role: ProjectMemberItem["role"] = "editor",
+): Promise<ProjectMemberItem> {
+  return jsonRequest<ProjectMemberItem>(`${API_BASE}/projects/${projectId}/members`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ principal_id: principalId, role }),
+  });
+}
+
+export function updateProjectMemberRole(
+  session: AuthSession,
+  projectId: string,
+  principalId: string,
+  role: ProjectMemberItem["role"],
+): Promise<ProjectMemberItem> {
+  return jsonRequest<ProjectMemberItem>(`${API_BASE}/projects/${projectId}/members/${encodeURIComponent(principalId)}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ role }),
+  });
+}
+
+export function transferProjectOwnership(
+  session: AuthSession,
+  projectId: string,
+  targetPrincipalId: string,
+  keepFormerAsAdmin = true,
+): Promise<{
+  project_id: string;
+  new_owner_principal_id: string;
+  new_owner_role: string;
+  former_owner_principal_id: string;
+  former_owner_role: string;
+}> {
+  return jsonRequest(`${API_BASE}/projects/${projectId}/transfer-ownership`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      target_principal_id: targetPrincipalId,
+      keep_former_as_admin: keepFormerAsAdmin,
+    }),
+  });
+}
+
+export async function deleteProject(session: AuthSession, projectId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
 export async function removeProjectMember(session: AuthSession, projectId: string, principalId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/projects/${projectId}/members/${principalId}`, {
     method: "DELETE",
     headers: authHeaders(session),
   });
   if (!res.ok) throw new Error(await res.text());
+}
+
+export function fetchEffectiveAuthz(session: AuthSession, projectId?: string | null): Promise<EffectiveAuthz> {
+  const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  return jsonRequest<EffectiveAuthz>(`${API_BASE}/authz/effective${qs}`, { headers: authHeaders(session) });
+}
+
+export function fetchOrgPolicy(
+  session: AuthSession,
+): Promise<{ policy: SecurityPolicyItem; effective: EffectiveSecurityPolicy }> {
+  return jsonRequest(`${API_BASE}/policies/org`, { headers: authHeaders(session) });
+}
+
+export function updateOrgPolicy(
+  session: AuthSession,
+  body: Partial<{
+    allow_member_project_creation: boolean;
+    allow_personal_connectors: boolean;
+    allow_stdio_mcp: boolean;
+    allowed_model_ids: string[] | null;
+    blocked_tool_patterns: string[];
+    require_approval_tool_patterns: string[];
+    blocked_connector_targets: string[];
+    max_workflow_loop_iterations: number;
+  }>,
+): Promise<{ policy: SecurityPolicyItem; effective: EffectiveSecurityPolicy }> {
+  return jsonRequest(`${API_BASE}/policies/org`, {
+    method: "PUT",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function fetchProjectPolicy(
+  session: AuthSession,
+  projectId: string,
+): Promise<{
+  org_policy: SecurityPolicyItem;
+  project_policy: SecurityPolicyItem | null;
+  effective: EffectiveSecurityPolicy;
+}> {
+  return jsonRequest(`${API_BASE}/policies/projects/${encodeURIComponent(projectId)}`, {
+    headers: authHeaders(session),
+  });
+}
+
+export function updateProjectPolicy(
+  session: AuthSession,
+  projectId: string,
+  body: Partial<{
+    allow_personal_connectors: boolean | null;
+    allow_stdio_mcp: boolean | null;
+    allowed_model_ids: string[] | null;
+    blocked_tool_patterns: string[];
+    require_approval_tool_patterns: string[];
+    blocked_connector_targets: string[];
+    max_workflow_loop_iterations: number | null;
+  }>,
+): Promise<{
+  org_policy: SecurityPolicyItem;
+  project_policy: SecurityPolicyItem;
+  effective: EffectiveSecurityPolicy;
+}> {
+  return jsonRequest(`${API_BASE}/policies/projects/${encodeURIComponent(projectId)}`, {
+    method: "PUT",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function addTenantMember(
+  session: AuthSession,
+  principalId: string,
+  role: "org_owner" | "org_admin" | "member" = "member",
+): Promise<{ tenant_id: string; principal_id: string; role: string; personal_workspace_id: string }> {
+  return jsonRequest(`${API_BASE}/tenants/members`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ principal_id: principalId, role }),
+  });
+}
+
+export function updateTenantMemberRole(
+  session: AuthSession,
+  principalId: string,
+  role: "org_owner" | "org_admin" | "member",
+): Promise<{ tenant_id: string; principal_id: string; role: string }> {
+  return jsonRequest(`${API_BASE}/tenants/members/${encodeURIComponent(principalId)}`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ role }),
+  });
+}
+
+export async function removeTenantMember(
+  session: AuthSession,
+  principalId: string,
+  reassignProjectsTo?: string,
+): Promise<void> {
+  const qs = reassignProjectsTo
+    ? `?reassign_projects_to=${encodeURIComponent(reassignProjectsTo)}`
+    : "";
+  const res = await fetch(`${API_BASE}/tenants/members/${encodeURIComponent(principalId)}${qs}`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export function transferOrgOwnership(
+  session: AuthSession,
+  targetPrincipalId: string,
+  keepFormerAsAdmin = true,
+): Promise<{
+  tenant_id: string;
+  new_owner_principal_id: string;
+  new_owner_role: string;
+  former_owner_principal_id: string;
+  former_owner_role: string;
+}> {
+  return jsonRequest(`${API_BASE}/tenants/transfer-ownership`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      target_principal_id: targetPrincipalId,
+      keep_former_as_admin: keepFormerAsAdmin,
+    }),
+  });
+}
+
+export async function deleteCurrentTenant(session: AuthSession): Promise<void> {
+  const res = await fetch(`${API_BASE}/tenants/current`, {
+    method: "DELETE",
+    headers: authHeaders(session),
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export function fetchGovernanceProjectDirectory(
+  session: AuthSession,
+  includeArchived = true,
+): Promise<GovernanceProjectDirectoryItem[]> {
+  const qs = includeArchived ? "?include_archived=true" : "?include_archived=false";
+  return jsonRequest<GovernanceProjectDirectoryItem[]>(`${API_BASE}/tenants/projects/directory${qs}`, {
+    headers: authHeaders(session),
+  });
+}
+
+export function governanceArchiveProject(
+  session: AuthSession,
+  projectId: string,
+  archived = true,
+): Promise<{ project_id: string; archived: boolean; pending_owner_reassignment: boolean }> {
+  return jsonRequest(`${API_BASE}/projects/${encodeURIComponent(projectId)}/governance/archive`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ archived }),
+  });
+}
+
+export function governanceReassignProjectOwner(
+  session: AuthSession,
+  projectId: string,
+  newOwnerPrincipalId: string,
+): Promise<{ project_id: string; principal_id: string; role: string }> {
+  return jsonRequest(`${API_BASE}/projects/${encodeURIComponent(projectId)}/governance/reassign-owner`, {
+    method: "POST",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify({ new_owner_principal_id: newOwnerPrincipalId }),
+  });
+}
+
+export function resourceLinksApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/resource-links`;
+  return {
+    list: (params?: {
+      resource_type?: LinkableResourceType;
+      resource_id?: string;
+      target_project_id?: string;
+    }) => {
+      const qs = new URLSearchParams();
+      if (params?.resource_type) qs.set("resource_type", params.resource_type);
+      if (params?.resource_id) qs.set("resource_id", params.resource_id);
+      if (params?.target_project_id) qs.set("target_project_id", params.target_project_id);
+      const suffix = qs.toString() ? `?${qs}` : "";
+      return jsonRequest<ResourceLinkItem[]>(`${root}${suffix}`, { headers });
+    },
+    create: (body: {
+      resource_type: LinkableResourceType;
+      resource_id: string;
+      target_project_id: string;
+      granted_actions: ResourceLinkAction[];
+      pinned_version?: string | null;
+    }) =>
+      jsonRequest<ResourceLinkItem>(root, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    update: (
+      linkId: string,
+      body: { granted_actions?: ResourceLinkAction[]; pinned_version?: string | null },
+    ) =>
+      jsonRequest<ResourceLinkItem>(`${root}/${encodeURIComponent(linkId)}`, {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    revoke: (linkId: string) =>
+      jsonRequest<void>(`${root}/${encodeURIComponent(linkId)}`, { method: "DELETE", headers }),
+  };
 }
 
 export function fetchProjectKnowledgeSpaces(session: AuthSession, projectId: string): Promise<Array<{ space_id: string; name: string; visibility?: string }>> {
@@ -1050,7 +1407,12 @@ export function fetchGraph(session: AuthSession, conversation: string) {
   return jsonRequest<GraphMessage[]>(`${API_BASE}/conversations/${conversation}/graph`, { headers: authHeaders(session) });
 }
 
-export interface KnowledgeSpace { space_id: string; name: string; visibility?: "personal" | "tenant" }
+export interface KnowledgeSpace {
+  space_id: string;
+  name: string;
+  visibility?: "personal" | "project" | "tenant";
+  project_id?: string | null;
+}
 interface IndexedDocument {
   file_id: string;
   filename: string;
@@ -1108,8 +1470,21 @@ export function knowledgeApi(session: AuthSession) {
   });
   return {
     sources: (run: string) => jsonRequest<(Evidence & { key: string })[]>(root + "/runs/" + run + "/sources", { headers }),
-    spaces: () => jsonRequest<KnowledgeSpace[]>(root + "/spaces", { headers }),
-    create: (name: string) => post<KnowledgeSpace>("/spaces", { name }),
+    spaces: () => jsonRequest<KnowledgeSpace[]>(`${root}/spaces`, { headers }),
+    listSpaces: (projectId?: string | null) =>
+      jsonRequest<KnowledgeSpace[]>(
+        projectId ? `${root}/spaces?project_id=${encodeURIComponent(projectId)}` : `${root}/spaces`,
+        { headers },
+      ),
+    create: (
+      name: string,
+      opts?: { visibility?: "personal" | "project" | "tenant"; project_id?: string | null },
+    ) =>
+      post<KnowledgeSpace>("/spaces", {
+        name,
+        ...(opts?.visibility ? { visibility: opts.visibility } : {}),
+        ...(opts?.project_id ? { project_id: opts.project_id } : {}),
+      }),
     documents: (id: string) => jsonRequest<IndexedDocument[]>(
       root + "/spaces/" + id + "/files", { headers }),
     retry: (id: string, file: string) => jsonRequest<unknown>(
@@ -1209,10 +1584,11 @@ export function modelConfigsApi(session: AuthSession) {
 export interface CredentialItem {
   credential_id: string;
   name: string;
-  credential_type: "api_key" | "oauth_token" | "service_account" | "webhook_secret";
+  credential_type: "api_key" | "oauth_token" | "service_account" | "webhook_secret" | "browser_session";
   scope: "personal" | "organization" | "project";
   project_id: string | null;
   is_revoked: boolean;
+  revoked?: boolean;
   version?: number;
   rotated_at?: string | null;
   created_at?: string;
@@ -1222,7 +1598,17 @@ export function credentialsApi(session: AuthSession) {
   const headers = authHeaders(session);
   const root = `${API_BASE}/credentials`;
   return {
-    list: () => jsonRequest<CredentialItem[]>(root, { headers }),
+    list: async (params?: { scope?: CredentialItem["scope"]; project_id?: string | null }) => {
+      const qs = new URLSearchParams();
+      if (params?.scope) qs.set("scope", params.scope);
+      if (params?.project_id) qs.set("project_id", params.project_id);
+      const suffix = qs.toString() ? `?${qs}` : "";
+      const items = await jsonRequest<Array<CredentialItem & { revoked?: boolean }>>(`${root}${suffix}`, { headers });
+      return items.map((c) => ({
+        ...c,
+        is_revoked: Boolean(c.is_revoked ?? c.revoked),
+      }));
+    },
     create: (body: {
       name: string;
       credential_type: CredentialItem["credential_type"];
@@ -1242,13 +1628,69 @@ export function credentialsApi(session: AuthSession) {
         body: JSON.stringify({ secret_payload: secretPayload }),
       }),
     revoke: (credentialId: string) =>
-      jsonRequest<void>(`${root}/${credentialId}`, { method: "DELETE", headers }),
+      jsonRequest<{ credential_id: string; revoked: boolean }>(`${root}/${credentialId}/revoke`, {
+        method: "POST",
+        headers,
+      }),
+  };
+}
+
+export interface BrowserSessionSummary {
+  credential_id: string;
+  name: string;
+  scope: string;
+  allowed_domains: string[];
+  cookie_count: number;
+  cookie_names: string[];
+  source: string;
+  synced_at: string;
+  expires_at: string | null;
+  is_revoked: boolean;
+  installation_id?: string | null;
+}
+
+export function browserSessionApi(session: AuthSession) {
+  const headers = authHeaders(session);
+  const root = `${API_BASE}/credentials/browser-session`;
+  return {
+    syncCdp: (body: {
+      name?: string;
+      allowed_domains: string[];
+      cdp_url?: string;
+      user_confirmed: boolean;
+      create_connector?: boolean;
+      base_url?: string | null;
+    }) =>
+      jsonRequest<BrowserSessionSummary>(`${root}/sync-cdp`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    importSession: (body: {
+      name?: string;
+      allowed_domains: string[];
+      source_format: "cookie_header" | "curl" | "storage_state";
+      payload: string;
+      user_confirmed: boolean;
+      create_connector?: boolean;
+      base_url?: string | null;
+    }) =>
+      jsonRequest<BrowserSessionSummary>(`${root}/import`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    meta: (credentialId: string) =>
+      jsonRequest<BrowserSessionSummary>(`${API_BASE}/credentials/${encodeURIComponent(credentialId)}/browser-session/meta`, {
+        headers,
+      }),
   };
 }
 
 export interface SkillItem {
   skill_id: string;
-  scope: "builtin" | "personal" | "organization";
+  scope: "builtin" | "personal" | "project" | "organization";
+  project_id?: string | null;
   slug: string;
   name: string;
   description: string;
@@ -1276,24 +1718,42 @@ export function skillsApi(session: AuthSession) {
   const headers = authHeaders(session);
   const root = `${API_BASE}/skills`;
   return {
-    list: () => jsonRequest<SkillItem[]>(root, { headers }),
-    upload: (body: { scope: "personal" | "organization"; files: Record<string, string>; source_ref?: string }) =>
+    list: (params?: { scope?: "builtin" | "personal" | "project" | "organization"; project_id?: string | null }) => {
+      const qs = new URLSearchParams();
+      if (params?.scope) qs.set("scope", params.scope);
+      if (params?.project_id) qs.set("project_id", params.project_id);
+      const suffix = qs.toString() ? `?${qs}` : "";
+      return jsonRequest<SkillItem[]>(`${root}${suffix}`, { headers });
+    },
+    upload: (body: {
+      scope: "personal" | "project" | "organization";
+      project_id?: string | null;
+      files: Record<string, string>;
+      source_ref?: string;
+    }) =>
       jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(root, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
-    importZip: (file: File, scope: "personal" | "organization") => {
+    importZip: (file: File, scope: "personal" | "project" | "organization", projectId?: string | null) => {
       const form = new FormData();
       form.append("file", file);
       form.append("scope", scope);
+      if (projectId) form.append("project_id", projectId);
       return jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(`${root}/import/zip`, {
         method: "POST",
         headers,
         body: form,
       });
     },
-    importGit: (body: { scope: "personal" | "organization"; repo_url: string; ref: string; subpath?: string }) =>
+    importGit: (body: {
+      scope: "personal" | "project" | "organization";
+      project_id?: string | null;
+      repo_url: string;
+      ref: string;
+      subpath?: string;
+    }) =>
       jsonRequest<{ skill: SkillItem; version: SkillVersionItem }>(`${root}/import/git`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
@@ -1321,16 +1781,17 @@ export function skillsApi(session: AuthSession) {
 
 export interface ConnectorDefinitionItem {
   definition_id: string;
-  scope: "personal" | "organization";
+  scope: "personal" | "project" | "organization";
+  project_id?: string | null;
   slug: string;
   display_name: string;
   description: string;
-  transport: "streamable_http" | "stdio";
+  transport: "streamable_http" | "stdio" | "http_session";
   endpoint_url: string | null;
   stdio_command: string | null;
   stdio_args: string[];
   stdio_env_allowlist: string[];
-  auth_type: "none" | "api_key" | "bearer" | "oauth";
+  auth_type: "none" | "api_key" | "bearer" | "oauth" | "browser_session";
   api_key_header: string;
   oauth_config: Record<string, unknown>;
   enabled: boolean;
@@ -1339,10 +1800,11 @@ export interface ConnectorDefinitionItem {
 export interface ConnectorInstallationItem {
   installation_id: string;
   definition_id: string;
-  scope: "personal" | "organization";
+  scope: "personal" | "project" | "organization";
   project_id: string | null;
   auth_mode: "none" | "personal_secret" | "member_personal" | "member_oauth" | "org_service_identity";
   service_credential_id: string | null;
+  tool_policies?: Record<string, string>;
   enabled: boolean;
   revoked_at: string | null;
   cached_tools: Array<{ name: string; remote_name: string; description?: string; mutating?: boolean }>;
@@ -1375,16 +1837,17 @@ export function connectorsApi(session: AuthSession) {
   return {
     listInstallations: () => jsonRequest<ConnectorBundleItem[]>(`${root}/installations`, { headers }),
     createDefinition: (body: {
-      scope: "personal" | "organization";
+      scope: "personal" | "project" | "organization";
+      project_id?: string | null;
       slug: string;
       display_name: string;
       description?: string;
-      transport: "streamable_http" | "stdio";
+      transport: "streamable_http" | "stdio" | "http_session";
       endpoint_url?: string | null;
       stdio_command?: string | null;
       stdio_args?: string[];
       stdio_env_allowlist?: string[];
-      auth_type: "none" | "api_key" | "bearer" | "oauth";
+      auth_type: "none" | "api_key" | "bearer" | "oauth" | "browser_session";
       api_key_header?: string;
       oauth_config?: Record<string, unknown>;
     }) =>
@@ -1395,7 +1858,7 @@ export function connectorsApi(session: AuthSession) {
       }),
     createInstallation: (body: {
       definition_id: string;
-      scope: "personal" | "organization";
+      scope: "personal" | "project" | "organization";
       project_id?: string | null;
       auth_mode?: ConnectorInstallationItem["auth_mode"];
       service_credential_id?: string | null;
@@ -1405,7 +1868,10 @@ export function connectorsApi(session: AuthSession) {
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
-    updateInstallation: (installationId: string, body: { enabled?: boolean }) =>
+    updateInstallation: (
+      installationId: string,
+      body: { enabled?: boolean; tool_policies?: Record<string, string> },
+    ) =>
       jsonRequest<ConnectorInstallationItem>(`${root}/installations/${installationId}`, {
         method: "PATCH",
         headers: { ...headers, "Content-Type": "application/json" },
@@ -1606,8 +2072,11 @@ export interface WorkflowItem {
   tenant_id: string;
   workspace_id: string;
   project_id: string | null;
+  project_name?: string | null;
+  linked_project_ids?: string[];
+  linked_project_names?: string[];
   owner_principal_id: string;
-  visibility: "personal" | "tenant";
+  visibility: "personal" | "project" | "tenant";
   name: string;
   description: string;
   draft_dsl: WorkflowDSL;
@@ -1627,6 +2096,7 @@ export interface WorkflowItem {
   node_count?: number;
   schedule_status?: "active" | "paused" | "none";
   trigger_type?: "manual" | "schedule";
+  latest_trigger_type?: "manual" | "test" | "schedule" | null;
   cron_expr?: string | null;
   next_run_at?: string | null;
   latest_run_id?: string | null;
@@ -1738,13 +2208,23 @@ export function workflowsApi(session: AuthSession) {
   const headers = authHeaders(session);
   const root = `${API_BASE}/workflows`;
   return {
-    list: (includeArchived = false) => {
+    list: (
+      includeArchived = false,
+      opts?: { project_id?: string | null; visibility?: "personal" | "project" | "tenant" | null },
+    ) => {
       const qs = new URLSearchParams({ workspace_id: session.workspaceId });
       if (includeArchived) qs.set("include_archived", "true");
+      if (opts?.project_id) qs.set("project_id", opts.project_id);
+      if (opts?.visibility) qs.set("visibility", opts.visibility);
       return jsonRequest<WorkflowItem[]>(`${root}?${qs}`, { headers });
     },
     get: (workflowId: string) => jsonRequest<WorkflowItem>(`${root}/${workflowId}`, { headers }),
-    create: (body: { workspace_id?: string; project_id?: string | null; visibility?: "personal" | "tenant"; dsl: WorkflowDSL }) =>
+    create: (body: {
+      workspace_id?: string;
+      project_id?: string | null;
+      visibility?: "personal" | "project" | "tenant";
+      dsl: WorkflowDSL;
+    }) =>
       jsonRequest<WorkflowItem>(root, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
@@ -1879,6 +2359,12 @@ export interface GroupItem {
   group_id: string;
   tenant_id: string;
   workspace_id: string;
+  scope?: "personal" | "project" | "organization";
+  project_id?: string | null;
+  project_name?: string | null;
+  linked_project_ids?: string[];
+  linked_project_names?: string[];
+  execution_source_summary?: string | null;
   conversation_id: string;
   default_branch_id: string;
   name: string;
@@ -2044,15 +2530,31 @@ export function groupsApi(session: AuthSession) {
   const headers = authHeaders(session);
   const root = `${API_BASE}/groups`;
   return {
-    list: (includeArchived = false) =>
-      jsonRequest<GroupItem[]>(includeArchived ? `${root}?include_archived=true` : root, { headers }),
+    list: (
+      includeArchived = false,
+      opts?: { project_id?: string | null; scope?: "personal" | "project" | "organization" | null },
+    ) => {
+      const qs = new URLSearchParams();
+      if (includeArchived) qs.set("include_archived", "true");
+      if (opts?.project_id) qs.set("project_id", opts.project_id);
+      if (opts?.scope) qs.set("scope", opts.scope);
+      const suffix = qs.toString() ? `?${qs}` : "";
+      return jsonRequest<GroupItem[]>(`${root}${suffix}`, { headers });
+    },
     presets: () => jsonRequest<GroupPresetsResponse>(`${root}/presets`, { headers }),
     applyTeamPreset: (groupId: string, teamId: string) =>
       jsonRequest<GroupAgentItem[]>(`${root}/${groupId}/presets/${encodeURIComponent(teamId)}`, {
         method: "POST",
         headers,
       }),
-    create: (body: { name: string; description?: string; member_principal_ids?: string[]; knowledge_space_ids?: string[] }) =>
+    create: (body: {
+      name: string;
+      description?: string;
+      scope?: "personal" | "project" | "organization";
+      project_id?: string | null;
+      member_principal_ids?: string[];
+      knowledge_space_ids?: string[];
+    }) =>
       jsonRequest<GroupItem>(root, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },

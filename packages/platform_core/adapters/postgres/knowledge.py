@@ -23,7 +23,7 @@ AND (
          AND s.space_id = m.space_id
         WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
           AND m.file_id = f.file_id
-          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility = 'tenant')
+          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility IN ('tenant', 'project'))
     )
 )
 """
@@ -41,26 +41,51 @@ class KnowledgeIndex:
     def __init__(self, db):
         self.db = db
 
-    def spaces(self, ctx):
+    def spaces(self, ctx, *, project_id: str | None = None):
         with self.db.tenant_transaction(ctx) as conn:
-            return [
-                dict(r)
-                for r in conn.execute(
+            if project_id:
+                rows = conn.execute(
                     text(
-                        "SELECT space_id, name, visibility, principal_id AS owner_principal_id "
+                        "SELECT space_id, name, visibility, project_id, principal_id AS owner_principal_id "
+                        "FROM knowledge.spaces "
+                        "WHERE project_id = :pid "
+                        "   OR space_id IN ("
+                        "       SELECT resource_id FROM governance.resource_links "
+                        "       WHERE resource_type = 'knowledge_space' AND target_project_id = :pid "
+                        "         AND revoked_at IS NULL AND (granted_actions && ARRAY['discover','read','use']::TEXT[])"
+                        "   ) "
+                        "ORDER BY visibility DESC, name, space_id"
+                    ),
+                    {"pid": project_id},
+                ).mappings()
+            else:
+                rows = conn.execute(
+                    text(
+                        "SELECT space_id, name, visibility, project_id, principal_id AS owner_principal_id "
                         "FROM knowledge.spaces ORDER BY visibility DESC, name, space_id"
                     )
                 ).mappings()
-            ]
+            return [dict(r) for r in rows]
 
-    def create(self, ctx, name, *, visibility: str = "personal"):
-        vis = "tenant" if visibility == "tenant" else "personal"
-        row = {"space_id": uuid.uuid4().hex, "name": name, "visibility": vis, "owner_principal_id": ctx.principal_id}
+    def create(self, ctx, name, *, visibility: str = "personal", project_id: str | None = None):
+        vis = visibility.strip().lower()
+        if vis not in {"personal", "project", "tenant"}:
+            raise ValueError("visibility must be 'personal', 'project', or 'tenant'")
+        if vis == "project" and (not project_id or not project_id.strip()):
+            raise ValueError("Project knowledge space requires project_id")
+        clean_pid = project_id.strip() if vis == "project" and project_id else None
+        row = {
+            "space_id": uuid.uuid4().hex,
+            "name": name,
+            "visibility": vis,
+            "project_id": clean_pid,
+            "owner_principal_id": ctx.principal_id,
+        }
         with self.db.tenant_transaction(ctx) as conn:
             conn.execute(
                 text(
-                    "INSERT INTO knowledge.spaces(tenant_id, principal_id, space_id, name, visibility) "
-                    "VALUES (:tenant, :owner, :space_id, :name, :visibility)"
+                    "INSERT INTO knowledge.spaces(tenant_id, principal_id, space_id, name, visibility, project_id) "
+                    "VALUES (:tenant, :owner, :space_id, :name, :visibility, :project_id)"
                 ),
                 dict(row, tenant=ctx.tenant_id, owner=ctx.principal_id),
             )
@@ -122,13 +147,25 @@ class KnowledgeIndex:
                 dict(r)
                 for r in conn.execute(
                     text("""
-                    SELECT s.space_id, s.name, s.visibility
-                    FROM knowledge.project_spaces ps
-                    JOIN knowledge.spaces s
-                      ON s.tenant_id = ps.tenant_id
-                     AND s.principal_id = ps.principal_id
-                     AND s.space_id = ps.space_id
-                    WHERE ps.project_id = :project_id
+                    SELECT DISTINCT s.space_id, s.name, s.visibility, s.project_id
+                    FROM knowledge.spaces s
+                    WHERE (s.visibility = 'project' AND s.project_id = :project_id)
+                       OR EXISTS (
+                           SELECT 1 FROM knowledge.project_spaces ps
+                           WHERE ps.tenant_id = s.tenant_id
+                             AND ps.principal_id = s.principal_id
+                             AND ps.space_id = s.space_id
+                             AND ps.project_id = :project_id
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM governance.resource_links rl
+                           WHERE rl.tenant_id = s.tenant_id
+                             AND rl.resource_type = 'knowledge_space'
+                             AND rl.resource_id = s.space_id
+                             AND rl.target_project_id = :project_id
+                             AND rl.revoked_at IS NULL
+                             AND (rl.granted_actions && ARRAY['read', 'use']::TEXT[])
+                       )
                     ORDER BY s.visibility DESC, s.name, s.space_id
                     """),
                     {"project_id": project_id},

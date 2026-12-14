@@ -80,17 +80,51 @@ class KnowledgeService:
                 self._index_locks[tenant_id] = lock
             return lock
 
+    def create_space(
+        self,
+        ctx,
+        name: str,
+        *,
+        visibility: str = "personal",
+        project_id: str | None = None,
+    ) -> dict[str, object]:
+        from packages.platform_core.domain.rbac import AuthorizationResolver
+        from packages.platform_core.domain.scope import OrgPermission, ProjectPermission
+
+        vis = (visibility or "").strip().lower()
+        if vis not in {"personal", "project", "tenant"}:
+            raise ValueError("visibility must be 'personal', 'project', or 'tenant'")
+        if vis == "tenant":
+            AuthorizationResolver.require_org_permission(ctx, OrgPermission.MANAGE_PUBLIC_KNOWLEDGE)
+        elif vis == "project":
+            if not project_id or not project_id.strip():
+                raise ValueError("Project knowledge space requires project_id")
+            if self.tenancy is not None:
+                proj = self.tenancy.get_project(ctx, project_id.strip())
+                pm = self.tenancy.get_project_member(ctx, proj.project_id, ctx.principal_id)
+                AuthorizationResolver.require_project_permission(
+                    ctx,
+                    project_tenant_id=proj.tenant_id,
+                    membership=pm,
+                    permission=ProjectPermission.MANAGE_RESOURCES,
+                )
+        return self.index.create(ctx, name, visibility=vis, project_id=project_id)
+
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
         if self.tenancy is not None:
-            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         return self.index.bind_project_space(ctx, project_id, space_id)
 
     def unbind_project_space(self, ctx, project_id: str, space_id: str) -> None:
         if self.tenancy is not None:
-            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         self.index.unbind_project_space(ctx, project_id, space_id)
 
-    def list_spaces(self, ctx) -> list[dict[str, str]]:
+    def list_spaces(self, ctx, *, project_id: str | None = None) -> list[dict[str, str]]:
+        if project_id and self.tenancy is not None:
+            self.tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.VIEWER)
+        if project_id is not None:
+            return self.index.spaces(ctx, project_id=project_id)
         return self.index.spaces(ctx)
 
     def project_spaces(self, ctx, project_id: str) -> list[dict[str, str]]:

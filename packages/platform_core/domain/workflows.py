@@ -34,7 +34,7 @@ WorkflowNodeType = Literal[
     "output",
 ]
 
-WorkflowVisibility = Literal["personal", "tenant"]
+WorkflowVisibility = Literal["personal", "project", "tenant"]
 WorkflowTriggerType = Literal["manual", "schedule", "test"]
 WorkflowScheduleType = Literal["once", "cron", "interval"]
 WorkflowEdgeKind = Literal["normal", "loop_back"]

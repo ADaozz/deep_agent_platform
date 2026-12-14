@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, BookOpen, FileText, FolderKanban, Plus, Trash2, Users, X } from "lucide-react";
+import { Archive, BookOpen, FileText, FolderKanban, Plus, Settings2, Trash2, Users, X } from "lucide-react";
 import React, { useState } from "react";
 
 import {
@@ -26,12 +26,14 @@ export function ProjectDrawer({
   onClose,
   onProjectUpdated,
   onProjectArchived,
+  onOpenProjectSettings,
 }: {
   session: AuthSession;
   project: ProjectItem;
   onClose: () => void;
   onProjectUpdated: () => void;
   onProjectArchived: (projectId: string) => void;
+  onOpenProjectSettings?: (projectId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [nameDraft, setNameDraft] = useState(project.name);
@@ -104,14 +106,27 @@ export function ProjectDrawer({
           <FolderKanban className="size-4 shrink-0 text-muted-foreground" />
           <span className="truncate text-sm font-semibold">项目配置</span>
         </div>
-        <button
-          type="button"
-          aria-label="关闭项目配置"
-          onClick={onClose}
-          className="rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <X className="size-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          {onOpenProjectSettings && (
+            <button
+              type="button"
+              data-testid="project-drawer-open-settings"
+              onClick={() => onOpenProjectSettings(project.project_id)}
+              className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+            >
+              <Settings2 className="size-3.5" />
+              <span>完整设置</span>
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="关闭项目配置"
+            onClick={onClose}
+            className="rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 space-y-5 overflow-y-auto p-4 text-sm">
@@ -237,13 +252,25 @@ export function ProjectDrawer({
           <div className="space-y-1">
             {members.map((m) => (
               <div key={m.principal_id} className="flex items-center justify-between rounded-lg border border-border/70 px-2.5 py-1.5 text-xs">
-                <span className="truncate">{m.principal_id === session.principalId ? `${session.displayName}（我）` : m.principal_id}</span>
+                <span className="truncate">
+                  {m.principal_id === session.principalId
+                    ? `${session.displayName}（我）`
+                    : m.display_name || m.email || m.principal_id}
+                </span>
                 <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-muted-foreground">{m.role}</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {m.role === "project_owner"
+                      ? "Owner"
+                      : m.role === "project_admin"
+                        ? "Admin"
+                        : m.role === "editor"
+                          ? "Editor"
+                          : "Viewer"}
+                  </span>
                   {m.principal_id !== session.principalId && (
                     <button
                       type="button"
-                      aria-label={`移除成员 ${m.principal_id}`}
+                      aria-label={`移除成员 ${m.display_name || m.principal_id}`}
                       onClick={async () => {
                         await removeProjectMember(session, project.project_id, m.principal_id);
                         await queryClient.invalidateQueries({ queryKey: ["project-members", ...scopeKey] });

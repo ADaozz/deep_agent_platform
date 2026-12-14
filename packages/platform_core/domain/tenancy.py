@@ -8,6 +8,7 @@ from enum import StrEnum
 
 
 class TenantRole(StrEnum):
+    ORG_OWNER = "org_owner"
     ORG_ADMIN = "org_admin"
     MEMBER = "member"
 
@@ -18,6 +19,7 @@ class WorkspaceKind(StrEnum):
 
 
 class ProjectRole(StrEnum):
+    PROJECT_OWNER = "project_owner"
     PROJECT_ADMIN = "project_admin"
     EDITOR = "editor"
     VIEWER = "viewer"
@@ -29,6 +31,7 @@ class Tenant:
     slug: str
     name: str
     status: str = "active"
+    is_personal: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -58,6 +61,7 @@ class Project:
     name: str
     description: str = ""
     archived: bool = False
+    pending_owner_reassignment: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -81,3 +85,11 @@ class TenantContext:
     def __post_init__(self) -> None:
         if not self.tenant_id or not self.principal_id:
             raise ValueError("TenantContext requires non-empty tenant_id and principal_id")
+
+    @property
+    def is_org_owner(self) -> bool:
+        return self.role is TenantRole.ORG_OWNER
+
+    @property
+    def is_org_admin_or_owner(self) -> bool:
+        return self.role in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN}

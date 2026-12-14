@@ -19,6 +19,8 @@ def _group_dto(g: GroupRecord) -> dict[str, Any]:
         "group_id": g.group_id,
         "tenant_id": g.tenant_id,
         "workspace_id": g.workspace_id,
+        "scope": g.scope,
+        "project_id": g.project_id,
         "conversation_id": g.conversation_id,
         "default_branch_id": g.default_branch_id,
         "name": g.name,
@@ -90,6 +92,8 @@ def _task_dto(t: GroupTaskRecord) -> dict[str, Any]:
 class CreateGroupBody(BaseModel):
     name: str
     workspace_id: str | None = None
+    scope: str | None = None
+    project_id: str | None = None
     description: str = ""
     member_principal_ids: list[str] = Field(default_factory=list)
     knowledge_space_ids: list[str] = Field(default_factory=list)
@@ -168,11 +172,23 @@ def list_group_presets(ctx: TenantCtxDep, container: ContainerDep) -> dict[str, 
 
 
 @router.get("")
-def list_groups(ctx: TenantCtxDep, container: ContainerDep, include_archived: bool = False) -> list[dict[str, Any]]:
-    items = container.group_service.list_group_summaries(ctx, include_archived=include_archived)
+def list_groups(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    include_archived: bool = False,
+    project_id: str | None = None,
+    scope: str | None = None,
+) -> list[dict[str, Any]]:
+    items = container.group_service.list_group_summaries(
+        ctx, include_archived=include_archived, project_id=project_id, scope=scope
+    )
     return [
         {
             **_group_dto(item["group"]),
+            "project_name": item.get("project_name"),
+            "linked_project_ids": item.get("linked_project_ids", []),
+            "linked_project_names": item.get("linked_project_names", []),
+            "execution_source_summary": item.get("execution_source_summary"),
             "agent_count": item["agent_count"],
             "member_count": item["member_count"],
             "last_message_preview": item["last_message_preview"],
@@ -191,6 +207,8 @@ def create_group(body: CreateGroupBody, ctx: TenantCtxDep, container: ContainerD
         ctx,
         name=body.name,
         workspace_id=body.workspace_id,
+        scope=body.scope,
+        project_id=body.project_id,
         description=body.description,
         member_principal_ids=body.member_principal_ids,
         knowledge_space_ids=body.knowledge_space_ids,

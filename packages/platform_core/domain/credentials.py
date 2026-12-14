@@ -16,6 +16,7 @@ class CredentialType(StrEnum):
     GENERIC_SECRET = "generic_secret"
     SERVICE_ACCOUNT = "service_account"
     CLIENT_CERTIFICATE = "client_certificate"
+    BROWSER_SESSION = "browser_session"
 
 
 class CredentialScope(StrEnum):

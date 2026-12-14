@@ -5,6 +5,7 @@ import { CheckCircle2, ChevronDown, Cpu, Loader2, Play, Plus, Trash2, XCircle } 
 import React, { useState } from "react";
 
 import { SelectMenu } from "@/components/ui/select-menu";
+import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
 import { type AuthSession, credentialsApi, modelConfigsApi } from "@/lib/api";
 
 function autoModelId(displayName: string, modelName: string): string {
@@ -16,11 +17,19 @@ function autoModelId(displayName: string, modelName: string): string {
   return `custom/${base || `model-${Date.now().toString(36)}`}`;
 }
 
-export function ModelsPanel({ session }: { session: AuthSession | null }) {
+export function ModelsPanel({
+  session,
+  scopeContext,
+}: {
+  session: AuthSession | null;
+  scopeContext?: PanelScopeContext;
+}) {
   const queryClient = useQueryClient();
   const [creating, setCreating] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [scope, setScope] = useState<"personal" | "organization">("personal");
+  const [scope, setScope] = useState<"personal" | "project" | "organization">(
+    scopeContext?.scopeType ?? "personal",
+  );
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [modelName, setModelName] = useState("");
@@ -34,11 +43,24 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
   const [testingId, setTestingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const { data: configs = [], isLoading, refetch } = useQuery({
-    queryKey: ["model-configs", session?.tenantId],
-    queryFn: () => modelConfigsApi(session!).list(),
+  const effectiveScope: "personal" | "project" | "organization" = scopeContext?.scopeType ?? scope;
+  const effectiveProjectId = scopeContext?.scopeType === "project" ? (scopeContext.projectId ?? null) : null;
+  const canManage = scopeContext?.canManage ?? true;
+
+  const { data: rawConfigs = [], isLoading, refetch } = useQuery({
+    queryKey: ["model-configs", session?.tenantId, effectiveProjectId ?? "none"],
+    queryFn: () => modelConfigsApi(session!).list(effectiveProjectId ?? undefined),
     enabled: !!session,
   });
+
+  const configs = scopeContext
+    ? rawConfigs.filter((c) => {
+        if (scopeContext.scopeType === "project") {
+          return c.scope === "project" && c.project_id === effectiveProjectId;
+        }
+        return c.scope === scopeContext.scopeType;
+      })
+    : rawConfigs;
 
   const { data: creds = [] } = useQuery({
     queryKey: ["credentials", session?.tenantId],
@@ -61,14 +83,16 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
         const createdCred = await credentialsApi(session).create({
           name: `模型密钥 · ${displayName.trim() || modelName.trim()}`,
           credential_type: "api_key",
-          scope,
+          scope: effectiveScope,
+          project_id: effectiveProjectId,
           secret_payload: { api_key: inlineApiKey.trim() },
         });
         boundCredId = createdCred.credential_id;
         await queryClient.invalidateQueries({ queryKey: ["credentials"] });
       }
       await modelConfigsApi(session).create({
-        scope,
+        scope: effectiveScope,
+        project_id: effectiveProjectId,
         model_id: resolvedModelId,
         display_name: displayName.trim() || modelName.trim(),
         model_name: modelName.trim(),
@@ -126,14 +150,16 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
     <div className="space-y-3" data-testid="models-panel">
       <div className="flex items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">添加自定义模型服务，密钥自动加密托管</div>
-        <button
-          type="button"
-          onClick={() => setCreating((v) => !v)}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
-        >
-          <Plus className="size-3.5" />
-          {creating ? "取消" : "添加模型"}
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => setCreating((v) => !v)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90"
+          >
+            <Plus className="size-3.5" />
+            {creating ? "取消" : "添加模型"}
+          </button>
+        )}
       </div>
 
       {feedback && (
@@ -142,7 +168,7 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
         </div>
       )}
 
-      {creating && (
+      {canManage && creating && (
         <form onSubmit={handleCreate} className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <input
@@ -187,15 +213,17 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
 
           {showAdvanced && (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <SelectMenu
-                ariaLabel="作用域"
-                value={scope}
-                onChange={(v) => setScope(v as "personal" | "organization")}
-                options={[
-                  { value: "personal", label: "仅本人使用" },
-                  { value: "organization", label: "组织共享" },
-                ]}
-              />
+              {!scopeContext && (
+                <SelectMenu
+                  ariaLabel="作用域"
+                  value={scope}
+                  onChange={(v) => setScope(v as "personal" | "organization")}
+                  options={[
+                    { value: "personal", label: "仅本人使用" },
+                    { value: "organization", label: "组织共享" },
+                  ]}
+                />
+              )}
               <SelectMenu
                 ariaLabel="绑定已有凭证"
                 value={credentialId}
@@ -286,14 +314,16 @@ export function ModelsPanel({ session }: { session: AuthSession | null }) {
                   {testingId === cfg.config_id ? <Loader2 className="size-3 animate-spin" /> : <Play className="size-3" />}
                   测试
                 </button>
-                <button
-                  type="button"
-                  aria-label={`删除 ${cfg.display_name}`}
-                  onClick={() => void handleDelete(cfg.config_id)}
-                  className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                >
-                  <Trash2 className="size-3.5" />
-                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    aria-label={`删除 ${cfg.display_name}`}
+                    onClick={() => void handleDelete(cfg.config_id)}
+                    className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           ))}

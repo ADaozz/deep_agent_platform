@@ -175,6 +175,7 @@ class SkillService:
         tenancy: TenancyService | None = None,
         audits: AuditRepository | None = None,
         builtin_skills: tuple[SkillPin, ...] = (),
+        resource_links: Any = None,
     ) -> None:
         self._repo = repo
         self._storage = storage
@@ -184,6 +185,7 @@ class SkillService:
         self._tenancy = tenancy
         self._audits = audits
         self._builtin_skills = builtin_skills
+        self._resource_links = resource_links
 
     def _audit(self, ctx: TenantContext, action: str, skill_id: str, metadata: dict[str, Any] | None = None) -> None:
         if self._audits is None:
@@ -202,9 +204,21 @@ class SkillService:
             ),
         )
 
-    def _authorize_write(self, ctx: TenantContext, scope: SkillScope, owner_id: str | None = None) -> None:
+    def _authorize_write(
+        self,
+        ctx: TenantContext,
+        scope: SkillScope,
+        *,
+        owner_id: str | None = None,
+        project_id: str | None = None,
+    ) -> None:
         if scope is SkillScope.ORGANIZATION:
             require_org_admin(ctx, action="skill.manage_org")
+        elif scope is SkillScope.PROJECT:
+            if not project_id or not project_id.strip():
+                raise ValueError("Project-scoped skill requires project_id")
+            if self._tenancy is not None:
+                self._tenancy.require_project_access(ctx, project_id.strip(), minimum_role=ProjectRole.PROJECT_ADMIN)
         elif owner_id is not None and owner_id != ctx.principal_id:
             raise AuthorizationError("Cannot modify another user's personal skill")
 
@@ -216,8 +230,10 @@ class SkillService:
         source_dir: Path,
         source_type: str,
         source_ref: str | None = None,
+        project_id: str | None = None,
     ) -> tuple[SkillRecord, SkillVersionRecord]:
-        self._authorize_write(ctx, scope)
+        clean_pid = project_id.strip() if scope is SkillScope.PROJECT and project_id else None
+        self._authorize_write(ctx, scope, project_id=clean_pid)
         skill_md_path = source_dir / "SKILL.md"
         if not skill_md_path.is_file() or skill_md_path.is_symlink():
             raise ValueError("Skill package is missing SKILL.md at root")
@@ -231,12 +247,14 @@ class SkillService:
             raise ValueError("Skill package exceeds maximum file count or size limit")
 
         sha_hex = ver_sha.removeprefix("sha256:")
-        obj_key = f"tenants/{ctx.tenant_id}/skills/{scope.value}/{slug}/{sha_hex}.tar.gz"
+        scope_seg = f"project/{clean_pid}" if clean_pid else scope.value
+        obj_key = f"tenants/{ctx.tenant_id}/skills/{scope_seg}/{slug}/{sha_hex}.tar.gz"
         self._storage.put_object(obj_key, archive_bytes, content_type="application/gzip")
 
         skill, ver = self._repo.upsert_skill_with_version(
             ctx,
             scope=scope,
+            project_id=clean_pid,
             slug=slug,
             name=parsed["name"],
             description=parsed["description"],
@@ -256,7 +274,7 @@ class SkillService:
             ctx,
             f"skill.{source_type}",
             skill.skill_id,
-            {"slug": skill.slug, "scope": scope.value, "version": ver.version_sha256},
+            {"slug": skill.slug, "scope": scope.value, "project_id": clean_pid, "version": ver.version_sha256},
         )
         return skill, ver
 
@@ -268,6 +286,7 @@ class SkillService:
         files: Mapping[str, bytes],
         source_type: str = "upload",
         source_ref: str | None = None,
+        project_id: str | None = None,
     ) -> tuple[SkillRecord, SkillVersionRecord]:
         if not files:
             raise ValueError("Skill upload requires at least SKILL.md")
@@ -284,7 +303,14 @@ class SkillService:
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            return self._ingest_directory(ctx, scope=scope, source_dir=root, source_type=source_type, source_ref=source_ref)
+            return self._ingest_directory(
+                ctx,
+                scope=scope,
+                source_dir=root,
+                source_type=source_type,
+                source_ref=source_ref,
+                project_id=project_id,
+            )
 
     def import_zip(
         self,
@@ -293,6 +319,7 @@ class SkillService:
         scope: SkillScope,
         zip_bytes: bytes,
         source_ref: str | None = None,
+        project_id: str | None = None,
     ) -> tuple[SkillRecord, SkillVersionRecord]:
         if len(zip_bytes) > _MAX_SKILL_BYTES:
             raise ValueError("ZIP archive exceeds 16 MiB limit")
@@ -331,7 +358,12 @@ class SkillService:
                 if len(children) == 1 and (children[0] / "SKILL.md").is_file():
                     skill_root = children[0]
             return self._ingest_directory(
-                ctx, scope=scope, source_dir=skill_root, source_type="zip", source_ref=source_ref
+                ctx,
+                scope=scope,
+                source_dir=skill_root,
+                source_type="zip",
+                source_ref=source_ref,
+                project_id=project_id,
             )
 
     def import_git(
@@ -342,6 +374,7 @@ class SkillService:
         repo_url: str,
         ref: str,
         subpath: str = "",
+        project_id: str | None = None,
     ) -> tuple[SkillRecord, SkillVersionRecord]:
         clean_url = validate_git_repo_url(repo_url)
         clean_ref = ref.strip()
@@ -411,36 +444,50 @@ class SkillService:
                 source_dir=clean_stage,
                 source_type="git",
                 source_ref=f"{clean_url}@{pinned_sha}",
+                project_id=project_id,
             )
 
-    def list_skills(self, ctx: TenantContext) -> list[dict[str, Any]]:
+    def list_skills(
+        self,
+        ctx: TenantContext,
+        *,
+        project_id: str | None = None,
+        scope: SkillScope | None = None,
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for pin in self._builtin_skills:
-            desc = ""
-            skill_md = pin.source_dir / "SKILL.md"
-            if skill_md.is_file():
-                try:
-                    desc = parse_agentskills_markdown(skill_md.read_text(encoding="utf-8"))["description"]
-                except ValueError:
-                    desc = "内置技能"
-            results.append(
-                {
-                    "skill_id": f"builtin:{pin.skill_id}",
-                    "scope": "builtin",
-                    "slug": pin.skill_id,
-                    "name": pin.skill_id,
-                    "description": desc,
-                    "active_version": pin.version,
-                    "enabled": True,
-                    "allowed_tools": [],
-                    "metadata": {},
-                }
-            )
+        if scope is None and project_id is None:
+            for pin in self._builtin_skills:
+                desc = ""
+                skill_md = pin.source_dir / "SKILL.md"
+                if skill_md.is_file():
+                    try:
+                        desc = parse_agentskills_markdown(skill_md.read_text(encoding="utf-8"))["description"]
+                    except ValueError:
+                        desc = "内置技能"
+                results.append(
+                    {
+                        "skill_id": f"builtin:{pin.skill_id}",
+                        "scope": "builtin",
+                        "project_id": None,
+                        "slug": pin.skill_id,
+                        "name": pin.skill_id,
+                        "description": desc,
+                        "active_version": pin.version,
+                        "enabled": True,
+                        "allowed_tools": [],
+                        "metadata": {},
+                    }
+                )
         for s in self._repo.list_skills(ctx):
+            if scope is not None and s.scope is not scope:
+                continue
+            if project_id is not None and s.project_id != project_id:
+                continue
             results.append(
                 {
                     "skill_id": s.skill_id,
                     "scope": s.scope.value,
+                    "project_id": s.project_id,
                     "slug": s.slug,
                     "name": s.name,
                     "description": s.description,
@@ -472,7 +519,9 @@ class SkillService:
         existing = self._repo.get_skill(ctx, skill_id)
         if existing is None:
             raise ResourceNotFoundError(f"Skill '{skill_id}' not found")
-        self._authorize_write(ctx, existing.scope, owner_id=existing.owner_principal_id)
+        self._authorize_write(
+            ctx, existing.scope, owner_id=existing.owner_principal_id, project_id=existing.project_id
+        )
         if active_version is not None and self._repo.get_version(ctx, skill_id, active_version) is None:
             raise ResourceNotFoundError(f"Version '{active_version}' not found for skill '{skill_id}'")
         updated = self._repo.update_skill(ctx, skill_id, enabled=enabled, active_version=active_version)
@@ -484,7 +533,9 @@ class SkillService:
         existing = self._repo.get_skill(ctx, skill_id)
         if existing is None:
             return False
-        self._authorize_write(ctx, existing.scope, owner_id=existing.owner_principal_id)
+        self._authorize_write(
+            ctx, existing.scope, owner_id=existing.owner_principal_id, project_id=existing.project_id
+        )
         deleted = self._repo.soft_delete(ctx, skill_id)
         if deleted:
             self._audit(ctx, "skill.delete", skill_id)
@@ -561,11 +612,14 @@ class SkillService:
     ) -> dict[str, str]:
         """Compute exact slug -> version_sha256 pins for a newly started run (builtin + org + personal + project)."""
         pins: dict[str, str] = {pin.skill_id: pin.version for pin in self._builtin_skills}
-        # Enabled org & personal skills (personal overrides org if same slug).
         all_enabled = self._repo.list_skills(ctx, enabled_only=True)
-        for skill in sorted(all_enabled, key=lambda s: s.scope is SkillScope.PERSONAL):
+        # Apply org skills first, then personal skills; NEVER leak unrelated project-scoped skills!
+        for skill in sorted(
+            (s for s in all_enabled if s.scope is not SkillScope.PROJECT),
+            key=lambda s: s.scope is SkillScope.PERSONAL,
+        ):
             pins[skill.slug] = skill.active_version
-        # Project-bound skills can pin an explicit historical immutable version.
+
         if project_id:
             allowed = True
             if self._tenancy is not None:
@@ -574,9 +628,28 @@ class SkillService:
                 except (AuthorizationError, ResourceNotFoundError):
                     allowed = False
             if allowed:
+                # Direct project-owned skills
+                for skill in all_enabled:
+                    if skill.scope is SkillScope.PROJECT and skill.project_id == project_id:
+                        pins[skill.slug] = skill.active_version
+                # Project-bound skills with optional historical version pinning
                 for skill, pinned_ver in self._repo.list_project_skills(ctx, project_id):
                     if skill.enabled:
                         pins[skill.slug] = pinned_ver or skill.active_version
+                # Explicit multi-project resource links (requires 'use' or 'read')
+                if self._resource_links is not None:
+                    from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+                    links = self._resource_links.list_links(
+                        ctx, resource_type=ResourceType.SKILL, target_project_id=project_id
+                    )
+                    by_id = {s.skill_id: s for s in all_enabled}
+                    for link in links:
+                        if not (link.granted_actions & {ResourceAction.USE, ResourceAction.READ}):
+                            continue
+                        skill = by_id.get(link.resource_id)
+                        if skill is not None and skill.enabled:
+                            pins[skill.slug] = link.pinned_version or skill.active_version
         return pins
 
     def materialize_pinned_skills(

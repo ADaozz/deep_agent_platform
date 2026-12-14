@@ -17,6 +17,7 @@ from packages.platform_core.domain.tenancy import TenantContext
 
 class SkillScope(StrEnum):
     PERSONAL = "personal"
+    PROJECT = "project"
     ORGANIZATION = "organization"
 
 
@@ -30,6 +31,7 @@ class SkillRecord:
     name: str
     description: str
     active_version: str
+    project_id: str | None = None
     license: str | None = None
     compatibility: str | None = None
     allowed_tools: tuple[str, ...] = ()
@@ -51,19 +53,20 @@ class SkillVersionRecord:
     source_ref: str | None
     archive_object_key: str
     size_bytes: int
+    project_id: str | None = None
     file_list: tuple[str, ...] = ()
     frontmatter: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 _SKILL_COLS = """
-    skill_id, tenant_id, owner_principal_id, scope, slug, name, description,
+    skill_id, tenant_id, owner_principal_id, scope, project_id, slug, name, description,
     license, compatibility, allowed_tools, metadata, active_version, enabled,
     deleted_at, created_at, updated_at
 """
 
 _VER_COLS = """
-    skill_id, version_sha256, tenant_id, owner_principal_id, scope, source_type,
+    skill_id, version_sha256, tenant_id, owner_principal_id, scope, project_id, source_type,
     source_ref, archive_object_key, size_bytes, file_list, frontmatter, created_at
 """
 
@@ -74,6 +77,7 @@ def _to_skill(row: Any) -> SkillRecord:
         tenant_id=row["tenant_id"],
         owner_principal_id=row["owner_principal_id"],
         scope=SkillScope(row["scope"]),
+        project_id=row.get("project_id"),
         slug=row["slug"],
         name=row["name"],
         description=row["description"],
@@ -96,6 +100,7 @@ def _to_version(row: Any) -> SkillVersionRecord:
         tenant_id=row["tenant_id"],
         owner_principal_id=row["owner_principal_id"],
         scope=SkillScope(row["scope"]),
+        project_id=row.get("project_id"),
         source_type=row["source_type"],
         source_ref=row["source_ref"],
         archive_object_key=row["archive_object_key"],
@@ -115,6 +120,7 @@ class PostgresSkillRepository:
         ctx: TenantContext,
         *,
         scope: SkillScope,
+        project_id: str | None = None,
         slug: str,
         name: str,
         description: str,
@@ -130,14 +136,16 @@ class PostgresSkillRepository:
         file_list: tuple[str, ...],
         frontmatter: dict[str, Any],
     ) -> tuple[SkillRecord, SkillVersionRecord]:
+        clean_pid = project_id.strip() if scope is SkillScope.PROJECT and project_id else None
         with self._db.tenant_transaction(ctx) as conn:
             existing = conn.execute(
                 text(
                     f"SELECT {_SKILL_COLS} FROM capability.skills "
                     "WHERE scope = :scope AND slug = :slug AND deleted_at IS NULL "
+                    "  AND COALESCE(project_id, '') = COALESCE(:pid, '') "
                     "  AND (scope <> 'personal' OR owner_principal_id = :owner) FOR UPDATE"
                 ),
-                {"scope": scope.value, "slug": slug, "owner": ctx.principal_id},
+                {"scope": scope.value, "slug": slug, "pid": clean_pid, "owner": ctx.principal_id},
             ).mappings().first()
 
             if existing is None:
@@ -146,10 +154,10 @@ class PostgresSkillRepository:
                     text(
                         f"""
                         INSERT INTO capability.skills (
-                            skill_id, tenant_id, owner_principal_id, scope, slug, name, description,
+                            skill_id, tenant_id, owner_principal_id, scope, project_id, slug, name, description,
                             license, compatibility, allowed_tools, metadata, active_version, enabled
                         ) VALUES (
-                            :sid, :tid, :owner, :scope, :slug, :name, :desc,
+                            :sid, :tid, :owner, :scope, :pid, :slug, :name, :desc,
                             :lic, :compat, :atools, CAST(:meta AS jsonb), :ver, true
                         )
                         RETURNING {_SKILL_COLS}
@@ -160,6 +168,7 @@ class PostgresSkillRepository:
                         "tid": ctx.tenant_id,
                         "owner": ctx.principal_id,
                         "scope": scope.value,
+                        "pid": clean_pid,
                         "slug": slug,
                         "name": name,
                         "desc": description,
@@ -204,10 +213,10 @@ class PostgresSkillRepository:
                 text(
                     f"""
                     INSERT INTO capability.skill_versions (
-                        skill_id, version_sha256, tenant_id, owner_principal_id, scope,
+                        skill_id, version_sha256, tenant_id, owner_principal_id, scope, project_id,
                         source_type, source_ref, archive_object_key, size_bytes, file_list, frontmatter
                     ) VALUES (
-                        :sid, :ver, :tid, :owner, :scope,
+                        :sid, :ver, :tid, :owner, :scope, :pid,
                         :stype, :sref, :obj, :sz, CAST(:files AS jsonb), CAST(:fm AS jsonb)
                     )
                     ON CONFLICT (skill_id, version_sha256) DO UPDATE
@@ -221,6 +230,7 @@ class PostgresSkillRepository:
                     "tid": ctx.tenant_id,
                     "owner": ctx.principal_id,
                     "scope": scope.value,
+                    "pid": clean_pid,
                     "stype": source_type,
                     "sref": source_ref,
                     "obj": archive_object_key,
@@ -267,7 +277,7 @@ class PostgresSkillRepository:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(
-                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.slug, s.name, "
+                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name, "
                     "       s.description, s.license, s.compatibility, s.allowed_tools, s.metadata, "
                     "       s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at, "
                     "       v.version_sha256, v.source_type, v.source_ref, v.archive_object_key, "
@@ -380,7 +390,7 @@ class PostgresSkillRepository:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
                 text(
-                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.slug, s.name, "
+                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name, "
                     "       s.description, s.license, s.compatibility, s.allowed_tools, s.metadata, "
                     "       s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at, "
                     "       ps.pinned_version "

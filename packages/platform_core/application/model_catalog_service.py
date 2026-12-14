@@ -111,7 +111,7 @@ class ModelCatalogService:
             if not project_id:
                 raise ValueError("Project model config requires project_id")
             if self._tenancy is not None:
-                self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+                self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         elif owner_id is not None and owner_id != ctx.principal_id:
             raise AuthorizationError("Cannot modify another user's personal model config")
 

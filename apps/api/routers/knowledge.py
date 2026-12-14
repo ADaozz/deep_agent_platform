@@ -17,6 +17,7 @@ class Question(BaseModel):
 class Space(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
     visibility: Annotated[str, StringConstraints(strip_whitespace=True)] = "personal"
+    project_id: str | None = None
 
 
 @router.post("/ask")
@@ -30,20 +31,18 @@ def ask(ctx: TenantCtxDep, container: ContainerDep, body: Question):
 
 
 @router.get("/spaces")
-def spaces(ctx: TenantCtxDep, container: ContainerDep):
-    return container.knowledge_service.list_spaces(ctx)
+def spaces(ctx: TenantCtxDep, container: ContainerDep, project_id: str | None = None):
+    return container.knowledge_service.list_spaces(ctx, project_id=project_id)
 
 
 @router.post("/spaces", status_code=201)
 def create(ctx: TenantCtxDep, container: ContainerDep, body: Space):
-    from packages.platform_core.domain.rbac import require_org_admin
-
-    vis = body.visibility.lower()
-    if vis not in {"personal", "tenant"}:
-        raise HTTPException(400, "visibility must be 'personal' or 'tenant'")
-    if vis == "tenant":
-        require_org_admin(ctx, action="knowledge.create_org_space")
-    return container.knowledge_service.index.create(ctx, body.name, visibility=vis)
+    try:
+        return container.knowledge_service.create_space(
+            ctx, body.name, visibility=body.visibility, project_id=body.project_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @router.get("/spaces/{space}/files")

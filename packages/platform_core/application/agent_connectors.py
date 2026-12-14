@@ -81,9 +81,10 @@ class ConnectorCapabilityProvider:
             ctx = self._resolve_context(scope.principal_id, scope.tenant_id)
         except (AuthenticationError, AuthorizationError) as exc:
             return None, None, str(exc)
-        auth_ctx = self._service.authorize_runtime(ctx, self._installation_id, project_id=self._project_id)
+        eff_project_id = self._project_id or scope.project_id
+        auth_ctx = self._service.authorize_runtime(ctx, self._installation_id, project_id=eff_project_id)
         if auth_ctx is None:
-            return ctx, None, "连接器授权已撤销、停用或个人连接已失效。"
+            return ctx, None, "连接器授权已撤销、停用、策略拦截或个人连接已失效。"
         return ctx, auth_ctx, None
 
     def connector_ref(self, auth_ctx: AuthorizedConnectorContext) -> ConnectorCapabilityRef:
@@ -198,6 +199,58 @@ class ConnectorCapabilityProvider:
             return ()
 
         with self._lock:
+            from packages.platform_core.adapters.postgres.connectors import ConnectorTransport
+
+            if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
+                if self._wrapped_tools is not None:
+                    return self._wrapped_tools
+                from agent.mcp.contracts import external_tool_name
+
+                slug = auth_ctx.definition.slug
+                get_name = external_tool_name(slug, "http_session_get")
+                req_name = external_tool_name(slug, "http_session_request")
+
+                def _make_session_tool(local_name: str, remote_name: str, desc: str, *, fixed_get: bool) -> BaseTool:
+                    def _call(
+                        url: str = "",
+                        method: str = "GET",
+                        params: dict[str, Any] | None = None,
+                        json_body: Any = None,
+                    ) -> Any:
+                        return self._service.invoke_installation_tool(
+                            ctx,
+                            installation_id=self._installation_id,
+                            tool_name=remote_name,
+                            arguments={
+                                "url": url or (auth_ctx.definition.endpoint_url or ""),
+                                "method": "GET" if fixed_get else method,
+                                "params": params,
+                                "json_body": None if fixed_get else json_body,
+                            },
+                            project_id=self._project_id or scope.project_id,
+                        )
+
+                    raw = StructuredTool.from_function(func=_call, name=local_name, description=desc)
+                    return self._wrap_mcp_tool(scope, raw, remote_name=remote_name)
+
+                session_tools = [
+                    _make_session_tool(
+                        get_name,
+                        "http_session_get",
+                        f"使用个人浏览器登录态以 GET 访问 {auth_ctx.definition.display_name} 白名单域名接口",
+                        fixed_get=True,
+                    ),
+                    _make_session_tool(
+                        req_name,
+                        "http_session_request",
+                        f"使用个人浏览器登录态向 {auth_ctx.definition.display_name} 白名单域名发送 HTTP 请求",
+                        fixed_get=False,
+                    ),
+                ]
+                self.tool_names = (get_name, req_name)
+                self._wrapped_tools = session_tools
+                return session_tools
+
             if self._session is None:
                 try:
                     self._session = self._service.open_mcp_session(ctx, auth_ctx)
@@ -244,6 +297,13 @@ class ConnectorCapabilityProvider:
             pol = live_auth.tool_policies.get(remote_name) or live_auth.tool_policies.get(raw_tool.name) or ""
             if pol == "deny":
                 raise AuthorizationError(f"工具 {remote_name} 已被权限策略禁止。")
+            from packages.platform_core.domain.scope import matches_policy_pattern
+
+            if scope.blocked_tool_patterns and (
+                matches_policy_pattern(remote_name, scope.blocked_tool_patterns)
+                or matches_policy_pattern(raw_tool.name, scope.blocked_tool_patterns)
+            ):
+                raise AuthorizationError(f"工具 {remote_name} 已被组织/项目/上游衰减策略禁止执行。")
             # Atomic persisted budget check (survives Worker restart)
             allowed, remaining = provider._runs.increment_connector_call(  # type: ignore[attr-defined]
                 live_ctx,

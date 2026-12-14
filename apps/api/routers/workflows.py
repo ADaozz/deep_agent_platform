@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
@@ -367,14 +367,24 @@ def list_workflows(
     ctx: TenantCtxDep,
     container: ContainerDep,
     workspace_id: str | None = None,
+    project_id: str | None = None,
+    visibility: str | None = None,
     include_archived: bool = False,
 ) -> list[dict[str, Any]]:
     items = container.workflow_service.list_workflow_summaries(
-        ctx, workspace_id=workspace_id, include_archived=include_archived
+        ctx,
+        workspace_id=workspace_id,
+        project_id=project_id,
+        visibility=visibility,
+        include_archived=include_archived,
     )
     return [
         {
             **_ser_workflow(item["workflow"]),
+            "project_name": item.get("project_name"),
+            "linked_project_ids": item.get("linked_project_ids", []),
+            "linked_project_names": item.get("linked_project_names", []),
+            "latest_trigger_type": item.get("latest_trigger_type"),
             "definition_status": item["definition_status"],
             "node_count": item["node_count"],
             "schedule_status": item["schedule_status"],
@@ -393,12 +403,14 @@ def list_workflows(
 
 @router.post("/workflows", status_code=201)
 def create_workflow(body: CreateWorkflowRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    vis = "tenant" if body.visibility == "tenant" else "personal"
+    raw_vis = (body.visibility or "").strip().lower()
+    if raw_vis not in {"personal", "project", "tenant"}:
+        raise HTTPException(status_code=400, detail="visibility must be 'personal', 'project', or 'tenant'")
     wf, report = container.workflow_service.create_workflow(
         ctx,
         workspace_id=body.workspace_id,
         project_id=body.project_id,
-        visibility=vis,
+        visibility=raw_vis,  # type: ignore[arg-type]
         dsl=body.dsl,
         source_conversation_id=body.source_conversation_id,
         source_branch_id=body.source_branch_id,

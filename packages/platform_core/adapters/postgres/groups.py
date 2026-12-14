@@ -42,6 +42,8 @@ def _to_group(row: Any) -> GroupRecord:
         created_by=row["created_by"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        scope=str(row.get("scope") or "organization"),
+        project_id=row.get("project_id"),
     )
 
 
@@ -140,12 +142,12 @@ class PostgresGroupRepository:
                         group_id, tenant_id, workspace_id, conversation_id, default_branch_id,
                         name, description, default_agent_id, knowledge_space_ids, connector_ids,
                         max_collab_rounds, max_concurrency, max_delegation_depth, token_budget,
-                        archived, created_by
+                        archived, created_by, scope, project_id
                     ) VALUES (
                         :gid, :tid, :wid, :cid, :bid,
                         :name, :desc, :daid, CAST(:ks AS jsonb), CAST(:cs AS jsonb),
                         :mr, :mc, :md, :tb,
-                        :arch, :cb
+                        :arch, :cb, :scope, :proj_id
                     )
                     RETURNING *
                     """
@@ -167,6 +169,8 @@ class PostgresGroupRepository:
                     "tb": group.token_budget,
                     "arch": group.archived,
                     "cb": group.created_by,
+                    "scope": group.scope,
+                    "proj_id": group.project_id,
                 },
             ).mappings().one()
             return _to_group(row)
