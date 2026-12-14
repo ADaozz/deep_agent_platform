@@ -61,7 +61,6 @@ export interface SecurityPolicyItem {
   allow_stdio_mcp: boolean | null;
   allowed_model_ids: string[] | null;
   blocked_tool_patterns: string[];
-  require_approval_tool_patterns: string[];
   blocked_connector_targets: string[];
   max_workflow_loop_iterations: number | null;
   enforce_credential_reveal_ban: boolean;
@@ -77,7 +76,6 @@ export interface EffectiveSecurityPolicy {
   allow_stdio_mcp: boolean;
   allowed_model_ids: string[] | null;
   blocked_tool_patterns: string[];
-  require_approval_tool_patterns: string[];
   blocked_connector_targets: string[];
   max_workflow_loop_iterations: number;
   enforce_credential_reveal_ban: boolean;
@@ -174,6 +172,7 @@ export interface ConversationItem {
   default_branch_id: string;
   model_id: string;
   permission_mode: string;
+  has_messages?: boolean;
   memory_policy?: MemoryPolicyPayload;
   updated_at?: string;
 }
@@ -293,8 +292,7 @@ export interface HumanInputPrompt {
 }
 
 export interface PendingInteraction {
-  kind: "approval" | "human_input";
-  pending_tool_calls?: PendingToolCall[];
+  kind: "human_input";
   prompt?: HumanInputPrompt;
 }
 
@@ -366,11 +364,46 @@ function authHeaders(session: Pick<AuthSession, "token" | "tenantId">): HeadersI
   };
 }
 
+export const TENANT_ACCESS_REVOKED_EVENT = "dap:tenant-access-revoked";
+
+function extractApiErrorMessage(raw: string, status: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return `请求失败 (${status})`;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { detail?: unknown; message?: unknown; error?: unknown };
+      const detail = parsed.detail ?? parsed.message ?? parsed.error;
+      if (typeof detail === "string" && detail.trim()) {
+        return detail.trim();
+      }
+    } catch {
+      // Fall back to raw text when not valid JSON.
+    }
+  }
+  return trimmed;
+}
+
 async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
-    throw new Error(body || `Request failed (${resp.status})`);
+    const message = extractApiErrorMessage(body, resp.status);
+    if (
+      resp.status === 403 &&
+      typeof window !== "undefined" &&
+      /is not a member of tenant|tenant .* not found/i.test(message)
+    ) {
+      let tenantId: string | null = null;
+      const hdrs = init?.headers;
+      if (hdrs instanceof Headers) {
+        tenantId = hdrs.get("X-Tenant-Id");
+      } else if (hdrs && !Array.isArray(hdrs)) {
+        tenantId = (hdrs as Record<string, string>)["X-Tenant-Id"] ?? null;
+      }
+      window.dispatchEvent(new CustomEvent(TENANT_ACCESS_REVOKED_EVENT, { detail: { tenantId } }));
+      throw new Error("当前工作空间已变更或权限已失效，正在切换回可用空间…");
+    }
+    throw new Error(message);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -606,7 +639,6 @@ export function updateOrgPolicy(
     allow_stdio_mcp: boolean;
     allowed_model_ids: string[] | null;
     blocked_tool_patterns: string[];
-    require_approval_tool_patterns: string[];
     blocked_connector_targets: string[];
     max_workflow_loop_iterations: number;
   }>,
@@ -639,7 +671,6 @@ export function updateProjectPolicy(
     allow_stdio_mcp: boolean | null;
     allowed_model_ids: string[] | null;
     blocked_tool_patterns: string[];
-    require_approval_tool_patterns: string[];
     blocked_connector_targets: string[];
     max_workflow_loop_iterations: number | null;
   }>,
@@ -843,7 +874,7 @@ export function createConversation(
       workspace_id: session.workspaceId,
       title: params.title ?? "New Conversation",
       model_id: params.model_id ?? "default",
-      permission_mode: params.permission_mode ?? "ask",
+      permission_mode: "allow",
       ...(params.project_id ? { project_id: params.project_id } : {}),
       ...(params.memory_policy ? { memory_policy: params.memory_policy } : {}),
     }),
@@ -925,19 +956,6 @@ export function sendRunCommand(
     method: "POST",
     headers: { ...authHeaders(session), "Content-Type": "application/json" },
     body: JSON.stringify({ command_type, idempotency_key, payload }),
-  });
-}
-
-export function submitApprovalDecisions(
-  session: AuthSession,
-  runId: string,
-  decisions: Array<{ tool_call_id: string; decision: "approve" | "reject"; message?: string }>,
-): Promise<{ command_id: string; status: string }> {
-  const idempotency_key = `approval-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  return jsonRequest(`${API_BASE}/approvals/${runId}/decisions`, {
-    method: "POST",
-    headers: { ...authHeaders(session), "Content-Type": "application/json" },
-    body: JSON.stringify({ idempotency_key, decisions }),
   });
 }
 
@@ -2007,6 +2025,9 @@ export interface WorkflowNodeSpec {
   has_side_effect?: boolean;
   review_prompt?: string;
   review_fields?: Array<Record<string, unknown>>;
+  reviewer_principal_ids?: string[];
+  reviewer_roles?: string[];
+  allow_agent_review?: boolean;
   allow_skip?: boolean;
   artifact_type?: string | null;
   artifact_filename?: string | null;
@@ -2023,7 +2044,7 @@ export interface WorkflowTool {
   name: string;
   remote_name: string;
   description: string;
-  mutating: boolean;
+  mutating?: boolean;
   input_schema?: Record<string, unknown>;
 }
 

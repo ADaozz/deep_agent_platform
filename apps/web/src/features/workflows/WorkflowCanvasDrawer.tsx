@@ -26,7 +26,6 @@ import {
   AlertTriangle,
   Check,
   Clock,
-  FlaskConical,
   History,
   Layers,
   LayoutGrid,
@@ -952,7 +951,7 @@ export function WorkflowCanvasDrawer({
 
   const handleStartRun = async (triggerType: "test" | "manual", versionId = workflow?.published_version_id) => {
     if (!dsl) return;
-    const actionLabel = triggerType === "test" ? "试运行" : "正式运行";
+    const actionLabel = "运行";
     const runInputs = await collectInputs(modal, session, dsl, actionLabel);
     if (!runInputs) return;
     setBusy(triggerType);
@@ -1216,15 +1215,6 @@ export function WorkflowCanvasDrawer({
           <>
             <button
               type="button"
-              title="使用当前草稿进行试运行，不影响已发布版本"
-              disabled={blocked || hasValidationErrors}
-              onClick={() => void handleStartRun("test")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <FlaskConical className="size-3.5 shrink-0" /> 试运行
-            </button>
-            <button
-              type="button"
               title="将当前草稿固化为新的不可变发布版本"
               disabled={blocked || hasValidationErrors || unchanged}
               onClick={() => void handlePublish()}
@@ -1236,14 +1226,14 @@ export function WorkflowCanvasDrawer({
               type="button"
               title={
                 workflow?.published_version_id
-                  ? `按已发布版本 v${workflow.latest_version_num} 正式运行`
-                  : "发布当前草稿并正式运行"
+                  ? `按已发布版本 v${workflow.latest_version_num} 运行`
+                  : "发布当前草稿并运行"
               }
-              disabled={blocked || (!workflow?.published_version_id && hasValidationErrors)}
+              disabled={blocked || hasValidationErrors}
               onClick={() => void handleStartRun("manual")}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
             >
-              <Play className="size-3.5 shrink-0" /> {workflow?.published_version_id ? "正式运行" : "发布并运行"}
+              <Play className="size-3.5 shrink-0" /> 运行
             </button>
           </>
         )}
@@ -1757,7 +1747,7 @@ export function WorkflowCanvasDrawer({
                 <div className="space-y-3">
                   <div className="space-y-2">
                     {runs.length === 0 ? (
-                      <p className="py-6 text-center text-muted-foreground">暂无执行历史，点击右上角试运行或运行。</p>
+                      <p className="py-6 text-center text-muted-foreground">暂无执行历史，点击右上角运行。</p>
                     ) : (
                       runs.map((r) => {
                         const st = workflowStatusMeta(r.status);

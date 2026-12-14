@@ -87,7 +87,6 @@ class PolicyService:
         allow_stdio_mcp: bool | None = None,
         allowed_model_ids: Sequence[str] | None = None,
         blocked_tool_patterns: Sequence[str] | None = None,
-        require_approval_tool_patterns: Sequence[str] | None = None,
         blocked_connector_targets: Sequence[str] | None = None,
         max_workflow_loop_iterations: int | None = None,
     ) -> SecurityPolicy:
@@ -121,11 +120,6 @@ class PolicyService:
                 if blocked_tool_patterns is None
                 else tuple(str(x).strip() for x in blocked_tool_patterns if str(x).strip())
             ),
-            require_approval_tool_patterns=(
-                current.require_approval_tool_patterns
-                if require_approval_tool_patterns is None
-                else tuple(str(x).strip() for x in require_approval_tool_patterns if str(x).strip())
-            ),
             blocked_connector_targets=(
                 current.blocked_connector_targets
                 if blocked_connector_targets is None
@@ -152,7 +146,6 @@ class PolicyService:
         allow_stdio_mcp: bool | None = None,
         allowed_model_ids: Sequence[str] | None = None,
         blocked_tool_patterns: Sequence[str] | None = None,
-        require_approval_tool_patterns: Sequence[str] | None = None,
         blocked_connector_targets: Sequence[str] | None = None,
         max_workflow_loop_iterations: int | None = None,
     ) -> SecurityPolicy:
@@ -177,7 +170,6 @@ class PolicyService:
             allow_stdio_mcp=org_policy.allow_stdio_mcp,
             allowed_model_ids=org_policy.allowed_model_ids,
             blocked_tool_patterns=(),
-            require_approval_tool_patterns=(),
             blocked_connector_targets=(),
             enforce_credential_reveal_ban=True,
             max_workflow_loop_iterations=org_policy.max_workflow_loop_iterations,
@@ -205,11 +197,6 @@ class PolicyService:
                 base.blocked_tool_patterns
                 if blocked_tool_patterns is None
                 else tuple(str(x).strip() for x in blocked_tool_patterns if str(x).strip())
-            ),
-            require_approval_tool_patterns=(
-                base.require_approval_tool_patterns
-                if require_approval_tool_patterns is None
-                else tuple(str(x).strip() for x in require_approval_tool_patterns if str(x).strip())
             ),
             blocked_connector_targets=(
                 base.blocked_connector_targets

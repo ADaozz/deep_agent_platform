@@ -1366,16 +1366,6 @@ class PresentationProjector:
     def on_run_result(self, result: RunResult) -> PresentationEvent:
         self._finish_thinking_if_active()
         platform_status = map_run_result_status(result.status)
-        if platform_status is PlatformRunStatus.WAITING_APPROVAL:
-            pending_count = len(result.pending_tool_calls or ())
-            return self._emit(
-                PresentationEventType.APPROVAL_REQUIRED,
-                {
-                    "status": platform_status.value,
-                    "pending_count": pending_count,
-                    "summary": f"需要确认 {pending_count} 项待执行操作",
-                },
-            )
         if platform_status is PlatformRunStatus.WAITING_INPUT:
             return self._emit(
                 PresentationEventType.HUMAN_INPUT_REQUIRED,

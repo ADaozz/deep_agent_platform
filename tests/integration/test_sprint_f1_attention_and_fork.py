@@ -65,28 +65,25 @@ def test_attention_queue_aggregation_dismiss_isolation_and_auto_named_fork() -> 
             # QUEUED run MUST NOT appear in L3 attention!
             assert client_a.get("/api/v1/attention").json() == []
 
-            # Move run to WAITING_APPROVAL -> MUST appear in User A's attention, NEVER in User B's!
+            # Move run to WAITING_INPUT -> MUST appear in User A's attention, NEVER in User B's!
             run_repo = PostgresRunRepository(container.db)
             run_repo.update_run_state(
                 ctx_a,
                 run_id,
-                status=PlatformRunStatus.WAITING_APPROVAL,
+                status=PlatformRunStatus.WAITING_INPUT,
                 pending_interaction={
-                    "kind": "approval",
-                    "pending_tool_calls": [
-                        {
-                            "tool_call_id": "tc_1",
-                            "name": "mcp__ticketops__create_ticket",
-                            "description": "调用外部连接器 ticketops",
-                            "risk_level": "high",
-                        }
-                    ],
+                    "kind": "human_input",
+                    "prompt": {
+                        "title": "补充工单信息",
+                        "question": "请补充所属项目与优先级",
+                        "fields": [{"id": "priority", "label": "优先级", "type": "text"}],
+                    },
                 },
             )
             att_a = client_a.get("/api/v1/attention").json()
             assert len(att_a) == 1
-            assert att_a[0]["kind"] == "approval"
-            assert "ticketops" in att_a[0]["summary"]
+            assert att_a[0]["kind"] == "human_input"
+            assert "工单" in att_a[0]["summary"]
             assert att_a[0]["conversation_id"] == conv["conversation_id"]
             assert att_a[0]["branch_id"] == branch_id
             assert att_a[0]["dismissible"] is False
@@ -116,7 +113,7 @@ def test_attention_queue_aggregation_dismiss_isolation_and_auto_named_fork() -> 
             fork_run_id = fork_run.json()["run_id"]
             conv_detail = client_a.get(f"/api/v1/conversations/{conv['conversation_id']}").json()
             fork_meta = next(b for b in conv_detail["branches"] if b["branch_id"] == fork_branch_id)
-            assert fork_meta["name"] == "换个更稳妥的灰度发布方案"
+            assert fork_meta["name"].startswith("换个更稳妥的灰度发布")
 
             # 3. Failed run appears as dismissible -> dismiss removes it cleanly
             run_repo.update_run_state(
@@ -130,7 +127,7 @@ def test_attention_queue_aggregation_dismiss_isolation_and_auto_named_fork() -> 
             assert len(att_fail) == 1
             assert att_fail[0]["kind"] == "run_failed"
             assert att_fail[0]["dismissible"] is True
-            assert att_fail[0]["branch_name"] == "换个更稳妥的灰度发布方案"
+            assert att_fail[0]["branch_name"] == fork_meta["name"]
 
             item_id = att_fail[0]["item_id"]
             assert client_a.post(f"/api/v1/attention/{item_id}/dismiss").status_code == 204

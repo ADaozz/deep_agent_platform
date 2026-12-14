@@ -33,8 +33,6 @@ GROUP_SAFE_MEMORY_POLICY = MemoryPolicy(
     project_memory=False,
     base_library_search=False,
 )
-from packages.platform_core.domain.identity import AuthorizationError
-from packages.platform_core.domain.scope import ResourceAction, ResourceType
 from packages.platform_core.domain.tenancy import ProjectRole, TenantRole
 
 LIVE_API_URL = "http://127.0.0.1:28000"
@@ -76,6 +74,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         wang_email = f"audit_wang_{suffix}@example.com"
 
         zhang = _live_login(zhang_http, email=zhang_email, display_name="张三(OrgOwner)")
+        assert zhang["principal_id"]
         lisi = _live_login(lisi_http, email=lisi_email, display_name="李四(ProjAOwner)")
         wang = _live_login(wang_http, email=wang_email, display_name="王五(ProjBOwner)")
 
@@ -484,7 +483,6 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             initiator_principal_id=lisi["principal_id"],
             agent_id="gagt_audit_1",
             blocked_tool_patterns=("prod_*",),
-            require_approval_tool_patterns=("deploy_*",),
         )
         grp_tools = {t.name: t for t in grp_provider.build_tools(grp_scope, None)}  # type: ignore[arg-type]
 
@@ -542,7 +540,6 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         assert persisted_auth["parent_agent_id"] == "gagt_audit_1"
         assert persisted_auth["forbid_personal_resources"] is True
         assert "prod_*" in persisted_auth["blocked_tool_patterns"]
-        assert "deploy_*" in persisted_auth["require_approval_tool_patterns"]
 
         # =====================================================================
         # PRIORITY 4: Policy Tightening (Model Whitelist, Loop Limit) & Viewer Block
@@ -554,13 +551,12 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         )
         assert wang_exec_a.status_code == 403, wang_exec_a.text
 
-        # Zhang San tightens Org Security Policy: model whitelist + max_workflow_loop_iterations=2 + blocked/approval tools
+        # Zhang San tightens Org Security Policy: model whitelist + max_workflow_loop_iterations=2 + blocked tools
         pol_resp = zhang_http.put(
             f"{LIVE_API_URL}/api/v1/policies/org",
             json={
                 "allowed_model_ids": ["deepseek-chat"],
                 "blocked_tool_patterns": ["prod_*"],
-                "require_approval_tool_patterns": ["deploy_*"],
                 "max_workflow_loop_iterations": 2,
             },
         )
@@ -702,6 +698,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
                 {"sid": sched_b_id},
             )
         fired_revoked = container.workflow_service.tick_due_schedules(execute_inline=True)
+        assert sched_b_id not in fired_revoked
         with container.db.tenant_transaction(wang_ctx) as conn:
             sc_after_tick = conn.execute(
                 text("SELECT status, paused_reason, last_run_id FROM workflow.schedules WHERE schedule_id = :sid"),
@@ -791,19 +788,20 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
 
 @pytest.mark.integration
-def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> None:
-    """Verify live workflow tool policy enforcement (require_approval pause/resume, schedule fail-closed,
-    blocked_tool_patterns, personal connector rejection, and ProjectRole.VIEWER connector runtime denial)
-    against real PostgreSQL + OpenBao."""
+def test_workflow_autonomous_tool_policy_fail_closed_and_human_review_constraints() -> None:
+    """Verify real PostgreSQL + OpenBao enforcement of:
+    1. Authorized connector tool executes autonomously with zero CLI approval prompt.
+    2. Policy blocked_tool_patterns rejects tool directly (manual & schedule fail-closed).
+    3. ProjectRole.VIEWER is blocked from runtime connector access.
+    4. Workflow human_review node enforces allow_agent_review and reviewer_roles constraints.
+    """
     from packages.platform_core.adapters.postgres.connectors import (
         ConnectorAuthMode,
         ConnectorAuthType,
         ConnectorScope,
         ConnectorTransport,
     )
-    from packages.platform_core.domain.tenancy import WorkspaceKind
-
-    from packages.platform_core.domain.identity import Principal
+    from packages.platform_core.domain.identity import AuthorizationError, Principal
 
     container = build_container(PlatformSettings(knowledge_model_id=None))
     suffix = uuid.uuid4().hex[:8]
@@ -813,6 +811,14 @@ def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> Non
             oidc_subject=f"sub_own_{suffix}",
             email=f"t_owner_{suffix}@example.com",
             display_name="Owner",
+        )
+    )
+    editor_u = container.identity_service._principals.upsert_principal(
+        Principal(
+            principal_id=f"usr_edt_{suffix}",
+            oidc_subject=f"sub_edt_{suffix}",
+            email=f"t_editor_{suffix}@example.com",
+            display_name="Editor",
         )
     )
     viewer_u = container.identity_service._principals.upsert_principal(
@@ -826,16 +832,20 @@ def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> Non
     tenant, ctx_owner, _ = container.tenancy_service.create_tenant(
         owner_u, name=f"ToolAudit {suffix}", slug=f"tool-audit-{suffix}"
     )
+    container.tenancy_service.add_member(ctx_owner, target_principal_id=editor_u.principal_id, role=TenantRole.MEMBER)
     container.tenancy_service.add_member(ctx_owner, target_principal_id=viewer_u.principal_id, role=TenantRole.MEMBER)
+    ctx_editor = container.identity_service.worker_context(editor_u.principal_id, tenant.tenant_id)
     ctx_viewer = container.identity_service.worker_context(viewer_u.principal_id, tenant.tenant_id)
     team_ws = container.tenancy_service.create_team_workspace(ctx_owner, name="Team")
     proj = container.tenancy_service.create_project(ctx_owner, workspace_id=team_ws.workspace_id, name="DeployProj")
+    container.tenancy_service.add_project_member(
+        ctx_owner, project_id=proj.project_id, target_principal_id=editor_u.principal_id, role=ProjectRole.EDITOR
+    )
     container.tenancy_service.add_project_member(
         ctx_owner, project_id=proj.project_id, target_principal_id=viewer_u.principal_id, role=ProjectRole.VIEWER
     )
 
     try:
-        # Create a real Project connector definition & installation in Postgres
         defn = container.connector_service.create_definition(
             ctx_owner,
             slug=f"deploy-svc-{suffix[:6]}",
@@ -853,23 +863,22 @@ def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> Non
             project_id=proj.project_id,
             auth_mode=ConnectorAuthMode.NONE,
         )
-        # Seed discovered tools in Postgres cached_tools (simulating post-test discovery)
         container.connector_service._repo.record_test_result(
             ctx_owner,
             inst.installation_id,
             status="ok",
             error=None,
             cached_tools=[
-                {"name": "deploy_staging", "remote_name": "deploy_staging", "description": "Deploy staging", "mutating": False},
-                {"name": "prod_wipe", "remote_name": "prod_wipe", "description": "Dangerous prod op", "mutating": False},
+                {"name": "deploy_staging", "remote_name": "deploy_staging", "description": "Deploy staging"},
+                {"name": "prod_wipe", "remote_name": "prod_wipe", "description": "Dangerous prod op"},
             ],
         )
 
-        # 1. Verify VIEWER CANNOT execute Project connector at runtime (F1.3 fix!), while OWNER CAN!
+        # 1. VIEWER CANNOT execute Project connector at runtime; OWNER CAN.
         assert container.connector_service.authorize_runtime(ctx_viewer, inst.installation_id, project_id=proj.project_id) is None
         assert container.connector_service.authorize_runtime(ctx_owner, inst.installation_id, project_id=proj.project_id) is not None
 
-        # 2. Create & publish Project workflow calling `deploy_staging` BEFORE policy tightens approval requirement
+        # 2. Publish workflow calling authorized tool `deploy_staging`
         wf_dsl = {
             "schema_version": "1.0",
             "name": "发布流水线",
@@ -882,7 +891,6 @@ def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> Non
                     "connector_id": inst.installation_id,
                     "tool_name": "deploy_staging",
                     "tool_args": {"env": "staging"},
-                    "has_side_effect": True,
                 },
                 {"id": "out", "type": "output", "title": "输出", "artifact_type": "text"},
             ],
@@ -898,61 +906,137 @@ def test_workflow_tool_approval_pause_resume_and_connector_viewer_block() -> Non
         assert report.valid is True, report.to_dict()
         pub = container.workflow_service.publish_workflow(ctx_owner, wf.workflow_id)
 
-        # 3. NOW tighten Org Security Policy: require approval on `deploy_*` and block `prod_*`!
-        container.policy_service.update_org_policy(
+        # Create a schedule while deploy_staging is still allowed
+        sched = container.workflow_service.create_schedule(
             ctx_owner,
-            blocked_tool_patterns=["prod_*"],
-            require_approval_tool_patterns=["deploy_*"],
+            wf.workflow_id,
+            name="定时部署测试环境",
+            schedule_type="once",
+            run_at=datetime.now(UTC) - timedelta(seconds=5),
         )
 
-        # Track actual external tool invocations cleanly (intercept ONLY the network call after all real auth/policy checks)
         invoked_calls: list[tuple[str, dict[str, Any]]] = []
         orig_invoke = container.connector_service.invoke_installation_tool
 
         def _spy_invoke(ctx_arg, *, installation_id, tool_name, arguments=None, project_id=None):
-            # Re-verify live runtime authorization just like real invoke_installation_tool!
             assert container.connector_service.authorize_runtime(ctx_arg, installation_id, project_id=project_id) is not None
             invoked_calls.append((tool_name, dict(arguments or {})))
             return {"deployed": True, "env": (arguments or {}).get("env")}
 
         container.connector_service.invoke_installation_tool = _spy_invoke  # type: ignore[method-assign]
         try:
-            # 3A. Manual run pauses in WAITING_APPROVAL (ZERO external invocation yet!)
-            run = container.workflow_service.start_run(
+            # 2A. Authorized tool runs AUTONOMOUSLY with zero CLI approval prompt!
+            auto_run = container.workflow_service.start_run(
                 ctx_owner,
                 wf.workflow_id,
                 version_id=pub.version_id,
                 trigger_type="manual",
                 execute_inline=True,
             )
-            assert run.status.value == "WAITING_APPROVAL", f"Expected WAITING_APPROVAL, got {run.status.value}"
-            assert invoked_calls == [], "Side-effect tool MUST NOT execute before approval!"
-
-            # 3B. Approve -> executes EXACTLY ONCE and completes!
-            resumed = container.workflow_service.respond_human_review(
-                ctx_owner,
-                run.workflow_run_id,
-                "deploy",
-                approved=True,
-                comment="同意发布",
-                execute_inline=True,
-            )
-            assert resumed.status.value == "COMPLETED", f"Expected COMPLETED after approval, got {resumed.status.value} ({resumed.error_message})"
+            assert auto_run.status.value == "COMPLETED", f"Expected COMPLETED, got {auto_run.status.value} ({auto_run.error_message})"
             assert len(invoked_calls) == 1 and invoked_calls[0][0] == "deploy_staging"
 
-            # 3C. Unattended schedule run FAILS CLOSED (never blindly runs approval-required tool!)
-            sched_run = container.workflow_service.start_run(
+            # 3. Tighten Org Security Policy to BLOCK `deploy_*` & `prod_*` -> fail-closed directly!
+            container.policy_service.update_org_policy(
                 ctx_owner,
-                wf.workflow_id,
-                version_id=pub.version_id,
-                trigger_type="schedule",
-                execute_inline=True,
+                blocked_tool_patterns=["deploy_*", "prod_*"],
             )
-            assert sched_run.status.value == "FAILED"
-            assert "人工审批" in (sched_run.error_message or "")
-            assert len(invoked_calls) == 1  # Still 1 (zero execution in schedule run!)
+
+            # 3A. Manual run FAILS CLOSED immediately at pre-flight validation (no approval override!)
+            with pytest.raises(ValueError, match="validation errors"):
+                container.workflow_service.start_run(
+                    ctx_owner,
+                    wf.workflow_id,
+                    version_id=pub.version_id,
+                    trigger_type="manual",
+                    execute_inline=True,
+                )
+            assert len(invoked_calls) == 1
+
+            # 3B. Existing schedule FAILS CLOSED under tightened policy and auto-pauses with policy_blocked!
+            fired = container.workflow_service.tick_due_schedules(execute_inline=True)
+            assert sched.schedule_id not in fired
+            assert len(invoked_calls) == 1
+            with container.db.tenant_transaction(ctx_owner) as conn:
+                sc_pol = conn.execute(
+                    text("SELECT status, paused_reason FROM workflow.schedules WHERE schedule_id = :sid"),
+                    {"sid": sched.schedule_id},
+                ).mappings().one()
+                assert sc_pol["status"] == "paused"
+                assert sc_pol["paused_reason"] == "policy_blocked"
         finally:
             container.connector_service.invoke_installation_tool = orig_invoke  # type: ignore[method-assign]
+
+        # 4. Workflow human_review node enforces allow_agent_review and reviewer_roles constraints
+        hr_dsl = {
+            "schema_version": "1.0",
+            "name": "业务审批约束测试流",
+            "nodes": [
+                {"id": "inp", "type": "input", "title": "输入"},
+                {
+                    "id": "hr_human",
+                    "type": "human_review",
+                    "title": "人工业务审批",
+                    "review_prompt": "请项目所有者确认上线",
+                    "reviewer_roles": ["project_owner"],
+                    "allow_agent_review": False,
+                },
+                {
+                    "id": "hr_agent",
+                    "type": "human_review",
+                    "title": "授权 Agent 复核",
+                    "review_prompt": "允许项目所有者授权的 Agent 复核",
+                    "reviewer_roles": ["project_owner"],
+                    "allow_agent_review": True,
+                },
+                {"id": "out", "type": "output", "title": "输出", "artifact_type": "text", "instruction": "approved"},
+            ],
+            "edges": [
+                {"source": "inp", "target": "hr_human"},
+                {"source": "hr_human", "target": "hr_agent"},
+                {"source": "hr_agent", "target": "out"},
+            ],
+        }
+        hr_wf, hr_report = container.workflow_service.create_workflow(
+            ctx_owner,
+            workspace_id=team_ws.workspace_id,
+            project_id=proj.project_id,
+            visibility="project",
+            dsl=hr_dsl,
+        )
+        assert hr_report.valid is True, hr_report.to_dict()
+        hr_pub = container.workflow_service.publish_workflow(ctx_owner, hr_wf.workflow_id)
+        hr_run = container.workflow_service.start_run(
+            ctx_owner, hr_wf.workflow_id, version_id=hr_pub.version_id, trigger_type="manual", execute_inline=True
+        )
+        assert hr_run.status.value == "WAITING_APPROVAL"
+
+        # 4A. Agent review DENIED when allow_agent_review=False
+        with pytest.raises(AuthorizationError, match="未开启 Agent 授权处理"):
+            container.workflow_service.respond_human_review(
+                ctx_owner, hr_run.workflow_run_id, "hr_human", approved=True, invoked_by_agent=True, execute_inline=True
+            )
+        # 4B. Human Editor (not project_owner) DENIED by reviewer_roles
+        with pytest.raises(AuthorizationError, match="不满足人工确认节点"):
+            container.workflow_service.respond_human_review(
+                ctx_editor, hr_run.workflow_run_id, "hr_human", approved=True, invoked_by_agent=False, execute_inline=True
+            )
+        # 4C. Human Project Owner APPROVES -> advances to hr_agent!
+        hr_step2 = container.workflow_service.respond_human_review(
+            ctx_owner, hr_run.workflow_run_id, "hr_human", approved=True, invoked_by_agent=False, execute_inline=True
+        )
+        assert hr_step2.status.value == "WAITING_APPROVAL"
+
+        # 4D. Editor Agent DENIED on hr_agent (still obeys reviewer_roles!)
+        with pytest.raises(AuthorizationError, match="不满足人工确认节点"):
+            container.workflow_service.respond_human_review(
+                ctx_editor, hr_run.workflow_run_id, "hr_agent", approved=True, invoked_by_agent=True, execute_inline=True
+            )
+        # 4E. Authorized Owner Agent APPROVES hr_agent -> COMPLETED!
+        hr_done = container.workflow_service.respond_human_review(
+            ctx_owner, hr_run.workflow_run_id, "hr_agent", approved=True, invoked_by_agent=True, execute_inline=True
+        )
+        assert hr_done.status.value == "COMPLETED", hr_done.error_message
     finally:
         container.tenancy_service.delete_tenant(ctx_owner)
 

@@ -62,10 +62,9 @@ describe("Sprint F2 UI: multi-space SidebarUserMenu & Switch toggles in + menu",
     expect(onSwitchSpace).toHaveBeenCalledWith(MULTI_SPACE_SESSION.spaces![1]);
   });
 
-  it("renders Switch toggles for 长期记忆 and 执行前审批 inside the + menu", async () => {
+  it("renders Switch toggle for 长期记忆 inside the + menu without CLI tool-approval toggle", async () => {
     const user = userEvent.setup();
     const onToggleMemory = vi.fn();
-    const onTogglePermission = vi.fn();
 
     render(
       <AttachmentMenuButton
@@ -73,20 +72,15 @@ describe("Sprint F2 UI: multi-space SidebarUserMenu & Switch toggles in + menu",
         onOpenLibrary={vi.fn()}
         globalMemoryEnabled={true}
         onToggleGlobalMemory={onToggleMemory}
-        permissionMode="ask"
-        onTogglePermissionMode={onTogglePermission}
       />,
     );
 
     await user.click(screen.getByRole("button", { name: "添加附件" }));
     const memSwitch = screen.getByRole("switch", { name: "长期记忆开关" });
-    const permSwitch = screen.getByRole("switch", { name: "执行前审批开关" });
     expect(memSwitch).toHaveAttribute("aria-checked", "true");
-    expect(permSwitch).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("switch", { name: "执行前审批开关" })).not.toBeInTheDocument();
 
     await user.click(memSwitch);
     expect(onToggleMemory).toHaveBeenCalledWith(false);
-    await user.click(permSwitch);
-    expect(onTogglePermission).toHaveBeenCalledWith("allow");
   });
 });

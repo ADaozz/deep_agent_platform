@@ -167,6 +167,9 @@ class WorkflowNodeSpec(BaseModel):
     review_prompt: str = Field(default="", max_length=1000)
     review_fields: list[dict[str, Any]] = Field(default_factory=list)
     allow_skip: bool = False
+    reviewer_principal_ids: list[str] = Field(default_factory=list, max_length=32)
+    reviewer_roles: list[str] = Field(default_factory=list, max_length=16)
+    allow_agent_review: bool = False
     input_mapping: dict[str, str] = Field(default_factory=dict)
     state_updates: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=300, ge=5, le=7200)

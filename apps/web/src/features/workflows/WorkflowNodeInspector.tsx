@@ -1793,11 +1793,20 @@ export function WorkflowNodeInspector({
                 placeholder="例如：请确认以下方案细节：\n{{nodes.gen.output}}"
               />
               <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
-                <span className="text-foreground/85">允许用户跳过此步继续后续流程</span>
+                <span className="text-foreground/85">允许用户跳过此节点继续后续流程</span>
                 <input
                   type="checkbox"
                   checked={Boolean(spec.allow_skip)}
                   onChange={(e) => onUpdateNode({ allow_skip: e.target.checked })}
+                  className="accent-indigo-600"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
+                <span className="text-foreground/85">允许授权 Agent 代为审核</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(spec.allow_agent_review)}
+                  onChange={(e) => onUpdateNode({ allow_agent_review: e.target.checked })}
                   className="accent-indigo-600"
                 />
               </label>
@@ -2161,7 +2170,7 @@ export function WorkflowNodeInspector({
             data-testid="workflow-node-execution-details"
             className="rounded-xl border border-dashed border-border/75 bg-muted/20 px-4 py-8 text-center text-[11.5px] leading-relaxed text-muted-foreground"
           >
-            当前节点尚无运行记录。点击顶部「试运行」或「正式运行」后，可在此查看执行状态、耗时、运行日志与输出摘要。
+            当前节点尚无运行记录。点击顶部「运行」后，可在此查看执行状态、耗时、运行日志与输出摘要。
           </div>
         ))}
     </div>

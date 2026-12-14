@@ -10,10 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from packages.platform_core.application.connector_service import (
-    ConnectorService,
-    _is_mutating_remote_tool,
-)
+from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.network_policy import validate_git_repo_url, validate_outbound_http_url
@@ -47,18 +44,25 @@ def test_ssrf_blocks_metadata_private_and_prod_loopback(monkeypatch: pytest.Monk
         validate_git_repo_url("file:///tmp/repo")
 
 
-def test_mcp_safety_classification_and_server_approval_risk_level() -> None:
-    # Unknown tool with NO readOnlyHint -> fail-closed mutating
-    assert _is_mutating_remote_tool("sync_billing_records") is True
-    assert _is_mutating_remote_tool("do_magic") is True
-    # Explicit destructiveHint=True overrides readOnlyHint=True
-    assert _is_mutating_remote_tool("get_item", SimpleNamespace(readOnlyHint=True, destructiveHint=True)) is True
-    # Explicit readOnlyHint=False -> mutating even with 'get_' prefix
-    assert _is_mutating_remote_tool("get_and_charge", SimpleNamespace(readOnlyHint=False)) is True
-    # Explicit readOnlyHint=True without mutating verb -> read-only
-    assert _is_mutating_remote_tool("lookup_ticket", SimpleNamespace(readOnlyHint=True)) is False
+def test_connector_tool_policies_only_allow_or_deny_and_risk_level_helper() -> None:
+    # Connector tool_policies no longer support CLI-style 'ask' approval prompts; only allow/deny are valid.
+    from packages.platform_core.adapters.postgres.connectors import ConnectorScope
 
-    # Server-trusted approval_risk_level
+    ctx = TenantContext(tenant_id="ten_1", principal_id="usr_1", role=TenantRole.ORG_ADMIN)
+    repo = MagicMock()
+    repo.get_installation.return_value = SimpleNamespace(
+        installation_id="inst_1",
+        definition_id="def_1",
+        scope=ConnectorScope.ORGANIZATION,
+        owner_principal_id=None,
+        project_id=None,
+        revoked_at=None,
+    )
+    svc = ConnectorService(repo=repo, vault_service=MagicMock(), vault_port=MagicMock())
+    with pytest.raises(ValueError, match="expected 'allow' or 'deny'"):
+        svc.update_installation(ctx, installation_id="inst_1", tool_policies={"create_ticket": "ask"})
+
+    # Server-trusted approval_risk_level helper remains available for audit/display classification
     assert approval_risk_level({"name": "mcp__ticketops__create_ticket"}) == "high"
     assert approval_risk_level({"name": "delete_file"}) == "high"
     assert approval_risk_level({"name": "execute", "args": {"command": "rm -rf files/"}}) == "high"

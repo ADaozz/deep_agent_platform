@@ -47,7 +47,7 @@ from packages.platform_core.domain.groups import (
 )
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext, TenantRole, WorkspaceKind
+from packages.platform_core.domain.tenancy import TenantContext, WorkspaceKind
 
 logger = structlog.get_logger(__name__)
 
@@ -229,9 +229,7 @@ class GroupService:
             if meta is None:
                 raise AuthorizationError(f"Knowledge space '{sid}' is not accessible in this organization")
             vis = meta.get("visibility")
-            if vis == "tenant":
-                pass
-            elif vis == "project" and project_id and meta.get("project_id") == project_id:
+            if vis == "tenant" or vis == "project" and project_id and meta.get("project_id") == project_id:
                 pass
             else:
                 raise AuthorizationError(
@@ -262,9 +260,7 @@ class GroupService:
             if inst is None or inst.revoked_at is not None or not inst.enabled:
                 raise AuthorizationError(f"Connector '{cid}' is unavailable or revoked")
             inst_scope = str(inst.scope)
-            if inst_scope == "organization":
-                pass
-            elif inst_scope == "project" and project_id and inst.project_id == project_id:
+            if inst_scope == "organization" or inst_scope == "project" and project_id and inst.project_id == project_id:
                 pass
             else:
                 raise AuthorizationError(
@@ -295,8 +291,8 @@ class GroupService:
                 ):
                     if lk.granted_actions & {ResourceAction.READ, ResourceAction.USE}:
                         linked_ids.add(lk.resource_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("group.linked_spaces_lookup_failed", error=str(exc))
         out: list[str] = []
         for sid in space_ids:
             meta = visible.get(sid)
@@ -331,8 +327,8 @@ class GroupService:
                 ):
                     if ResourceAction.USE in lk.granted_actions:
                         linked_ids.add(lk.resource_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("group.linked_connectors_lookup_failed", error=str(exc))
         out: list[str] = []
         for cid in connector_ids:
             if cid in out:
@@ -514,8 +510,8 @@ class GroupService:
         try:
             for p in self._tenancy.list_projects(ctx, include_archived=True):
                 proj_names[p.project_id] = p.name
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("group.project_names_lookup_failed", error=str(exc))
         links_by_group: dict[str, list[str]] = {}
         if self._resource_links is not None:
             from packages.platform_core.domain.scope import ResourceAction, ResourceType
@@ -527,8 +523,8 @@ class GroupService:
                 for lk in self._resource_links.list_links(ctx, resource_type=ResourceType.GROUP):
                     if lk.granted_actions & visible_actions:
                         links_by_group.setdefault(lk.resource_id, []).append(lk.target_project_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("group.resource_links_lookup_failed", error=str(exc))
 
         summaries: list[dict[str, Any]] = []
         for g in groups:
@@ -557,8 +553,8 @@ class GroupService:
                     meta = self._repo.list_message_meta(ctx, g.group_id).get(last_msg.node_id)
                     if meta and meta.sender_name:
                         last_sender = meta.sender_name
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("group.last_message_preview_failed", group_id=g.group_id, error=str(exc))
 
             for t in tasks[:5]:
                 if t.updated_at and t.updated_at > last_activity_at:
@@ -1094,8 +1090,8 @@ class GroupService:
             if task.run_id and hasattr(self._agent_runs, "send_command"):
                 try:
                     self._agent_runs.send_command(ctx, task.run_id, "stop", {})
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("group.stop_task_command_failed", run_id=task.run_id, error=str(exc))
             updated = self._repo.update_task(ctx, task.task_id, status="CANCELLED")
             cancelled.append(updated)
             self._publish_group_event(
@@ -1263,12 +1259,26 @@ class GroupService:
         next_round = 1
         parent_run_id: str | None = None
         parent_initiator_principal_id: str | None = None
+        parent_allowed_space_ids: list[str] | None = None
+        parent_allowed_connector_ids: list[str] | None = None
         if parent_task_id:
             parent = self._repo.get_task(ctx, parent_task_id)
             if parent is None or parent.group_id != group_id:
                 raise ResourceNotFoundError(f"Parent task '{parent_task_id}' not found")
             parent_run_id = parent.run_id
             parent_initiator_principal_id = parent.initiator_principal_id
+            parent_agent = self._repo.get_agent(ctx, parent.owner_agent_id)
+            if parent_agent is not None:
+                parent_allowed_space_ids = self._resolve_live_group_spaces(
+                    ctx,
+                    list(dict.fromkeys([*group.knowledge_space_ids, *parent_agent.knowledge_space_ids])),
+                    project_id=group.project_id,
+                )
+                parent_allowed_connector_ids = self._resolve_live_group_connectors(
+                    ctx,
+                    list(dict.fromkeys([*group.connector_ids, *parent_agent.connector_ids])),
+                    project_id=group.project_id,
+                )
             next_depth = parent.delegation_depth + 1
             next_round = parent.round_count + 1
             if next_depth > group.max_delegation_depth:
@@ -1301,6 +1311,8 @@ class GroupService:
             turn_token=inherited_turn_token,
             parent_run_id=parent_run_id,
             initiator_principal_id=parent_initiator_principal_id,
+            parent_allowed_space_ids=parent_allowed_space_ids,
+            parent_allowed_connector_ids=parent_allowed_connector_ids,
         )
         if reply_msg is not None:
             self._publish_group_event(
@@ -1387,6 +1399,8 @@ class GroupService:
         turn_token: str | None = None,
         parent_run_id: str | None = None,
         initiator_principal_id: str | None = None,
+        parent_allowed_space_ids: Sequence[str] | None = None,
+        parent_allowed_connector_ids: Sequence[str] | None = None,
     ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
         if self._quota_check is not None:
             self._quota_check(ctx, "group_concurrency")
@@ -1454,16 +1468,23 @@ class GroupService:
                     f"{quoted_msg['content'][:600]}"
                 )
         # Re-check LIVE org/project/linked knowledge spaces & connectors — NEVER personal!
+        # When delegated from a parent agent task, strictly intersect with parent's allowed envelope!
         live_spaces = self._resolve_live_group_spaces(
             ctx,
             list(dict.fromkeys([*group.knowledge_space_ids, *agent.knowledge_space_ids])),
             project_id=group.project_id,
         )
+        if parent_allowed_space_ids is not None:
+            parent_space_set = set(parent_allowed_space_ids)
+            live_spaces = [sid for sid in live_spaces if sid in parent_space_set]
         live_connectors = self._resolve_live_group_connectors(
             ctx,
             list(dict.fromkeys([*group.connector_ids, *agent.connector_ids])),
             project_id=group.project_id,
         )
+        if parent_allowed_connector_ids is not None:
+            parent_conn_set = set(parent_allowed_connector_ids)
+            live_connectors = [cid for cid in live_connectors if cid in parent_conn_set]
 
         all_group_agents = self._repo.list_agents(ctx, group.group_id)
         peer_agents = [a for a in all_group_agents if a.enabled and a.agent_id != agent.agent_id]
@@ -1524,8 +1545,8 @@ class GroupService:
                         "owner_agent_id": agent.agent_id,
                     },
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("group.bind_run_id_publish_failed", task_id=task.task_id, error=str(exc))
 
         def _on_activity_event(evt: Any) -> None:
             summary = str((getattr(evt, "payload", None) or {}).get("summary") or "").strip()

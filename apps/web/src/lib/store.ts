@@ -48,7 +48,6 @@ interface WorkspaceState {
   activeConversationId: string | null;
   activeBranchId: string | null;
   selectedModelId: string;
-  permissionMode: "ask" | "allow";
 
   runs: Record<string, BranchRun>;
   attachments: ComposerAttachment[];
@@ -61,7 +60,6 @@ interface WorkspaceState {
   setActiveView: (view: WorkspaceViewKind) => void;
   setActiveConversation: (conversationId: string | null, branchId: string | null, preserveDraft?: boolean) => void;
   setSelectedModelId: (modelId: string) => void;
-  setPermissionMode: (mode: "ask" | "allow") => void;
 
   beginRun: (branch: string, run: string) => void;
   patchRun: (branch: string, run: string, update: (current: BranchRun) => Partial<BranchRun>) => void;
@@ -86,7 +84,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   activeConversationId: null,
   activeBranchId: null,
   selectedModelId: "default",
-  permissionMode: "ask",
 
   runs: {},
   attachments: [],
@@ -108,7 +105,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
       };
     }),
   setSelectedModelId: (selectedModelId) => set({ selectedModelId }),
-  setPermissionMode: (permissionMode) => set({ permissionMode }),
 
   beginRun: (branch, run) => set(({ runs }) => {
     if (runs[branch]?.activeRunId === run) return {};

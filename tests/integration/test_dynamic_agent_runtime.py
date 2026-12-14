@@ -137,6 +137,29 @@ class _RecoveryWorkerModel(BaseChatModel):
                     )
                 ]
             )
+        if "request_human_input" not in names:
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "call_hi_1",
+                                    "name": "request_human_input",
+                                    "args": {
+                                        "reason": "确认复核杭州标准",
+                                        "question": "请确认是否继续复核杭州标准",
+                                        "interaction_type": "confirmation",
+                                        "title": "确认城市",
+                                        "fields": [{"id": "confirm", "type": "text", "label": "确认", "required": True}],
+                                    },
+                                }
+                            ],
+                        )
+                    )
+                ]
+            )
         if search_count == 1:
             return ChatResult(
                 generations=[
@@ -326,7 +349,7 @@ def test_worker_restart_restores_dynamic_rag_preserves_budget_and_no_side_effect
             conv = api.post(
                 "/api/v1/conversations",
                 headers=headers,
-                json={"workspace_id": ws, "model_id": "recovery", "permission_mode": "ask"},
+                json={"workspace_id": ws, "model_id": "recovery"},
             ).json()
             branch_id = conv["default_branch_id"]
             run_id = api.post(
@@ -335,26 +358,24 @@ def test_worker_restart_restores_dynamic_rag_preserves_budget_and_no_side_effect
                 json={"prompt": "查杭州住宿费并记录日志"},
             ).json()["run_id"]
 
-            # Worker 1: runs discover_tools -> search_knowledge (#1, budget 6->5) -> pauses at execute approval!
+            # Worker 1: runs discover_tools -> search_knowledge (#1, budget 6->5) -> execute -> pauses at request_human_input!
             with isolated_worker(_RecoveryWorkerFactory(), settings):
-                waiting = _wait_for_status(api, headers, run_id, {"WAITING_APPROVAL", "FAILED", "COMPLETED"})
-                assert waiting["status"] == "WAITING_APPROVAL"
-                pending = waiting["pending_interaction"]["pending_tool_calls"]
-                assert len(pending) == 1 and pending[0]["name"] == "execute"
-                tcid = pending[0]["tool_call_id"]
+                waiting = _wait_for_status(api, headers, run_id, {"WAITING_INPUT", "FAILED", "COMPLETED"})
+                assert waiting["status"] == "WAITING_INPUT", waiting
+                assert waiting["pending_interaction"]["prompt"]["title"] == "确认城市"
 
             # Worker 1 is now completely terminated. Check DB budget is 5 (1 call consumed).
             me = api.get("/api/v1/me", headers=headers).json()
             ctx = container.identity_service.worker_context(me["principal_id"], headers["x-tenant-id"])
             assert container.knowledge_service.index.remaining_searches(ctx, run_id) == 5
 
-            # Approve execute and boot a brand-new Worker 2!
-            approve = api.post(
-                f"/api/v1/approvals/{run_id}/decisions",
+            # Submit human input and boot a brand-new Worker 2!
+            reply = api.post(
+                f"/api/v1/runs/{run_id}/human-input",
                 headers=headers,
-                json={"idempotency_key": "approve-1", "decisions": [{"tool_call_id": tcid, "decision": "approve"}]},
+                json={"values": {"confirm": "yes"}},
             )
-            assert approve.status_code == 202
+            assert reply.status_code == 202, reply.text
 
             with isolated_worker(_RecoveryWorkerFactory(), settings):
                 done = _wait_for_status(api, headers, run_id, {"COMPLETED", "FAILED"})

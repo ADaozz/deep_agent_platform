@@ -6,7 +6,7 @@ Design guarantees:
 - MCP sessions open lazily ONLY after `discover_tools` activates the connector.
 - Every model injection and every tool call live-rechecks installation, connection, grant, and OpenBao credential.
 - Per-run call budget is persisted in PostgreSQL (`runtime.runs.connector_calls`), surviving Worker restarts.
-- External mutating tools are exposed to Core `interrupt_on` for human approval when `permission_mode == 'ask'`.
+- Tools authorized by installation/grant scope and security policy execute autonomously; denied or blocked tools fail closed.
 """
 
 from __future__ import annotations
@@ -65,16 +65,9 @@ class ConnectorCapabilityProvider:
         self.capability_version = f"{initial_auth.installation.updated_at.isoformat()}"
         filtered = ConnectorService.filter_tools_for_auth(initial_auth)
         self.tool_names: tuple[str, ...] = tuple(item["name"] for item in filtered)
-        self._approval_tools: tuple[str, ...] = tuple(
-            item["name"] for item in filtered if item["requires_approval"]
-        )
         self._lock = threading.Lock()
         self._session: ActiveMCPSession | None = None
         self._wrapped_tools: list[BaseTool] | None = None
-
-    @property
-    def approval_tool_names(self) -> tuple[str, ...]:
-        return self._approval_tools
 
     def _live_auth(self, scope: RuntimeScope) -> tuple[TenantContext | None, AuthorizedConnectorContext | None, str | None]:
         try:
@@ -147,7 +140,7 @@ class ConnectorCapabilityProvider:
                 "allowed_tools": list(self.tool_names),
                 "max_calls_per_run": auth_ctx.max_calls_per_run,
             },
-            requires_approval=any(item["requires_approval"] for item in filtered),
+            requires_approval=False,
             kind=CapabilityKind.CONNECTOR,
         )
 
@@ -263,6 +256,8 @@ class ConnectorCapabilityProvider:
                 return self._wrapped_tools
 
             allowed_set = set(auth_ctx.allowed_remote_tools) if auth_ctx.allowed_remote_tools is not None else None
+            from packages.platform_core.domain.scope import matches_policy_pattern
+
             wrapped: list[BaseTool] = []
             live_names: list[str] = []
             for raw_tool in self._session.loaded.tools:
@@ -272,6 +267,11 @@ class ConnectorCapabilityProvider:
                     continue
                 pol = auth_ctx.tool_policies.get(remote_name) or auth_ctx.tool_policies.get(local_name) or ""
                 if pol == "deny":
+                    continue
+                if scope.blocked_tool_patterns and (
+                    matches_policy_pattern(remote_name, scope.blocked_tool_patterns)
+                    or matches_policy_pattern(local_name, scope.blocked_tool_patterns)
+                ):
                     continue
                 wrapped.append(self._wrap_mcp_tool(scope, raw_tool, remote_name=remote_name))
                 live_names.append(local_name)

@@ -173,11 +173,12 @@ describe("Capability Center tabs inside SettingsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "沙箱校验" }));
     await waitFor(() => expect(screen.getByText(/沙箱只读校验通过/)).toBeInTheDocument());
 
-    // 2. Extensions -> Connectors sub-tab (shows read-only & approval-required tools cleanly)
+    // 2. Extensions -> Connectors sub-tab (shows authorized tools without CLI approval tags)
     fireEvent.click(screen.getByRole("button", { name: "连接的服务" }));
     await waitFor(() => expect(screen.getByText("TicketOps MCP")).toBeInTheDocument());
     expect(screen.getByText("lookup_ticket")).toBeInTheDocument();
-    expect(screen.getByText("create_ticket · 需审批")).toBeInTheDocument();
+    expect(screen.getByText("create_ticket")).toBeInTheDocument();
+    expect(screen.queryByText(/需审批/)).not.toBeInTheDocument();
 
     // 3. Advanced & Admin tab -> Models & Credentials
     fireEvent.click(screen.getByRole("tab", { name: "高级与管理" }));

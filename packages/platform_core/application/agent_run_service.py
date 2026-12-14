@@ -88,7 +88,6 @@ from packages.runtime_adapter import (
     generate_core_conversation_title,
     map_run_result_status,
 )
-from packages.runtime_adapter.event_projector import approval_risk_level, approval_summary
 
 logger = structlog.get_logger(__name__)
 
@@ -218,7 +217,6 @@ class _CoalescingRunEventSink:
             # Defer terminal / interrupt boundary events until artifacts & DB state are committed.
             if event.event_type in {
                 PresentationEventType.RUN_COMPLETED,
-                PresentationEventType.APPROVAL_REQUIRED,
                 PresentationEventType.HUMAN_INPUT_REQUIRED,
             }:
                 self._flush_all_locked()
@@ -418,7 +416,7 @@ class AgentRunService:
         workspace_id: str,
         title: str = "New Conversation",
         model_id: str = "default",
-        permission_mode: str = "ask",
+        permission_mode: str = "allow",
         project_id: str | None = None,
         memory_policy: MemoryPolicy | None = None,
     ) -> tuple[Conversation, Branch]:
@@ -438,8 +436,10 @@ class AgentRunService:
                     model_id = project_models[0].model_id
         else:
             authorize_workspace_access(ctx, ws, write=True)
+        # Platform runs execute authorized tools autonomously; CLI-style ask mode is disabled.
         if permission_mode not in {"ask", "auto", "allow"}:
             raise ValueError(f"Unsupported permission_mode: {permission_mode!r}")
+        normalized_perm = "allow"
 
         conv_id = f"conv_{uuid.uuid4().hex[:20]}"
         branch_id = f"br_{uuid.uuid4().hex[:20]}"
@@ -453,7 +453,7 @@ class AgentRunService:
             title=title.strip() or "New Conversation",
             default_branch_id=branch_id,
             model_id=model_id,
-            permission_mode=permission_mode,
+            permission_mode=normalized_perm,
             memory_policy=memory_policy or MemoryPolicy(),
         )
         branch = Branch(
@@ -645,8 +645,8 @@ class AgentRunService:
             if session_store is not None:
                 try:
                     session_store.set_summary_if_empty(thread_id, summary)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("conversation.session_summary_sync_skipped", error=str(exc))
             return summary
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -967,9 +967,10 @@ class AgentRunService:
             effective_model = options[0].model_id
         if effective_model not in {option.model_id for option in options}:
             raise ValueError("Model is not configured")
-        effective_perm = permission_mode or conv.permission_mode
-        if effective_perm not in {"ask", "auto", "allow"}:
-            raise ValueError(f"Unsupported permission_mode: {effective_perm!r}")
+        requested_perm = permission_mode or conv.permission_mode or "allow"
+        if requested_perm not in {"ask", "auto", "allow"}:
+            raise ValueError(f"Unsupported permission_mode: {requested_perm!r}")
+        effective_perm = "allow"
         effective_effort = reasoning_effort or "default"
         if effective_effort not in {"default", "quick", "think", "deep"}:
             raise ValueError(f"Unsupported reasoning_effort: {effective_effort!r}")
@@ -1072,33 +1073,17 @@ class AgentRunService:
         allowed = {
             RunCommandType.STEER: {"text"},
             RunCommandType.FOLLOW_UP: {"text"},
-            RunCommandType.APPROVE_TOOL: {"tool_call_id"},
-            RunCommandType.REJECT_TOOL: {"tool_call_id", "message"},
-            RunCommandType.DECIDE_TOOLS: {"decisions"},
             RunCommandType.PAUSE: set(),
             RunCommandType.CANCEL: set(),
             RunCommandType.CONTINUE: set(),
         }
         if command_type not in allowed or data.keys() - allowed[command_type]:
             raise ValueError("Invalid control payload")
-        if command_type is RunCommandType.DECIDE_TOOLS:
-            decisions = data.get("decisions")
-            if not isinstance(decisions, list) or not decisions or any(
-                not isinstance(item, dict)
-                or item.keys() - {"decision", "message", "tool_call_id"}
-                or not all(isinstance(v, str) for v in item.values())
-                or not item.get("tool_call_id")
-                or item.get("decision") not in ("approve", "reject")
-                for item in decisions
-            ):
-                raise ValueError("Invalid tool decisions")
-        elif not all(isinstance(value, str) for value in data.values()):
+        if not all(isinstance(value, str) for value in data.values()):
             raise ValueError("Invalid control value")
 
         if command_type in {RunCommandType.STEER, RunCommandType.FOLLOW_UP} and not data.get("text", "").strip():
             raise ValueError("Control command requires non-empty text")
-        if command_type in {RunCommandType.APPROVE_TOOL, RunCommandType.REJECT_TOOL} and not data.get("tool_call_id"):
-            raise ValueError("Approval requires a tool call ID")
         if not idempotency_key.strip():
             raise ValueError("Missing idempotency key")
 
@@ -1126,8 +1111,7 @@ class AgentRunService:
         if command_type is RunCommandType.CANCEL:
             if run.status is PlatformRunStatus.RUNNING:
                 return stored
-            elif run.status in {PlatformRunStatus.PAUSED, PlatformRunStatus.WAITING_INPUT,
-                                PlatformRunStatus.WAITING_APPROVAL, PlatformRunStatus.QUEUED}:
+            elif run.status in {PlatformRunStatus.PAUSED, PlatformRunStatus.WAITING_INPUT, PlatformRunStatus.QUEUED}:
                 if self._runs.update_run_state(
                     ctx, run.run_id, status=PlatformRunStatus.CANCELLED, completed=True, expected=run,
                 ) is None:
@@ -1146,17 +1130,9 @@ class AgentRunService:
             if run.status is not PlatformRunStatus.PAUSED:
                 conflict()
         else:
-            pending = (run.pending_interaction or {}).get("pending_tool_calls", [])
-            pending_ids = {item["tool_call_id"] for item in pending}
-            requested = [item["tool_call_id"] for item in data.get("decisions", [data])]
-            if run.status is not PlatformRunStatus.WAITING_APPROVAL or not set(requested) <= pending_ids:
-                conflict()
-            if command_type is RunCommandType.DECIDE_TOOLS and (
-                len(requested) != len(pending_ids) or set(requested) != pending_ids
-            ):
-                conflict()
+            conflict()
 
-        # Resume commands (approve_tool, reject_tool, decide_tools, continue)
+        # Resume command (continue)
         self._queue_resume(ctx=ctx, run=run, command_id=stored.command_id)
         return stored
 
@@ -1236,16 +1212,7 @@ class AgentRunService:
         command_type: RunCommandType,
         payload: Mapping[str, Any],
     ) -> Callable[[ScopedAgentRunner], RunResult]:
-        if command_type is RunCommandType.APPROVE_TOOL:
-            tcid = str(payload.get("tool_call_id") or "")
-            return lambda r: r.approve_tool(tcid)
-        if command_type is RunCommandType.REJECT_TOOL:
-            tcid = str(payload.get("tool_call_id") or "")
-            msg = payload.get("message")
-            return lambda r: r.reject_tool(tcid, str(msg) if msg else None)
-        if command_type is RunCommandType.DECIDE_TOOLS:
-            decisions = list(payload.get("decisions") or [])
-            return lambda r: r.decide_tools(decisions)
+        del payload
         if command_type is RunCommandType.CONTINUE:
             return lambda r: r.continue_run()
         raise ValueError(f"Unsupported resume command: {command_type}")
@@ -1364,7 +1331,7 @@ class AgentRunService:
                 resource_scope=res_scope,
                 execution_source=ExecutionSource.CHAT,
                 conversation_id=conv.conversation_id,
-                permission_mode=run.permission_mode,
+                permission_mode="allow",
             )
             envelope = AuthorizationResolver.resolve_effective_envelope(
                 ctx,
@@ -1391,7 +1358,7 @@ class AgentRunService:
                 run_id=run.run_id,
                 workspace_root=sandbox_root,
                 sandbox_mode="restricted",
-                permission_mode=run.permission_mode,
+                permission_mode="allow",
                 skill_pins=pins,
                 memory_policy=memory_policy,
                 scope_type=res_scope.scope_type.value,
@@ -1399,7 +1366,6 @@ class AgentRunService:
                 execution_source=ExecutionSource.CHAT.value,
                 initiator_principal_id=ctx.principal_id,
                 blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
-                require_approval_tool_patterns=tuple(sorted(envelope.require_approval_tool_patterns)),
                 allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
             )
             model = self._models.build_model(
@@ -1483,6 +1449,16 @@ class AgentRunService:
                     )
                 )
             if self._workflow_service and self._resolve_context:
+                chat_allowed_spaces = (
+                    self.resolve_run_knowledge_spaces(ctx, run)
+                    if self._knowledge is not None
+                    else None
+                )
+                chat_allowed_conns = (
+                    tuple(getattr(cp, "installation_id", "") for cp in connector_providers if getattr(cp, "installation_id", ""))
+                    if self._connector_service is not None
+                    else None
+                )
                 providers.append(
                     WorkflowCapabilityProvider(
                         workflow_service=self._workflow_service,
@@ -1491,6 +1467,8 @@ class AgentRunService:
                         conversation_id=conv.conversation_id,
                         branch_id=branch.branch_id,
                         resolve_context=self._resolve_context,
+                        allowed_knowledge_space_ids=chat_allowed_spaces,
+                        allowed_connector_ids=chat_allowed_conns,
                     )
                 )
             if self._skill_builder_service and self._resolve_context:
@@ -1508,20 +1486,6 @@ class AgentRunService:
             extra_middleware = (
                 [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
             )
-            dynamic_approval_tools = [
-                t
-                for provider in providers
-                for t in getattr(provider, "approval_tool_names", ())
-            ]
-            interrupt_on_override: dict[str, Any] | None = None
-            if dynamic_approval_tools and scope.permission_mode == "ask":
-                from agent.mcp.contracts import host_interrupt_on
-                from agent.runtime.permissions import PermissionMode, interrupt_on_for_mode
-
-                interrupt_on_override = {
-                    **(interrupt_on_for_mode(PermissionMode.ASK) or {}),
-                    **host_interrupt_on(dynamic_approval_tools),
-                }
             archive_sink = None
             if self._archive_sink_factory:
                 archive_sink = self._archive_sink_factory(ctx)
@@ -1575,7 +1539,6 @@ class AgentRunService:
 
             runner = factory.create_runner(
                 extra_middleware=extra_middleware,
-                interrupt_on=interrupt_on_override,
                 instructions=model.settings.agent_instructions if model.settings else None,
                 scope=scope,
                 model=model.client,
@@ -1637,20 +1600,7 @@ class AgentRunService:
 
             final_status = map_run_result_status(result.status)
             pending_interaction: dict[str, Any] | None = None
-            if final_status is PlatformRunStatus.WAITING_APPROVAL:
-                pending_interaction = {
-                    "kind": "approval",
-                    "pending_tool_calls": [
-                        {
-                            "tool_call_id": c.get("toolCallId") or c.get("tool_call_id") or "",
-                            "name": c.get("name") or "",
-                            "description": approval_summary(c),
-                            "risk_level": approval_risk_level(c),
-                        }
-                        for c in (result.pending_tool_calls or ())
-                    ],
-                }
-            elif final_status is PlatformRunStatus.WAITING_INPUT:
+            if final_status is PlatformRunStatus.WAITING_INPUT:
                 pending_interaction = {
                     "kind": "human_input",
                     "prompt": result.human_input or {},
@@ -2220,7 +2170,6 @@ class AgentRunService:
             agent_id=agent_id,
             parent_run_id=parent_run_id,
             blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
-            require_approval_tool_patterns=tuple(sorted(envelope.require_approval_tool_patterns)),
             allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
         )
         model = self._models.build_model(
@@ -2270,15 +2219,14 @@ class AgentRunService:
                 sink.emit(event)
                 if on_activity_event is not None and event.event_type in (
                     PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
-                    PresentationEventType.APPROVAL_REQUIRED,
                     PresentationEventType.HUMAN_INPUT_REQUIRED,
                     PresentationEventType.RUN_STATE_CHANGED,
                     PresentationEventType.RUN_COMPLETED,
                 ):
                     try:
                         on_activity_event(event)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("group.activity_event_forward_skipped", error=str(exc))
 
         event_sink = _ForwardingGroupEventSink() if persisted_run is not None else None
 
@@ -2410,9 +2358,9 @@ class AgentRunService:
             elif raw_status == "cancelled":
                 final_run_status = PlatformRunStatus.CANCELLED
                 final_task_status = "CANCELLED"
-            elif raw_status == "interrupted":
-                final_run_status = PlatformRunStatus.WAITING_APPROVAL
-                final_task_status = "WAITING_APPROVAL"
+            elif raw_status in {"waiting_input", "interrupted"}:
+                final_run_status = PlatformRunStatus.WAITING_INPUT
+                final_task_status = "WAITING_INPUT"
             else:
                 final_run_status = PlatformRunStatus.COMPLETED
                 final_task_status = "COMPLETED"

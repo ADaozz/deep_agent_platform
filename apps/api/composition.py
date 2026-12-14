@@ -18,7 +18,6 @@ from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreO
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
 from packages.platform_core.adapters.models.retrieval import QwenRetrieval
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
-from packages.platform_core.adapters.postgres.approval_journal import PostgresApprovalJournal
 from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
 from packages.platform_core.adapters.postgres.branch_convergence import PostgresBranchConvergenceRepository
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
@@ -29,14 +28,13 @@ from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
 from packages.platform_core.adapters.postgres.model_configs import PostgresModelConfigRepository
-from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
-from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
 from packages.platform_core.adapters.postgres.phase2_repositories import (
     PostgresArtifactRepository,
     PostgresConversationRepository,
     PostgresFileRepository,
     PostgresRunRepository,
 )
+from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
 from packages.platform_core.adapters.postgres.quotas import PostgresQuotaRepository
 from packages.platform_core.adapters.postgres.repositories import (
     PostgresAuditRepository,
@@ -47,6 +45,7 @@ from packages.platform_core.adapters.postgres.repositories import (
     PostgresTenantRepository,
     PostgresWorkspaceRepository,
 )
+from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
 from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
 from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowRepository
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
@@ -65,9 +64,9 @@ from packages.platform_core.application.knowledge_service import KnowledgeServic
 from packages.platform_core.application.memory_service import MemoryService
 from packages.platform_core.application.model_catalog_service import ModelCatalogService
 from packages.platform_core.application.policy_service import PolicyService
-from packages.platform_core.application.resource_link_service import ResourceLinkService
 from packages.platform_core.application.quota_service import QuotaService
 from packages.platform_core.application.rag import HybridQA
+from packages.platform_core.application.resource_link_service import ResourceLinkService
 from packages.platform_core.application.skill_builder_service import SkillBuilderService
 from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.storage_service import TenantStorageService
@@ -190,9 +189,7 @@ def build_container(
     )
 
     def _make_checkpointer(ctx: TenantContext) -> Any:
-        scoped = TenantScopedCheckpointer(inner=raw_saver, registry=thread_registry, ctx=ctx)
-        scoped._auto_approval_journal = PostgresApprovalJournal(db, ctx)  # type: ignore[attr-defined]
-        return scoped
+        return TenantScopedCheckpointer(inner=raw_saver, registry=thread_registry, ctx=ctx)
 
     def _make_lease_provider(ctx: TenantContext) -> PostgresExecutionLeaseProvider:
         return PostgresExecutionLeaseProvider(db, ctx, ttl_seconds=60)

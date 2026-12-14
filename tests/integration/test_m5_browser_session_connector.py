@@ -29,10 +29,10 @@ from packages.platform_core.domain.tenancy import TenantRole
 
 def _start_mock_target_http_server(expected_cookie_value: str) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: object) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             cookie = self.headers.get("Cookie", "")
             if self.path == "/api/expired":
                 self.send_response(401)
@@ -110,10 +110,10 @@ def _start_mock_chrome_cdp(cookie_value: str) -> tuple[ThreadingHTTPServer, AnyS
     ws_thread.start()
 
     class CdpHttpHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: object) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/json/version":
                 body = json.dumps(
                     {

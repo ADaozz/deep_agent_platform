@@ -88,7 +88,6 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
                   allow_stdio_mcp: false,
                   allowed_model_ids: null,
                   blocked_tool_patterns: ["prod_*"],
-                  require_approval_tool_patterns: ["merge_main"],
                   blocked_connector_targets: ["prod"],
                   max_workflow_loop_iterations: 10,
                   enforce_credential_reveal_ban: true,
@@ -121,7 +120,6 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
                   allow_stdio_mcp: false,
                   allowed_model_ids: null,
                   blocked_tool_patterns: [],
-                  require_approval_tool_patterns: [],
                   blocked_connector_targets: ["prod"],
                   max_workflow_loop_iterations: 5,
                   enforce_credential_reveal_ban: true,
@@ -156,7 +154,6 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
                 allow_stdio_mcp: false,
                 allowed_model_ids: null,
                 blocked_tool_patterns: [],
-                require_approval_tool_patterns: [],
                 blocked_connector_targets: ["prod"],
                 max_workflow_loop_iterations: 10,
                 enforce_credential_reveal_ban: true,
@@ -261,7 +258,7 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
     );
 
     const modalEl = screen.getByTestId("scope-management-modal");
-    expect(modalEl.className).toContain("h-[min(80dvh,680px)]");
+    expect(modalEl.className).toContain("h-[min(78dvh,640px)]");
 
     // Org Overview shows metadata-only governance project directory & pending owner handover badge
     await waitFor(() => expect(screen.getByTestId("org-governance-project-directory")).toBeInTheDocument());

@@ -301,7 +301,6 @@ class BranchConvergenceCapabilityProvider:
         "prepare_branch_file_merge",
         "apply_branch_files",
     )
-    approval_tool_names = ("apply_branch_files",)
 
     def __init__(
         self,

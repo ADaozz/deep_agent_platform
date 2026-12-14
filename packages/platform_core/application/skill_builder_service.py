@@ -27,7 +27,7 @@ from packages.platform_core.application.skill_service import (
 )
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.identity import AuthorizationError
-from packages.platform_core.domain.tenancy import TenantContext, TenantRole
+from packages.platform_core.domain.tenancy import TenantContext
 from packages.runtime_adapter.runner_factory import _tenant_backend
 from packages.runtime_adapter.skills_mount import (
     PLATFORM_SKILLS_MOUNT_POINT,

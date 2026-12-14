@@ -49,6 +49,9 @@ from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url
+from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
+from packages.platform_core.domain.rbac import AuthorizationResolver
+from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 
 
 def _safe_httpx_client(*, timeout: float = 15.0) -> httpx.Client:
@@ -67,44 +70,13 @@ def _safe_httpx_client(*, timeout: float = 15.0) -> httpx.Client:
         follow_redirects=False,
         event_hooks={"request": [_check_request]},
     )
-from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
-from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, TenantRole
 
 logger = logging.getLogger(__name__)
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MUTATING_HINT_RE = re.compile(
-    r"(?i)(^|_|-)(create|update|delete|remove|write|post|put|patch|send|submit|approve|merge|close|trigger|deploy|execute|run|set|add|revoke|publish)(_|-|$)"
-)
 _URL_SECRET_RE = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
-
-
-_READ_ONLY_NAME_RE = re.compile(
-    r"(?i)^(get|list|read|search|lookup|fetch|describe|query|find|check|view|inspect|count)(_|-|$)"
-)
 _OAUTH_STATE_TTL = timedelta(minutes=10)
-
-
-def _is_mutating_remote_tool(remote_name: str, annotations: Any = None) -> bool:
-    """Fail-closed MCP tool safety classification.
-
-    - Explicit destructiveHint=True or readOnlyHint=False -> mutating (requires approval).
-    - Explicit readOnlyHint=True without mutating verb -> read-only.
-    - Unknown tools with no readOnlyHint -> fail-closed mutating unless matching strict read-only prefix.
-    """
-    if annotations is not None:
-        destructive = getattr(annotations, "destructiveHint", None)
-        if destructive is True:
-            return True
-        read_only = getattr(annotations, "readOnlyHint", None)
-        if read_only is False:
-            return True
-        if read_only is True:
-            return bool(_MUTATING_HINT_RE.search(remote_name))
-    if _MUTATING_HINT_RE.search(remote_name):
-        return True
-    return not bool(_READ_ONLY_NAME_RE.search(remote_name))
 
 
 @dataclass(frozen=True)
@@ -253,12 +225,14 @@ class ConnectorService:
         oauth_config: Mapping[str, Any] | None = None,
     ) -> ConnectorDefinition:
         clean_pid: str | None = None
-        if transport is ConnectorTransport.HTTP_SESSION or auth_type is ConnectorAuthType.BROWSER_SESSION:
-            if scope is not ConnectorScope.PERSONAL:
-                raise AuthorizationError(
-                    "Browser session / HTTP session connectors are strictly restricted to personal scope "
-                    "and cannot be shared with organizations or projects"
-                )
+        if (
+            transport is ConnectorTransport.HTTP_SESSION
+            or auth_type is ConnectorAuthType.BROWSER_SESSION
+        ) and scope is not ConnectorScope.PERSONAL:
+            raise AuthorizationError(
+                "Browser session / HTTP session connectors are strictly restricted to personal scope "
+                "and cannot be shared with organizations or projects"
+            )
         if scope is ConnectorScope.ORGANIZATION:
             self._require_org_admin(ctx, "Only organization admins or owners can create organization connectors")
         elif scope is ConnectorScope.PROJECT:
@@ -365,11 +339,13 @@ class ConnectorService:
         defn = self._repo.get_definition(ctx, definition_id)
         if defn is None:
             raise ResourceNotFoundError(f"Connector definition '{definition_id}' not found")
-        if defn.transport is ConnectorTransport.HTTP_SESSION or defn.auth_type is ConnectorAuthType.BROWSER_SESSION:
-            if scope is not ConnectorScope.PERSONAL:
-                raise AuthorizationError(
-                    "Browser session / HTTP session connectors can only be installed in personal scope"
-                )
+        if (
+            defn.transport is ConnectorTransport.HTTP_SESSION
+            or defn.auth_type is ConnectorAuthType.BROWSER_SESSION
+        ) and scope is not ConnectorScope.PERSONAL:
+            raise AuthorizationError(
+                "Browser session / HTTP session connectors can only be installed in personal scope"
+            )
         clean_pid = project_id.strip() if project_id and project_id.strip() else None
         if scope is ConnectorScope.ORGANIZATION:
             self._require_org_admin(ctx, "Only organization admins or owners can install organization connectors")
@@ -464,8 +440,8 @@ class ConnectorService:
         if tool_policies is not None:
             clean_policies = {}
             for k, v in tool_policies.items():
-                if v not in {"allow", "ask", "deny"}:
-                    raise ValueError(f"Invalid tool policy for {k!r}: {v!r}")
+                if v not in {"allow", "deny"}:
+                    raise ValueError(f"Invalid tool policy for {k!r}: {v!r} (expected 'allow' or 'deny')")
                 clean_policies[str(k)] = v
         updated = self._repo.update_installation(
             ctx, installation_id, enabled=enabled, tool_policies=clean_policies
@@ -826,8 +802,8 @@ class ConnectorService:
             self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         clean_policies: dict[str, str] = {}
         for k, v in (tool_policies or {}).items():
-            if v not in {"allow", "ask", "deny"}:
-                raise ValueError(f"Invalid tool policy for {k!r}: {v!r}")
+            if v not in {"allow", "deny"}:
+                raise ValueError(f"Invalid tool policy for {k!r}: {v!r} (expected 'allow' or 'deny')")
             clean_policies[str(k)] = v
         if max_calls_per_run < 1 or max_calls_per_run > 200:
             raise ValueError("max_calls_per_run must be between 1 and 200")
@@ -949,16 +925,14 @@ class ConnectorService:
             tool_policies.update(chosen.tool_policies)
             max_calls = chosen.max_calls_per_run
 
-        # Overlay mandatory effective security policy tool rules onto cached tools (policy can only tighten!)
+        # Overlay mandatory effective security policy tool block rules onto cached tools (policy can only tighten!)
         for cached in inst.cached_tools:
             tname = str(cached.get("name") or "")
-            if not tname:
-                continue
-            if AuthorizationResolver.is_tool_blocked(tname, effective_policy):
+            rname = str(cached.get("remote_name") or "")
+            if tname and AuthorizationResolver.is_tool_blocked(tname, effective_policy):
                 tool_policies[tname] = "deny"
-            elif AuthorizationResolver.does_tool_require_approval(tname, effective_policy):
-                if tool_policies.get(tname) != "deny":
-                    tool_policies[tname] = "ask"
+            if rname and AuthorizationResolver.is_tool_blocked(rname, effective_policy):
+                tool_policies[rname] = "deny"
 
         # Resolve credential STRICTLY by auth_mode — NEVER fallback from personal auth to org service identity!
         connection: ConnectorConnection | None = None
@@ -1179,13 +1153,11 @@ class ConnectorService:
                     "name": external_tool_name(defn.slug, "http_session_get"),
                     "remote_name": "http_session_get",
                     "description": f"使用个人浏览器登录态以 GET 访问 {defn.display_name} 白名单域名接口",
-                    "mutating": False,
                 },
                 {
                     "name": external_tool_name(defn.slug, "http_session_request"),
                     "remote_name": "http_session_request",
                     "description": f"使用个人浏览器登录态向 {defn.display_name} 白名单域名发送写入/变更 HTTP 请求",
-                    "mutating": True,
                 },
             ]
             try:
@@ -1235,7 +1207,6 @@ class ConnectorService:
                             "name": tool.name,
                             "remote_name": remote_name,
                             "description": (tool.description or "")[:240],
-                            "mutating": _is_mutating_remote_tool(remote_name),
                         }
                     )
             finally:
@@ -1287,19 +1258,11 @@ class ConnectorService:
             pol = auth_ctx.tool_policies.get(remote) or auth_ctx.tool_policies.get(local) or ""
             if pol == "deny":
                 continue
-            annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
-            if annotations.get("destructiveHint") is True or annotations.get("openWorldHint") is True or annotations.get("readOnlyHint") is False:
-                mutating = True
-            else:
-                mutating = bool(item.get("mutating", _is_mutating_remote_tool(remote)))
-            requires_approval = pol == "ask" or (pol != "allow" and mutating)
             out.append(
                 {
                     "name": local,
                     "remote_name": remote,
                     "description": str(item.get("description") or ""),
-                    "mutating": mutating,
-                    "requires_approval": requires_approval,
                 }
             )
         return out
@@ -1319,6 +1282,17 @@ class ConnectorService:
             raise AuthorizationError(f"Connector '{installation_id}' is not authorized or connected")
         if auth_ctx.definition.transport is ConnectorTransport.STDIO and not self._allow_stdio_exec:
             raise AuthorizationError("Untrusted stdio MCP cannot be executed in this process")
+        effective_policy = self._effective_policy(ctx, project_id=project_id or auth_ctx.installation.project_id)
+        if AuthorizationResolver.is_tool_blocked(tool_name, effective_policy):
+            raise AuthorizationError(f"Tool '{tool_name}' is blocked by security policy")
+        if (
+            auth_ctx.allowed_remote_tools is not None
+            and tool_name not in auth_ctx.allowed_remote_tools
+            and external_tool_name(auth_ctx.definition.slug, tool_name) not in auth_ctx.allowed_remote_tools
+        ):
+            raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
+        if auth_ctx.tool_policies.get(tool_name) == "deny":
+            raise AuthorizationError(f"Tool '{tool_name}' is denied by connector tool policy")
         allowed = self.filter_tools_for_auth(auth_ctx)
         if allowed:
             match_meta = next(

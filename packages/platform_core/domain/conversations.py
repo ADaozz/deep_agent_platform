@@ -16,9 +16,6 @@ class RunConflictError(RuntimeError):
 
 
 class RunCommandType(StrEnum):
-    APPROVE_TOOL = "approve_tool"
-    REJECT_TOOL = "reject_tool"
-    DECIDE_TOOLS = "decide_tools"
     PAUSE = "pause"
     CONTINUE = "continue"
     CANCEL = "cancel"
@@ -52,7 +49,7 @@ class Conversation:
     title: str
     default_branch_id: str
     model_id: str = "default"
-    permission_mode: str = "ask"
+    permission_mode: str = "allow"
     project_id: str | None = None
     memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
     status: str = "active"
@@ -112,7 +109,7 @@ class RunRecord:
     runtime_thread_id: str
     status: PlatformRunStatus
     model_id: str = "default"
-    permission_mode: str = "ask"
+    permission_mode: str = "allow"
     reasoning_effort: str = "default"
     knowledge_space_id: str | None = None
     skill_versions: Mapping[str, str] = field(default_factory=dict)

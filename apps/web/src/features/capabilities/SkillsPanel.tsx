@@ -175,10 +175,8 @@ export function SkillsPanel({
 
   return (
     <div className="min-w-0 space-y-3" data-testid="skills-panel">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">启用后的技能会由助手按任务自动识别使用</div>
-        {canManage && (
-          <div className="flex items-center gap-1.5">
+      {canManage && (
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
             <button
               type="button"
               onClick={() => setMode(mode === "zip" ? "none" : "zip")}
@@ -203,9 +201,8 @@ export function SkillsPanel({
               <GitBranch className="size-3.5" />
               Git
             </button>
-          </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {feedback && (
         <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">

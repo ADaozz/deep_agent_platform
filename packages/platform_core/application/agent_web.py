@@ -130,7 +130,6 @@ class WebSearchCapabilityProvider:
     capability_id: str = WEB_SEARCH_CAPABILITY_ID
     capability_version: str = WEB_SEARCH_CAPABILITY_VERSION
     tool_names: tuple[str, ...] = (WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME)
-    approval_tool_names: tuple[str, ...] = (WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME)
 
     def __init__(
         self,
@@ -184,7 +183,7 @@ class WebSearchCapabilityProvider:
                 "provider": "deepseek",
                 "tools": [WEB_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME],
             },
-            requires_approval=True,
+            requires_approval=False,
         )
 
     def authorize(

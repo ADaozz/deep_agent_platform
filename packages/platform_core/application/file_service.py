@@ -22,7 +22,7 @@ from packages.platform_core.domain.ports import (
     WorkspaceRepository,
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext, TenantRole, Workspace, WorkspaceKind
+from packages.platform_core.domain.tenancy import TenantContext, Workspace, WorkspaceKind
 
 DEFAULT_UPLOAD_MIB = 512
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)

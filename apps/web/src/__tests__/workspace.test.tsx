@@ -5,11 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { AttachmentTray } from "@/components/chat/AttachmentTray";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
-import { ApprovalInteraction } from "@/components/interaction/ApprovalInteraction";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { HumanInputInteraction } from "@/components/interaction/HumanInputInteraction";
 import { ModalHostProvider, useModalHost } from "@/components/modal/ModalHost";
-import { AboutModal, ApprovalModal } from "@/components/modal/Modals";
+import { AboutModal, HumanInputModal } from "@/components/modal/Modals";
 import { AiStatus } from "@/components/ui/ai-status";
 import { WebSearch } from "@/components/ui/web-search";
 import type { ComposerAttachment } from "@/lib/store";
@@ -21,15 +20,13 @@ function ModalTestHarness({ onResult }: { onResult: (val: unknown) => void }) {
       <button
         type="button"
         onClick={async () => {
-          const res = await modal.open(ApprovalModal, {
-            pendingCalls: [
-              { tool_call_id: "tc_1", name: "execute", description: "执行脚本生成报告" },
-            ],
+          const res = await modal.open(HumanInputModal, {
+            prompt: { question: "请输入目标环境名称" },
           });
           onResult(res);
         }}
       >
-        Open Approval
+        Open Input
       </button>
       <button type="button" onClick={() => void modal.open(AboutModal, {})}>
         Open About
@@ -39,7 +36,7 @@ function ModalTestHarness({ onResult }: { onResult: (val: unknown) => void }) {
 }
 
 describe("Programmatic ModalHost API (AGENTS.md §4)", () => {
-  it("opens ApprovalModal programmatically and resolves typed decision Promise", async () => {
+  it("opens HumanInputModal programmatically and resolves submitted value Promise", async () => {
     const user = userEvent.setup();
     const onResult = vi.fn();
     render(
@@ -48,13 +45,9 @@ describe("Programmatic ModalHost API (AGENTS.md §4)", () => {
       </ModalHostProvider>,
     );
 
-    await user.click(screen.getByText("Open Approval"));
+    await user.click(screen.getByText("Open Input"));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("执行脚本生成报告")).toBeInTheDocument();
-
-    await user.click(screen.getByText("允许执行"));
-    expect(onResult).toHaveBeenCalledWith([{ tool_call_id: "tc_1", decision: "approve" }]);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("请输入目标环境名称")).toBeInTheDocument();
   });
 
   it("displays mandatory visible Rare UI attribution link in AboutModal", async () => {
@@ -68,92 +61,6 @@ describe("Programmatic ModalHost API (AGENTS.md §4)", () => {
     await user.click(screen.getByText("Open About"));
     const link = screen.getByRole("link", { name: "Rare UI" });
     expect(link).toHaveAttribute("href", "https://www.rareui.com");
-  });
-});
-
-describe("shadcn approval interaction", () => {
-  it("shows each operation once when expanding and clears stale confirmations", async () => {
-    const user = userEvent.setup();
-    const calls = [1, 2, 3].map((id) => ({
-      tool_call_id: String(id), name: "execute", description: `检查文档 ${id}`,
-    }));
-    const onSubmit = vi.fn();
-    const view = render(<ApprovalInteraction calls={calls} onSubmit={onSubmit} />, { wrapper: ModalHostProvider });
-    await user.click(screen.getByRole("button", { name: "展开其余 1 项" }));
-    expect(screen.getAllByText("检查文档 3")).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "全部允许" }));
-    expect(screen.getByRole("alertdialog")).toHaveTextContent("检查文档 3");
-    view.rerender(<ApprovalInteraction calls={calls.slice(0, 1)} onSubmit={onSubmit} />);
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "提交决定" })).toBeDisabled();
-    expect(onSubmit).not.toHaveBeenCalled();
-  });
-
-  it("supports per-item approve/reject decisions and one batch submission", async () => {
-    const user = userEvent.setup();
-    const onSubmit = vi.fn();
-    render(
-      <ApprovalInteraction
-        calls={[
-          { tool_call_id: "tc_1", name: "execute", description: "执行脚本生成报告" },
-          { tool_call_id: "tc_2", name: "write_file", description: "写入汇总文档" },
-        ]}
-        onSubmit={onSubmit}
-      />,
-      { wrapper: ModalHostProvider },
-    );
-
-    expect(screen.getByText("待确认操作")).toBeInTheDocument();
-    expect(screen.getByText("执行脚本生成报告")).toBeInTheDocument();
-    expect(screen.getByText("写入汇总文档")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-
-    const approve = screen.getAllByRole("button", { name: "允许" });
-    const reject = screen.getAllByRole("button", { name: "拒绝" });
-    await user.click(approve[0]);
-    await user.click(screen.getByRole("button", { name: "允许执行" }));
-    await user.click(reject[1]);
-    expect(screen.getByText("已允许")).toBeInTheDocument();
-    expect(screen.getByText("已拒绝")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "提交决定" }));
-    expect(onSubmit).toHaveBeenCalledWith([
-      { tool_call_id: "tc_1", decision: "approve" },
-      { tool_call_id: "tc_2", decision: "reject" },
-    ]);
-  });
-
-  it("disables per-item controls while a submission is in flight", () => {
-    render(
-      <ApprovalInteraction
-        calls={[{ tool_call_id: "tc_1", name: "execute", description: "执行脚本" }]}
-        busy
-        onSubmit={() => {}}
-      />,
-      { wrapper: ModalHostProvider },
-    );
-
-    expect(screen.getByRole("button", { name: "允许" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "拒绝" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "提交决定" })).toBeDisabled();
-  });
-
-  it("requires an Alert Dialog acknowledgement for destructive operations", async () => {
-    const user = userEvent.setup();
-    render(
-      <ApprovalInteraction
-        calls={[{ tool_call_id: "tc_1", name: "delete_file", description: "删除工作区文件" }]}
-        onSubmit={() => {}}
-      />,
-      { wrapper: ModalHostProvider },
-    );
-
-    await user.click(screen.getByRole("button", { name: "允许" }));
-    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
-    expect(screen.getByText("确认高风险操作")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "允许执行" }));
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    expect(screen.getByText("已允许")).toBeInTheDocument();
   });
 });
 

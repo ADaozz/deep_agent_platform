@@ -3,7 +3,6 @@
 import { Check } from "lucide-react";
 import React from "react";
 
-import { ApprovalInteraction, type ApprovalDecision } from "@/components/interaction/ApprovalInteraction";
 import { HumanInputInteraction } from "@/components/interaction/HumanInputInteraction";
 import type { PendingInteraction } from "@/lib/api";
 
@@ -11,26 +10,14 @@ export function InteractionHost({
   interaction,
   busy = false,
   error,
-  onApproval,
   onHumanInput,
 }: {
   interaction: PendingInteraction | null;
   busy?: boolean;
   error?: string | null;
-  onApproval: (decisions: ApprovalDecision[]) => void;
   onHumanInput: (values: Record<string, unknown>, secrets: Record<string, string>) => void;
 }) {
   if (!interaction) return null;
-  if (interaction.kind === "approval") {
-    return (
-      <ApprovalInteraction
-        calls={interaction.pending_tool_calls ?? []}
-        busy={busy}
-        error={error}
-        onSubmit={onApproval}
-      />
-    );
-  }
   return (
     <HumanInputInteraction
       prompt={interaction.prompt ?? {}}

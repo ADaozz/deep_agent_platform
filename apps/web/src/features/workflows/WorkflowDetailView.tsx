@@ -3,8 +3,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
-  Archive,
-  ArchiveRestore,
   ArrowLeft,
   Bot,
   Maximize2,
@@ -13,8 +11,6 @@ import {
   PanelLeftClose,
   PanelRightClose,
   PanelRightOpen,
-  Pin,
-  PinOff,
   ShieldAlert,
   Sparkles,
   Workflow,
@@ -27,7 +23,6 @@ import { RunTrace } from "@/components/chat/RunTrace";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import type { CitationRef } from "@/components/citation/types";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
-import type { ApprovalDecision } from "@/components/interaction/ApprovalInteraction";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus } from "@/components/ui/ai-status";
@@ -45,7 +40,6 @@ import {
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
-  submitApprovalDecisions,
   submitHumanInput,
   uploadLibraryFile,
   workflowsApi,
@@ -95,7 +89,7 @@ export function WorkflowDetailView({
 }) {
   const modal = useModalHost();
   const queryClient = useQueryClient();
-  const { selectedModelId, setSelectedModelId, permissionMode, setPermissionMode, runs, beginRun, patchRun } =
+  const { selectedModelId, setSelectedModelId, runs, beginRun, patchRun } =
     useWorkspaceStore();
 
   const [mode, setMode] = useState<"split" | "chat" | "canvas">("split");
@@ -129,7 +123,6 @@ export function WorkflowDetailView({
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [interactionReceipt, setInteractionReceipt] = useState<string | null>(null);
-  const [archiving, setArchiving] = useState(false);
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
 
   const [threadBinding, setThreadBinding] = useState<{ conversationId: string; branchId: string } | null>(null);
@@ -194,11 +187,10 @@ export function WorkflowDetailView({
     activeRunStatus === "RECOVERING" ||
     activeRunStatus === "RUNNING";
   const needsUserAttention =
-    activeRunStatus === "WAITING_APPROVAL" ||
     activeRunStatus === "WAITING_INPUT" ||
     Boolean(pendingInteraction);
 
-  // Auto-expand the collapsed floating AI panel whenever Agent requests approval or human input
+  // Auto-expand the collapsed floating AI panel whenever Agent requests human input
   useEffect(() => {
     if (showCanvas && needsUserAttention && !floatingChatOpen) {
       setFloatingChatOpen(true);
@@ -246,21 +238,6 @@ export function WorkflowDetailView({
             activitySummary: String(evt.payload.summary ?? ""),
             activityPhase: String(evt.payload.phase ?? "thinking"),
             liveTrace: applyPresentationEventToTrace(cur.liveTrace, evt),
-          }));
-        } else if (evt.event_type === "ApprovalRequired") {
-          setInteractionReceipt(null);
-          setInteractionError(null);
-          patchRun(targetBranchId, runId, () => ({
-            activeRunStatus: "WAITING_APPROVAL",
-            pendingInteraction: {
-              kind: "approval",
-              pending_tool_calls:
-                (evt.payload.pending_tool_calls as Array<{
-                  tool_call_id: string;
-                  name: string;
-                  description: string;
-                }>) ?? [],
-            },
           }));
         } else if (evt.event_type === "HumanInputRequired") {
           setInteractionReceipt(null);
@@ -407,7 +384,6 @@ export function WorkflowDetailView({
           prompt: contextualPrompt,
           attachment_ids: readyIds,
           model_id: selectedModelId,
-          permission_mode: permissionMode,
           reasoning_effort: effort?.id,
         });
         setWfAttachments([]);
@@ -424,7 +400,6 @@ export function WorkflowDetailView({
       beginRun,
       branchId,
       conversationId,
-      permissionMode,
       queryClient,
       selectedModelId,
       sending,
@@ -454,22 +429,6 @@ export function WorkflowDetailView({
     }
   }, [messages.length, streamingText]);
 
-  const handleApprovalSubmit = async (decisions: ApprovalDecision[]) => {
-    if (!activeRunId || !branchId || !conversationId || interactionBusy) return;
-    setInteractionBusy(true);
-    setInteractionError(null);
-    try {
-      await submitApprovalDecisions(session, activeRunId, decisions);
-      patchRun(branchId, activeRunId, () => ({ activeRunStatus: "RUNNING", pendingInteraction: null }));
-      setInteractionReceipt("已提交审批决定");
-      subscribeToRun(activeRunId, branchId, conversationId);
-    } catch {
-      setInteractionError("提交失败，请重试");
-    } finally {
-      setInteractionBusy(false);
-    }
-  };
-
   const handleHumanInputSubmit = async (values: Record<string, unknown>, secrets: Record<string, string>) => {
     if (!activeRunId || !branchId || !conversationId || interactionBusy) return;
     setInteractionBusy(true);
@@ -483,17 +442,6 @@ export function WorkflowDetailView({
       setInteractionError("提交失败，请重试");
     } finally {
       setInteractionBusy(false);
-    }
-  };
-
-  const handleToggleArchive = async () => {
-    if (!workflow || archiving) return;
-    setArchiving(true);
-    try {
-      await workflowsApi(session).archive(workflow.workflow_id, !workflow.archived);
-      refreshWorkflowSurface();
-    } finally {
-      setArchiving(false);
     }
   };
 
@@ -584,27 +532,6 @@ export function WorkflowDetailView({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div ref={setActionHost} className="flex min-w-0 flex-wrap items-center gap-2 text-xs" />
           <div className="flex items-center gap-1">
-            {!workflow.archived && (
-              <button
-                type="button"
-                title={isPinned ? "取消置顶" : "置顶到侧边栏"}
-                aria-label={isPinned ? "取消置顶工作流" : "置顶工作流"}
-                onClick={onTogglePin}
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-              >
-                {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-              </button>
-            )}
-            <button
-              type="button"
-              title={workflow.archived ? "恢复工作流" : "归档工作流"}
-              aria-label={workflow.archived ? "恢复工作流" : "归档工作流"}
-              disabled={archiving || draftPending || isRunning}
-              onClick={() => void handleToggleArchive()}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:opacity-40"
-            >
-              {workflow.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-            </button>
             {!narrow && (
               <button
                 type="button"
@@ -809,13 +736,12 @@ export function WorkflowDetailView({
                           onSelectSource={onSelectCitation}
                         />
                       ))}
-                    {(activeRunStatus === "WAITING_APPROVAL" || activeRunStatus === "WAITING_INPUT") && (
+                    {activeRunStatus === "WAITING_INPUT" && (
                       <InteractionHost
                         key={activeRunId}
                         interaction={pendingInteraction}
                         busy={interactionBusy}
                         error={interactionError}
-                        onApproval={(decisions) => void handleApprovalSubmit(decisions)}
                         onHumanInput={(values, secrets) => void handleHumanInputSubmit(values, secrets)}
                       />
                     )}
@@ -896,8 +822,6 @@ export function WorkflowDetailView({
                       onOpenLibrary={() => void handleOpenLibraryPicker()}
                       globalMemoryEnabled={false}
                       onToggleGlobalMemory={() => {}}
-                      permissionMode={permissionMode}
-                      onTogglePermissionMode={setPermissionMode}
                       disabled={!branchId}
                     />
                   }

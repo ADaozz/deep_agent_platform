@@ -100,7 +100,7 @@ class RuntimeScope:
     run_id: str
     workspace_root: Path
     sandbox_mode: str = "restricted"
-    permission_mode: str = "ask"
+    permission_mode: str = "allow"
     skill_pins: tuple[SkillPin, ...] = ()
     memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
     scope_type: str = "personal"
@@ -110,7 +110,6 @@ class RuntimeScope:
     agent_id: str | None = None
     parent_run_id: str | None = None
     blocked_tool_patterns: tuple[str, ...] = ()
-    require_approval_tool_patterns: tuple[str, ...] = ()
     allowed_model_ids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:

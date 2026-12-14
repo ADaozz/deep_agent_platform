@@ -552,7 +552,7 @@ class PostgresRunRepository:
                         SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
                                (SELECT c.command_id FROM runtime.run_commands c
                                 WHERE c.run_id = r.run_id AND c.status = 'accepted'
-                                  AND c.command_type IN ('approve_tool', 'reject_tool', 'decide_tools', 'continue')
+                                  AND c.command_type = 'continue'
                                 ORDER BY c.created_at DESC LIMIT 1) AS pending_cmd
                         FROM runtime.runs r
                         LEFT JOIN runtime.run_leases l

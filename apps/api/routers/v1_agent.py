@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -74,7 +75,7 @@ class CreateConversationRequest(BaseModel):
     workspace_id: str = Field(min_length=1)
     title: str = "New Conversation"
     model_id: str = "default"
-    permission_mode: str = "ask"
+    permission_mode: str = "allow"
     project_id: str | None = None
     memory_policy: MemoryPolicyPayload | None = None
 
@@ -128,11 +129,6 @@ class RunCommandRequest(BaseModel):
     command_type: RunCommandType
     idempotency_key: str = Field(min_length=1, max_length=128)
     payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class ApprovalDecisionsRequest(BaseModel):
-    idempotency_key: str = Field(min_length=1, max_length=128)
-    decisions: list[dict[str, Any]] = Field(min_length=1)
 
 
 class HumanInputSubmissionRequest(BaseModel):
@@ -414,8 +410,8 @@ def list_conversations(
         try:
             for g in container.group_service.list_groups(ctx, include_archived=True):
                 excluded_ids.add(g.conversation_id)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logging.getLogger(__name__).debug("Skipping group conversation filter lookup", exc_info=True)
         convs = [
             c
             for c in convs
@@ -423,6 +419,19 @@ def list_conversations(
             and not (c.title or "").startswith("群组 · ")
             and not (c.title or "").startswith("工作流 · ")
         ]
+    non_empty_conv_ids: set[str] = set()
+    if convs:
+        from sqlalchemy import text as _sql_text
+
+        with container.db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                _sql_text(
+                    "SELECT DISTINCT conversation_id FROM conversation.message_nodes "
+                    "WHERE conversation_id = ANY(:cids)"
+                ),
+                {"cids": [c.conversation_id for c in convs]},
+            ).scalars().all()
+            non_empty_conv_ids = {str(r) for r in rows}
     return [
         {
             "conversation_id": c.conversation_id,
@@ -433,6 +442,7 @@ def list_conversations(
             "default_branch_id": c.default_branch_id,
             "model_id": c.model_id,
             "permission_mode": c.permission_mode,
+            "has_messages": c.conversation_id in non_empty_conv_ids,
             "memory_policy": _serialize_memory_policy(c.memory_policy),
             "updated_at": c.updated_at.isoformat(),
         }
@@ -911,28 +921,6 @@ def submit_human_input(
     return {"run_id": run_id, "status": "accepted"}
 
 
-@router.post("/approvals/{run_id}/decisions", status_code=202)
-def post_approval_decisions(
-    run_id: str,
-    body: ApprovalDecisionsRequest,
-    ctx: TenantCtxDep,
-    container: ContainerDep,
-) -> dict[str, Any]:
-    cmd = container.agent_run_service.submit_command(
-        ctx,
-        run_id=run_id,
-        command_type=RunCommandType.DECIDE_TOOLS,
-        idempotency_key=body.idempotency_key,
-        payload={"decisions": body.decisions},
-    )
-    return {
-        "command_id": cmd.command_id,
-        "run_id": cmd.run_id,
-        "command_type": cmd.command_type.value,
-        "status": cmd.status,
-    }
-
-
 # -----------------------------------------------------------------------------
 # Artifacts (List, Versions, Preview, Download)
 # -----------------------------------------------------------------------------
@@ -1024,7 +1012,7 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
 
     items: list[dict[str, Any]] = []
     with container.db.tenant_transaction(ctx) as conn:
-        # 1. Active WAITING_APPROVAL / WAITING_INPUT runs + latest undismissed FAILED run per branch.
+        # 1. Active WAITING_INPUT runs (agent ask_user / secret_input) + latest undismissed FAILED run per branch.
         run_rows = conn.execute(
             text(
                 """
@@ -1042,7 +1030,7 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                     ORDER BY r.branch_id, r.created_at DESC
                 )
                 SELECT l.* FROM latest_per_branch l
-                WHERE l.status IN ('WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED')
+                WHERE l.status IN ('WAITING_INPUT', 'FAILED')
                   AND (
                       l.status <> 'FAILED'
                       OR NOT EXISTS (
@@ -1067,18 +1055,6 @@ def list_attention_items(ctx: TenantCtxDep, container: ContainerDep) -> list[dic
                 kind = "run_failed"
                 summary = "任务未完成，需要核对后重试"
                 dismissible = True
-            elif status == "WAITING_APPROVAL":
-                kind = "approval"
-                pending = row["pending_interaction"] or {}
-                calls = pending.get("pending_tool_calls") if isinstance(pending, dict) else []
-                first_desc = (
-                    str(calls[0].get("description") or "").strip()
-                    if isinstance(calls, list) and calls and isinstance(calls[0], dict)
-                    else ""
-                )
-                count = len(calls) if isinstance(calls, list) else 0
-                summary = f"等待批准：{first_desc}" if first_desc else f"等待批准 {max(1, count)} 项操作"
-                dismissible = False
             else:
                 kind = "human_input"
                 pending = row["pending_interaction"] or {}

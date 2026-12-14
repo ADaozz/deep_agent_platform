@@ -10,12 +10,11 @@ def _service():
     connection = SimpleNamespace(
         definition=SimpleNamespace(display_name="日报", slug="report"),
         installation=SimpleNamespace(installation_id="ins", cached_tools=[
-            {"name": "read", "remote_name": "list_reports", "mutating": False},
-            {"name": "write", "remote_name": "write_report", "mutating": True},
-            {"name": "ask", "remote_name": "ask", "mutating": False},
-            {"name": "deny", "remote_name": "deny", "mutating": False},
+            {"name": "read", "remote_name": "list_reports"},
+            {"name": "write", "remote_name": "write_report"},
+            {"name": "deny", "remote_name": "deny"},
         ]),
-        tool_policies={"ask": "ask", "deny": "deny", "write_report": "allow"},
+        tool_policies={"deny": "deny", "write_report": "allow"},
         allowed_remote_tools=None, credential_id="never-return-this",
     )
     connector = SimpleNamespace(
@@ -44,8 +43,10 @@ def test_workflow_authoring_uses_visible_spaces_and_runtime_grants():
     ]}
     assert service.validate_dsl("owner", dsl)[1].valid
     assert not service.validate_dsl("other", dsl)[1].valid
-    for tool_name in ("deny", "ask", "unknown", "write"):
+    # Authorized connector tools (read or write) execute autonomously without CLI-style approval flags
+    dsl["nodes"][1]["tool_name"] = "write"
+    assert service.validate_dsl("owner", dsl)[1].valid
+    # Denied or unknown tools fail closed immediately
+    for tool_name in ("deny", "unknown"):
         dsl["nodes"][1]["tool_name"] = tool_name
         assert not service.validate_dsl("owner", dsl)[1].valid
-    dsl["nodes"][1]["has_side_effect"] = True
-    assert service.validate_dsl("owner", dsl)[1].valid

@@ -361,9 +361,7 @@ class AuthorizationResolver:
             # Admins can only manage regular members; managing owners or other admins requires org_owner.
             if desired_role in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN}:
                 return False
-            if target_current_role in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN}:
-                return False
-            return True
+            return target_current_role not in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN}
         return False
 
     @staticmethod
@@ -419,9 +417,7 @@ class AuthorizationResolver:
         if caller_membership.role is ProjectRole.PROJECT_ADMIN:
             if desired_role is ProjectRole.PROJECT_OWNER:
                 return False
-            if target_current_role is ProjectRole.PROJECT_OWNER:
-                return False
-            return True
+            return target_current_role is not ProjectRole.PROJECT_OWNER
         return False
 
     @staticmethod
@@ -683,7 +679,6 @@ class AuthorizationResolver:
             allowed_connector_ids=frozenset(allowed_connector_ids) if allowed_connector_ids is not None else None,
             allowed_model_ids=effective_policy.allowed_model_ids,
             blocked_tool_patterns=effective_policy.blocked_tool_patterns,
-            require_approval_tool_patterns=effective_policy.require_approval_tool_patterns,
             blocked_connector_targets=effective_policy.blocked_connector_targets,
             allow_personal_memory=allow_personal_memory,
             allow_credential_reveal=False,
@@ -693,12 +688,6 @@ class AuthorizationResolver:
     @staticmethod
     def is_tool_blocked(tool_name: str, policy_or_envelope: EffectivePolicy | EffectiveCapabilityEnvelope) -> bool:
         return matches_policy_pattern(tool_name, policy_or_envelope.blocked_tool_patterns)
-
-    @staticmethod
-    def does_tool_require_approval(
-        tool_name: str, policy_or_envelope: EffectivePolicy | EffectiveCapabilityEnvelope
-    ) -> bool:
-        return matches_policy_pattern(tool_name, policy_or_envelope.require_approval_tool_patterns)
 
     @staticmethod
     def is_connector_target_blocked(

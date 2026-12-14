@@ -148,9 +148,8 @@ export function ModelsPanel({
 
   return (
     <div className="space-y-3" data-testid="models-panel">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">添加自定义模型服务，密钥自动加密托管</div>
-        {canManage && (
+      {canManage && (
+        <div className="flex items-center justify-end">
           <button
             type="button"
             onClick={() => setCreating((v) => !v)}
@@ -159,8 +158,8 @@ export function ModelsPanel({
             <Plus className="size-3.5" />
             {creating ? "取消" : "添加模型"}
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {feedback && (
         <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">

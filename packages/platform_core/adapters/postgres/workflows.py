@@ -546,7 +546,19 @@ class PostgresWorkflowRepository:
         return [_to_schedule(r) for r in rows]
 
     def update_schedule(self, ctx: TenantContext, schedule_id: str, **fields: Any) -> WorkflowScheduleRecord:
-        allowed = {"status", "cron_expr", "run_at", "timezone", "inputs", "last_run_id", "last_run_at", "next_run_at", "name", "version_id"}
+        allowed = {
+            "status",
+            "paused_reason",
+            "cron_expr",
+            "run_at",
+            "timezone",
+            "inputs",
+            "last_run_id",
+            "last_run_at",
+            "next_run_at",
+            "name",
+            "version_id",
+        }
         sets = ["updated_at = now()"]
         params: dict[str, Any] = {"sid": schedule_id}
         for key, val in fields.items():

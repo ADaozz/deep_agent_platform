@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
+from packages.platform_core.application.workflow_code_runner import execute_safe_python_code
+from packages.platform_core.application.workflow_file_parser import parse_workflow_files
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
@@ -29,8 +31,6 @@ from packages.platform_core.domain.identity import (
 from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole
-from packages.platform_core.application.workflow_code_runner import execute_safe_python_code
-from packages.platform_core.application.workflow_file_parser import parse_workflow_files
 from packages.platform_core.domain.workflows import (
     TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
@@ -289,7 +289,18 @@ class WorkflowService:
         self._policy_service = policy_service
         self._resource_links = resource_links
 
-    def _audit(self, ctx: TenantContext, action: str, resource_type: str, resource_id: str, metadata: dict[str, Any] | None = None) -> None:
+    def _audit(
+        self,
+        ctx: TenantContext,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        outcome: AuditOutcome = AuditOutcome.ALLOW,
+    ) -> None:
+        if self._audits is None:
+            return
         self._audits.append(
             ctx,
             AuditEvent(
@@ -299,7 +310,7 @@ class WorkflowService:
                 action=action,
                 resource_type=resource_type,
                 resource_id=resource_id,
-                outcome=AuditOutcome.ALLOW,
+                outcome=outcome,
                 metadata=metadata or {},
             ),
         )
@@ -362,9 +373,8 @@ class WorkflowService:
         *,
         project_id: str | None = None,
         visibility: str | None = None,
-        include_approval_required: bool = False,
     ) -> list[dict[str, Any]]:
-        """Only expose tools authorized for direct execution, without secrets or connection metadata."""
+        """Only expose tools authorized by installation/grant scope and security policy, without secrets."""
         if self._connectors is None:
             return []
         try:
@@ -392,9 +402,6 @@ class WorkflowService:
                 if isinstance(t, dict)
             }
             for tool in self._connectors.filter_tools_for_auth(auth):
-                # Authoring filters interactive approval tools; runtime execution allows them to pause in WAITING_APPROVAL.
-                if tool["requires_approval"] and not include_approval_required:
-                    continue
                 cached_meta = cached_by_remote.get(str(tool.get("remote_name") or ""), {})
                 tools.append({
                     "connector_id": auth.installation.installation_id,
@@ -404,7 +411,6 @@ class WorkflowService:
                     "name": tool["name"],
                     "remote_name": tool["remote_name"],
                     "description": tool["description"],
-                    "mutating": tool["mutating"],
                     **({"input_schema": cached_meta["input_schema"]} if isinstance(cached_meta.get("input_schema"), dict) else {}),
                 })
         return tools
@@ -432,8 +438,8 @@ class WorkflowService:
             if hasattr(self._knowledge, "bound_project_space_ids"):
                 try:
                     linked_ids.update(str(s) for s in self._knowledge.bound_project_space_ids(ctx, project_id))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("workflow.bound_project_spaces_lookup_failed", error=str(exc))
             if self._resource_links is not None:
                 from packages.platform_core.domain.scope import ResourceAction, ResourceType
 
@@ -443,8 +449,8 @@ class WorkflowService:
                     ):
                         if lk.granted_actions & {ResourceAction.READ, ResourceAction.USE}:
                             linked_ids.add(lk.resource_id)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("workflow.linked_spaces_lookup_failed", error=str(exc))
 
         for sp in all_visible:
             sid = str(sp.get("space_id") or "").strip()
@@ -473,7 +479,6 @@ class WorkflowService:
         *,
         visibility: str = "personal",
         project_id: str | None = None,
-        allow_approval_tools: bool = False,
     ) -> tuple[WorkflowDSL | None, WorkflowValidationReport]:
         spaces: set[str] | None = None
         skills: set[str] | None = None
@@ -541,8 +546,8 @@ class WorkflowService:
                                         node.id,
                                     )
                                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.validate_policy_lookup_failed", error=str(exc))
 
         if any(node.type == "tool" or node.connector_id for node in dsl.nodes):
             try:
@@ -550,7 +555,6 @@ class WorkflowService:
                     ctx,
                     project_id=project_id,
                     visibility=visibility,
-                    include_approval_required=allow_approval_tools,
                 )
             except Exception:  # noqa: BLE001
                 tools = []
@@ -565,9 +569,7 @@ class WorkflowService:
                     continue
                 match = next((t for t in available if node.tool_name in {t["name"], t["remote_name"]}), None)
                 if match is None:
-                    issues.append(WorkflowValidationIssue("unavailable_tool", "error", "该工具不可直接调用，请重新选择", node.id))
-                elif match["mutating"] and not node.has_side_effect:
-                    issues.append(WorkflowValidationIssue("missing_side_effect", "error", "写入工具需要开启试运行保护", node.id))
+                    issues.append(WorkflowValidationIssue("unavailable_tool", "error", "该工具未授权或已被安全策略禁止", node.id))
         if len(issues) != len(report.issues):
             has_err = any(i.severity == "error" for i in issues)
             report = WorkflowValidationReport(not has_err, tuple(issues), report.topological_order)
@@ -685,8 +687,8 @@ class WorkflowService:
         try:
             for p in self._tenancy.list_projects(ctx, include_archived=True):
                 proj_names[p.project_id] = p.name
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("workflow.project_names_lookup_failed", error=str(exc))
         links_by_wf: dict[str, list[str]] = {}
         if self._resource_links is not None:
             from packages.platform_core.domain.scope import ResourceAction, ResourceType
@@ -698,8 +700,8 @@ class WorkflowService:
                 for lk in self._resource_links.list_links(ctx, resource_type=ResourceType.WORKFLOW):
                     if lk.granted_actions & visible_actions:
                         links_by_wf.setdefault(lk.resource_id, []).append(lk.target_project_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.resource_links_lookup_failed", error=str(exc))
         all_schedules = self.list_schedules(ctx)
         schedules_by_wf: dict[str, list[WorkflowScheduleRecord]] = {}
         for sc in all_schedules:
@@ -770,8 +772,8 @@ class WorkflowService:
                         return wf.source_conversation_id, wf.source_branch_id
                     if conv.default_branch_id:
                         return conv.conversation_id, conv.default_branch_id
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.source_conversation_lookup_failed", workflow_id=workflow_id, error=str(exc))
 
         self._authorize_workflow_write(ctx, wf)
         conv, default_branch = self._agent_runs.create_conversation(
@@ -858,8 +860,8 @@ class WorkflowService:
                             pinned_skills[slug] = active_pins.get(slug) or str(sk_meta.get("active_version") or "")
                         elif str(raw_sk) in active_pins:
                             pinned_skills[str(raw_sk)] = active_pins[str(raw_sk)]
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.publish_skill_pin_lookup_failed", workflow_id=workflow_id, error=str(exc))
         if pinned_skills:
             meta = dict(dsl_snapshot.get("metadata") or {})
             meta["pinned_skill_versions"] = pinned_skills
@@ -950,12 +952,10 @@ class WorkflowService:
         )
 
         blocked_tools: set[str] = set()
-        approval_tools: set[str] = set()
         allowed_models: set[str] | None = None
 
         if parent_scope is not None:
             blocked_tools.update(str(p).strip() for p in (getattr(parent_scope, "blocked_tool_patterns", ()) or ()) if str(p).strip())
-            approval_tools.update(str(p).strip() for p in (getattr(parent_scope, "require_approval_tool_patterns", ()) or ()) if str(p).strip())
             p_models = getattr(parent_scope, "allowed_model_ids", None)
             if p_models is not None:
                 allowed_models = {str(m).strip() for m in p_models if str(m).strip()}
@@ -963,9 +963,6 @@ class WorkflowService:
         for p in raw_extra.get("blocked_tool_patterns") or ():
             if str(p).strip():
                 blocked_tools.add(str(p).strip())
-        for p in raw_extra.get("require_approval_tool_patterns") or ():
-            if str(p).strip():
-                approval_tools.add(str(p).strip())
         if raw_extra.get("allowed_model_ids") is not None:
             e_models = {str(m).strip() for m in raw_extra["allowed_model_ids"] if str(m).strip()}
             allowed_models = e_models if allowed_models is None else (allowed_models & e_models)
@@ -974,12 +971,11 @@ class WorkflowService:
             try:
                 eff_policy = self._policy_service.get_effective_policy(ctx, project_id=wf.project_id)
                 blocked_tools.update(eff_policy.blocked_tool_patterns)
-                approval_tools.update(eff_policy.require_approval_tool_patterns)
                 if eff_policy.allowed_model_ids is not None:
                     pol_models = {str(m).strip() for m in eff_policy.allowed_model_ids if str(m).strip()}
                     allowed_models = pol_models if allowed_models is None else (allowed_models & pol_models)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.exec_auth_policy_lookup_failed", workflow_id=wf.workflow_id, error=str(exc))
 
         allowed_spaces = raw_extra.get("allowed_knowledge_space_ids")
         allowed_conns = raw_extra.get("allowed_connector_ids")
@@ -997,21 +993,21 @@ class WorkflowService:
             "allowed_knowledge_space_ids": [str(s) for s in allowed_spaces] if allowed_spaces is not None else None,
             "allowed_connector_ids": [str(c) for c in allowed_conns] if allowed_conns is not None else None,
             "blocked_tool_patterns": sorted(blocked_tools),
-            "require_approval_tool_patterns": sorted(approval_tools),
             "allowed_model_ids": sorted(allowed_models) if allowed_models is not None else None,
         }
 
     @staticmethod
     def _get_execution_auth(run: WorkflowRunRecord) -> dict[str, Any]:
-        meta = (run.dsl_snapshot or {}).get("metadata") if isinstance(run.dsl_snapshot, Mapping) else None
+        snap = getattr(run, "dsl_snapshot", None)
+        meta = snap.get("metadata") if isinstance(snap, Mapping) else None
         raw = meta.get("execution_auth") if isinstance(meta, Mapping) else None
         if isinstance(raw, Mapping):
             return dict(raw)
+        trigger = str(getattr(run, "trigger_type", "manual") or "manual")
         return {
-            "execution_source": "schedule" if run.trigger_type == "schedule" else "workflow",
-            "forbid_personal_resources": run.trigger_type == "schedule",
+            "execution_source": "schedule" if trigger == "schedule" else "workflow",
+            "forbid_personal_resources": trigger == "schedule",
             "blocked_tool_patterns": [],
-            "require_approval_tool_patterns": [],
             "allowed_model_ids": None,
             "allowed_knowledge_space_ids": None,
             "allowed_connector_ids": None,
@@ -1070,7 +1066,6 @@ class WorkflowService:
             dsl_dict,
             visibility=wf.visibility,
             project_id=wf.project_id,
-            allow_approval_tools=True,
         )
         if parsed is None or not report.valid:
             errs = "; ".join(i.message for i in report.issues if i.severity == "error")
@@ -1248,6 +1243,40 @@ class WorkflowService:
         self._audit(ctx, "workflow.run.fail", "workflow_run", workflow_run_id, {"error": msg[:300]})
         return updated
 
+    def _authorize_human_review_decision_maker(
+        self,
+        ctx: TenantContext,
+        wf: WorkflowRecord | None,
+        spec: WorkflowNodeSpec | None,
+        *,
+        invoked_by_agent: bool,
+    ) -> None:
+        if spec is None or spec.type != "human_review":
+            raise AuthorizationError("仅支持对人工确认节点（human_review）提交审核结果")
+        if invoked_by_agent and not spec.allow_agent_review:
+            raise AuthorizationError(
+                f"人工确认节点「{spec.title or spec.id}」未开启 Agent 授权处理，需由指定审核人人工确认"
+            )
+        allowed_principals = {p.strip() for p in (spec.reviewer_principal_ids or ()) if p and p.strip()}
+        allowed_roles = {r.strip().lower() for r in (spec.reviewer_roles or ()) if r and r.strip()}
+        if not allowed_principals and not allowed_roles:
+            return
+        if ctx.principal_id in allowed_principals:
+            return
+        caller_roles: set[str] = {ctx.role.value.lower()}
+        if wf is not None and wf.project_id and self._tenancy is not None:
+            try:
+                pm = self._tenancy.get_project_member(ctx, wf.project_id, ctx.principal_id)
+                if pm is not None:
+                    caller_roles.add(pm.role.value.lower())
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.human_review_role_lookup_failed", project_id=wf.project_id, error=str(exc))
+        if caller_roles & allowed_roles:
+            return
+        raise AuthorizationError(
+            f"当前主体不满足人工确认节点「{spec.title or spec.id}」配置的决策者约束"
+        )
+
     def respond_human_review(
         self,
         ctx: TenantContext,
@@ -1259,6 +1288,7 @@ class WorkflowService:
         values: Mapping[str, Any] | None = None,
         comment: str = "",
         execute_inline: bool = False,
+        invoked_by_agent: bool = False,
     ) -> WorkflowRunRecord:
         run, nodes = self.get_run_detail(ctx, workflow_run_id)
         target = next((n for n in nodes if n.node_id == node_id), None)
@@ -1266,6 +1296,15 @@ class WorkflowService:
             raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow run '{workflow_run_id}'")
         if target.status not in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
             raise RunConflictError(f"Node '{node_id}' is not awaiting human review (status={target.status.value})")
+        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
+        spec = next((n for n in dsl.nodes if n.id == node_id), None)
+        wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
+        self._authorize_human_review_decision_maker(
+            ctx,
+            wf_record,
+            spec,
+            invoked_by_agent=invoked_by_agent,
+        )
         now = datetime.now(UTC)
         t_resp = time.perf_counter()
         prior_metrics = dict((target.output_data or {}).get("_metrics") or {}) if isinstance(target.output_data, dict) else {}
@@ -1318,6 +1357,13 @@ class WorkflowService:
                     }
                 ),
             )
+            self._audit(
+                ctx,
+                "workflow.human_review.reject",
+                "workflow_run",
+                workflow_run_id,
+                {"node_id": node_id, "invoked_by_agent": invoked_by_agent},
+            )
             return self._repo.update_run(
                 ctx,
                 workflow_run_id,
@@ -1325,59 +1371,6 @@ class WorkflowService:
                 error_message=comment or "人工审核未通过",
                 completed_at=now,
             )
-
-        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
-        spec = next((n for n in dsl.nodes if n.id == node_id), None)
-        if spec is not None and spec.type == "tool" and resolved_action != "skip":
-            # Approved tool node: mark explicit approval and re-queue for real execution on resume!
-            prior_logs.append(
-                _node_log(
-                    "success",
-                    f"外部副作用工具人工审批已通过（等待 {wait_duration_ms}ms），继续执行",
-                    detail=comment or None,
-                    ts=now,
-                )
-            )
-            requeue_data: dict[str, Any] = {
-                "_tool_approved": True,
-                "_metrics": {"exec_duration_ms": prior_exec_ms, "wait_duration_ms": wait_duration_ms},
-                "_logs": prior_logs[-40:],
-            }
-            if prior_history:
-                requeue_data["_history"] = prior_history
-            self._repo.upsert_node_run(
-                ctx,
-                NodeRunRecord(
-                    **{
-                        **target.__dict__,
-                        "status": WorkflowRunStatus.PENDING,
-                        "output_data": requeue_data,
-                        "pending_interaction": None,
-                        "updated_at": now,
-                    }
-                ),
-            )
-            resumed = self._repo.update_run(ctx, workflow_run_id, status=WorkflowRunStatus.RUNNING)
-            self._audit(
-                ctx,
-                f"workflow.tool_approval.{resolved_action}",
-                "workflow_run",
-                workflow_run_id,
-                {"node_id": node_id},
-            )
-            if execute_inline or self._dispatch_workflow is None:
-                return self.execute_workflow_run(ctx, workflow_run_id)
-            ref = {
-                "tenant": ctx.tenant_id,
-                "principal": ctx.principal_id,
-                "workflow_run_id": workflow_run_id,
-                "revision": resumed.updated_at.isoformat(),
-            }
-            try:
-                self._dispatch_workflow(ref)
-            except Exception:  # noqa: BLE001
-                return self.execute_workflow_run(ctx, workflow_run_id)
-            return self.get_run(ctx, workflow_run_id)
 
         upstream_text, upstream_arts = self._collect_upstream_content(dsl, node_id, nodes)
         edited = str((values or {}).get("content") or "").strip()
@@ -1428,7 +1421,7 @@ class WorkflowService:
             f"workflow.human_review.{resolved_action}",
             "workflow_run",
             workflow_run_id,
-            {"node_id": node_id},
+            {"node_id": node_id, "invoked_by_agent": invoked_by_agent},
         )
         if execute_inline or self._dispatch_workflow is None:
             return self.execute_workflow_run(ctx, workflow_run_id)
@@ -1712,8 +1705,8 @@ class WorkflowService:
                             ctx, project_id=wf_live.project_id if wf_live is not None else None
                         )
                         effective_max_iter = min(effective_max_iter, int(eff_pol_loop.max_workflow_loop_iterations))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("workflow.loop_policy_lookup_failed", error=str(exc))
                 if count < effective_max_iter and not stagnated:
                     loop_counts[edge_key] = count + 1
                     if sig:
@@ -1778,7 +1771,7 @@ class WorkflowService:
                 src_logs.append(
                     _node_log(
                         "warn",
-                        f"回环保护触发：错误签名未收敛（stagnation），已终止继续重试"
+                        "回环保护触发：错误签名未收敛（stagnation），已终止继续重试"
                         if stagnated
                         else f"回环保护触发：已达最大回环次数（{edge.max_iterations}），停止继续重试",
                         detail=f"error_signature={sig}" if sig else None,
@@ -1937,7 +1930,7 @@ class WorkflowService:
                 "info",
                 f"开始执行节点（第 {attempt} 轮 · {spec.type}）",
                 detail=(
-                    f"解析输入变量: {', '.join(str(k) for k in resolved_inputs.keys())}"
+                    f"解析输入变量: {', '.join(str(k) for k in resolved_inputs)}"
                     if isinstance(resolved_inputs, dict) and resolved_inputs
                     else None
                 ),
@@ -2223,7 +2216,7 @@ class WorkflowService:
                 _node_log(
                     "info",
                     f"启动隔离 Python 沙箱执行 main()（超时 {min(spec.timeout_seconds, 15)}s）",
-                    detail=(f"入参字段: {', '.join(str(k) for k in code_inputs.keys())}" if code_inputs else None),
+                    detail=(f"入参字段: {', '.join(str(k) for k in code_inputs)}" if code_inputs else None),
                 )
             )
             out_text, out_data = execute_safe_python_code(
@@ -2237,7 +2230,7 @@ class WorkflowService:
             if isinstance(stdout_lines, list):
                 for line in stdout_lines[:20]:
                     node_logs.append(_node_log("info", f"[stdout] {line}"))
-            pub_keys = [str(k) for k in out_data.keys() if not str(k).startswith("_")]
+            pub_keys = [str(k) for k in out_data if not str(k).startswith("_")]
             node_logs.append(
                 _node_log(
                     "info",
@@ -2516,20 +2509,15 @@ class WorkflowService:
                         )
 
                 blocked_patterns: set[str] = set(exec_auth.get("blocked_tool_patterns") or ())
-                approval_patterns: set[str] = set(exec_auth.get("require_approval_tool_patterns") or ())
                 if self._policy_service is not None:
                     eff_policy = self._policy_service.get_effective_policy(ctx, project_id=project_id)
                     blocked_patterns.update(eff_policy.blocked_tool_patterns)
-                    approval_patterns.update(eff_policy.require_approval_tool_patterns)
 
                 tool_label = spec.tool_name or ""
                 if tool_label and blocked_patterns and matches_policy_pattern(tool_label, blocked_patterns):
                     raise AuthorizationError(f"工具 {tool_label} 已被组织、项目或上游安全策略禁止执行")
 
-                # Check live connector grant + runtime approval requirements (policy tightening or mutating tool).
-                requires_approval = bool(
-                    tool_label and approval_patterns and matches_policy_pattern(tool_label, approval_patterns)
-                )
+                # Verify live connector grant & tool allowlist; authorized tools execute autonomously, unauthorized fail closed.
                 if hasattr(self._connectors, "authorize_runtime"):
                     auth_ctx = self._connectors.authorize_runtime(ctx, spec.connector_id, project_id=project_id)
                     if auth_ctx is None:
@@ -2543,55 +2531,11 @@ class WorkflowService:
                             )
                             if match_meta is None:
                                 raise AuthorizationError(f"工具 '{tool_label}' 未在连接器授权范围内或已被禁用")
-                            if match_meta.get("requires_approval"):
-                                requires_approval = True
                             if blocked_patterns and (
                                 matches_policy_pattern(str(match_meta.get("name") or ""), blocked_patterns)
                                 or matches_policy_pattern(str(match_meta.get("remote_name") or ""), blocked_patterns)
                             ):
                                 raise AuthorizationError(f"工具 {tool_label} 已被安全策略禁止执行")
-                            if approval_patterns and (
-                                matches_policy_pattern(str(match_meta.get("name") or ""), approval_patterns)
-                                or matches_policy_pattern(str(match_meta.get("remote_name") or ""), approval_patterns)
-                            ):
-                                requires_approval = True
-
-                already_approved = bool(
-                    existing_node_run is not None
-                    and isinstance(existing_node_run.output_data, Mapping)
-                    and existing_node_run.output_data.get("_tool_approved") is True
-                )
-                if requires_approval and not already_approved:
-                    if run.trigger_type == "schedule":
-                        raise AuthorizationError(
-                            f"定时任务无人值守运行禁止自动执行需要人工审批的工具 '{tool_label}'"
-                        )
-                    wait_payload = {
-                        "kind": "approval",
-                        "workflow_run_id": run.workflow_run_id,
-                        "node_id": spec.id,
-                        "title": f"外部工具执行审批：{spec.title or tool_label}",
-                        "prompt": f"安全策略要求在执行外部工具 `{tool_label}` 前获得人工审批确认。",
-                        "tool_name": tool_label,
-                        "connector_id": spec.connector_id,
-                        "tool_args": resolved_args if isinstance(resolved_args, dict) else {},
-                        "allow_skip": False,
-                    }
-                    node_logs.append(
-                        _node_log(
-                            "warn",
-                            f"工具 {tool_label} 触发安全策略审批，暂停等待人工确认",
-                            detail=json.dumps(resolved_args, ensure_ascii=False)[:240],
-                        )
-                    )
-                    return (
-                        f"等待人工审批执行工具 {tool_label}",
-                        {"tool_name": tool_label, "connector_id": spec.connector_id, "args": resolved_args},
-                        [],
-                        None,
-                        wait_payload,
-                        False,
-                    )
 
                 node_logs.append(
                     _node_log(
@@ -2860,6 +2804,19 @@ class WorkflowService:
         if not target_vid:
             ver = self.publish_workflow(ctx, workflow_id)
             target_vid = ver.version_id
+        else:
+            ver = self._repo.get_version(ctx, target_vid)
+            if ver is None or ver.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Workflow version '{target_vid}' not found")
+            parsed_ver, ver_report = self.validate_dsl(
+                ctx,
+                ver.dsl,
+                visibility=wf.visibility,
+                project_id=wf.project_id,
+            )
+            if parsed_ver is None or not ver_report.valid:
+                errs = "; ".join(i.message for i in ver_report.issues if i.severity == "error")
+                raise ValueError(f"Workflow cannot be scheduled due to validation errors: {errs}")
 
         now = datetime.now(UTC)
         if schedule_type == "once":
@@ -2947,12 +2904,15 @@ class WorkflowService:
                 continue
             try:
                 exec_ctx = self._resolve_context(sched.execution_principal_id, sched.tenant_id)
-                # Verify creator still belongs to tenant & can still access workspace and workflow.
-                self._resolve_context(sched.owner_principal_id, sched.tenant_id)
                 ws = self._tenancy.get_workspace(exec_ctx, sched.workspace_id)
                 authorize_workspace_access(exec_ctx, ws, write=False)
                 wf = self.get_workflow(exec_ctx, sched.workflow_id)
                 self._authorize_workflow_execute(exec_ctx, wf)
+                if sched.owner_principal_id != sched.execution_principal_id:
+                    owner_ctx = self._resolve_context(sched.owner_principal_id, sched.tenant_id)
+                    owner_ws = self._tenancy.get_workspace(owner_ctx, sched.workspace_id)
+                    authorize_workspace_access(owner_ctx, owner_ws, write=False)
+                    self._authorize_workflow_execute(owner_ctx, wf)
                 if wf.archived:
                     raise AuthorizationError("Workflow archived")
             except (AuthenticationError, AuthorizationError, ResourceNotFoundError) as exc:
@@ -2978,15 +2938,39 @@ class WorkflowService:
                 secs = max(30, int(sched.cron_expr or "3600"))
                 next_run = current_time + timedelta(seconds=secs)
 
-            run = self.start_run(
-                exec_ctx,
-                sched.workflow_id,
-                inputs=sched.inputs,
-                version_id=sched.version_id,
-                trigger_type="schedule",
-                schedule_id=sched.schedule_id,
-                execute_inline=execute_inline,
-            )
+            try:
+                run = self.start_run(
+                    exec_ctx,
+                    sched.workflow_id,
+                    inputs=sched.inputs,
+                    version_id=sched.version_id,
+                    trigger_type="schedule",
+                    schedule_id=sched.schedule_id,
+                    execute_inline=execute_inline,
+                )
+            except (AuthenticationError, AuthorizationError, ResourceNotFoundError, ValueError) as exc:
+                # Fail closed on policy tightening, revoked connector/tool, or invalidated version — never crash-loop other schedules!
+                logger.warning("workflow.schedule_blocked_fail_closed", schedule_id=sched.schedule_id, reason=str(exc))
+                self._audit(
+                    exec_ctx,
+                    "workflow.schedule.blocked",
+                    "workflow_schedule",
+                    sched.schedule_id,
+                    {"workflow_id": sched.workflow_id, "reason": str(exc)[:240]},
+                    outcome=AuditOutcome.DENY,
+                )
+                try:
+                    self._repo.update_schedule(
+                        exec_ctx,
+                        sched.schedule_id,
+                        status="paused",
+                        paused_reason="policy_blocked",
+                        next_run_at=None,
+                    )
+                except Exception:  # noqa: BLE001
+                    if hasattr(self._repo, "revoke_schedule_as_system"):
+                        self._repo.revoke_schedule_as_system(sched.schedule_id, reason="policy_blocked")
+                continue
             self._repo.update_schedule(
                 exec_ctx,
                 sched.schedule_id,

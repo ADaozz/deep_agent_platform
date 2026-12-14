@@ -271,7 +271,6 @@ def test_policy_monotonic_tightening_and_runtime_attenuation() -> None:
         allow_stdio_mcp=False,
         allowed_model_ids=("deepseek-v4.1-flash", "gpt-6.2"),
         blocked_tool_patterns=("prod_*",),
-        require_approval_tool_patterns=("merge_*",),
         max_workflow_loop_iterations=6,
     )
     # Project attempts to relax org bans -> REJECTED
@@ -305,14 +304,12 @@ def test_policy_monotonic_tightening_and_runtime_attenuation() -> None:
         allow_stdio_mcp=False,
         allowed_model_ids=("deepseek-v4.1-flash",),
         blocked_tool_patterns=("delete_*",),
-        require_approval_tool_patterns=("deploy_*",),
         max_workflow_loop_iterations=4,
     )
     validate_project_policy_override(org_policy, tight_proj)
     eff = merge_policies(org_policy, tight_proj)
     assert eff.allowed_model_ids == frozenset({"deepseek-v4.1-flash"})
     assert eff.blocked_tool_patterns == frozenset({"prod_*", "delete_*"})
-    assert eff.require_approval_tool_patterns == frozenset({"merge_*", "deploy_*"})
     assert eff.max_workflow_loop_iterations == 4
 
     # Nested execution attenuation: parent has only READ + spc_1; child tries to request EDIT + spc_1,spc_2

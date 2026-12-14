@@ -66,8 +66,7 @@ export function SettingsModal({
   };
 
   const isDefault =
-    settings.defaultGlobalMemory === DEFAULT_USER_SETTINGS.defaultGlobalMemory &&
-    settings.defaultPermissionMode === DEFAULT_USER_SETTINGS.defaultPermissionMode;
+    settings.defaultGlobalMemory === DEFAULT_USER_SETTINGS.defaultGlobalMemory;
 
   return (
     <div
@@ -125,7 +124,6 @@ export function SettingsModal({
           <div className="flex items-center justify-between gap-4 rounded-xl border border-border/80 px-3.5 py-3">
             <div className="min-w-0">
               <div className="text-sm font-medium text-foreground">新对话默认开启长期记忆</div>
-              <div className="text-xs text-muted-foreground">跨会话记忆与归档召回的默认状态</div>
             </div>
             <button
               type="button"
@@ -145,41 +143,6 @@ export function SettingsModal({
                 )}
               />
             </button>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-border/80 px-3.5 py-3">
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-foreground">新对话默认执行审批</div>
-              <div className="text-xs text-muted-foreground">敏感操作执行前的默认策略</div>
-            </div>
-            <div className="flex shrink-0 items-center rounded-lg bg-muted p-0.5 text-xs">
-              <button
-                type="button"
-                aria-pressed={settings.defaultPermissionMode === "ask"}
-                onClick={() => updateSettings({ defaultPermissionMode: "ask" })}
-                className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition-colors",
-                  settings.defaultPermissionMode === "ask"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                询问
-              </button>
-              <button
-                type="button"
-                aria-pressed={settings.defaultPermissionMode === "allow"}
-                onClick={() => updateSettings({ defaultPermissionMode: "allow" })}
-                className={cn(
-                  "rounded-md px-2.5 py-1 font-medium transition-colors",
-                  settings.defaultPermissionMode === "allow"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                允许
-              </button>
-            </div>
           </div>
 
           {themeCtx && (

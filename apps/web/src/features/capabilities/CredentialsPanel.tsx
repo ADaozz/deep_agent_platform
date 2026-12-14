@@ -170,38 +170,35 @@ export function CredentialsPanel({
 
   return (
     <div className="space-y-3" data-testid="credentials-panel">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">密文由 OpenBao 托管，Use / Reveal 严格分离</div>
-        {canManage && (
-          <div className="flex items-center gap-1.5">
-            {allowBrowserSession && (
-              <button
-                type="button"
-                data-testid="open-browser-session-sync"
-                onClick={() => {
-                  setCreating(false);
-                  setBrowserSyncOpen((v) => !v);
-                }}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-              >
-                <Globe className="size-3.5" />
-                {browserSyncOpen ? "取消同步" : "复用 Chrome 登录态"}
-              </button>
-            )}
+      {canManage && (
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {allowBrowserSession && (
             <button
               type="button"
+              data-testid="open-browser-session-sync"
               onClick={() => {
-                setBrowserSyncOpen(false);
-                setCreating((v) => !v);
+                setCreating(false);
+                setBrowserSyncOpen((v) => !v);
               }}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
             >
-              <Plus className="size-3.5" />
-              {creating ? "取消" : "新增凭证"}
+              <Globe className="size-3.5" />
+              {browserSyncOpen ? "取消同步" : "复用 Chrome 登录态"}
             </button>
-          </div>
-        )}
-      </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setBrowserSyncOpen(false);
+              setCreating((v) => !v);
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
+          >
+            <Plus className="size-3.5" />
+            {creating ? "取消" : "新增凭证"}
+          </button>
+        </div>
+      )}
 
       {feedback && (
         <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">
@@ -215,66 +212,50 @@ export function CredentialsPanel({
           onSubmit={handleBrowserSessionSubmit}
           className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3 text-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-lg bg-black/[0.06] p-0.5 dark:bg-muted">
-              <button
-                type="button"
-                onClick={() => setBrowserMode("cdp")}
-                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                  browserMode === "cdp" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
-                }`}
-              >
-                本地 Chrome 同步 (CDP)
-              </button>
-              <button
-                type="button"
-                onClick={() => setBrowserMode("import")}
-                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                  browserMode === "import" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
-                }`}
-              >
-                导入 Cookie / cURL
-              </button>
-            </div>
-            <span className="text-[11px] text-muted-foreground">仅限个人空间 · 禁止共享给组织/项目</span>
+          <div className="inline-flex rounded-lg bg-black/[0.06] p-0.5 dark:bg-muted">
+            <button
+              type="button"
+              onClick={() => setBrowserMode("cdp")}
+              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                browserMode === "cdp" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
+              }`}
+            >
+              本地 Chrome (CDP)
+            </button>
+            <button
+              type="button"
+              onClick={() => setBrowserMode("import")}
+              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                browserMode === "import" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
+              }`}
+            >
+              导入 Cookie / cURL
+            </button>
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <input
               value={browserName}
               onChange={(e) => setBrowserName(e.target.value)}
-              placeholder="会话名称（如 内网 GitLab 会话）"
+              placeholder="会话名称"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
             />
             <input
               required
               value={browserDomains}
               onChange={(e) => setBrowserDomains(e.target.value)}
-              placeholder="白名单域名（逗号分隔，如 github.com）"
+              placeholder="白名单域名（如 github.com）"
               className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
             />
           </div>
 
           {browserMode === "cdp" ? (
-            <div className="space-y-1.5">
-              <div
-                data-testid="browser-cdp-deployment-boundary"
-                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
-              >
-                适用范围：本地 CDP 采集仅适用于<strong>本机或自托管同机部署</strong>（API 服务与您的 Chrome 处于同一主机的回环地址{" "}
-                <code>127.0.0.1</code>）。若平台部署在<strong>远程服务器 / SaaS 环境</strong>，服务端无法直连您本机浏览器，请切换至「导入 Cookie / cURL」在本地导出后加密导入。
-              </div>
-              <input
-                value={browserCdpUrl}
-                onChange={(e) => setBrowserCdpUrl(e.target.value)}
-                placeholder="本地 Chrome CDP 地址（默认 http://127.0.0.1:9222）"
-                className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-              <div className="text-[11px] text-muted-foreground">
-                启动命令示例：<code className="rounded bg-muted px-1 py-0.5">google-chrome --remote-debugging-port=9222</code>
-                （仅采集白名单域名 Cookie，不读取全量浏览器数据）
-              </div>
-            </div>
+            <input
+              value={browserCdpUrl}
+              onChange={(e) => setBrowserCdpUrl(e.target.value)}
+              placeholder="http://127.0.0.1:9222"
+              className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-1 focus:ring-ring"
+            />
           ) : (
             <div className="space-y-2">
               <SelectMenu
@@ -282,9 +263,9 @@ export function CredentialsPanel({
                 value={browserImportFormat}
                 onChange={(v) => setBrowserImportFormat(v as "cookie_header" | "curl" | "storage_state")}
                 options={[
-                  { value: "cookie_header", label: "Cookie 请求头 (key=val; ...)" },
-                  { value: "curl", label: "Chrome Copy as cURL" },
-                  { value: "storage_state", label: "Playwright StorageState JSON" },
+                  { value: "cookie_header", label: "Cookie 请求头" },
+                  { value: "curl", label: "Copy as cURL" },
+                  { value: "storage_state", label: "StorageState JSON" },
                 ]}
               />
               <textarea
@@ -292,28 +273,28 @@ export function CredentialsPanel({
                 rows={4}
                 value={browserPayload}
                 onChange={(e) => setBrowserPayload(e.target.value)}
-                placeholder="粘贴目标站点的 Cookie / cURL / StorageState（提交后密文写入 OpenBao，界面不回显）"
+                placeholder="粘贴 Cookie / cURL / StorageState"
                 className="w-full rounded-lg border border-border bg-background p-2 font-mono text-xs outline-none focus:ring-1 focus:ring-ring"
               />
             </div>
           )}
 
           <div className="space-y-1.5 pt-1">
-            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-foreground">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
                 checked={browserConfirmed}
                 onChange={(e) => setBrowserConfirmed(e.target.checked)}
               />
-              <span>我确认显式授权采集上述白名单域名的个人登录态（加密托管于个人 OpenBao，不共享给组织/项目）</span>
+              <span>授权采集白名单域名登录态</span>
             </label>
-            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
               <input
                 type="checkbox"
                 checked={browserCreateConnector}
                 onChange={(e) => setBrowserCreateConnector(e.target.checked)}
               />
-              <span>同时创建对应的个人 HTTP 会话连接器供 Agent 按需调用</span>
+              <span>同时创建个人 HTTP 会话连接器</span>
             </label>
           </div>
 
@@ -324,7 +305,7 @@ export function CredentialsPanel({
               className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-40"
             >
               {busy && <Loader2 className="size-3.5 animate-spin" />}
-              加密同步到个人保险库
+              同步到保险库
             </button>
           </div>
         </form>

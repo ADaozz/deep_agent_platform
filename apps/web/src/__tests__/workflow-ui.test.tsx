@@ -167,9 +167,12 @@ describe("Workflow detail workspace", () => {
     expect(focus).toHaveBeenLastCalledWith(true);
     click("退出专注");
     click("收起画布");
-    for (const name of ["试运行", "正式运行", "发布"]) {
+    for (const name of ["运行", "发布"]) {
       expect(screen.getByRole("button", { name }).closest("header")).toBeTruthy();
     }
+    expect(screen.queryByRole("button", { name: "试运行" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "置顶工作流" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "归档工作流" })).toBeNull();
     click("展开画布");
     expect(screen.getByTestId("workflow-canvas-drawer")).toBe(canvas);
     click("版本管理");
@@ -295,14 +298,14 @@ describe("Workflow detail workspace", () => {
       expect(toolbar.style.left).toBe("64px");
       expect(textarea.value).toBe("增加一个人工审核节点");
 
-      // 3. Receiving an approval request while collapsed automatically expands the floating panel
+      // 3. Receiving a human input request while collapsed automatically expands the floating panel
       act(() => {
-        useWorkspaceStore.getState().beginRun("br_focus", "run_approve_1");
-        useWorkspaceStore.getState().patchRun("br_focus", "run_approve_1", () => ({
-          activeRunStatus: "WAITING_APPROVAL",
+        useWorkspaceStore.getState().beginRun("br_focus", "run_input_1");
+        useWorkspaceStore.getState().patchRun("br_focus", "run_input_1", () => ({
+          activeRunStatus: "WAITING_INPUT",
           pendingInteraction: {
-            kind: "approval",
-            items: [{ index: 0, tool_name: "patch_workflow", args: {}, allowed_decisions: ["approve", "reject"] }],
+            kind: "human_input",
+            prompt: { title: "补充执行参数", fields: [{ id: "target", label: "目标", type: "text" }] },
           },
         }));
       });

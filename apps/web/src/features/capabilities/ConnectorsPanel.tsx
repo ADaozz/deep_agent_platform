@@ -199,9 +199,8 @@ export function ConnectorsPanel({
 
   return (
     <div className="space-y-3" data-testid="connectors-panel">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">连接外部服务后，助手仅在任务需要时按需调用</div>
-        {canManage && (
+      {canManage && (
+        <div className="flex items-center justify-end">
           <button
             type="button"
             onClick={() => setCreating((v) => !v)}
@@ -210,8 +209,8 @@ export function ConnectorsPanel({
             <Plus className="size-3.5" />
             {creating ? "取消" : "添加服务"}
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {feedback && (
         <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">
@@ -456,7 +455,6 @@ export function ConnectorsPanel({
                         className="rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
                       >
                         {t.remote_name}
-                        {t.mutating ? " · 需审批" : ""}
                       </span>
                     ))}
                     {inst.cached_tools.length > 8 && (

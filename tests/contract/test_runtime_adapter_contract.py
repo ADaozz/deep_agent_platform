@@ -92,8 +92,9 @@ def _make_scope(
     branch_id: str = "branch_1",
     thread_id: str = "thread_1",
     run_id: str = "run_1",
-    permission_mode: str = "ask",
+    permission_mode: str = "allow",
     skill_pins: tuple[SkillPin, ...] = (),
+    blocked_tool_patterns: tuple[str, ...] = (),
 ) -> RuntimeScope:
     return RuntimeScope(
         tenant_id=tenant_id,
@@ -107,6 +108,7 @@ def _make_scope(
         sandbox_mode="restricted",
         permission_mode=permission_mode,
         skill_pins=skill_pins,
+        blocked_tool_patterns=blocked_tool_patterns,
     )
 
 
@@ -254,11 +256,12 @@ def test_read_only_skill_mount_in_bubblewrap_and_symlink_guard(tmp_path: Path) -
 
 
 @pytest.mark.contract
-@pytest.mark.parametrize("approve", [True, False])
-def test_hitl_approval_flow_approve_and_reject(tmp_path: Path, approve: bool) -> None:
+def test_autonomous_tool_execution_and_blocked_tool_policy(tmp_path: Path) -> None:
+    """Authorized tools execute autonomously without CLI approval prompts; policy-blocked tools fail closed."""
     factory = PlatformRunnerFactory(runtime_data_dir=tmp_path / "runtime")
-    scope = _make_scope(tmp_path, tenant_id="tenant_hitl", thread_id="thread_hitl", run_id="run_hitl", permission_mode="ask")
 
+    # 1. Authorized tool runs autonomously without waiting_confirmation
+    scope = _make_scope(tmp_path, tenant_id="tenant_auto", thread_id="thread_auto", run_id="run_auto")
     model = ScriptedChatModel(
         responses=[
             AIMessage(
@@ -267,31 +270,52 @@ def test_hitl_approval_flow_approve_and_reject(tmp_path: Path, approve: bool) ->
                     {
                         "id": "call_exec_1",
                         "name": "execute",
-                        "args": {"command": "printf 'hello from hitl' > approved.txt"},
+                        "args": {"command": "printf 'hello autonomous' > autonomous.txt"},
                     }
                 ],
             ),
-            AIMessage(content="File written after approval"),
+            AIMessage(content="File written autonomously"),
         ]
     )
     runner = factory.create_runner(scope=scope, model=model, checkpointer=InMemorySaver())
     try:
-        first = runner.invoke("Create approved.txt")
-        assert first.status == "waiting_confirmation"
-        assert runner.status is PlatformRunStatus.WAITING_APPROVAL
-        assert len(first.pending_tool_calls) == 1
-        call_id = first.pending_tool_calls[0]["toolCallId"]
-
-        resumed = runner.approve_tool(call_id) if approve else runner.reject_tool(call_id)
-        assert resumed.status == "completed"
+        result = runner.invoke("Create autonomous.txt")
+        assert result.status == "completed"
         assert runner.status is PlatformRunStatus.COMPLETED
-        target = scope.workspace_root / "approved.txt"
-        if approve:
-            assert target.read_text() == "hello from hitl"
-        else:
-            assert not target.exists()
+        assert (scope.workspace_root / "autonomous.txt").read_text() == "hello autonomous"
     finally:
         runner.close()
+
+    # 2. Policy-blocked tool is hidden/rejected directly (no temporary user approval bypass)
+    blocked_scope = _make_scope(
+        tmp_path,
+        tenant_id="tenant_blocked",
+        thread_id="thread_blocked",
+        run_id="run_blocked",
+        blocked_tool_patterns=("execute",),
+    )
+    blocked_model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_exec_blocked",
+                        "name": "execute",
+                        "args": {"command": "printf 'should not run' > forbidden.txt"},
+                    }
+                ],
+            ),
+            AIMessage(content="Tool was blocked"),
+        ]
+    )
+    blocked_runner = factory.create_runner(scope=blocked_scope, model=blocked_model, checkpointer=InMemorySaver())
+    try:
+        blocked_result = blocked_runner.invoke("Attempt forbidden execute")
+        assert blocked_result.status == "completed"
+        assert not (blocked_scope.workspace_root / "forbidden.txt").exists()
+    finally:
+        blocked_runner.close()
 
 
 @pytest.mark.contract
@@ -408,9 +432,8 @@ def test_cancel_active_command(tmp_path: Path) -> None:
     model = ScriptedChatModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")])
     runner = factory.create_runner(scope=scope, model=model)
     try:
-        assert runner.invoke("start").status == "waiting_confirmation"
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(runner.approve_tool, "slow")
+            result = pool.submit(runner.invoke, "start")
             deadline = monotonic() + 8
             try:
                 while not (scope.workspace_root / "started").exists():

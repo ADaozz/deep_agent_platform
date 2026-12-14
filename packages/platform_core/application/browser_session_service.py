@@ -226,7 +226,7 @@ def parse_curl_snippet(
             cookie_strings.append(tokens[i + 1].strip())
             i += 2
             continue
-        if tok.startswith("http://") or tok.startswith("https://"):
+        if tok.startswith(("http://", "https://")):
             parsed = urlparse(tok)
             if parsed.hostname:
                 detected_host = parsed.hostname.strip().lower()
@@ -260,10 +260,10 @@ def parse_storage_state(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid storage_state JSON: {exc}") from exc
     if not isinstance(parsed, Mapping):
-        raise ValueError("storage_state JSON must be an object containing a 'cookies' array")
+        raise ValueError("storage_state JSON must be an object containing a 'cookies' array")  # noqa: TRY004
     raw_cookies = parsed.get("cookies")
     if not isinstance(raw_cookies, list):
-        raise ValueError("storage_state JSON must include a 'cookies' list")
+        raise ValueError("storage_state JSON must include a 'cookies' list")  # noqa: TRY004
     now = now_ts if now_ts is not None else datetime.now(UTC).timestamp()
     filtered: list[dict[str, Any]] = []
     for item in raw_cookies:

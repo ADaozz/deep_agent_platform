@@ -22,10 +22,8 @@ from packages.platform_core.application.workflow_service import WorkflowService
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.scope import (
-    EffectiveCapabilityEnvelope,
     ExecutionAuthContext,
     ExecutionSource,
-    ResourceAction,
     ResourceScope,
     ScopeType,
     SecurityPolicy,
@@ -265,3 +263,71 @@ def test_workflow_pre_side_effect_blocks_policy_forbidden_tool_and_pins_skills()
             node_logs=[],
         )
     assert fake_conn.called is False
+
+
+def test_human_review_decision_maker_and_agent_review_constraints() -> None:
+    """Workflow human_review enforces allow_agent_review, reviewer_principal_ids, and reviewer_roles."""
+    editor_ctx = TenantContext(tenant_id="ten_1", principal_id="usr_editor", role=TenantRole.MEMBER)
+    approver_ctx = TenantContext(tenant_id="ten_1", principal_id="usr_approver", role=TenantRole.MEMBER)
+
+    class _FakeTenancy:
+        def get_project_member(self, _ctx, project_id: str, principal_id: str):
+            if project_id != "prj_1":
+                return None
+            if principal_id == "usr_approver":
+                return ProjectMember(
+                    tenant_id="ten_1",
+                    project_id="prj_1",
+                    principal_id="usr_approver",
+                    role=ProjectRole.PROJECT_ADMIN,
+                )
+            return ProjectMember(
+                tenant_id="ten_1",
+                project_id="prj_1",
+                principal_id=principal_id,
+                role=ProjectRole.EDITOR,
+            )
+
+    svc = WorkflowService(
+        repo=None,  # type: ignore[arg-type]
+        tenancy=_FakeTenancy(),
+        audits=None,  # type: ignore[arg-type]
+        agent_run_service=None,
+        file_service=None,
+    )
+    wf = SimpleNamespace(workflow_id="wf_1", project_id="prj_1", owner_principal_id="usr_approver")
+
+    # 1. Non-human_review node (e.g. tool) cannot be approved via respond_human_review
+    tool_spec = SimpleNamespace(id="n_tool", title="工具节点", type="tool", allow_agent_review=True, reviewer_principal_ids=[], reviewer_roles=[])
+    with pytest.raises(AuthorizationError, match="仅支持对人工确认节点"):
+        svc._authorize_human_review_decision_maker(approver_ctx, wf=wf, spec=tool_spec, invoked_by_agent=False)
+
+    # 2. Default human_review disallows Agent review unless explicitly enabled
+    review_spec = SimpleNamespace(
+        id="n_rev",
+        title="发布前审核",
+        type="human_review",
+        allow_agent_review=False,
+        reviewer_principal_ids=["usr_approver"],
+        reviewer_roles=["project_admin"],
+    )
+    with pytest.raises(AuthorizationError, match="未开启 Agent 授权处理"):
+        svc._authorize_human_review_decision_maker(approver_ctx, wf=wf, spec=review_spec, invoked_by_agent=True)
+
+    # 3. Unauthorized human principal/role rejected; designated approver allowed
+    with pytest.raises(AuthorizationError, match="不满足人工确认节点"):
+        svc._authorize_human_review_decision_maker(editor_ctx, wf=wf, spec=review_spec, invoked_by_agent=False)
+    svc._authorize_human_review_decision_maker(approver_ctx, wf=wf, spec=review_spec, invoked_by_agent=False)
+
+    # 4. With allow_agent_review=True, Agent still obeys reviewer_principal_ids & reviewer_roles
+    agent_review_spec = SimpleNamespace(
+        id="n_rev2",
+        title="授权自动审核",
+        type="human_review",
+        allow_agent_review=True,
+        reviewer_principal_ids=[],
+        reviewer_roles=["project_admin"],
+    )
+    with pytest.raises(AuthorizationError, match="不满足人工确认节点"):
+        svc._authorize_human_review_decision_maker(editor_ctx, wf=wf, spec=agent_review_spec, invoked_by_agent=True)
+    svc._authorize_human_review_decision_maker(approver_ctx, wf=wf, spec=agent_review_spec, invoked_by_agent=True)

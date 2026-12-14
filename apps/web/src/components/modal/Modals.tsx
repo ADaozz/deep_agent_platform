@@ -1,86 +1,13 @@
 "use client";
 
-import { Check, FileText, Search, ShieldAlert } from "lucide-react";
+import { Check, FileText, Search } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { DEFAULT_THEMES, ThemeSelector } from "@/components/ui/theme-selector";
-import { type AuthSession, type LibraryFile, type PendingToolCall, fetchLibraryFiles } from "@/lib/api";
+import { type AuthSession, type LibraryFile, fetchLibraryFiles } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
-
-export type ApprovalResult = Array<{
-  tool_call_id: string;
-  decision: "approve" | "reject";
-  message?: string;
-}>;
-
-export function ApprovalModal({
-  pendingCalls,
-  resolve,
-  dismiss,
-}: { pendingCalls: PendingToolCall[] } & ModalComponentProps<ApprovalResult>) {
-  const [rejectReason, setRejectReason] = useState("");
-
-  const submitAll = (decision: "approve" | "reject") => {
-    resolve(
-      pendingCalls.map((c) => ({
-        tool_call_id: c.tool_call_id,
-        decision,
-        ...(decision === "reject" && rejectReason.trim() ? { message: rejectReason.trim() } : {}),
-      })),
-    );
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2.5">
-        <ShieldAlert className="size-5 text-amber-600" />
-        <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">确认执行操作</h2>
-      </div>
-      <div className="space-y-2">
-        {pendingCalls.map((call) => (
-          <div
-            key={call.tool_call_id}
-            className="rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-sm text-neutral-800 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200"
-          >
-            <div className="font-medium">{call.description || call.name}</div>
-          </div>
-        ))}
-      </div>
-      <input
-        type="text"
-        value={rejectReason}
-        onChange={(e) => setRejectReason(e.target.value)}
-        placeholder="拒绝原因（可选）"
-        className="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm outline-none focus:border-neutral-400 dark:border-neutral-800 dark:bg-neutral-900"
-      />
-      <div className="flex justify-end gap-2">
-        <button
-          type="button"
-          onClick={dismiss}
-          className="rounded-xl px-3.5 py-2 text-sm text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
-        >
-          稍后处理
-        </button>
-        <button
-          type="button"
-          onClick={() => submitAll("reject")}
-          className="rounded-xl border border-neutral-300 px-3.5 py-2 text-sm font-medium text-neutral-800 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
-        >
-          拒绝
-        </button>
-        <button
-          type="button"
-          onClick={() => submitAll("approve")}
-          className="rounded-xl bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200"
-        >
-          允许执行
-        </button>
-      </div>
-    </div>
-  );
-}
 
 export function HumanInputModal({
   prompt,

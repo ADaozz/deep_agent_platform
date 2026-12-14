@@ -161,12 +161,8 @@ export function ResourceLinksSection({
               })),
             ]}
           />
-          <div className="space-y-1">
-            <div className="text-[11px] text-muted-foreground">
-              显式授予操作权限（未勾选时仅建立引用关系，不授予访问权限；凭证 Reveal 永不透传）
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {ACTION_OPTIONS.map((opt) => {
+          <div className="flex flex-wrap gap-1.5">
+            {ACTION_OPTIONS.map((opt) => {
                 const active = selectedActions.includes(opt.value);
                 return (
                   <button
@@ -184,7 +180,6 @@ export function ResourceLinksSection({
                   </button>
                 );
               })}
-            </div>
           </div>
           {showPinnedVersion && (
             <input

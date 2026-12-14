@@ -811,16 +811,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
               : nodeLabels[spec.type]}
           </div>
         )}
-
-        {/* Inline failure reason preview so failed nodes never look mysterious on the canvas */}
-        {status === "FAILED" && nodeRun?.error_message && (
-          <div
-            title={nodeRun.error_message}
-            className="line-clamp-2 rounded-md border border-destructive/25 bg-destructive/8 px-2 py-1 text-[10px] leading-snug text-destructive"
-          >
-            {nodeRun.error_message}
-          </div>
-        )}
       </div>
 
       {/* Zone C: Compact Real Execution Metrics Footer (strictly hidden for un-run nodes) */}

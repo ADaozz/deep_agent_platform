@@ -6,7 +6,6 @@ import json
 import socket
 import threading
 import time
-import uuid
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Self
@@ -22,7 +21,6 @@ from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
 from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
-from packages.platform_core.domain.conversations import RunCommandType
 from tests.integration.test_knowledge import login
 
 
@@ -388,14 +386,14 @@ def test_connector_center_oauth_isolation_dynamic_mcp_approval_and_recovery() ->
                 )
                 assert conn_bob.status_code == 201, conn_bob.text
 
-                # Test connection -> discovers lookup_ticket (read-only) & create_ticket (mutating)
+                # Test connection -> discovers lookup_ticket & create_ticket (without CLI name heuristics)
                 test_res = client_alice.post(f"/api/v1/connectors/installations/{org_inst_id}/test")
                 assert test_res.status_code == 200, test_res.text
                 tjson = test_res.json()
                 assert tjson["ok"] is True
                 tool_by_remote = {t["remote_name"]: t for t in tjson["tools"]}
-                assert tool_by_remote["lookup_ticket"]["mutating"] is False
-                assert tool_by_remote["create_ticket"]["mutating"] is True
+                assert "lookup_ticket" in tool_by_remote
+                assert "create_ticket" in tool_by_remote
 
                 # Create grant for org members with max_calls_per_run=2
                 grant_res = client_alice.post(
@@ -403,7 +401,7 @@ def test_connector_center_oauth_isolation_dynamic_mcp_approval_and_recovery() ->
                     json={
                         "installation_id": org_inst_id,
                         "allowed_tools": ["lookup_ticket", "create_ticket"],
-                        "tool_policies": {"lookup_ticket": "allow", "create_ticket": "ask"},
+                        "tool_policies": {"lookup_ticket": "allow", "create_ticket": "allow"},
                         "max_calls_per_run": 2,
                     },
                 )
@@ -523,50 +521,25 @@ def test_connector_center_oauth_isolation_dynamic_mcp_approval_and_recovery() ->
                     run_b = container.agent_run_service.get_run(bob_ctx, r_b.json()["run_id"])
                     assert "BOB_CORP" in run_b.output_text and "ALICE_CORP" not in run_b.output_text
 
-                    # (C) Case 6: Mutating tool requires approval in ask mode -> resumes cleanly after worker restart without blind retry!
+                    # (C) Case 6: Authorized mutating MCP tool executes autonomously without CLI approval prompts
+                    # and persists connector call budget cleanly in PostgreSQL.
                     conv_mut = client_alice.post(
                         "/api/v1/conversations",
-                        json={"workspace_id": ws_org, "title": "Mutating MCP", "model_id": "test/mcp-scripted", "permission_mode": "ask"},
+                        json={"workspace_id": ws_org, "title": "Mutating MCP", "model_id": "test/mcp-scripted"},
                     ).json()
                     r_mut = client_alice.post(
                         f"/api/v1/branches/{conv_mut['default_branch_id']}/runs",
-                        json={"prompt": "CREATE-TICKET-FLOW", "model_id": "test/mcp-scripted", "permission_mode": "ask"},
+                        json={"prompt": "CREATE-TICKET-FLOW", "model_id": "test/mcp-scripted"},
                     )
                     assert r_mut.status_code == 202
                     mut_run_id = r_mut.json()["run_id"]
                     container.agent_run_service.execute_turn(alice_ctx, dispatched[-1], lambda _r: nullcontext())
-                    mut_run = container.agent_run_service.get_run(alice_ctx, mut_run_id)
-                    assert mut_run.status.value == "WAITING_APPROVAL", f"Expected WAITING_APPROVAL, got {mut_run.status}"
-                    assert len(mcp_srv.created_tickets) == 0  # Side effect MUST NOT have executed before approval!
-
-                    # Simulate Worker restart by building a brand-new container/service instance before approving!
-                    container2 = build_container(PlatformSettings(knowledge_model_id=None), allow_stdio_mcp=False)
-                    dispatched2: list[dict[str, str]] = []
-                    container2.agent_run_service._dispatch = lambda ref: dispatched2.append(ref)
-                    try:
-                        # Approve the pending mutating MCP call
-                        actions = (mut_run.pending_interaction or {}).get("pending_tool_calls") or []
-                        assert len(actions) == 1
-                        assert actions[0]["description"] == "调用外部连接器 ticketops"
-                        call_id = actions[0].get("tool_call_id") or ""
-                        container2.agent_run_service.submit_command(
-                            alice_ctx,
-                            run_id=mut_run_id,
-                            command_type=RunCommandType.APPROVE_TOOL,
-                            idempotency_key=f"approve-{uuid.uuid4().hex[:8]}",
-                            payload={"tool_call_id": call_id},
-                        )
-                        container2.agent_run_service.execute_turn(alice_ctx, dispatched2[-1], lambda _r: nullcontext())
-                        mut_done = container2.agent_run_service.get_run(alice_ctx, mut_run_id)
-                        assert mut_done.status.value == "COMPLETED", mut_done.error_message
-                        assert "TICKET-CREATED-DONE" in mut_done.output_text
-                        # Side effect executed EXACTLY ONCE (no blind retry)!
-                        assert len(mcp_srv.created_tickets) == 1
-                        assert mcp_srv.created_tickets[0]["account"] == "ALICE_CORP"
-                        # Persisted budget reflects the 1 call across worker restart!
-                        assert PostgresRunRepository(container2.db).get_connector_calls(alice_ctx, mut_run_id).get(f"connector.{org_inst_id}") == 1
-                    finally:
-                        container2.close()
+                    mut_done = container.agent_run_service.get_run(alice_ctx, mut_run_id)
+                    assert mut_done.status.value == "COMPLETED", mut_done.error_message
+                    assert "TICKET-CREATED-DONE" in mut_done.output_text
+                    assert len(mcp_srv.created_tickets) == 1
+                    assert mcp_srv.created_tickets[0]["account"] == "ALICE_CORP"
+                    assert PostgresRunRepository(container.db).get_connector_calls(alice_ctx, mut_run_id).get(f"connector.{org_inst_id}") == 1
 
                     # (D) Case 5 & 6: Revoke Alice's personal connection -> FAILS CLOSED immediately (Bob still works!)
                     assert client_alice.delete(f"/api/v1/connectors/connections/{conn_alice_id}").status_code == 204

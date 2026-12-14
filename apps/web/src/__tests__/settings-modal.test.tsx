@@ -100,11 +100,8 @@ describe("SettingsModal defaults and embedded Long-Term Memory", () => {
     expect(loadUserSettings().defaultGlobalMemory).toBe(false);
     expect(onSettingsChange).toHaveBeenLastCalledWith({
       defaultGlobalMemory: false,
-      defaultPermissionMode: "ask",
     });
-
-    await user.click(screen.getByRole("button", { name: "允许" }));
-    expect(loadUserSettings().defaultPermissionMode).toBe("allow");
+    expect(screen.queryByText("新对话默认执行审批")).not.toBeInTheDocument();
 
     // Reset button restores DEFAULT_USER_SETTINGS.
     await user.click(screen.getByRole("button", { name: "恢复默认设置" }));

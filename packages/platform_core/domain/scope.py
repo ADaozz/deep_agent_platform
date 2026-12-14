@@ -12,7 +12,7 @@ Architectural invariants:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -110,9 +110,8 @@ class ResourceScope:
         if self.scope_type is ScopeType.PERSONAL:
             if not self.owner_principal_id or not self.owner_principal_id.strip():
                 raise ValueError("Personal ResourceScope requires non-empty owner_principal_id")
-        elif self.scope_type is ScopeType.PROJECT:
-            if not self.project_id or not self.project_id.strip():
-                raise ValueError("Project ResourceScope requires non-empty project_id")
+        elif self.scope_type is ScopeType.PROJECT and (not self.project_id or not self.project_id.strip()):
+            raise ValueError("Project ResourceScope requires non-empty project_id")
 
     @classmethod
     def organization(cls, tenant_id: str, *, owner_principal_id: str | None = None) -> ResourceScope:
@@ -214,7 +213,6 @@ class SecurityPolicy:
     allow_stdio_mcp: bool = False
     allowed_model_ids: tuple[str, ...] = ()  # empty means unrestricted at this layer
     blocked_tool_patterns: tuple[str, ...] = ()
-    require_approval_tool_patterns: tuple[str, ...] = ()
     blocked_connector_targets: tuple[str, ...] = ("prod", "production")
     enforce_credential_reveal_ban: bool = True
     max_workflow_loop_iterations: int = 8
@@ -237,7 +235,6 @@ class EffectivePolicy:
     allow_stdio_mcp: bool
     allowed_model_ids: frozenset[str] | None  # None means unrestricted
     blocked_tool_patterns: frozenset[str]
-    require_approval_tool_patterns: frozenset[str]
     blocked_connector_targets: frozenset[str]
     enforce_credential_reveal_ban: bool
     max_workflow_loop_iterations: int
@@ -251,7 +248,6 @@ class EffectivePolicy:
             "allow_stdio_mcp": self.allow_stdio_mcp,
             "allowed_model_ids": sorted(self.allowed_model_ids) if self.allowed_model_ids is not None else [],
             "blocked_tool_patterns": sorted(self.blocked_tool_patterns),
-            "require_approval_tool_patterns": sorted(self.require_approval_tool_patterns),
             "blocked_connector_targets": sorted(self.blocked_connector_targets),
             "enforce_credential_reveal_ban": self.enforce_credential_reveal_ban,
             "max_workflow_loop_iterations": self.max_workflow_loop_iterations,
@@ -302,7 +298,6 @@ def merge_policies(org_policy: SecurityPolicy, project_policy: SecurityPolicy | 
             allow_stdio_mcp=org_policy.allow_stdio_mcp,
             allowed_model_ids=effective_models,
             blocked_tool_patterns=_norm_patterns(org_policy.blocked_tool_patterns),
-            require_approval_tool_patterns=_norm_patterns(org_policy.require_approval_tool_patterns),
             blocked_connector_targets=_norm_patterns(org_policy.blocked_connector_targets),
             enforce_credential_reveal_ban=True,
             max_workflow_loop_iterations=max(1, int(org_policy.max_workflow_loop_iterations)),
@@ -325,8 +320,6 @@ def merge_policies(org_policy: SecurityPolicy, project_policy: SecurityPolicy | 
         allowed_model_ids=effective_models,
         blocked_tool_patterns=_norm_patterns(org_policy.blocked_tool_patterns)
         | _norm_patterns(project_policy.blocked_tool_patterns),
-        require_approval_tool_patterns=_norm_patterns(org_policy.require_approval_tool_patterns)
-        | _norm_patterns(project_policy.require_approval_tool_patterns),
         blocked_connector_targets=_norm_patterns(org_policy.blocked_connector_targets)
         | _norm_patterns(project_policy.blocked_connector_targets),
         enforce_credential_reveal_ban=True,
@@ -352,7 +345,6 @@ class EffectiveCapabilityEnvelope:
     allowed_connector_ids: frozenset[str] | None = None
     allowed_model_ids: frozenset[str] | None = None
     blocked_tool_patterns: frozenset[str] = field(default_factory=frozenset)
-    require_approval_tool_patterns: frozenset[str] = field(default_factory=frozenset)
     blocked_connector_targets: frozenset[str] = field(default_factory=lambda: frozenset({"prod", "production"}))
     allow_personal_memory: bool = False
     allow_credential_reveal: bool = False  # Hard invariant: ALWAYS False for runtime executions
@@ -391,8 +383,6 @@ class EffectiveCapabilityEnvelope:
             allowed_connector_ids=_intersect_optional(self.allowed_connector_ids, parent.allowed_connector_ids),
             allowed_model_ids=_intersect_optional(self.allowed_model_ids, parent.allowed_model_ids),
             blocked_tool_patterns=self.blocked_tool_patterns | parent.blocked_tool_patterns,
-            require_approval_tool_patterns=self.require_approval_tool_patterns
-            | parent.require_approval_tool_patterns,
             blocked_connector_targets=self.blocked_connector_targets | parent.blocked_connector_targets,
             allow_personal_memory=bool(self.allow_personal_memory and parent.allow_personal_memory),
             allow_credential_reveal=False,
@@ -413,7 +403,6 @@ class EffectiveCapabilityEnvelope:
             else None,
             "allowed_model_ids": sorted(self.allowed_model_ids) if self.allowed_model_ids is not None else None,
             "blocked_tool_patterns": sorted(self.blocked_tool_patterns),
-            "require_approval_tool_patterns": sorted(self.require_approval_tool_patterns),
             "blocked_connector_targets": sorted(self.blocked_connector_targets),
             "allow_personal_memory": self.allow_personal_memory,
         }
@@ -435,7 +424,7 @@ class ExecutionAuthContext:
     schedule_id: str | None = None
     parent_run_id: str | None = None
     parent_envelope: EffectiveCapabilityEnvelope | None = None
-    permission_mode: str = "ask"
+    permission_mode: str = "allow"
 
     def __post_init__(self) -> None:
         if not self.tenant_id or not self.initiator_principal_id or not self.executor_principal_id:
@@ -503,7 +492,6 @@ def serialize_security_policy(policy: SecurityPolicy) -> dict[str, Any]:
         "allow_stdio_mcp": policy.allow_stdio_mcp,
         "allowed_model_ids": list(policy.allowed_model_ids),
         "blocked_tool_patterns": list(policy.blocked_tool_patterns),
-        "require_approval_tool_patterns": list(policy.require_approval_tool_patterns),
         "blocked_connector_targets": list(policy.blocked_connector_targets),
         "enforce_credential_reveal_ban": policy.enforce_credential_reveal_ban,
         "max_workflow_loop_iterations": policy.max_workflow_loop_iterations,

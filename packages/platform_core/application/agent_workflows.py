@@ -7,6 +7,7 @@ Loaded ONLY when `discover_tools` matches workflow/automation intent.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -309,7 +310,6 @@ class WorkflowCapabilityProvider:
                 list(self._allowed_connector_ids) if self._allowed_connector_ids is not None else None
             ),
             "blocked_tool_patterns": list(getattr(scope, "blocked_tool_patterns", ()) or ()),
-            "require_approval_tool_patterns": list(getattr(scope, "require_approval_tool_patterns", ()) or ()),
             "allowed_model_ids": (
                 list(scope.allowed_model_ids) if getattr(scope, "allowed_model_ids", None) is not None else None
             ),
@@ -771,15 +771,22 @@ class WorkflowCapabilityProvider:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
                 wf = self._workflows.get_workflow(ctx, existing.workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                import inspect
+
+                review_kwargs: dict[str, Any] = {
+                    "approved": approved,
+                    "action": action,
+                    "values": values or {},
+                    "comment": comment,
+                    "execute_inline": False,
+                }
+                if "invoked_by_agent" in inspect.signature(self._workflows.respond_human_review).parameters:
+                    review_kwargs["invoked_by_agent"] = True
                 run = self._workflows.respond_human_review(
                     ctx,
                     workflow_run_id,
                     node_id,
-                    approved=approved,
-                    action=action,
-                    values=values or {},
-                    comment=comment,
-                    execute_inline=False,
+                    **review_kwargs,
                 )
                 return json.dumps(
                     {
@@ -840,6 +847,15 @@ class WorkflowCapabilityProvider:
                     items = self._workflows.list_schedules(ctx, workflow_id=workflow_id)
                     if self._restrict_to_workspace:
                         items = [s for s in items if getattr(s, "workspace_id", None) == self._workspace_id]
+                    scoped_items = []
+                    for s in items:
+                        try:
+                            swf = self._workflows.get_workflow(ctx, s.workflow_id)
+                            if self._is_workflow_allowed_in_scope(ctx, swf, scope):
+                                scoped_items.append(s)
+                        except Exception:
+                            logging.getLogger(__name__).debug("Skipping inaccessible schedule workflow", exc_info=True)
+                            continue
                     return json.dumps(
                         {
                             "schedules": [
@@ -851,7 +867,7 @@ class WorkflowCapabilityProvider:
                                     "cron_expr": s.cron_expr,
                                     "next_run_at": s.next_run_at.isoformat() if s.next_run_at else None,
                                 }
-                                for s in items
+                                for s in scoped_items
                             ]
                         },
                         ensure_ascii=False,
@@ -859,6 +875,11 @@ class WorkflowCapabilityProvider:
                 if act in {"pause", "resume", "cancel"}:
                     if not schedule_id:
                         raise ValueError("schedule_id is required")
+                    all_scheds = self._workflows.list_schedules(ctx)
+                    target_sched = next((s for s in all_scheds if s.schedule_id == schedule_id), None)
+                    if target_sched is not None:
+                        swf = self._workflows.get_workflow(ctx, target_sched.workflow_id)
+                        self._ensure_workflow_allowed_in_scope(ctx, swf, scope)
                     target_status = {"pause": "paused", "resume": "active", "cancel": "cancelled"}[act]
                     sc = self._workflows.update_schedule_status(ctx, schedule_id, status=target_status)
                     return json.dumps({"schedule_id": sc.schedule_id, "status": sc.status}, ensure_ascii=False)

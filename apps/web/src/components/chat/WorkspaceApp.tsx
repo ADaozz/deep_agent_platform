@@ -4,15 +4,19 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   Brain,
+  ChevronDown,
+  ChevronRight,
   FileText,
-  FolderKanban,
+  Folder,
   FolderOpen,
   Menu,
+  MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
   Pause,
   Pin,
   Play,
+  Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -69,7 +73,6 @@ import {
 import { VoiceAttachment, isAudioAttachment } from "@/components/chat/VoiceAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
-import { type ApprovalDecision } from "@/components/interaction/ApprovalInteraction";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
@@ -100,6 +103,7 @@ import {
   type ProjectItem,
   type TenantSpace,
   type TokenUsage,
+  TENANT_ACCESS_REVOKED_EVENT,
   applyPresentationEventToTrace,
   bootstrapDevSession,
   createConversation,
@@ -120,7 +124,6 @@ import {
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
-  submitApprovalDecisions,
   submitHumanInput,
   updateConversation,
   updateConversationMemoryPolicy,
@@ -245,7 +248,6 @@ export function WorkspaceApp() {
     activeConversationId,
     activeBranchId,
     selectedModelId,
-    permissionMode,
     runs,
     attachments,
     inspectedArtifact,
@@ -254,7 +256,6 @@ export function WorkspaceApp() {
     setActiveView,
     setActiveConversation,
     setSelectedModelId,
-    setPermissionMode,
     beginRun,
     patchRun,
     addAttachment,
@@ -425,19 +426,18 @@ export function WorkspaceApp() {
     const saved = loadUserSettings();
     setSavedDefaults(saved);
     setDraftGlobalMemory(saved.defaultGlobalMemory);
-    setPermissionMode(saved.defaultPermissionMode);
-  }, [setPermissionMode]);
+  }, []);
 
   const startNewConversation = useCallback(() => {
     const saved = loadUserSettings();
     setSavedDefaults(saved);
     setDraftGlobalMemory(saved.defaultGlobalMemory);
-    setPermissionMode(saved.defaultPermissionMode);
+    setActiveProjectId(null);
     setWorkflowComposeMode(false);
     setWorkflowDrawer(null);
     setGroupDrawerOpen(false);
     navigateTo({ kind: "chat-new" });
-  }, [navigateTo, setPermissionMode]);
+  }, [navigateTo]);
 
   const openProfile = useCallback(
     (initialTab?: ProfileTab) => {
@@ -461,6 +461,7 @@ export function WorkspaceApp() {
   );
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
@@ -580,14 +581,13 @@ export function WorkspaceApp() {
             setSavedDefaults(next);
             if (!useWorkspaceStore.getState().activeConversationId) {
               setDraftGlobalMemory(next.defaultGlobalMemory);
-              setPermissionMode(next.defaultPermissionMode);
             }
           },
         },
         { wide: true },
       );
     },
-    [modal, openScopeManagement, session, setPermissionMode],
+    [modal, openScopeManagement, session],
   );
 
   const activeProject: ProjectItem | null = useMemo(
@@ -709,8 +709,13 @@ export function WorkspaceApp() {
       setKnowledge(null);
       queryClient.clear();
 
+      const existingSpaces = session.spaces ?? [];
+      const spacesWithTarget = existingSpaces.some((s) => s.tenant_id === targetSpace.tenant_id)
+        ? existingSpaces
+        : [...existingSpaces, targetSpace];
       const nextSession = {
         ...session,
+        spaces: spacesWithTarget,
         tenantId: targetSpace.tenant_id,
         workspaceId: targetSpace.workspace_id,
         tenantName: targetSpace.tenant_name,
@@ -916,6 +921,38 @@ export function WorkspaceApp() {
       .then((s) => { setSession(s); setConnectionFailed(false); })
       .catch(() => setConnectionFailed(true));
   }, [session, setSession]);
+
+  // Auto-recover cleanly if the active org was deleted or current user's membership was revoked (HTTP 403).
+  const recoveringTenantRef = useRef(false);
+  useEffect(() => {
+    const onTenantRevoked = (ev: Event) => {
+      const revokedTid = (ev as CustomEvent<{ tenantId?: string | null }>).detail?.tenantId ?? null;
+      if (recoveringTenantRef.current) return;
+      if (revokedTid && session && revokedTid !== session.tenantId) return;
+      recoveringTenantRef.current = true;
+      try {
+        window.localStorage.removeItem("dap.activeSpaceId");
+      } catch {
+        // Ignore storage errors.
+      }
+      bootstrapDevSession()
+        .then((fresh) => {
+          queryClient.clear();
+          setActiveProjectId(null);
+          setExpandedProjectIds({});
+          setSession(fresh);
+          navigateTo({ kind: "chat-new" }, true);
+        })
+        .catch(() => {
+          setConnectionFailed(true);
+        })
+        .finally(() => {
+          recoveringTenantRef.current = false;
+        });
+    };
+    window.addEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
+    return () => window.removeEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
+  }, [navigateTo, queryClient, session, setSession]);
 
   useEffect(() => {
     if (!commandOpen && commandReturnFocus.current) {
@@ -1135,19 +1172,6 @@ export function WorkspaceApp() {
           }));
         } else if (evt.event_type === "ArtifactAvailable") {
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
-        } else if (evt.event_type === "ApprovalRequired") {
-          if (useWorkspaceStore.getState().activeBranchId === branchId) {
-            setInteractionReceipt(null);
-            setInteractionError(null);
-          }
-          setRunStatus("WAITING_APPROVAL", {
-            kind: "approval",
-            pending_tool_calls: (evt.payload.pending_tool_calls as Array<{
-              tool_call_id: string;
-              name: string;
-              description: string;
-            }>) ?? [],
-          });
         } else if (evt.event_type === "HumanInputRequired") {
           if (useWorkspaceStore.getState().activeBranchId === branchId) {
             setInteractionReceipt(null);
@@ -1222,7 +1246,7 @@ export function WorkspaceApp() {
         if (cancelled || streams.current.has(activeBranchId)) return;
         const latest = runs[0];
         if (!latest) return;
-        if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
+        if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
           beginRun(activeBranchId, latest.run_id);
           patchRun(activeBranchId, latest.run_id, () => ({
             activeRunStatus: latest.status, pendingInteraction: latest.pending_interaction,
@@ -1334,7 +1358,6 @@ export function WorkspaceApp() {
       if (!convId || !branchId) {
         const created = await createConversation(session, {
           model_id: selectedModelId,
-          permission_mode: permissionMode,
           project_id: activeProjectId,
           memory_policy: {
             global_read: draftGlobalMemory,
@@ -1359,7 +1382,6 @@ export function WorkspaceApp() {
         attachment_ids: readyIds,
         knowledge_space_id: selectedSpace?.space_id,
         model_id: selectedModelId,
-        permission_mode: permissionMode,
         reasoning_effort: effort?.id,
       });
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
@@ -1384,10 +1406,11 @@ export function WorkspaceApp() {
       selectedSpace,
       activeConversationId,
       activeBranchId,
+      activeProjectId,
       selectedModelId,
-      permissionMode,
       draftGlobalMemory,
       setActiveConversation,
+      navigateTo,
       clearAttachments,
       beginRun,
       subscribeToRun,
@@ -1407,45 +1430,6 @@ export function WorkspaceApp() {
   useEffect(() => {
     setInteractionReceipt(null);
   }, [activeConversationId, activeBranchId]);
-
-  const handleApprovalSubmit = useCallback(
-    async (decisions: ApprovalDecision[]) => {
-      if (!session || !activeRunId || !activeBranchId || !activeConversationId || interactionBusy) return;
-      const calls = pendingInteraction?.pending_tool_calls ?? [];
-      if (!calls.length || decisions.length !== calls.length) return;
-
-      const previousInteraction = pendingInteraction;
-      setInteractionBusy(true);
-      setInteractionError(null);
-      setInteractionReceipt(null);
-      try {
-        await submitApprovalDecisions(session, activeRunId, decisions);
-        setRunStatus("RUNNING", null);
-        const approved = decisions.filter((item) => item.decision === "approve").length;
-        const rejected = decisions.length - approved;
-        setInteractionReceipt(
-          [approved && `已允许 ${approved} 项操作`, rejected && `已拒绝 ${rejected} 项操作`].filter(Boolean).join("，"),
-        );
-        void queryClient.invalidateQueries({ queryKey: ["attention"] });
-        subscribeToRun(activeRunId, activeBranchId, activeConversationId);
-      } catch {
-        setInteractionError("提交失败，请检查当前任务状态。");
-        setRunStatus("WAITING_APPROVAL", previousInteraction);
-      } finally {
-        setInteractionBusy(false);
-      }
-    },
-    [
-      session,
-      activeRunId,
-      activeBranchId,
-      activeConversationId,
-      pendingInteraction,
-      interactionBusy,
-      setRunStatus,
-      subscribeToRun,
-    ],
-  );
 
   const handleHumanInputSubmit = useCallback(
     async (values: Record<string, unknown>, secrets: Record<string, string>) => {
@@ -1641,7 +1625,7 @@ export function WorkspaceApp() {
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
                 >
-                  <FolderKanban className="size-3.5 text-muted-foreground" />
+                  <Folder className="size-3.5 text-muted-foreground" />
                   <span>新建项目</span>
                 </button>
                 <button
@@ -1723,37 +1707,134 @@ export function WorkspaceApp() {
                 </button>
               </div>
               <div className="space-y-0.5">
-                {projects.map((proj) => (
-                  <div
-                    key={proj.project_id}
-                    className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm transition-colors ${
-                      activeProjectId === proj.project_id && activePrimaryNav === "chat"
-                        ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
-                        : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNavOpen(false);
-                        setActiveProjectId((cur) => (cur === proj.project_id ? null : proj.project_id));
-                        navigateTo({ kind: "chat-new" });
-                      }}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    >
-                      <FolderKanban className="size-3.5 shrink-0" />
-                      <span className="truncate">{proj.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`配置项目 ${proj.name}`}
-                      onClick={() => openProjectDrawer(proj.project_id)}
-                      className="rounded p-1 text-muted-foreground opacity-70 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100"
-                    >
-                      <SlidersHorizontal className="size-3.5" />
-                    </button>
-                  </div>
-                ))}
+                {projects.map((proj) => {
+                  const isExpanded = Boolean(expandedProjectIds[proj.project_id]);
+                  const projConvs = conversations.filter(
+                    (c) =>
+                      c.project_id === proj.project_id &&
+                      c.has_messages !== false &&
+                      !(c.title || "").startsWith("群组 · ") &&
+                      !(c.title || "").startsWith("工作流 · "),
+                  );
+                  const projGroups = groups.filter(
+                    (g) => !g.archived && (g.project_id === proj.project_id || (g.linked_project_ids ?? []).includes(proj.project_id)),
+                  );
+                  const projWorkflows = workflows.filter(
+                    (w) => !w.archived && (w.project_id === proj.project_id || (w.linked_project_ids ?? []).includes(proj.project_id)),
+                  );
+                  return (
+                    <div key={proj.project_id}>
+                      <div className="group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-neutral-600 transition-colors hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60">
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedProjectIds((prev) => ({
+                              ...prev,
+                              [proj.project_id]: !prev[proj.project_id],
+                            }))
+                          }
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="size-3.5 shrink-0 opacity-60" />
+                          ) : (
+                            <ChevronRight className="size-3.5 shrink-0 opacity-60" />
+                          )}
+                          {isExpanded ? (
+                            <FolderOpen className="size-3.5 shrink-0" />
+                          ) : (
+                            <Folder className="size-3.5 shrink-0" />
+                          )}
+                          <span className="truncate">{proj.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`配置项目 ${proj.name}`}
+                          onClick={() => openProjectDrawer(proj.project_id)}
+                          className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                        >
+                          <SlidersHorizontal className="size-3.5" />
+                        </button>
+                      </div>
+                      {isExpanded && (
+                        <div className="ml-4 mt-0.5 space-y-0.5 border-l border-border/50 pl-2.5">
+                          {projConvs.map((conv) => (
+                            <button
+                              key={conv.conversation_id}
+                              type="button"
+                              onClick={() => {
+                                setNavOpen(false);
+                                setActiveProjectId(proj.project_id);
+                                navigateTo({
+                                  kind: "chat",
+                                  conversationId: conv.conversation_id,
+                                  branchId: conv.default_branch_id,
+                                });
+                              }}
+                              className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
+                                route.kind === "chat" && route.conversationId === conv.conversation_id
+                                  ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                                  : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                              }`}
+                            >
+                              <MessageSquare className="size-3 shrink-0 opacity-65" />
+                              <span className="truncate">{conv.title}</span>
+                            </button>
+                          ))}
+                          {projGroups.map((grp) => (
+                            <button
+                              key={grp.group_id}
+                              type="button"
+                              onClick={() => {
+                                setNavOpen(false);
+                                navigateTo({ kind: "group", groupId: grp.group_id });
+                              }}
+                              className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
+                                route.kind === "group" && route.groupId === grp.group_id
+                                  ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                                  : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                              }`}
+                            >
+                              <Users className="size-3 shrink-0 opacity-65" />
+                              <span className="truncate">{grp.name}</span>
+                            </button>
+                          ))}
+                          {projWorkflows.map((wf) => (
+                            <button
+                              key={wf.workflow_id}
+                              type="button"
+                              onClick={() => {
+                                setNavOpen(false);
+                                navigateTo({ kind: "workflow", workflowId: wf.workflow_id, runId: null });
+                              }}
+                              className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
+                                route.kind === "workflow" && route.workflowId === wf.workflow_id
+                                  ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                                  : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                              }`}
+                            >
+                              <Workflow className="size-3 shrink-0 opacity-65" />
+                              <span className="truncate">{wf.name}</span>
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNavOpen(false);
+                              setActiveProjectId(proj.project_id);
+                              navigateTo({ kind: "chat-new" });
+                            }}
+                            className="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] text-muted-foreground/80 transition-colors hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                          >
+                            <Plus className="size-3 shrink-0" />
+                            <span>新建对话</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1847,76 +1928,77 @@ export function WorkspaceApp() {
             );
           })()}
 
-          <div className="mt-5" data-testid="sidebar-recent-chats-section">
-            <div className="px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
-              {activeProject ? `${activeProject.name} · 对话` : "近期对话"}
-            </div>
-            <div className="space-y-0.5">
-              {(() => {
-                const failedConvIds = new Set<string>();
-                for (const item of attentionItems) {
-                  if (item.kind === "run_failed" && item.conversation_id) {
-                    failedConvIds.add(item.conversation_id);
-                  }
-                }
-                if (activeConversationId && activeRunStatus === "FAILED") {
-                  failedConvIds.add(activeConversationId);
-                }
-                if (lastFailedPrompt?.convId) {
-                  failedConvIds.add(lastFailedPrompt.convId);
-                }
-                const groupConvIds = new Set(groups.map((g) => g.conversation_id));
-                const wfConvIds = new Set(
-                  workflows.map((w) => w.source_conversation_id).filter((id): id is string => Boolean(id)),
-                );
-                const nonGroupConvs = conversations.filter(
-                  (c) =>
-                    !groupConvIds.has(c.conversation_id) &&
-                    !wfConvIds.has(c.conversation_id) &&
-                    !(c.title || "").startsWith("群组 · ") &&
-                    !(c.title || "").startsWith("工作流 · "),
-                );
-                const filteredConvs = activeProjectId
-                  ? nonGroupConvs.filter((c) => c.project_id === activeProjectId)
-                  : nonGroupConvs;
-                const pinnedOrder = navPrefs.pinnedConversationIds;
-                const pinnedSet = new Set(pinnedOrder);
-                const pinnedConvs = pinnedOrder
-                  .map((id) => filteredConvs.find((c) => c.conversation_id === id))
-                  .filter((c): c is ConversationItem => Boolean(c));
-                const unpinnedConvs = filteredConvs.filter((c) => !pinnedSet.has(c.conversation_id));
-                const visibleConvs = [...pinnedConvs, ...unpinnedConvs].slice(0, 15);
-                return visibleConvs.map((conv) => {
-                  const hasFailed = failedConvIds.has(conv.conversation_id);
-                  return (
-                    <SidebarConversationItem
-                      key={conv.conversation_id}
-                      conversation={conv}
-                      isActive={route.kind === "chat" && route.conversationId === conv.conversation_id}
-                      isPinned={pinnedSet.has(conv.conversation_id)}
-                      hasFailed={hasFailed}
-                      projects={projects}
-                      onSelect={() => {
-                        setNavOpen(false);
-                        setSendError(null);
-                        navigateTo({
-                          kind: "chat",
-                          conversationId: conv.conversation_id,
-                          branchId: conv.default_branch_id,
-                        });
-                      }}
-                      onTogglePin={handleTogglePinConversation}
-                      onRename={handleRenameConversation}
-                      onMoveToProject={handleMoveConversationToProject}
-                      onArchive={handleArchiveConversation}
-                      onDelete={handleDeleteConversation}
-                      onCreateProject={() => void handleCreateProject()}
-                    />
-                  );
-                });
-              })()}
-            </div>
-          </div>
+          {(() => {
+            const failedConvIds = new Set<string>();
+            for (const item of attentionItems) {
+              if (item.kind === "run_failed" && item.conversation_id) {
+                failedConvIds.add(item.conversation_id);
+              }
+            }
+            if (activeConversationId && activeRunStatus === "FAILED") {
+              failedConvIds.add(activeConversationId);
+            }
+            if (lastFailedPrompt?.convId) {
+              failedConvIds.add(lastFailedPrompt.convId);
+            }
+            const groupConvIds = new Set(groups.map((g) => g.conversation_id));
+            const wfConvIds = new Set(
+              workflows.map((w) => w.source_conversation_id).filter((id): id is string => Boolean(id)),
+            );
+            const nonGroupConvs = conversations.filter(
+              (c) =>
+                !groupConvIds.has(c.conversation_id) &&
+                !wfConvIds.has(c.conversation_id) &&
+                !(c.title || "").startsWith("群组 · ") &&
+                !(c.title || "").startsWith("工作流 · ") &&
+                (c.has_messages !== false || (route.kind === "chat" && route.conversationId === c.conversation_id)),
+            );
+            const pinnedOrder = navPrefs.pinnedConversationIds;
+            const pinnedSet = new Set(pinnedOrder);
+            const pinnedConvs = pinnedOrder
+              .map((id) => nonGroupConvs.find((c) => c.conversation_id === id))
+              .filter((c): c is ConversationItem => Boolean(c));
+            const unpinnedConvs = nonGroupConvs.filter((c) => !pinnedSet.has(c.conversation_id));
+            const visibleConvs = [...pinnedConvs, ...unpinnedConvs].slice(0, 15);
+            if (visibleConvs.length === 0) return null;
+            return (
+              <div className="mt-5" data-testid="sidebar-recent-chats-section">
+                <div className="px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
+                  近期对话
+                </div>
+                <div className="space-y-0.5">
+                  {visibleConvs.map((conv) => {
+                    const hasFailed = failedConvIds.has(conv.conversation_id);
+                    return (
+                      <SidebarConversationItem
+                        key={conv.conversation_id}
+                        conversation={conv}
+                        isActive={route.kind === "chat" && route.conversationId === conv.conversation_id}
+                        isPinned={pinnedSet.has(conv.conversation_id)}
+                        hasFailed={hasFailed}
+                        projects={projects}
+                        onSelect={() => {
+                          setNavOpen(false);
+                          setSendError(null);
+                          navigateTo({
+                            kind: "chat",
+                            conversationId: conv.conversation_id,
+                            branchId: conv.default_branch_id,
+                          });
+                        }}
+                        onTogglePin={handleTogglePinConversation}
+                        onRename={handleRenameConversation}
+                        onMoveToProject={handleMoveConversationToProject}
+                        onArchive={handleArchiveConversation}
+                        onDelete={handleDeleteConversation}
+                        onCreateProject={() => void handleCreateProject()}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         <SidebarUserMenu
@@ -2479,13 +2561,12 @@ export function WorkspaceApp() {
                       />
                     )}
 
-                    {(activeRunStatus === "WAITING_APPROVAL" || activeRunStatus === "WAITING_INPUT") && (
+                    {activeRunStatus === "WAITING_INPUT" && (
                       <InteractionHost
                         key={activeRunId}
                         interaction={pendingInteraction}
                         busy={interactionBusy}
                         error={interactionError}
-                        onApproval={(decisions) => void handleApprovalSubmit(decisions)}
                         onHumanInput={(values, secrets) => void handleHumanInputSubmit(values, secrets)}
                       />
                     )}
@@ -2591,26 +2672,9 @@ export function WorkspaceApp() {
                   </p>
                 )}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
-                {(activeProject ||
-                  selectedSpace ||
-                  globalMemoryEnabled !== savedDefaults.defaultGlobalMemory ||
-                  permissionMode !== savedDefaults.defaultPermissionMode) && (
+                {(selectedSpace ||
+                  globalMemoryEnabled !== savedDefaults.defaultGlobalMemory) && (
                   <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="composer-deviation-pills">
-                    {activeProject && (
-                      <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
-                        <button type="button" className="truncate py-1.5" onClick={() => openProjectDrawer(activeProject.project_id)}>
-                          项目 · {activeProject.name}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="退出当前项目上下文"
-                          className="ml-1.5 p-1 text-muted-foreground hover:text-foreground"
-                          onClick={() => setActiveProjectId(null)}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    )}
                     {selectedSpace && (
                       <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
                         <button type="button" className="truncate py-1.5" onClick={() => void pickKnowledge()}>
@@ -2635,19 +2699,6 @@ export function WorkspaceApp() {
                           disabled={updatingMemoryPolicy}
                           className="ml-1.5 text-muted-foreground hover:text-foreground"
                           onClick={() => void handleToggleGlobalMemory(savedDefaults.defaultGlobalMemory)}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    )}
-                    {permissionMode !== savedDefaults.defaultPermissionMode && (
-                      <div className="flex w-fit items-center rounded-full border border-border bg-background/80 px-3 py-1.5 text-xs">
-                        <span>{permissionMode === "allow" ? "本次免逐项审批" : "本次审批询问"}</span>
-                        <button
-                          type="button"
-                          aria-label="恢复默认审批设置"
-                          className="ml-1.5 text-muted-foreground hover:text-foreground"
-                          onClick={() => setPermissionMode(savedDefaults.defaultPermissionMode)}
                         >
                           ×
                         </button>
@@ -2710,8 +2761,6 @@ export function WorkspaceApp() {
                       onOpenKnowledge={() => void pickKnowledge()}
                       globalMemoryEnabled={globalMemoryEnabled}
                       onToggleGlobalMemory={(next) => void handleToggleGlobalMemory(next)}
-                      permissionMode={permissionMode}
-                      onTogglePermissionMode={setPermissionMode}
                       disabled={!session}
                     />
                   }

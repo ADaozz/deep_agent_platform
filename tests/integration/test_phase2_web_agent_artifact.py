@@ -280,41 +280,19 @@ def test_gate2_real_attachments_hitl_artifact_preview_and_sse_reconnect(
     assert started.json()["reasoning_effort"] == "deep"
     run_id = started.json()["run_id"]
 
-    # Wait for HITL interrupt WITHOUT holding an SSE connection open (proves background independence!)
-    waiting = _wait_for_run_status(client, hdrs, run_id, {"WAITING_APPROVAL", "FAILED", "COMPLETED"})
-    assert waiting["status"] == "WAITING_APPROVAL", f"Unexpected status: {waiting}"
-    pending = waiting["pending_interaction"]["pending_tool_calls"]
-    assert len(pending) == 1
-    assert pending[0]["description"] == "执行 Python 代码"
-    assert "args" not in pending[0]
-    tool_call_id = pending[0]["tool_call_id"]
-
-    competing = client.post(
-        f"/api/v1/branches/{branch_id}/runs", headers=hdrs,
-        json={"prompt": "不得写入历史", "attachment_ids": ["invalid-file"]},
-    )
-    assert competing.status_code == 409
-    assert len(client.get(f"/api/v1/branches/{branch_id}/messages", headers=hdrs).json()) == 1
-
-    # 4. Approve tool call with idempotency key (and replay identical key to verify idempotency)
-    decision_body = {
-        "idempotency_key": f"approve-{tag}",
-        "decisions": [{"tool_call_id": tool_call_id, "decision": "approve"}],
-    }
-    invalid = client.post(
-        f"/api/v1/approvals/{run_id}/decisions", headers=hdrs,
-        json={"idempotency_key": f"old-{tag}", "decisions": [{"tool_call_id": "stale", "decision": "approve"}]},
-    )
-    assert invalid.status_code == 409
-    d1 = client.post(f"/api/v1/approvals/{run_id}/decisions", headers=hdrs, json=decision_body)
-    d2 = client.post(f"/api/v1/approvals/{run_id}/decisions", headers=hdrs, json=decision_body)
-    assert d1.status_code == 202 and d2.status_code == 202
-    assert d1.json()["command_id"] == d2.json()["command_id"]
-
-    # Wait for background completion
+    # Wait for autonomous background completion WITHOUT holding an SSE connection open
+    # (authorized tools execute autonomously without CLI tool-call approval prompts)
     completed = _wait_for_run_status(client, hdrs, run_id, {"COMPLETED", "FAILED"})
     assert completed["status"] == "COMPLETED", f"Run failed: {completed}"
     assert "summary_report.docx" in completed["output_text"]
+
+    # Legacy CLI tool-approval endpoint is removed from platform API
+    removed_approval = client.post(
+        f"/api/v1/approvals/{run_id}/decisions",
+        headers=hdrs,
+        json={"idempotency_key": f"old-{tag}", "decisions": []},
+    )
+    assert removed_approval.status_code == 404
 
     # 5. Verify SSE replay, Attention Management (zero raw stdout/args), and Last-Event-ID reconnect
     full_sse = client.get(f"/api/v1/runs/{run_id}/events", headers=hdrs)
@@ -371,11 +349,6 @@ def test_gate2_real_attachments_hitl_artifact_preview_and_sse_reconnect(
     assert "Image=(64, 64)" in full_doc_text
     assert "SkillRO=True" in full_doc_text
 
-    stale = client.post(
-        f"/api/v1/approvals/{run_id}/decisions", headers=hdrs,
-        json={**decision_body, "idempotency_key": f"stale-{tag}"},
-    )
-    assert stale.status_code == 409
     assert client.get(f"/api/v1/runs/{run_id}", headers=hdrs).json()["status"] == "COMPLETED"
 
     # 7. Verify conversation messages persisted cleanly (user with 4 attachments + assistant answer)

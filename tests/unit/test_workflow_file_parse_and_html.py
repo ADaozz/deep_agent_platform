@@ -24,10 +24,10 @@ from packages.platform_core.application.workflow_service import WorkflowService
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole, Workspace, WorkspaceKind
 from packages.platform_core.domain.workflows import WorkflowRunStatus, validate_workflow_dsl
 from tests.unit.test_workflow_langgraph_engine import (
+    _ctx,
     _FakeAuditRepo,
     _FakeLlmRunner,
     _InMemoryWorkflowRepo,
-    _ctx,
 )
 
 
@@ -185,7 +185,7 @@ def test_parse_workflow_files_supports_office_pdf_csv_json_and_guards_malicious_
     assert pdf_res["page_count"] == 1
     assert "Audit Notice 2026" in pdf_text
 
-    _, csv_res = parse_workflow_file_bytes(filename="data.csv", data="a,b\n1,2\n3,4\n".encode("utf-8"), parse_mode="table")
+    _, csv_res = parse_workflow_file_bytes(filename="data.csv", data=b"a,b\n1,2\n3,4\n", parse_mode="table")
     assert csv_res["row_count"] == 2
     assert csv_res["headers"] == ["a", "b"]
 

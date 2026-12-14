@@ -60,7 +60,6 @@ class UpdateSecurityPolicyRequest(BaseModel):
     allow_stdio_mcp: bool | None = None
     allowed_model_ids: list[str] | None = None
     blocked_tool_patterns: list[str] | None = None
-    require_approval_tool_patterns: list[str] | None = None
     blocked_connector_targets: list[str] | None = None
     max_workflow_loop_iterations: int | None = Field(default=None, ge=1, le=50)
 
@@ -370,7 +369,6 @@ def update_org_policy(
         allow_stdio_mcp=body.allow_stdio_mcp,
         allowed_model_ids=body.allowed_model_ids,
         blocked_tool_patterns=body.blocked_tool_patterns,
-        require_approval_tool_patterns=body.require_approval_tool_patterns,
         blocked_connector_targets=body.blocked_connector_targets,
         max_workflow_loop_iterations=body.max_workflow_loop_iterations,
     )
@@ -410,7 +408,6 @@ def update_project_policy(
         allow_stdio_mcp=body.allow_stdio_mcp,
         allowed_model_ids=body.allowed_model_ids,
         blocked_tool_patterns=body.blocked_tool_patterns,
-        require_approval_tool_patterns=body.require_approval_tool_patterns,
         blocked_connector_targets=body.blocked_connector_targets,
         max_workflow_loop_iterations=body.max_workflow_loop_iterations,
     )

@@ -701,7 +701,7 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     expect(nextSection).toHaveTextContent("智能分析");
     expect(nextSection).toHaveTextContent("添加节点");
     expect(screen.queryByTestId("wf-node-issue-analyze")).toBeNull();
-    expect(screen.getByRole("button", { name: /试运行/ })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /^运行$/ })).not.toBeDisabled();
 
     // Disconnect start -> analyze directly from the inspector next-nodes section
     fireEvent.click(screen.getByLabelText("断开与 智能分析 的连线"));
@@ -709,6 +709,6 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       expect(savedDsls.at(-1)?.edges).toEqual([]);
       expect(screen.getByTestId("wf-node-issue-analyze")).toBeInTheDocument();
     });
-    expect(screen.getByRole("button", { name: /试运行/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^运行$/ })).toBeDisabled();
   });
 });

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from packages.contracts.runtime import PlatformRunStatus, PresentationEvent, PresentationEventType
+from packages.contracts.runtime import PresentationEvent, PresentationEventType
 from packages.platform_core.application.group_service import GroupService
 from packages.platform_core.domain.groups import (
     GroupAgentRecord,

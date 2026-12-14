@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -39,6 +40,8 @@ from packages.runtime_adapter.skills_mount import (
     acquire_snapshot_lock,
     release_snapshot_lock,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _tenant_backend(config: SandboxConfig) -> BackendSelection:
@@ -137,15 +140,6 @@ class ScopedAgentRunner:
     def invoke(self, text: str) -> RunResult:
         return self._run_and_project(self.runner.invoke, text)
 
-    def approve_tool(self, tool_call_id: str) -> RunResult:
-        return self._run_and_project(self.runner.approve_tool, tool_call_id)
-
-    def reject_tool(self, tool_call_id: str, message: str | None = None) -> RunResult:
-        return self._run_and_project(self.runner.reject_tool, tool_call_id, message)
-
-    def decide_tools(self, decisions: Sequence[dict[str, Any]]) -> RunResult:
-        return self._run_and_project(self.runner.decide_tools, decisions)
-
     def submit_human_input(
         self,
         values: dict[str, Any],
@@ -224,7 +218,6 @@ class PlatformRunnerFactory:
         checkpointer: Any | None = None,
         extra_tools: list[BaseTool] | None = None,
         extra_middleware: Sequence[AgentMiddleware] | None = None,
-        interrupt_on: dict[str, Any] | None = None,
         instructions: str | None = None,
         settings: Settings | None = None,
         mcp_manager: Any | None = None,
@@ -274,11 +267,11 @@ class PlatformRunnerFactory:
             if scope.blocked_tool_patterns:
                 import fnmatch
 
-                from agent.tools.registry import node_tools
+                from agent.tools.catalog import node_tools
 
                 builtin_names = set(node_tools("root")) | set(node_tools("sync")) | {
                     "execute", "read_file", "write_file", "edit_file", "ls", "glob", "grep",
-                    "web_search", "web_fetch", "read_video", "task",
+                    "web_search", "web_fetch", "read_video", "task", "start_task",
                 }
                 for tname in sorted(builtin_names):
                     tl = tname.lower()
@@ -316,21 +309,39 @@ class PlatformRunnerFactory:
                 owner_id=self._owner_id,
             )
 
+            filtered_extra_tools = extra_tools
+            if extra_tools and scope.blocked_tool_patterns:
+                import fnmatch
+
+                def _is_tool_blocked(tool_name: str) -> bool:
+                    tl = tool_name.strip().lower()
+                    for raw_pat in scope.blocked_tool_patterns:
+                        pat = str(raw_pat or "").strip().lower()
+                        if not pat:
+                            continue
+                        if (("*" in pat or "?" in pat) and fnmatch.fnmatch(tl, pat)) or pat == tl or pat in tl:
+                            return True
+                    return False
+
+                filtered_extra_tools = [t for t in extra_tools if not _is_tool_blocked(str(getattr(t, "name", "") or ""))]
+
             skills_arg = [PLATFORM_SKILLS_MOUNT_POINT] if skill_ro_mounts else None
+            # Platform agents execute authorized tools autonomously without CLI tool-call approval prompts;
+            # unauthorized or policy-blocked tools are excluded/rejected via hidden_tools and middleware.
             prepared = create_agent(
                 model=model,
                 checkpointer=effective_saver,
                 instructions=instructions,
-                extra_tools=extra_tools,
+                extra_tools=filtered_extra_tools,
                 extra_middleware=extra_middleware,
-                interrupt_on=interrupt_on,
+                interrupt_on=None,
                 skills=skills_arg,
                 settings=effective_settings,
                 backend=backend_selection.backend,
                 backend_selection=backend_selection,
                 sandbox_config=sandbox_cfg,
                 mcp=mcp_manager,
-                permission_mode=None if interrupt_on is not None else scope.permission_mode,
+                permission_mode="allow",
                 thread_id=scope.runtime_thread_id,
             )
 
@@ -344,8 +355,8 @@ class PlatformRunnerFactory:
                 ):
                     try:
                         on_session_summary_requested(getattr(event, "result", None))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception:
+                        logger.debug("on_session_summary_requested callback failed", exc_info=True)
                 projector.on_event(event)
 
             runner = AgentRunner(

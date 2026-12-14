@@ -52,7 +52,7 @@ class PlatformSessionStoreAdapter:
         session_id: str | None = None,
         title: str = "",
         model_id: str | None = None,
-        permission_mode: str | None = "ask",
+        permission_mode: str | None = "allow",
         reasoning_effort: str = "default",
     ) -> SessionInfo:
         now = datetime.now(UTC)
@@ -64,7 +64,7 @@ class PlatformSessionStoreAdapter:
             updated_at=now,
             status="active",
             model_id=model_id,
-            permission_mode=permission_mode or "ask",
+            permission_mode=permission_mode or "allow",
             reasoning_effort=reasoning_effort,
             last_run_status=StopReason.STOP,
         )
@@ -115,7 +115,7 @@ class PlatformSessionStoreAdapter:
                     updated_at=now,
                     status="active",
                     model_id=model_id,
-                    permission_mode=permission_mode or "ask",
+                    permission_mode=permission_mode or "allow",
                     reasoning_effort=reasoning_effort or "default",
                     last_run_status=last_run_status or StopReason.STOP,
                 )

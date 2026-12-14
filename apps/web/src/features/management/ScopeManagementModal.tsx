@@ -155,7 +155,6 @@ export function ScopeManagementModal({
   const [policyAllowPersonalConn, setPolicyAllowPersonalConn] = useState(true);
   const [policyAllowStdio, setPolicyAllowStdio] = useState(false);
   const [policyBlockedTools, setPolicyBlockedTools] = useState("");
-  const [policyApprovalTools, setPolicyApprovalTools] = useState("");
   const [policyBlockedTargets, setPolicyBlockedTargets] = useState("");
   const [policyAllowedModels, setPolicyAllowedModels] = useState("");
   const [policyMaxLoop, setPolicyMaxLoop] = useState("10");
@@ -223,7 +222,6 @@ export function ScopeManagementModal({
       setPolicyAllowPersonalConn(p.allow_personal_connectors);
       setPolicyAllowStdio(p.allow_stdio_mcp);
       setPolicyBlockedTools(p.blocked_tool_patterns.join(", "));
-      setPolicyApprovalTools(p.require_approval_tool_patterns.join(", "));
       setPolicyBlockedTargets(p.blocked_connector_targets.join(", "));
       setPolicyAllowedModels(p.allowed_model_ids ? p.allowed_model_ids.join(", ") : "");
       setPolicyMaxLoop(String(p.max_workflow_loop_iterations));
@@ -233,7 +231,6 @@ export function ScopeManagementModal({
       setPolicyAllowPersonalConn(pp?.allow_personal_connectors ?? eff.allow_personal_connectors);
       setPolicyAllowStdio(pp?.allow_stdio_mcp ?? eff.allow_stdio_mcp);
       setPolicyBlockedTools((pp?.blocked_tool_patterns ?? []).join(", "));
-      setPolicyApprovalTools((pp?.require_approval_tool_patterns ?? []).join(", "));
       setPolicyBlockedTargets((pp?.blocked_connector_targets ?? []).join(", "));
       setPolicyAllowedModels(pp?.allowed_model_ids ? pp.allowed_model_ids.join(", ") : "");
       setPolicyMaxLoop(String(pp?.max_workflow_loop_iterations ?? eff.max_workflow_loop_iterations));
@@ -463,24 +460,22 @@ export function ScopeManagementModal({
           allow_stdio_mcp: policyAllowStdio,
           allowed_model_ids: allowedModelsList.length > 0 ? allowedModelsList : null,
           blocked_tool_patterns: parseCsvList(policyBlockedTools),
-          require_approval_tool_patterns: parseCsvList(policyApprovalTools),
           blocked_connector_targets: parseCsvList(policyBlockedTargets),
           max_workflow_loop_iterations: maxLoop,
         });
         await Promise.all([refetchOrgPolicy(), refetchAuthz()]);
-        setFeedback("组织安全策略已更新并即时对下级项目生效");
+        setFeedback("已保存组织安全策略");
       } else if (scopeType === "project" && activeProject) {
         await updateProjectPolicy(session, activeProject.project_id, {
           allow_personal_connectors: policyAllowPersonalConn,
           allow_stdio_mcp: policyAllowStdio,
           allowed_model_ids: allowedModelsList.length > 0 ? allowedModelsList : null,
           blocked_tool_patterns: parseCsvList(policyBlockedTools),
-          require_approval_tool_patterns: parseCsvList(policyApprovalTools),
           blocked_connector_targets: parseCsvList(policyBlockedTargets),
           max_workflow_loop_iterations: maxLoop,
         });
         await Promise.all([refetchProjPolicy(), refetchAuthz()]);
-        setFeedback("项目安全策略已收紧保存");
+        setFeedback("已保存项目安全策略");
       }
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "保存安全策略失败");
@@ -513,20 +508,7 @@ export function ScopeManagementModal({
     }
   };
 
-  const titleText =
-    scopeType === "organization"
-      ? session.tenantName || "组织"
-      : scopeType === "project"
-        ? activeProject?.name || "项目"
-        : "个人工作空间";
-
-  const breadcrumbText =
-    scopeType === "organization"
-      ? "组织设置"
-      : scopeType === "project"
-        ? `${session.tenantName || "工作空间"} / 项目设置`
-        : "个人隔离空间设置";
-
+  const activeTabLabel = tabs.find((t) => t.id === tab)?.label ?? "概览";
   const ScopeIcon =
     scopeType === "organization" ? Building2 : scopeType === "project" ? FolderKanban : UserRound;
 
@@ -534,98 +516,100 @@ export function ScopeManagementModal({
     <div
       data-testid="scope-management-modal"
       data-scope-type={scopeType}
-      className="flex h-[min(80dvh,680px)] min-w-0 w-full flex-col gap-3.5"
+      className="flex h-[min(78dvh,640px)] min-w-0 w-full gap-5"
     >
-      {/* Unified Header with Breadcrumb, Role Badge & Scope Switcher */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 pr-8">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-foreground/[0.06] text-foreground">
-            <ScopeIcon className="size-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-base font-semibold text-foreground">{titleText}</h2>
-              <span
-                data-testid="scope-role-badge"
-                className="shrink-0 rounded-full border border-border/80 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground"
-              >
-                {currentRoleLabel}
-              </span>
-            </div>
-            <div className="text-xs text-muted-foreground">{breadcrumbText}</div>
-          </div>
-        </div>
-
-        <div className="w-56 shrink-0">
+      {/* Clean Left Navigation Rail with integrated Scope Switcher */}
+      <aside className="flex w-48 shrink-0 flex-col gap-3 border-r border-border/60 pr-3.5">
+        <div className="space-y-2">
           <SelectMenu
             ariaLabel="切换管理作用域"
             value={scopeSelectorValue}
             onChange={handleScopeSelect}
             options={scopeSelectorOptions}
           />
+          <div className="flex items-center justify-between px-1">
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <ScopeIcon className="size-3.5" />
+              {scopeType === "organization" ? "组织" : scopeType === "project" ? "项目" : "个人"}
+            </span>
+            <span
+              data-testid="scope-role-badge"
+              className="rounded-full border border-border/80 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground"
+            >
+              {currentRoleLabel}
+            </span>
+          </div>
         </div>
-      </div>
 
-      {/* Unified Horizontal Tab Bar */}
-      <div
-        role="tablist"
-        aria-label="作用域管理导航"
-        className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 pb-2 text-xs"
-      >
-        {tabs.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            data-testid={`scope-tab-${id}`}
-            onClick={() => {
-              setTab(id);
-              setFeedback(null);
-            }}
-            className={cn(
-              "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium whitespace-nowrap transition-colors",
-              tab === id
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:bg-background/50 hover:text-foreground",
-            )}
-          >
-            <Icon className="size-3.5 shrink-0" />
-            <span>{label}</span>
-          </button>
-        ))}
-      </div>
-
-      {feedback && (
-        <div
-          role="status"
-          className="shrink-0 rounded-xl border border-border bg-background/80 px-3.5 py-2 text-xs text-foreground"
+        <nav
+          role="tablist"
+          aria-label="作用域管理导航"
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto text-xs"
         >
-          {feedback}
-        </div>
-      )}
+          {tabs.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              data-testid={`scope-tab-${id}`}
+              onClick={() => {
+                setTab(id);
+                setFeedback(null);
+              }}
+              className={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium transition-colors",
+                tab === id
+                  ? "bg-foreground/[0.08] text-foreground"
+                  : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+              )}
+            >
+              <Icon className="size-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
+          ))}
+        </nav>
+      </aside>
 
-      {/* Scrollable Body (fixed modal height prevents layout jumping across tabs) */}
-      <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+      {/* Main Content Panel */}
+      <div className="flex min-w-0 flex-1 flex-col gap-3.5 overflow-hidden">
+        <div className="flex shrink-0 items-center justify-between pr-8">
+          <h2 className="truncate text-base font-semibold text-foreground">{activeTabLabel}</h2>
+        </div>
+
+        {feedback && (
+          <div
+            role="status"
+            className="shrink-0 rounded-xl border border-border bg-background/80 px-3.5 py-2 text-xs text-foreground"
+          >
+            {feedback}
+          </div>
+        )}
+
+        {/* Scrollable Body (fixed modal height prevents layout jumping across tabs) */}
+        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
         {tab === "overview" && (
           <div role="tabpanel" className="space-y-4">
-            {/* Effective Role & Boundary Card */}
-            <div className="rounded-xl border border-border/80 bg-background/70 p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-medium text-foreground">权限边界与作用域摘要</div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-0.5 text-[11px] text-muted-foreground">
-                  <Lock className="size-3" />
-                  Use / Reveal 严格分离
-                </span>
+            {scopeType === "personal" && (
+              <div className="grid grid-cols-2 gap-2.5">
+                {([
+                  { target: "knowledge" as const, label: "知识库", icon: BookOpen },
+                  { target: "skills" as const, label: "Skills", icon: Boxes },
+                  { target: "connectors" as const, label: "MCP 与连接器", icon: Plug },
+                  { target: "credentials" as const, label: "凭证与模型", icon: KeyRound },
+                ]).map(({ target, label, icon: Icon }) => (
+                  <button
+                    key={target}
+                    type="button"
+                    onClick={() => setTab(target)}
+                    className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-background/70 px-3.5 py-3 text-left text-sm font-medium text-foreground transition-colors hover:bg-foreground/[0.04]"
+                  >
+                    <Icon className="size-4 text-muted-foreground" />
+                    <span>{label}</span>
+                  </button>
+                ))}
               </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {scopeType === "organization"
-                  ? "组织层负责企业公共资源、成员管理与强制安全基线。组织管理员保留项目元数据与治理交接权限，但不隐式访问未加入项目的业务内容或成员个人数据。"
-                  : scopeType === "project"
-                    ? "项目由成员自主协作管理，强制继承所属组织的安全底线（仅允许进一步收紧）。跨项目资源需通过显式授权引用访问，不复制实体。"
-                    : "个人工作空间严格私有：个人记忆、私人会话、个人凭证及浏览器会话默认仅本人可见，任何组织或项目管理员均不可隐式读取。"}
-              </p>
-            </div>
+            )}
 
             {/* Project Edit Form */}
             {scopeType === "project" && activeProject && (
@@ -684,12 +668,7 @@ export function ScopeManagementModal({
                 className="rounded-xl border border-border/80 bg-background/70 p-4 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-medium text-foreground">组织项目治理目录</div>
-                    <div className="text-xs text-muted-foreground">
-                      仅展示项目元数据与交接状态，不包含项目内部业务会话或知识内容
-                    </div>
-                  </div>
+                  <div className="text-sm font-medium text-foreground">组织项目治理目录</div>
                   <span className="text-xs text-muted-foreground">{govProjects.length} 个项目</span>
                 </div>
                 {govProjects.length === 0 ? (
@@ -895,9 +874,7 @@ export function ScopeManagementModal({
           <div role="tabpanel" data-testid="scope-members-panel" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs text-muted-foreground">
-                {scopeType === "organization"
-                  ? "管理组织成员与组织级角色（Owner / Admin / Member）"
-                  : "管理当前项目的成员及访问权限（Owner / Admin / Editor / Viewer）"}
+                共 {(scopeType === "organization" ? orgMembers : projectMembers).length} 名成员
               </div>
               {canManageMembers && (
                 <button
@@ -1389,36 +1366,10 @@ export function ScopeManagementModal({
             onSubmit={handleSavePolicy}
             className="space-y-3.5"
           >
-            {scopeType === "project" && projPolicyRes && (
-              <div className="rounded-xl border border-border/80 bg-muted/40 p-3 text-xs space-y-1">
-                <div className="font-medium text-foreground">组织强制安全基线（只读继承，项目仅允许进一步收紧）</div>
-                <div className="text-muted-foreground">
-                  个人连接器：{projPolicyRes.org_policy.allow_personal_connectors === false ? "组织已禁用（不可开启）" : "组织允许"} ·{" "}
-                  Stdio MCP：{projPolicyRes.org_policy.allow_stdio_mcp === false ? "组织已禁用（不可开启）" : "组织允许"} ·{" "}
-                  最大循环上限：{projPolicyRes.org_policy.max_workflow_loop_iterations ?? 10} 轮
-                </div>
-                {projPolicyRes.org_policy.blocked_connector_targets.length > 0 && (
-                  <div className="text-muted-foreground">
-                    组织禁用目标：{projPolicyRes.org_policy.blocked_connector_targets.join(", ")}
-                  </div>
-                )}
-              </div>
-            )}
-
             <div className="space-y-2.5 rounded-xl border border-border/80 bg-background/70 p-4 text-xs">
-              <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
-                <div>
-                  <div className="font-medium text-foreground">凭证 Use / Reveal 强制分离</div>
-                  <div className="text-muted-foreground">系统级不可变底线，禁止 Agent 或接口暴露密钥原文</div>
-                </div>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                  已强制锁定
-                </span>
-              </div>
-
               {scopeType === "organization" && (
                 <label className="flex items-center justify-between gap-4 py-1">
-                  <span>允许普通成员（Member）自主创建项目</span>
+                  <span>允许普通成员创建项目</span>
                   <input
                     type="checkbox"
                     disabled={!canManagePolicies || busy}
@@ -1429,7 +1380,7 @@ export function ScopeManagementModal({
               )}
 
               <label className="flex items-center justify-between gap-4 py-1">
-                <span>允许在当前范围调用个人连接器</span>
+                <span>允许调用个人连接器</span>
                 <input
                   type="checkbox"
                   disabled={
@@ -1443,7 +1394,7 @@ export function ScopeManagementModal({
               </label>
 
               <label className="flex items-center justify-between gap-4 py-1">
-                <span>允许受控本地 Stdio MCP 连接器</span>
+                <span>允许本地 Stdio MCP 连接器</span>
                 <input
                   type="checkbox"
                   disabled={
@@ -1459,7 +1410,7 @@ export function ScopeManagementModal({
               <div className="grid grid-cols-1 gap-2.5 pt-2 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-muted-foreground">
-                    禁止调用的工具匹配模式（逗号分隔）
+                    禁止调用的工具
                   </label>
                   <input
                     disabled={!canManagePolicies || busy}
@@ -1471,19 +1422,7 @@ export function ScopeManagementModal({
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-muted-foreground">
-                    强制审批的工具匹配模式（逗号分隔）
-                  </label>
-                  <input
-                    disabled={!canManagePolicies || busy}
-                    value={policyApprovalTools}
-                    onChange={(e) => setPolicyApprovalTools(e.target.value)}
-                    placeholder="如 merge_main, deploy_*"
-                    className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-none focus:border-foreground/40 disabled:opacity-60"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted-foreground">
-                    禁止连接的外部目标关键词（如 prod, production）
+                    禁止连接的外部目标
                   </label>
                   <input
                     disabled={!canManagePolicies || busy}
@@ -1495,7 +1434,7 @@ export function ScopeManagementModal({
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-muted-foreground">
-                    工作流单节点最大循环轮次（1–50）
+                    工作流最大循环轮次（1–50）
                   </label>
                   <input
                     type="number"
@@ -1507,15 +1446,15 @@ export function ScopeManagementModal({
                     className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:border-foreground/40 disabled:opacity-60"
                   />
                 </div>
-                <div className="space-y-1 sm:col-span-2">
+                <div className="space-y-1">
                   <label className="text-[11px] font-medium text-muted-foreground">
-                    允许的模型白名单（留空不限制）
+                    允许的模型白名单
                   </label>
                   <input
                     disabled={!canManagePolicies || busy}
                     value={policyAllowedModels}
                     onChange={(e) => setPolicyAllowedModels(e.target.value)}
-                    placeholder="如 deepseek-chat, gpt-4o"
+                    placeholder="留空不限制"
                     className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-none focus:border-foreground/40 disabled:opacity-60"
                   />
                 </div>
@@ -1536,6 +1475,7 @@ export function ScopeManagementModal({
             </div>
           </form>
         )}
+        </div>
       </div>
     </div>
   );

@@ -15,7 +15,7 @@ from packages.platform_core.domain.tenancy import TenantContext
 _POLICY_COLS = (
     "policy_id, tenant_id, scope_type, project_id, "
     "allow_member_project_creation, allow_personal_connectors, allow_stdio_mcp, "
-    "allowed_model_ids, blocked_tool_patterns, require_approval_tool_patterns, "
+    "allowed_model_ids, blocked_tool_patterns, "
     "blocked_connector_targets, enforce_credential_reveal_ban, "
     "max_workflow_loop_iterations, updated_by, updated_at"
 )
@@ -32,7 +32,6 @@ def _to_policy(row: Any) -> SecurityPolicy:
         allow_stdio_mcp=bool(row["allow_stdio_mcp"]),
         allowed_model_ids=tuple(str(x) for x in (row["allowed_model_ids"] or [])),
         blocked_tool_patterns=tuple(str(x) for x in (row["blocked_tool_patterns"] or [])),
-        require_approval_tool_patterns=tuple(str(x) for x in (row["require_approval_tool_patterns"] or [])),
         blocked_connector_targets=tuple(str(x) for x in (row["blocked_connector_targets"] or [])),
         enforce_credential_reveal_ban=bool(row["enforce_credential_reveal_ban"]),
         max_workflow_loop_iterations=int(row["max_workflow_loop_iterations"]),
@@ -80,7 +79,6 @@ class PostgresPolicyRepository:
             "allow_stdio": bool(policy.allow_stdio_mcp),
             "models": json.dumps(list(policy.allowed_model_ids), ensure_ascii=False),
             "blocked_tools": json.dumps(list(policy.blocked_tool_patterns), ensure_ascii=False),
-            "approval_tools": json.dumps(list(policy.require_approval_tool_patterns), ensure_ascii=False),
             "blocked_targets": json.dumps(list(policy.blocked_connector_targets), ensure_ascii=False),
             "max_loop": int(policy.max_workflow_loop_iterations),
             "upd_by": ctx.principal_id,
@@ -104,7 +102,6 @@ class PostgresPolicyRepository:
                             allow_stdio_mcp = :allow_stdio,
                             allowed_model_ids = CAST(:models AS jsonb),
                             blocked_tool_patterns = CAST(:blocked_tools AS jsonb),
-                            require_approval_tool_patterns = CAST(:approval_tools AS jsonb),
                             blocked_connector_targets = CAST(:blocked_targets AS jsonb),
                             enforce_credential_reveal_ban = TRUE,
                             max_workflow_loop_iterations = :max_loop,
@@ -123,14 +120,14 @@ class PostgresPolicyRepository:
                         INSERT INTO governance.policies (
                             policy_id, tenant_id, scope_type, project_id,
                             allow_member_project_creation, allow_personal_connectors, allow_stdio_mcp,
-                            allowed_model_ids, blocked_tool_patterns, require_approval_tool_patterns,
+                            allowed_model_ids, blocked_tool_patterns,
                             blocked_connector_targets, enforce_credential_reveal_ban,
                             max_workflow_loop_iterations, updated_by
                         ) VALUES (
                             :pol_id, :tid, :scope, :proj,
                             :allow_proj, :allow_pconn, :allow_stdio,
                             CAST(:models AS jsonb), CAST(:blocked_tools AS jsonb),
-                            CAST(:approval_tools AS jsonb), CAST(:blocked_targets AS jsonb),
+                            CAST(:blocked_targets AS jsonb),
                             TRUE, :max_loop, :upd_by
                         )
                         RETURNING {_POLICY_COLS}
