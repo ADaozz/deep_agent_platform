@@ -14,7 +14,7 @@ from packages.platform_core.domain.tenancy import TenantContext
 
 _LINK_COLS = (
     "link_id, tenant_id, resource_type, resource_id, target_project_id, "
-    "granted_actions, pinned_version, created_by, revoked_at, created_at, updated_at"
+    "granted_actions, pinned_version, source_project_id, created_by, revoked_at, created_at, updated_at"
 )
 
 
@@ -28,6 +28,7 @@ def _to_link(row: Any) -> ResourceLink:
         target_project_id=str(row["target_project_id"]),
         granted_actions=actions,
         pinned_version=row["pinned_version"],
+        source_project_id=str(row["source_project_id"]) if row.get("source_project_id") else None,
         created_by=str(row["created_by"]),
         revoked_at=row["revoked_at"],
         created_at=row["created_at"],
@@ -50,6 +51,7 @@ class PostgresResourceLinkRepository:
         target_project_id: str,
         granted_actions: Iterable[ResourceAction],
         pinned_version: str | None = None,
+        source_project_id: str | None = None,
     ) -> ResourceLink:
         clean_actions = sorted({a.value for a in granted_actions})
         with self._db.tenant_transaction(ctx) as conn:
@@ -68,12 +70,18 @@ class PostgresResourceLinkRepository:
                         UPDATE governance.resource_links
                         SET granted_actions = :actions,
                             pinned_version = :pinned,
+                            source_project_id = COALESCE(:sproj, source_project_id),
                             updated_at = NOW()
                         WHERE link_id = :lid
                         RETURNING {_LINK_COLS}
                         """
                     ),
-                    {"lid": str(existing), "actions": clean_actions, "pinned": pinned_version},
+                    {
+                        "lid": str(existing),
+                        "actions": clean_actions,
+                        "pinned": pinned_version,
+                        "sproj": source_project_id,
+                    },
                 ).mappings().one()
             else:
                 lid = f"lnk_{uuid.uuid4().hex[:20]}"
@@ -82,9 +90,9 @@ class PostgresResourceLinkRepository:
                         f"""
                         INSERT INTO governance.resource_links (
                             link_id, tenant_id, resource_type, resource_id, target_project_id,
-                            granted_actions, pinned_version, created_by
+                            granted_actions, pinned_version, source_project_id, created_by
                         ) VALUES (
-                            :lid, :tid, :rtype, :rid, :tproj, :actions, :pinned, :by
+                            :lid, :tid, :rtype, :rid, :tproj, :actions, :pinned, :sproj, :by
                         )
                         RETURNING {_LINK_COLS}
                         """
@@ -97,6 +105,7 @@ class PostgresResourceLinkRepository:
                         "tproj": target_project_id,
                         "actions": clean_actions,
                         "pinned": pinned_version,
+                        "sproj": source_project_id,
                         "by": ctx.principal_id,
                     },
                 ).mappings().one()

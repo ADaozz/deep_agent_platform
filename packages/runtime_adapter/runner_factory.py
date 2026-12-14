@@ -268,7 +268,46 @@ class PlatformRunnerFactory:
             )
 
             backend_selection = _tenant_backend(sandbox_cfg)
-            effective_settings = replace(settings or Settings(), config_dir=isolated_config_dir, sandbox=sandbox_cfg)
+            base_settings = settings or Settings()
+            # Enforce blocked_tool_patterns across built-in tools so BOTH main agent and spawned SubAgents inherit hidden_tools.
+            merged_hidden = list(base_settings.hidden_tools)
+            if scope.blocked_tool_patterns:
+                import fnmatch
+
+                from agent.tools.registry import node_tools
+
+                builtin_names = set(node_tools("root")) | set(node_tools("sync")) | {
+                    "execute", "read_file", "write_file", "edit_file", "ls", "glob", "grep",
+                    "web_search", "web_fetch", "read_video", "task",
+                }
+                for tname in sorted(builtin_names):
+                    tl = tname.lower()
+                    for raw_pat in scope.blocked_tool_patterns:
+                        pat = str(raw_pat or "").strip().lower()
+                        if not pat:
+                            continue
+                        if (("*" in pat or "?" in pat) and fnmatch.fnmatch(tl, pat)) or pat == tl or pat in tl:
+                            if tname not in merged_hidden:
+                                merged_hidden.append(tname)
+                            break
+            # Guard SubAgent model against scope.allowed_model_ids so subagents can NEVER bypass the org/project model whitelist.
+            effective_subagents = base_settings.subagents
+            if scope.allowed_model_ids is not None and effective_subagents.model is not None:
+                allowed_lower = {m.strip().lower() for m in scope.allowed_model_ids if m.strip()}
+                sub_prof = next((p for p in base_settings.llm_profiles if p.id == effective_subagents.model), None)
+                sub_candidates = {
+                    effective_subagents.model.strip().lower(),
+                    str(getattr(sub_prof, "model", "") or "").strip().lower(),
+                } - {""}
+                if not (sub_candidates & allowed_lower):
+                    effective_subagents = replace(effective_subagents, model=None)
+            effective_settings = replace(
+                base_settings,
+                config_dir=isolated_config_dir,
+                sandbox=sandbox_cfg,
+                hidden_tools=tuple(merged_hidden),
+                subagents=effective_subagents,
+            )
             effective_saver = checkpointer if checkpointer is not None else InMemorySaver()
             session_store = PlatformSessionStoreAdapter(
                 checkpointer=effective_saver,

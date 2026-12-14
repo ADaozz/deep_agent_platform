@@ -904,7 +904,7 @@ class ConnectorService:
                 if self._tenancy is not None:
                     try:
                         # Using a project connector to execute tasks requires EDITOR+ (VIEWER is read-only)
-                        self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.VIEWER)
+                        self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.EDITOR)
                     except (AuthorizationError, ResourceNotFoundError):
                         return None
             else:

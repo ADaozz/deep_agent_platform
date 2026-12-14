@@ -32,7 +32,8 @@ class CreateTenantRequest(BaseModel):
 
 
 class AddMemberRequest(BaseModel):
-    principal_id: str = Field(min_length=1)
+    principal_id: str | None = Field(default=None, min_length=1)
+    email: str | None = Field(default=None, min_length=3, max_length=254)
     role: TenantRole = TenantRole.MEMBER
 
 
@@ -198,8 +199,21 @@ def add_member(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, object]:
+    target_pid = (body.principal_id or "").strip()
+    if not target_pid and body.email:
+        clean_email = body.email.strip().lower()
+        with container.db.tenant_transaction(ctx) as conn:
+            found = conn.execute(
+                text("SELECT principal_id FROM identity.users WHERE lower(email) = :email"),
+                {"email": clean_email},
+            ).scalar_one_or_none()
+        if not found:
+            raise ResourceNotFoundError(f"User with email '{clean_email}' not found")
+        target_pid = str(found)
+    if not target_pid:
+        raise HTTPException(status_code=400, detail="Provide principal_id or email")
     membership, personal_ws = container.tenancy_service.add_member(
-        ctx, target_principal_id=body.principal_id, role=body.role
+        ctx, target_principal_id=target_pid, role=body.role
     )
     return {
         "tenant_id": membership.tenant_id,
@@ -935,9 +949,24 @@ def update_resource_link(
     container: ContainerDep,
 ) -> dict[str, object]:
     fields_set = body.model_fields_set
+    existing = container.resource_link_service.get_link(ctx, link_id)
+    source_scope = None
+    if "granted_actions" in fields_set and body.granted_actions is not None:
+        requested = frozenset(body.granted_actions)
+        if requested - existing.granted_actions:
+            # Widening granted_actions MUST resolve trusted source scope & re-check source SHARE + ceiling.
+            try:
+                source_scope = _resolve_trusted_resource_scope(
+                    ctx, container, existing.resource_type, existing.resource_id
+                )
+            except ResourceNotFoundError as exc:
+                raise AuthorizationError(
+                    "Cannot widen permissions on a source resource you are not authorized to share"
+                ) from exc
     saved = container.resource_link_service.update_link(
         ctx,
         link_id,
+        source_scope=source_scope,
         granted_actions=body.granted_actions if "granted_actions" in fields_set else None,
         pinned_version=body.pinned_version,
         update_pinned_version="pinned_version" in fields_set,
@@ -951,7 +980,18 @@ def revoke_resource_link(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> Response:
-    if not container.resource_link_service.revoke_link(ctx, link_id):
+    source_scope = None
+    try:
+        existing = container.resource_link_service.get_link(ctx, link_id)
+        try:
+            source_scope = _resolve_trusted_resource_scope(
+                ctx, container, existing.resource_type, existing.resource_id
+            )
+        except (ResourceNotFoundError, AuthorizationError):
+            source_scope = None
+    except ResourceNotFoundError:
+        raise HTTPException(status_code=404, detail="Resource link not found") from None
+    if not container.resource_link_service.revoke_link(ctx, link_id, source_scope=source_scope):
         raise HTTPException(status_code=404, detail="Resource link not found")
     return Response(status_code=204)
 
@@ -1095,6 +1135,12 @@ def sync_browser_session_cdp(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, object]:
+    """Capture domain-whitelisted cookies from a loopback Chrome CDP endpoint.
+
+    Deployment boundary: applies ONLY to local or self-hosted single-host deployments where
+    the API server shares loopback (`127.0.0.1`/`localhost`) with the user's Chrome instance.
+    Remote/SaaS deployments MUST use `/credentials/browser-session/import` (or a client companion).
+    """
     summary = container.browser_session_service.sync_from_chrome_cdp(
         ctx,
         name=body.name,

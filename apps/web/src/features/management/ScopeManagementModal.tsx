@@ -196,7 +196,7 @@ export function ScopeManagementModal({
     enabled: scopeType === "project" && !!activeProject,
   });
 
-  const isOrgGov = Boolean(authz?.org_permissions?.["org:view_project_directory"]);
+  const isOrgGov = Boolean(authz?.org_permissions?.["org.govern_projects"]);
   const { data: govProjects = [], refetch: refetchGovProjects } = useQuery({
     queryKey: ["gov-project-directory", session.tenantId],
     queryFn: () => fetchGovernanceProjectDirectory(session, true),
@@ -270,41 +270,50 @@ export function ScopeManagementModal({
     enabled: tab === "workflows",
   });
 
-  // Permission flags strictly driven by server /authz/effective
+  // Permission flags strictly driven by server /authz/effective (dot-separated OrgPermission / ProjectPermission keys)
   const canManageScopeResources = useMemo(() => {
     if (scopeType === "personal") return true;
     if (!authz) return false;
     if (scopeType === "organization") {
-      return Boolean(authz.org_permissions["org:manage_resources"]);
+      return Boolean(
+        authz.org_permissions["org.manage_public_knowledge"] ||
+          authz.org_permissions["org.manage_public_skills"] ||
+          authz.org_permissions["org.manage_public_connectors"],
+      );
     }
-    return Boolean(authz.project_permissions["project:manage_resources"]);
+    return Boolean(authz.project_permissions["project.manage_resources"]);
   }, [authz, scopeType]);
 
   const canManageMembers = useMemo(() => {
     if (!authz) return false;
-    if (scopeType === "organization") return Boolean(authz.org_permissions["org:manage_members"]);
-    if (scopeType === "project") return Boolean(authz.project_permissions["project:manage_members"]);
+    if (scopeType === "organization") return Boolean(authz.org_permissions["org.manage_members"]);
+    if (scopeType === "project") return Boolean(authz.project_permissions["project.manage_members"]);
     return false;
   }, [authz, scopeType]);
 
   const canManagePolicies = useMemo(() => {
     if (!authz) return false;
-    if (scopeType === "organization") return Boolean(authz.org_permissions["org:manage_policies"]);
-    if (scopeType === "project") return Boolean(authz.project_permissions["project:manage_resources"]);
+    if (scopeType === "organization") return Boolean(authz.org_permissions["org.manage_policies"]);
+    if (scopeType === "project") {
+      return Boolean(
+        authz.project_permissions["project.manage_policies"] ||
+          authz.project_permissions["project.manage_resources"],
+      );
+    }
     return false;
   }, [authz, scopeType]);
 
   const canTransferOwnership = useMemo(() => {
     if (!authz) return false;
-    if (scopeType === "organization") return Boolean(authz.org_permissions["org:transfer_ownership"]);
-    if (scopeType === "project") return Boolean(authz.project_permissions["project:transfer_ownership"]);
+    if (scopeType === "organization") return Boolean(authz.org_permissions["org.transfer_ownership"]);
+    if (scopeType === "project") return Boolean(authz.project_permissions["project.transfer_ownership"]);
     return false;
   }, [authz, scopeType]);
 
   const canDeleteScope = useMemo(() => {
     if (!authz) return false;
-    if (scopeType === "organization") return Boolean(authz.org_permissions["org:delete"]);
-    if (scopeType === "project") return Boolean(authz.project_permissions["project:delete"]);
+    if (scopeType === "organization") return Boolean(authz.org_permissions["org.delete"]);
+    if (scopeType === "project") return Boolean(authz.project_permissions["project.delete"]);
     return false;
   }, [authz, scopeType]);
 
@@ -926,13 +935,13 @@ export function ScopeManagementModal({
                     />
                   </div>
                 ) : (
-                  <input
-                    required
-                    value={invitePrincipalId}
-                    onChange={(e) => setInvitePrincipalId(e.target.value)}
-                    placeholder="输入成员 Principal ID"
-                    className="min-w-[180px] flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                  />
+                    <input
+                      required
+                      value={invitePrincipalId}
+                      onChange={(e) => setInvitePrincipalId(e.target.value)}
+                      placeholder="输入成员邮箱或 Principal ID"
+                      className="min-w-[180px] flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                    />
                 )}
                 <div className="w-32">
                   {scopeType === "organization" ? (
@@ -1045,6 +1054,7 @@ export function ScopeManagementModal({
                                   );
                                   await Promise.all([refetchProjectMembers(), refetchAuthz()]);
                                 }
+                                onDataChanged?.();
                                 setFeedback("角色已更新");
                               } catch (err) {
                                 setFeedback(err instanceof Error ? err.message : "角色更新失败");
@@ -1075,8 +1085,9 @@ export function ScopeManagementModal({
                                 await Promise.all([refetchOrgMembers(), refetchGovProjects()]);
                               } else if (activeProject) {
                                 await removeProjectMember(session, activeProject.project_id, m.principal_id);
-                                await refetchProjectMembers();
+                                await Promise.all([refetchProjectMembers(), refetchAuthz()]);
                               }
+                              onDataChanged?.();
                               setFeedback(`已移除成员 ${display}`);
                             } catch (err) {
                               setFeedback(err instanceof Error ? err.message : "移除成员失败");
@@ -1191,7 +1202,12 @@ export function ScopeManagementModal({
                 resourceType="connector"
                 canManage={canManageScopeResources}
                 candidates={allConnectors
-                  .filter((b) => b.installation.project_id !== activeProject.project_id)
+                  .filter(
+                    (b) =>
+                      b.installation.project_id !== activeProject.project_id &&
+                      b.definition.transport !== "http_session" &&
+                      b.definition.auth_type !== "browser_session",
+                  )
                   .map((b) => ({
                     id: b.installation.installation_id,
                     label: b.definition.display_name,

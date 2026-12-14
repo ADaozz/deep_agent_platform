@@ -210,9 +210,12 @@ class WorkflowDSL(BaseModel):
     default_trigger: Literal["manual", "schedule"] = "manual"
     schedule_cron: str | None = Field(default=None, max_length=100)
     schedule_timezone: str = Field(default="Asia/Shanghai", max_length=64)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
     def canonical_hash(self) -> str:
-        payload = json.dumps(self.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        data = self.model_dump(mode="json")
+        data.pop("metadata", None)
+        payload = json.dumps(data, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -771,7 +774,7 @@ def validate_workflow_dsl(
         # Live capability authorization checks when provided.
         if authorized_knowledge_spaces is not None:
             for sp in node.knowledge_space_ids:
-                if sp != "base" and sp not in authorized_knowledge_spaces:
+                if sp not in authorized_knowledge_spaces:
                     issues.append(
                         WorkflowValidationIssue(
                             "unauthorized_knowledge_space",

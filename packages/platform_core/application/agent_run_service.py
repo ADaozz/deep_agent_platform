@@ -1762,6 +1762,8 @@ class AgentRunService:
         user_prompt: str,
         system_prompt: str = "",
         model_id: str = "default",
+        project_id: str | None = None,
+        allowed_model_ids: Sequence[str] | None = None,
         reasoning_effort: str = "quick",
         temperature: float | None = None,
         response_format: str = "text",
@@ -1771,13 +1773,34 @@ class AgentRunService:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         llm_run_id = f"wfl_{uuid.uuid4().hex[:20]}"
+        allowed_set = (
+            {str(m).strip().lower() for m in allowed_model_ids if str(m).strip()}
+            if allowed_model_ids is not None
+            else None
+        )
+        req_model = (model_id or "default").strip()
+        if allowed_set is not None and req_model.lower() != "default" and req_model.lower() not in allowed_set:
+            raise AuthorizationError(f"模型 '{req_model}' 不在组织或项目安全策略允许的模型白名单内")
         runtime_model = self._models.build_model(
-            model_id or "default",
+            req_model,
             ctx=ctx,
-            project_id=None,
+            project_id=project_id,
             session_id=runtime_thread_id,
             reasoning_effort=reasoning_effort,
         )
+        if allowed_set is not None:
+            resolved_candidates = {
+                str(getattr(getattr(runtime_model, "option", None), "model_id", "") or "").strip().lower(),
+                str(getattr(getattr(runtime_model, "option", None), "model_name", "") or "").strip().lower(),
+                req_model.lower(),
+            } - {"", "default"}
+            if resolved_candidates and not (resolved_candidates & allowed_set):
+                resolved_label = (
+                    getattr(getattr(runtime_model, "option", None), "model_id", None) or req_model
+                )
+                raise AuthorizationError(
+                    f"模型 '{resolved_label}' 不在组织或项目安全策略允许的模型白名单内"
+                )
         client = runtime_model.client
         if temperature is not None and hasattr(client, "bind"):
             try:
@@ -2331,6 +2354,8 @@ class AgentRunService:
                     resolve_context=self._resolve_context,
                     restrict_to_workspace=True,
                     attach_source_conversation=False,
+                    allowed_knowledge_space_ids=tuple(authorized_knowledge_space_ids),
+                    allowed_connector_ids=tuple(authorized_connector_ids),
                 )
             )
 

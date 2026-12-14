@@ -416,6 +416,7 @@ class TenancyService:
                     "archived": proj.archived,
                     "pending_owner_reassignment": proj.pending_owner_reassignment,
                     "member_count": len(members),
+                    "owner_count": len(owner_ids),
                     "owner_principal_ids": owner_ids,
                     "my_project_role": my_membership.role.value if my_membership else None,
                     "created_at": proj.created_at.isoformat(),

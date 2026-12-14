@@ -72,10 +72,16 @@ class LibraryFileService:
         data: bytes | BinaryIO,
         content_type: str | None = None,
         source: str = "upload",
+        authorized_project_write: bool = False,
     ) -> StoredFile:
-        workspace = self._check_workspace(ctx, workspace_id, write=True)
-        if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and not ctx.is_org_admin_or_owner:
-            raise AuthorizationError("Private knowledge requires a personal workspace")
+        if authorized_project_write and source in {"artifact", "knowledge"}:
+            workspace = self._check_workspace(ctx, workspace_id, write=False)
+            if workspace.kind is WorkspaceKind.PERSONAL and workspace.owner_principal_id != ctx.principal_id:
+                raise AuthorizationError("Cannot write into another user's personal workspace")
+        else:
+            workspace = self._check_workspace(ctx, workspace_id, write=True)
+            if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and not ctx.is_org_admin_or_owner:
+                raise AuthorizationError("Private knowledge requires a personal workspace")
         if isinstance(data, bytes):
             size = len(data)
             digest = hashlib.sha256(data).hexdigest()

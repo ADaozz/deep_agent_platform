@@ -584,3 +584,21 @@ class PostgresWorkflowRepository:
                 {"now": now, "lim": max(1, min(50, int(limit)))},
             ).mappings().all()
         return [_to_schedule(r) for r in rows]
+
+    def revoke_schedule_as_system(self, schedule_id: str, *, reason: str = "principal_revoked") -> None:
+        """Persist permanent schedule revocation under system scheduler RLS even after principal removal."""
+        with self._db.unscoped_transaction() as conn:
+            conn.execute(text("SELECT set_config('app.system_scheduler', 'on', true)"))
+            conn.execute(
+                text(
+                    """
+                    UPDATE workflow.schedules
+                    SET status = 'revoked',
+                        paused_reason = :reason,
+                        next_run_at = NULL,
+                        updated_at = now()
+                    WHERE schedule_id = :sid
+                    """
+                ),
+                {"sid": schedule_id, "reason": reason},
+            )

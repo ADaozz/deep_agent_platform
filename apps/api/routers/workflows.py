@@ -432,8 +432,10 @@ def get_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -
 
 @router.get("/workflows/{workflow_id}/tools")
 def list_workflow_tools(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
-    container.workflow_service.get_workflow(ctx, workflow_id)
-    return container.workflow_service.list_workflow_tools(ctx)
+    wf = container.workflow_service.get_workflow(ctx, workflow_id)
+    return container.workflow_service.list_workflow_tools(
+        ctx, project_id=wf.project_id, visibility=wf.visibility
+    )
 
 
 @router.put("/workflows/{workflow_id}/draft")
@@ -451,7 +453,12 @@ def patch_workflow_draft(workflow_id: str, body: PatchWorkflowRequest, ctx: Tena
 @router.post("/workflows/{workflow_id}/validate")
 def validate_workflow(workflow_id: str, body: ValidateWorkflowRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     wf = container.workflow_service.get_workflow(ctx, workflow_id)
-    _, report = container.workflow_service.validate_dsl(ctx, body.dsl if body.dsl is not None else wf.draft_dsl)
+    _, report = container.workflow_service.validate_dsl(
+        ctx,
+        body.dsl if body.dsl is not None else wf.draft_dsl,
+        visibility=wf.visibility,
+        project_id=wf.project_id,
+    )
     return report.to_dict()
 
 

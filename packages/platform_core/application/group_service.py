@@ -281,35 +281,71 @@ class GroupService:
         *,
         project_id: str | None = None,
     ) -> list[str]:
-        """Re-check live authorization at execution time; drop any revoked or non-shared spaces silently."""
+        """Re-check live authorization at execution time; allow org, project, or linked spaces, NEVER personal."""
         if not space_ids or self._knowledge is None:
             return []
         visible = {s["space_id"]: s for s in self._knowledge.index.spaces(ctx)}
+        linked_ids: set[str] = set()
+        if project_id and self._resource_links is not None:
+            from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+            try:
+                for lk in self._resource_links.list_links(
+                    ctx, resource_type=ResourceType.KNOWLEDGE_SPACE, target_project_id=project_id
+                ):
+                    if lk.granted_actions & {ResourceAction.READ, ResourceAction.USE}:
+                        linked_ids.add(lk.resource_id)
+            except Exception:  # noqa: BLE001
+                pass
         out: list[str] = []
         for sid in space_ids:
             meta = visible.get(sid)
             if not meta or sid in out:
                 continue
-            if meta.get("visibility") == "tenant" or (
-                meta.get("visibility") == "project" and project_id and meta.get("project_id") == project_id
+            vis = str(meta.get("visibility") or "personal").lower()
+            if vis == "personal":
+                continue
+            if vis == "tenant" or (vis == "project" and project_id and meta.get("project_id") == project_id) or (
+                sid in linked_ids
             ):
                 out.append(sid)
         return out
 
-    def _resolve_live_group_connectors(self, ctx: TenantContext, connector_ids: Sequence[str]) -> list[str]:
-        """Re-check live org connector authorization at execution time."""
+    def _resolve_live_group_connectors(
+        self,
+        ctx: TenantContext,
+        connector_ids: Sequence[str],
+        *,
+        project_id: str | None = None,
+    ) -> list[str]:
+        """Re-check live org/project/linked connector authorization at execution time; NEVER personal."""
         if not connector_ids or self._connectors is None:
             return []
+        linked_ids: set[str] = set()
+        if project_id and self._resource_links is not None:
+            from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+            try:
+                for lk in self._resource_links.list_links(
+                    ctx, resource_type=ResourceType.CONNECTOR, target_project_id=project_id
+                ):
+                    if ResourceAction.USE in lk.granted_actions:
+                        linked_ids.add(lk.resource_id)
+            except Exception:  # noqa: BLE001
+                pass
         out: list[str] = []
         for cid in connector_ids:
+            if cid in out:
+                continue
             inst = self._connectors._repo.get_installation(ctx, cid)
-            if (
-                inst is not None
-                and inst.enabled
-                and inst.revoked_at is None
-                and str(inst.scope) == "organization"
-                and cid not in out
-            ):
+            if inst is None or not inst.enabled or inst.revoked_at is not None:
+                continue
+            inst_scope = getattr(inst.scope, "value", str(inst.scope))
+            if inst_scope == "personal":
+                continue
+            if inst_scope == "organization" or (
+                inst_scope == "project" and project_id and inst.project_id == project_id
+            ) or (cid in linked_ids):
                 out.append(cid)
         return out
 
@@ -1225,10 +1261,14 @@ class GroupService:
 
         next_depth = 1
         next_round = 1
+        parent_run_id: str | None = None
+        parent_initiator_principal_id: str | None = None
         if parent_task_id:
             parent = self._repo.get_task(ctx, parent_task_id)
             if parent is None or parent.group_id != group_id:
                 raise ResourceNotFoundError(f"Parent task '{parent_task_id}' not found")
+            parent_run_id = parent.run_id
+            parent_initiator_principal_id = parent.initiator_principal_id
             next_depth = parent.delegation_depth + 1
             next_round = parent.round_count + 1
             if next_depth > group.max_delegation_depth:
@@ -1259,6 +1299,8 @@ class GroupService:
             delegation_depth=next_depth,
             proactive=False,
             turn_token=inherited_turn_token,
+            parent_run_id=parent_run_id,
+            initiator_principal_id=parent_initiator_principal_id,
         )
         if reply_msg is not None:
             self._publish_group_event(
@@ -1343,6 +1385,8 @@ class GroupService:
         turn_order_names: Sequence[str] = (),
         turn_index: int = 0,
         turn_token: str | None = None,
+        parent_run_id: str | None = None,
+        initiator_principal_id: str | None = None,
     ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
         if self._quota_check is not None:
             self._quota_check(ctx, "group_concurrency")
@@ -1409,14 +1453,16 @@ class GroupService:
                     f"\n\n用户引用的原消息（[node_id={quoted_msg['node_id']}] [{quoted_msg['sender_name']}]）：\n"
                     f"{quoted_msg['content'][:600]}"
                 )
-        # Re-check LIVE org knowledge spaces & org connectors — NEVER personal!
+        # Re-check LIVE org/project/linked knowledge spaces & connectors — NEVER personal!
         live_spaces = self._resolve_live_group_spaces(
             ctx,
             list(dict.fromkeys([*group.knowledge_space_ids, *agent.knowledge_space_ids])),
+            project_id=group.project_id,
         )
         live_connectors = self._resolve_live_group_connectors(
             ctx,
             list(dict.fromkeys([*group.connector_ids, *agent.connector_ids])),
+            project_id=group.project_id,
         )
 
         all_group_agents = self._repo.list_agents(ctx, group.group_id)
@@ -1523,7 +1569,9 @@ class GroupService:
             if "group_scope" in sig.parameters:
                 turn_kwargs["group_scope"] = group.scope
             if "initiator_principal_id" in sig.parameters:
-                turn_kwargs["initiator_principal_id"] = task.initiator_principal_id
+                turn_kwargs["initiator_principal_id"] = initiator_principal_id or task.initiator_principal_id
+            if "parent_run_id" in sig.parameters and parent_run_id:
+                turn_kwargs["parent_run_id"] = parent_run_id
 
             turn_res = self._agent_runs.execute_group_agent_turn(ctx, **turn_kwargs)
             if len(turn_res) == 5:

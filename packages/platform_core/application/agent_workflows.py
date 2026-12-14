@@ -211,6 +211,8 @@ class WorkflowCapabilityProvider:
         resolve_context: Callable[[str, str], TenantContext],
         restrict_to_workspace: bool = False,
         attach_source_conversation: bool = True,
+        allowed_knowledge_space_ids: Sequence[str] | None = None,
+        allowed_connector_ids: Sequence[str] | None = None,
     ) -> None:
         self._workflows = workflow_service
         self._workspace_id = workspace_id
@@ -220,10 +222,98 @@ class WorkflowCapabilityProvider:
         self._resolve_context = resolve_context
         self._restrict_to_workspace = restrict_to_workspace
         self._attach_source_conversation = attach_source_conversation
+        self._allowed_knowledge_space_ids = (
+            tuple(str(s) for s in allowed_knowledge_space_ids)
+            if allowed_knowledge_space_ids is not None
+            else None
+        )
+        self._allowed_connector_ids = (
+            tuple(str(c) for c in allowed_connector_ids)
+            if allowed_connector_ids is not None
+            else None
+        )
 
     def _ensure_same_workspace(self, resource_workspace_id: str | None) -> None:
         if self._restrict_to_workspace and resource_workspace_id != self._workspace_id:
             raise AuthorizationError("该工作流不属于当前工作空间，无法在当前上下文中访问或修改。")
+
+    def _linked_workflow_ids_for_project(self, ctx: TenantContext, project_id: str | None) -> set[str]:
+        if not project_id or getattr(self._workflows, "_resource_links", None) is None:
+            return set()
+        from packages.platform_core.domain.scope import ResourceAction, ResourceType
+
+        visible_actions = frozenset(
+            {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
+        )
+        try:
+            return {
+                lk.resource_id
+                for lk in self._workflows._resource_links.list_links(
+                    ctx, resource_type=ResourceType.WORKFLOW, target_project_id=project_id
+                )
+                if lk.granted_actions & visible_actions
+            }
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def _is_workflow_allowed_in_scope(
+        self,
+        ctx: TenantContext,
+        wf: Any,
+        scope: RuntimeScope,
+        *,
+        linked_ids: set[str] | None = None,
+    ) -> bool:
+        if self._restrict_to_workspace and getattr(wf, "workspace_id", None) != self._workspace_id:
+            return False
+        exec_src = str(getattr(scope, "execution_source", "") or "").strip().lower()
+        vis = str(getattr(wf, "visibility", "personal") or "personal").strip().lower()
+        if exec_src == "group":
+            # STRICT PRIVACY BOUNDARY: Group Agents can NEVER discover, inspect, edit, or execute personal workflows!
+            if vis == "personal":
+                return False
+            active_pid = self._project_id or getattr(scope, "project_id", None)
+            if active_pid:
+                if vis == "tenant" or getattr(wf, "project_id", None) == active_pid:
+                    return True
+                lids = linked_ids if linked_ids is not None else self._linked_workflow_ids_for_project(ctx, active_pid)
+                return getattr(wf, "workflow_id", None) in lids
+            return vis == "tenant"
+        return True
+
+    def _ensure_workflow_allowed_in_scope(self, ctx: TenantContext, wf: Any, scope: RuntimeScope) -> None:
+        self._ensure_same_workspace(getattr(wf, "workspace_id", None))
+        if not self._is_workflow_allowed_in_scope(ctx, wf, scope):
+            if str(getattr(scope, "execution_source", "") or "").lower() == "group":
+                raise AuthorizationError("群聊上下文禁止访问个人私有工作流或未授权的其他项目工作流。")
+            raise AuthorizationError("该工作流不属于当前授权作用域，无法访问或执行。")
+
+    def _build_parent_execution_auth(self, scope: RuntimeScope) -> dict[str, Any]:
+        exec_src = str(getattr(scope, "execution_source", "") or "chat").strip().lower()
+        forbid_personal = bool(
+            exec_src == "group"
+            or (getattr(scope, "memory_policy", None) is not None and not scope.memory_policy.base_library_search)
+        )
+        return {
+            "execution_source": exec_src,
+            "initiator_principal_id": getattr(scope, "initiator_principal_id", None) or scope.principal_id,
+            "parent_run_id": scope.run_id,
+            "parent_agent_id": getattr(scope, "agent_id", None),
+            "caller_scope_type": getattr(scope, "scope_type", None) or "personal",
+            "caller_project_id": self._project_id or getattr(scope, "project_id", None),
+            "forbid_personal_resources": forbid_personal,
+            "allowed_knowledge_space_ids": (
+                list(self._allowed_knowledge_space_ids) if self._allowed_knowledge_space_ids is not None else None
+            ),
+            "allowed_connector_ids": (
+                list(self._allowed_connector_ids) if self._allowed_connector_ids is not None else None
+            ),
+            "blocked_tool_patterns": list(getattr(scope, "blocked_tool_patterns", ()) or ()),
+            "require_approval_tool_patterns": list(getattr(scope, "require_approval_tool_patterns", ()) or ()),
+            "allowed_model_ids": (
+                list(scope.allowed_model_ids) if getattr(scope, "allowed_model_ids", None) is not None else None
+            ),
+        }
 
     def _live_ctx(self, scope: RuntimeScope) -> TenantContext | None:
         try:
@@ -297,8 +387,15 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 q = query.strip().casefold()
+                active_pid = self._project_id or getattr(scope, "project_id", None)
+                linked_ids = self._linked_workflow_ids_for_project(ctx, active_pid)
                 if hasattr(self._workflows, "list_workflow_summaries"):
                     summaries = self._workflows.list_workflow_summaries(ctx, workspace_id=self._workspace_id)
+                    summaries = [
+                        s
+                        for s in summaries
+                        if self._is_workflow_allowed_in_scope(ctx, s["workflow"], scope, linked_ids=linked_ids)
+                    ]
                     if q:
                         summaries = [
                             s
@@ -313,6 +410,8 @@ class WorkflowCapabilityProvider:
                                     "workflow_id": s["workflow"].workflow_id,
                                     "name": s["workflow"].name,
                                     "description": s["workflow"].description,
+                                    "visibility": getattr(s["workflow"], "visibility", "personal"),
+                                    "project_id": getattr(s["workflow"], "project_id", None),
                                     "definition_status": s["definition_status"],
                                     "latest_version_num": s["workflow"].latest_version_num,
                                     "published_version_id": s["workflow"].published_version_id,
@@ -332,6 +431,9 @@ class WorkflowCapabilityProvider:
                         ensure_ascii=False,
                     )
                 items = self._workflows.list_workflows(ctx, workspace_id=self._workspace_id)
+                items = [
+                    w for w in items if self._is_workflow_allowed_in_scope(ctx, w, scope, linked_ids=linked_ids)
+                ]
                 if q:
                     items = [w for w in items if q in w.name.casefold() or q in w.description.casefold()]
                 return json.dumps(
@@ -342,6 +444,8 @@ class WorkflowCapabilityProvider:
                                 "workflow_id": w.workflow_id,
                                 "name": w.name,
                                 "description": w.description,
+                                "visibility": getattr(w, "visibility", "personal"),
+                                "project_id": getattr(w, "project_id", None),
                                 "latest_version_num": w.latest_version_num,
                                 "published_version_id": w.published_version_id,
                                 "node_count": len((w.draft_dsl or {}).get("nodes") or []),
@@ -359,11 +463,23 @@ class WorkflowCapabilityProvider:
             if ctx is None:
                 return _err(AuthorizationError("权限已失效"))
             try:
-                vis = "tenant" if visibility == "tenant" else "personal"
+                exec_src = str(getattr(scope, "execution_source", "") or "").lower()
+                active_pid = self._project_id or getattr(scope, "project_id", None)
+                req_vis = (visibility or "").strip().lower()
+                if exec_src == "group":
+                    if req_vis == "personal":
+                        raise AuthorizationError("群聊上下文禁止创建个人私有工作流，请使用 project 或 tenant 作用域。")
+                    vis = "tenant" if req_vis == "tenant" else ("project" if active_pid else "tenant")
+                elif req_vis == "tenant":
+                    vis = "tenant"
+                elif req_vis == "project" or (active_pid and req_vis != "personal"):
+                    vis = "project"
+                else:
+                    vis = "personal"
                 wf, report = self._workflows.create_workflow(
                     ctx,
                     workspace_id=self._workspace_id,
-                    project_id=self._project_id,
+                    project_id=active_pid if vis == "project" else None,
                     dsl=dsl,
                     visibility=vis,
                     source_conversation_id=self._conversation_id if self._attach_source_conversation else None,
@@ -374,6 +490,8 @@ class WorkflowCapabilityProvider:
                         "workflow_id": wf.workflow_id,
                         "name": wf.name,
                         "description": wf.description,
+                        "visibility": wf.visibility,
+                        "project_id": wf.project_id,
                         "validation": report.to_dict(),
                         "nodes": [
                             {"id": n["id"], "type": n["type"], "title": n.get("title") or n["id"]}
@@ -391,12 +509,14 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 return json.dumps(
                     {
                         "workflow_id": wf.workflow_id,
                         "name": wf.name,
                         "description": wf.description,
+                        "visibility": getattr(wf, "visibility", "personal"),
+                        "project_id": getattr(wf, "project_id", None),
                         "latest_version_num": wf.latest_version_num,
                         "published_version_id": wf.published_version_id,
                         "draft_dsl": wf.draft_dsl,
@@ -412,7 +532,7 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 existing = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(existing.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, existing, scope)
                 wf, report, changes = self._workflows.patch_workflow(ctx, workflow_id, operations)
                 return json.dumps(
                     {
@@ -436,8 +556,10 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
-                _, report = self._workflows.validate_dsl(ctx, wf.draft_dsl)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                _, report = self._workflows.validate_dsl(
+                    ctx, wf.draft_dsl, visibility=wf.visibility, project_id=wf.project_id
+                )
                 return json.dumps({"workflow_id": workflow_id, **report.to_dict()}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
@@ -448,13 +570,16 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                parent_exec_auth = self._build_parent_execution_auth(scope)
                 run = self._workflows.start_run(
                     ctx,
                     workflow_id,
                     inputs=inputs or {},
                     trigger_type="test",
                     execute_inline=True,
+                    parent_scope=scope,
+                    execution_auth=parent_exec_auth,
                 )
                 _, nodes = self._workflows.get_run_detail(ctx, run.workflow_run_id)
                 return json.dumps(
@@ -484,7 +609,7 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 ver = self._workflows.publish_workflow(ctx, workflow_id)
                 return json.dumps(
                     {
@@ -504,7 +629,8 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                parent_exec_auth = self._build_parent_execution_auth(scope)
                 run = self._workflows.start_run(
                     ctx,
                     workflow_id,
@@ -512,6 +638,8 @@ class WorkflowCapabilityProvider:
                     version_id=version_id,
                     trigger_type="manual",
                     execute_inline=False,
+                    parent_scope=scope,
+                    execution_auth=parent_exec_auth,
                 )
                 return json.dumps(
                     {
@@ -531,7 +659,7 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
-                self._ensure_same_workspace(wf.workspace_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 runs = self._workflows.list_runs(ctx, workflow_id, limit=max(1, min(30, limit)))
                 return json.dumps(
                     {
@@ -561,7 +689,8 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 run, nodes = self._workflows.get_run_detail(ctx, workflow_run_id)
-                self._ensure_same_workspace(run.workspace_id)
+                wf = self._workflows.get_workflow(ctx, run.workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 return json.dumps(
                     {
                         "workflow_run_id": run.workflow_run_id,
@@ -594,7 +723,8 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
-                self._ensure_same_workspace(existing.workspace_id)
+                wf = self._workflows.get_workflow(ctx, existing.workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 run = self._workflows.cancel_run(ctx, workflow_run_id)
                 return json.dumps({"workflow_run_id": run.workflow_run_id, "status": run.status.value}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001
@@ -606,7 +736,8 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
-                self._ensure_same_workspace(existing.workspace_id)
+                wf = self._workflows.get_workflow(ctx, existing.workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 run = self._workflows.resume_run(
                     ctx,
                     workflow_run_id,
@@ -638,7 +769,8 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
-                self._ensure_same_workspace(existing.workspace_id)
+                wf = self._workflows.get_workflow(ctx, existing.workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 run = self._workflows.respond_human_review(
                     ctx,
                     workflow_run_id,
@@ -683,7 +815,7 @@ class WorkflowCapabilityProvider:
                     if not workflow_id:
                         raise ValueError("workflow_id is required to create schedule")
                     wf = self._workflows.get_workflow(ctx, workflow_id)
-                    self._ensure_same_workspace(wf.workspace_id)
+                    self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                     parsed_run_at = datetime.fromisoformat(run_at) if run_at else None
                     st = schedule_type if schedule_type in {"once", "cron", "interval"} else "cron"
                     sc = self._workflows.create_schedule(

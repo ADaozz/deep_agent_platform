@@ -226,7 +226,13 @@ export function ResourceLinksSection({
                       {info?.label ?? lk.resource_id}
                     </span>
                     <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      来源：{lk.source_scope_type === "organization" ? "组织" : lk.source_scope_type === "project" ? "其他项目" : "个人"}
+                      来源：
+                      {info?.scopeLabel ??
+                        (lk.source_project_id || lk.source_scope_type === "project"
+                          ? "其他项目"
+                          : lk.source_scope_type === "organization"
+                            ? "组织"
+                            : "个人")}
                     </span>
                     {lk.pinned_version && (
                       <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">

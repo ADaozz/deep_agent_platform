@@ -5,14 +5,20 @@ Physical & Security Boundaries:
    NEVER grantable to other principals, NEVER linkable via `governance.resource_links`.
 2. Explicit user authorization required (`user_confirmed=True`) and strict target domain whitelist
    (`allowed_domains` mandatory; wildcards rejected).
-3. Controlled local capture only:
+3. Controlled local capture & deployment scope boundary:
+   - Deployment Scope: Mode 1 (`sync_from_chrome_cdp`) ONLY applies to local desktop /
+     self-hosted single-machine deployments where the API host shares loopback
+     (`127.0.0.1` / `localhost` / `[::1]`) with the user's Chrome browser. Server-local CDP
+     MUST NEVER be conflated with remote multi-tenant SaaS user browser access (a remote
+     API server physically cannot reach an end-user's local browser loopback). Remote SaaS
+     users MUST use Mode 2 (`import_session`) or a future client-side companion extension.
    - Mode 1 (`sync_from_chrome_cdp`): connects ONLY to loopback Chrome DevTools Protocol
      (`127.0.0.1` / `localhost` / `[::1]`), fetches cookies via CDP, filters strictly to
      `allowed_domains`, and immediately discards all other cookies in memory. Never reads
      Chrome's raw SQLite database or OS DPAPI/Keyring master keys.
    - Mode 2 (`import_session`): parses `cookie_header`, Chrome DevTools `curl` snippet, or
      Playwright/Chrome `storage_state` JSON, filters strictly to `allowed_domains`, and drops
-     unrelated sites.
+     unrelated sites. Works identically in both local and remote SaaS deployments.
 4. Encrypted storage in user's personal OpenBao path (`tenants/{tid}/principals/{pid}/credentials/{cid}`).
    APIs return ONLY redacted metadata (`allowed_domains`, `cookie_count`, `cookie_names`,
    `synced_at`, `expires_at`) — NEVER cookie values.

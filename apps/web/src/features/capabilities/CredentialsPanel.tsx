@@ -257,6 +257,13 @@ export function CredentialsPanel({
 
           {browserMode === "cdp" ? (
             <div className="space-y-1.5">
+              <div
+                data-testid="browser-cdp-deployment-boundary"
+                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                适用范围：本地 CDP 采集仅适用于<strong>本机或自托管同机部署</strong>（API 服务与您的 Chrome 处于同一主机的回环地址{" "}
+                <code>127.0.0.1</code>）。若平台部署在<strong>远程服务器 / SaaS 环境</strong>，服务端无法直连您本机浏览器，请切换至「导入 Cookie / cURL」在本地导出后加密导入。
+              </div>
               <input
                 value={browserCdpUrl}
                 onChange={(e) => setBrowserCdpUrl(e.target.value)}

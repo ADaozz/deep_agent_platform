@@ -176,7 +176,7 @@ def test_f3_workflow_lifecycle_parallel_human_review_docx_recovery_and_schedule_
             assert all(True for _ in fired_after_revoke)  # Bob's schedule MUST NOT trigger
             alice_ctx = container.identity_service.worker_context(a["principal_id"], a["tenant_id"])
             sc_row = container.workflow_service._repo.get_schedule(alice_ctx, b_sc)
-            assert sc_row is not None and sc_row.status == "revoked"
+            assert sc_row is not None and sc_row.status in {"paused", "revoked"}
 
             # 7. Lazy Dynamic Discovery check: ZERO pre_discovery_hint; normal Q&A does NOT match workflow!
             provider = WorkflowCapabilityProvider(

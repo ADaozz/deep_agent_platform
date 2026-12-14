@@ -295,8 +295,9 @@ class PostgresTenantRepository:
             locked = conn.execute(
                 text(
                     "SELECT tenant_id, principal_id, role, created_at "
-                    "FROM identity.memberships ORDER BY principal_id FOR UPDATE"
-                )
+                    "FROM identity.memberships WHERE tenant_id = :tid ORDER BY principal_id FOR UPDATE"
+                ),
+                {"tid": ctx.tenant_id},
             ).mappings().all()
             target = next((r for r in locked if r["principal_id"] == target_principal_id), None)
             if target is None:
@@ -313,11 +314,11 @@ class PostgresTenantRepository:
                     """
                     UPDATE identity.memberships
                     SET role = :role
-                    WHERE principal_id = :pid
+                    WHERE tenant_id = :tid AND principal_id = :pid
                     RETURNING tenant_id, principal_id, role, created_at
                     """
                 ),
-                {"pid": target_principal_id, "role": new_role.value},
+                {"tid": ctx.tenant_id, "pid": target_principal_id, "role": new_role.value},
             ).mappings().one()
         return Membership(
             tenant_id=row["tenant_id"],
@@ -339,8 +340,9 @@ class PostgresTenantRepository:
             locked = conn.execute(
                 text(
                     "SELECT tenant_id, principal_id, role, created_at "
-                    "FROM identity.memberships ORDER BY principal_id FOR UPDATE"
-                )
+                    "FROM identity.memberships WHERE tenant_id = :tid ORDER BY principal_id FOR UPDATE"
+                ),
+                {"tid": ctx.tenant_id},
             ).mappings().all()
             source = next((r for r in locked if r["principal_id"] == from_principal_id), None)
             target = next((r for r in locked if r["principal_id"] == to_principal_id), None)
@@ -352,22 +354,22 @@ class PostgresTenantRepository:
                 text(
                     """
                     UPDATE identity.memberships SET role = 'org_owner'
-                    WHERE principal_id = :to_pid
+                    WHERE tenant_id = :tid AND principal_id = :to_pid
                     RETURNING tenant_id, principal_id, role, created_at
                     """
                 ),
-                {"to_pid": to_principal_id},
+                {"tid": ctx.tenant_id, "to_pid": to_principal_id},
             ).mappings().one()
             former_role = TenantRole.ORG_ADMIN.value if keep_former_as_admin else TenantRole.MEMBER.value
             former_row = conn.execute(
                 text(
                     """
                     UPDATE identity.memberships SET role = :role
-                    WHERE principal_id = :from_pid
+                    WHERE tenant_id = :tid AND principal_id = :from_pid
                     RETURNING tenant_id, principal_id, role, created_at
                     """
                 ),
-                {"from_pid": from_principal_id, "role": former_role},
+                {"tid": ctx.tenant_id, "from_pid": from_principal_id, "role": former_role},
             ).mappings().one()
         return (
             Membership(
@@ -387,7 +389,11 @@ class PostgresTenantRepository:
     def list_members(self, ctx: TenantContext) -> list[Membership]:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
-                text("SELECT tenant_id, principal_id, role, created_at FROM identity.memberships ORDER BY created_at")
+                text(
+                    "SELECT tenant_id, principal_id, role, created_at "
+                    "FROM identity.memberships WHERE tenant_id = :tid ORDER BY created_at"
+                ),
+                {"tid": ctx.tenant_id},
             ).mappings().all()
         return [
             Membership(
@@ -418,8 +424,9 @@ class PostgresTenantRepository:
             locked = conn.execute(
                 text(
                     "SELECT tenant_id, principal_id, role "
-                    "FROM identity.memberships ORDER BY principal_id FOR UPDATE"
-                )
+                    "FROM identity.memberships WHERE tenant_id = :tid ORDER BY principal_id FOR UPDATE"
+                ),
+                {"tid": ctx.tenant_id},
             ).mappings().all()
             target = next((r for r in locked if r["principal_id"] == target_principal_id), None)
             if target is None:
@@ -512,8 +519,8 @@ class PostgresTenantRepository:
             )
             paused_schedules = sched_res.rowcount or 0
             res = conn.execute(
-                text("DELETE FROM identity.memberships WHERE principal_id = :pid"),
-                {"pid": target_principal_id},
+                text("DELETE FROM identity.memberships WHERE tenant_id = :tid AND principal_id = :pid"),
+                {"tid": ctx.tenant_id, "pid": target_principal_id},
             )
             removed = res.rowcount > 0
 
@@ -542,7 +549,17 @@ class PostgresTenantRepository:
                     ),
                     {"pid": target_principal_id},
                 )
-                cancelled_runs = run_res.rowcount or 0
+                wf_run_res = pconn.execute(
+                    text(
+                        "UPDATE workflow.runs "
+                        "SET status = 'CANCELLED', error_message = 'Organization membership revoked', "
+                        "    completed_at = NOW(), updated_at = NOW() "
+                        "WHERE principal_id = :pid "
+                        "  AND status IN ('PENDING', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'CANCELLING')"
+                    ),
+                    {"pid": target_principal_id},
+                )
+                cancelled_runs = (run_res.rowcount or 0) + (wf_run_res.rowcount or 0)
 
         return {
             "removed": removed,
@@ -814,6 +831,19 @@ class PostgresProjectRepository:
                     ),
                     {"pid": project_id},
                 )
+            elif new_role is ProjectRole.VIEWER:
+                # Viewers cannot execute project workflows: pause their active schedules on this project's workflows.
+                conn.execute(
+                    text(
+                        "UPDATE workflow.schedules "
+                        "SET status = 'paused', paused_reason = 'project_role_downgraded', updated_at = NOW() "
+                        "WHERE execution_principal_id = :uid AND status = 'active' "
+                        "  AND workflow_id IN ("
+                        "    SELECT workflow_id FROM workflow.workflows WHERE project_id = :pid"
+                        "  )"
+                    ),
+                    {"pid": project_id, "uid": target_principal_id},
+                )
         return ProjectMember(
             project_id=row["project_id"],
             tenant_id=row["tenant_id"],
@@ -944,6 +974,18 @@ class PostgresProjectRepository:
                 text("DELETE FROM identity.project_members WHERE project_id = :pid AND principal_id = :uid"),
                 {"pid": project_id, "uid": principal_id},
             )
+            if res.rowcount > 0:
+                conn.execute(
+                    text(
+                        "UPDATE workflow.schedules "
+                        "SET status = 'paused', paused_reason = 'project_member_removed', updated_at = NOW() "
+                        "WHERE execution_principal_id = :uid AND status = 'active' "
+                        "  AND workflow_id IN ("
+                        "    SELECT workflow_id FROM workflow.workflows WHERE project_id = :pid"
+                        "  )"
+                    ),
+                    {"pid": project_id, "uid": principal_id},
+                )
             return res.rowcount > 0
 
     def get_project_member(self, ctx: TenantContext, project_id: str, principal_id: str) -> ProjectMember | None:

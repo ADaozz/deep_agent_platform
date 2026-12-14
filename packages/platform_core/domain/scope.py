@@ -190,6 +190,7 @@ class ResourceLink:
     target_project_id: str
     granted_actions: frozenset[ResourceAction] = field(default_factory=frozenset)
     pinned_version: str | None = None
+    source_project_id: str | None = None
     created_by: str = ""
     revoked_at: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -482,6 +483,8 @@ def serialize_resource_link(link: ResourceLink) -> dict[str, Any]:
         "target_project_id": link.target_project_id,
         "granted_actions": sorted(a.value for a in link.granted_actions),
         "pinned_version": link.pinned_version,
+        "source_scope_type": "project" if link.source_project_id else "organization",
+        "source_project_id": link.source_project_id,
         "created_by": link.created_by,
         "revoked_at": link.revoked_at.isoformat() if link.revoked_at else None,
         "created_at": link.created_at.isoformat(),

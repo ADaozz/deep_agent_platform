@@ -473,9 +473,10 @@ export async function createTenantSpace(session: AuthSession, name: string): Pro
 }
 
 export function fetchProjects(session: AuthSession, includeArchived = false): Promise<ProjectItem[]> {
-  const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+  const qs = new URLSearchParams();
   if (includeArchived) qs.set("include_archived", "true");
-  return jsonRequest<ProjectItem[]>(`${API_BASE}/projects?${qs}`, { headers: authHeaders(session) });
+  const suffix = qs.toString() ? `?${qs}` : "";
+  return jsonRequest<ProjectItem[]>(`${API_BASE}/projects${suffix}`, { headers: authHeaders(session) });
 }
 
 export function createProject(session: AuthSession, name: string): Promise<ProjectItem> {
@@ -656,13 +657,17 @@ export function updateProjectPolicy(
 
 export function addTenantMember(
   session: AuthSession,
-  principalId: string,
+  principalIdOrEmail: string,
   role: "org_owner" | "org_admin" | "member" = "member",
 ): Promise<{ tenant_id: string; principal_id: string; role: string; personal_workspace_id: string }> {
+  const clean = principalIdOrEmail.trim();
+  const payload = clean.includes("@")
+    ? { email: clean, role }
+    : { principal_id: clean, role };
   return jsonRequest(`${API_BASE}/tenants/members`, {
     method: "POST",
     headers: { ...authHeaders(session), "Content-Type": "application/json" },
-    body: JSON.stringify({ principal_id: principalId, role }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -2212,11 +2217,12 @@ export function workflowsApi(session: AuthSession) {
       includeArchived = false,
       opts?: { project_id?: string | null; visibility?: "personal" | "project" | "tenant" | null },
     ) => {
-      const qs = new URLSearchParams({ workspace_id: session.workspaceId });
+      const qs = new URLSearchParams();
       if (includeArchived) qs.set("include_archived", "true");
       if (opts?.project_id) qs.set("project_id", opts.project_id);
       if (opts?.visibility) qs.set("visibility", opts.visibility);
-      return jsonRequest<WorkflowItem[]>(`${root}?${qs}`, { headers });
+      const suffix = qs.toString() ? `?${qs}` : "";
+      return jsonRequest<WorkflowItem[]>(`${root}${suffix}`, { headers });
     },
     get: (workflowId: string) => jsonRequest<WorkflowItem>(`${root}/${workflowId}`, { headers }),
     create: (body: {

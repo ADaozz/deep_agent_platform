@@ -147,10 +147,26 @@ class KnowledgeService:
         self.index.include(ctx, space, file_id)
 
     def upload(self, ctx, space, workspace_id, filename, data):
+        import inspect
+
         self.index.require_space(ctx, space)
         if Path(filename).suffix.lower() not in self.formats:
             raise ValueError("Unsupported document")
-        item = self.files.upload_file(ctx, workspace_id=workspace_id, filename=filename, data=data, source="knowledge")
+        upload_kwargs = {
+            "workspace_id": workspace_id,
+            "filename": filename,
+            "data": data,
+            "source": "knowledge",
+        }
+        if self.tenancy is not None and "authorized_project_write" in inspect.signature(self.files.upload_file).parameters:
+            sp_meta = next((s for s in self.index.spaces(ctx) if s.get("space_id") == space), None)
+            if sp_meta and sp_meta.get("visibility") == "project" and sp_meta.get("project_id"):
+                proj = self.tenancy.require_project_access(
+                    ctx, str(sp_meta["project_id"]), minimum_role=ProjectRole.EDITOR
+                )
+                if proj.workspace_id == workspace_id:
+                    upload_kwargs["authorized_project_write"] = True
+        item = self.files.upload_file(ctx, **upload_kwargs)
         self.index.include(ctx, space, item.file_id)
         return {"file_id": item.file_id}
 
