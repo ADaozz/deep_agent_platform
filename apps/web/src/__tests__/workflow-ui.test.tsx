@@ -4,6 +4,11 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
+import {
+  WorkflowComposeBanner,
+  WorkflowPromptBlock,
+  parseWorkflowPromptIntent,
+} from "@/features/workflows/WorkflowPromptBlock";
 import type { AuthSession, WorkflowItem } from "@/lib/api";
 
 const SESSION: AuthSession = {
@@ -92,5 +97,29 @@ describe("WorkflowCard (Layer 1 Conversation Card)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "查看画布" }));
     expect(onOpenCanvas).toHaveBeenCalledWith("wf_aaaaaaaaaaaaaaaaaaaa", undefined);
+  });
+
+  it("parses workflow creation prompts and renders dedicated WorkflowPromptBlock & WorkflowComposeBanner", () => {
+    expect(parseWorkflowPromptIntent("普通对话内容")).toBeNull();
+    expect(parseWorkflowPromptIntent("帮我创建一个自动化工作流：每天早上 9 点汇总未读工单")).toEqual({
+      isWorkflowIntent: true,
+      body: "每天早上 9 点汇总未读工单",
+    });
+
+    const onExit = vi.fn();
+    render(
+      <div>
+        <WorkflowComposeBanner onExit={onExit} />
+        <WorkflowPromptBlock body="每天早上 9 点汇总未读工单" />
+      </div>,
+    );
+
+    expect(screen.getByTestId("workflow-compose-mode")).toHaveTextContent("工作流");
+    fireEvent.click(screen.getByRole("button", { name: "退出自动化工作流模式" }));
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    const block = screen.getByTestId("workflow-prompt-block");
+    expect(block).toHaveTextContent("创建工作流");
+    expect(block).toHaveTextContent("每天早上 9 点汇总未读工单");
   });
 });

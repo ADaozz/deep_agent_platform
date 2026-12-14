@@ -7,9 +7,9 @@ import {
   FileText,
   FolderKanban,
   FolderOpen,
-  GitBranch,
   Menu,
   MessageSquarePlus,
+  MoreHorizontal,
   Pause,
   Play,
   Search,
@@ -32,15 +32,28 @@ import { GroupChatView } from "@/features/groups/GroupChatView";
 import { GroupDrawer } from "@/features/groups/GroupDrawer";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
 import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
-import { SettingsModal, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
+import { ProfileModal, type ProfileTab } from "@/features/profile/ProfileModal";
+import { SettingsModal, type AdvancedSubTab, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
 import { WorkflowCanvasDrawer } from "@/features/workflows/WorkflowCanvasDrawer";
 import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
+import {
+  WORKFLOW_INTENT_PREFIX,
+  WorkflowComposeBanner,
+  WorkflowPromptBlock,
+  parseWorkflowPromptIntent,
+} from "@/features/workflows/WorkflowPromptBlock";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
 import { CommandPalette } from "@/components/chat/CommandPalette";
-import { CopyMessageButton } from "@/components/chat/CopyMessageButton";
+import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
 import { RunTrace } from "@/components/chat/RunTrace";
 import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
-import { VoiceAttachment } from "@/components/chat/VoiceAttachment";
+import {
+  ImageAttachment,
+  VideoAttachment,
+  isImageAttachment,
+  isVideoAttachment,
+} from "@/components/chat/MediaAttachment";
+import { VoiceAttachment, isAudioAttachment } from "@/components/chat/VoiceAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
 import { type ApprovalDecision } from "@/components/interaction/ApprovalInteraction";
@@ -102,6 +115,7 @@ import {
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
 import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
 import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
+import { getTimeGreeting } from "@/lib/profile";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
 import { useTheme } from "@/lib/theme";
@@ -130,11 +144,6 @@ function formatMessageTimestamp(iso: string): { label: string; full: string } {
     label: sameDay ? hm : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`,
     full,
   };
-}
-
-function formatTokenCount(total: number): string {
-  if (total >= 10000) return `${(total / 1000).toFixed(1)}k tokens`;
-  return `${total.toLocaleString()} tokens`;
 }
 
 export function WorkspaceApp() {
@@ -231,14 +240,37 @@ export function WorkspaceApp() {
     setActiveConversation(null, null);
   }, [setActiveConversation, setPermissionMode]);
 
-  const openSettings = useCallback((opts?: { initialTab?: SettingsTab; initialExtensionsTab?: ExtensionsSubTab }) => {
-    setNavOpen(false);
-    void modal.open(
-      SettingsModal,
-      {
-        session,
-        initialTab: opts?.initialTab,
-        initialExtensionsTab: opts?.initialExtensionsTab,
+  const openProfile = useCallback(
+    (initialTab?: ProfileTab) => {
+      setNavOpen(false);
+      void modal.open(
+        ProfileModal,
+        {
+          session,
+          initialTab,
+          onDisplayNameUpdated: (nextName: string) => {
+            if (!session) return;
+            setSession({ ...session, displayName: nextName });
+            void queryClient.invalidateQueries({ queryKey: ["group-detail"] });
+            void queryClient.invalidateQueries({ queryKey: ["group-messages"] });
+          },
+        },
+        { wide: true },
+      );
+    },
+    [modal, queryClient, session, setSession],
+  );
+
+  const openSettings = useCallback(
+    (opts?: { initialTab?: SettingsTab; initialExtensionsTab?: ExtensionsSubTab; initialAdvancedTab?: AdvancedSubTab }) => {
+      setNavOpen(false);
+      void modal.open(
+        SettingsModal,
+        {
+          session,
+          initialTab: opts?.initialTab,
+          initialExtensionsTab: opts?.initialExtensionsTab,
+          initialAdvancedTab: opts?.initialAdvancedTab,
         onSettingsChange: (next: UserSettings) => {
           setSavedDefaults(next);
           if (!useWorkspaceStore.getState().activeConversationId) {
@@ -254,8 +286,34 @@ export function WorkspaceApp() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
+  const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
+
+  const enterWorkflowComposeMode = useCallback(() => {
+    setActiveView("chat");
+    setWorkflowComposeMode(true);
+  }, [setActiveView]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
+  const [navMoreOpen, setNavMoreOpen] = useState(false);
+  const navMoreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!navMoreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (navMoreRef.current && !navMoreRef.current.contains(event.target as Node)) {
+        setNavMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNavMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [navMoreOpen]);
 
   // Unified persisted L3 Needs-Attention queue (cross-conversation, branch & connector auth).
   const { data: attentionItems = [], refetch: refetchAttention } = useQuery({
@@ -334,13 +392,20 @@ export function WorkspaceApp() {
   const handleCreateGroup = useCallback(async () => {
     if (!session) return;
     setNavOpen(false);
-    const name = await modal.open(CreateGroupModal, {});
-    if (!name) return;
-    const created = await groupsApi(session).create({ name });
+    const result = await modal.open(CreateGroupModal, { session });
+    if (!result) return;
+    const created = await groupsApi(session).create({ name: result.name });
+    if (result.teamId) {
+      await groupsApi(session).applyTeamPreset(created.group_id, result.teamId);
+    }
     await refetchGroups();
     setActiveGroupId(created.group_id);
     setActiveView("group");
-    openGroupDrawer();
+    if (!result.teamId) {
+      openGroupDrawer();
+    } else {
+      setGroupDrawerOpen(false);
+    }
   }, [modal, openGroupDrawer, refetchGroups, session, setActiveView]);
 
   const handleCreateProject = useCallback(async () => {
@@ -689,7 +754,6 @@ export function WorkspaceApp() {
       models.length
         ? models.map((m) => ({
             id: m.model_id,
-            icon: <Bot className="size-4" />,
             name: m.label.includes("/") ? m.label.split("/").slice(1).join("/") : m.label,
             // Older API deployments exposed the internal adapter name; never show it as a provider.
             provider: m.provider === "deep-agent-cli" ? undefined : m.provider,
@@ -1098,7 +1162,7 @@ export function WorkspaceApp() {
   const sidebar = (
       <aside className="flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden bg-background text-foreground lg:w-72 xl:w-80">
         <div className="flex items-center justify-between px-4 py-3.5 max-lg:pr-12">
-          <span className="text-sm font-semibold tracking-tight">Deep Agent</span>
+          <span className="text-lg font-bold tracking-tight text-foreground">Deep Agent</span>
           <div className="flex items-center gap-1">
             <Tooltip>
               <TooltipTrigger
@@ -1172,6 +1236,137 @@ export function WorkspaceApp() {
           >
             <FolderOpen className="size-4" /> 资料
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNavOpen(false);
+              if (groups.length > 0) {
+                setActiveGroupId((cur) => cur ?? groups[0].group_id);
+                setActiveView("group");
+                setGroupDrawerOpen(false);
+              } else {
+                void handleCreateGroup();
+              }
+            }}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              activeView === "group"
+                ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+            }`}
+          >
+            <Users className="size-4" /> 群聊
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNavOpen(false);
+              if (workflows.length > 0) {
+                if (workflowDrawer) {
+                  setWorkflowDrawer(null);
+                } else {
+                  openWorkflowCanvas(workflows[0].workflow_id);
+                }
+              } else {
+                enterWorkflowComposeMode();
+              }
+            }}
+            className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              workflowDrawer !== null
+                ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+            }`}
+          >
+            <Workflow className="size-4" /> 工作流
+          </button>
+          <div ref={navMoreRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={navMoreOpen}
+              onClick={() => setNavMoreOpen((prev) => !prev)}
+              className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                navMoreOpen
+                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+              }`}
+            >
+              <MoreHorizontal className="size-4" /> 更多
+            </button>
+            {navMoreOpen && (
+              <div
+                role="menu"
+                aria-label="更多导航"
+                className="absolute left-0 right-0 top-full z-30 mt-1 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setNavMoreOpen(false);
+                    setNavOpen(false);
+                    void handleCreateProject();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                >
+                  <FolderKanban className="size-3.5 text-muted-foreground" />
+                  <span>新建项目</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setNavMoreOpen(false);
+                    setNavOpen(false);
+                    void handleCreateGroup();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                >
+                  <Users className="size-3.5 text-muted-foreground" />
+                  <span>新建协作群组</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setNavMoreOpen(false);
+                    setNavOpen(false);
+                    enterWorkflowComposeMode();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                >
+                  <Workflow className="size-3.5 text-muted-foreground" />
+                  <span>创建自动化流程</span>
+                </button>
+                <div className="my-1 border-t border-border/70" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setNavMoreOpen(false);
+                    setNavOpen(false);
+                    openSettings({ initialTab: "extensions" });
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                >
+                  <SlidersHorizontal className="size-3.5 text-muted-foreground" />
+                  <span>技能与连接器</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setNavMoreOpen(false);
+                    setNavOpen(false);
+                    openSettings({ initialTab: "memory" });
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                >
+                  <Brain className="size-3.5 text-muted-foreground" />
+                  <span>记忆管理</span>
+                </button>
+              </div>
+            )}
+          </div>
         </nav>
 
         <AttentionPopover
@@ -1183,13 +1378,13 @@ export function WorkspaceApp() {
         <div className="mt-4 flex-1 overflow-y-auto px-2.5">
           {projects.length > 0 && (
             <div className="mb-4" data-testid="sidebar-projects-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
                 <span>项目</span>
                 <button
                   type="button"
                   aria-label="新建项目"
                   onClick={() => void handleCreateProject()}
-                  className="rounded px-1 text-[11px] hover:bg-muted hover:text-foreground"
+                  className="rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
                 >
                   +
                 </button>
@@ -1232,13 +1427,13 @@ export function WorkspaceApp() {
 
           {(groups.length > 0 || isOrgSpace) && (
             <div className="mb-4" data-testid="sidebar-groups-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
                 <span>群组</span>
                 <button
                   type="button"
                   aria-label="新建协作群组"
                   onClick={() => void handleCreateGroup()}
-                  className="rounded px-1 text-[11px] hover:bg-muted hover:text-foreground"
+                  className="rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
                 >
                   +
                 </button>
@@ -1270,7 +1465,7 @@ export function WorkspaceApp() {
 
           {workflows.length > 0 && (
             <div className="mb-4" data-testid="sidebar-workflows-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+              <div className="flex items-center justify-between px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
                 <span>流程</span>
               </div>
               <div className="space-y-0.5">
@@ -1299,7 +1494,7 @@ export function WorkspaceApp() {
             </div>
           )}
 
-          <div className="px-3 pb-1.5 text-[11px] font-medium text-muted-foreground">
+          <div className="px-3 pb-1.5 text-xs font-semibold tracking-wide text-foreground/80">
             {activeProject ? `${activeProject.name} · 对话` : "最近对话"}
           </div>
           <div className="space-y-0.5">
@@ -1333,6 +1528,7 @@ export function WorkspaceApp() {
             handleSwitchSpace(sp);
           }}
           onCreateSpace={handleCreateSpace}
+          onOpenProfile={() => openProfile("profile")}
           onOpenSettings={(tab) => {
             setNavOpen(false);
             openSettings(tab ? { initialTab: tab } : undefined);
@@ -1376,14 +1572,14 @@ export function WorkspaceApp() {
                 {sidebar}
               </DialogContent>
             </Dialog>
-            <span className="text-sm font-semibold">Deep Agent</span>
+            <span className="text-lg font-bold tracking-tight text-foreground">Deep Agent</span>
             <button aria-label="新建对话" className="grid size-10 place-items-center rounded-lg hover:bg-muted"
               onClick={startNewConversation}>
               <MessageSquarePlus className="size-5" />
             </button>
           </header>
         )}
-        <div className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-muted/60 p-2 lg:rounded-[36px] lg:p-4">
+        <div className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-[#ebebeb] p-2 dark:bg-muted/60 lg:rounded-[36px] lg:p-4">
         {isDragging && (
           <div className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-neutral-400 bg-white/85 text-sm font-medium text-neutral-700 dark:bg-neutral-950/85 dark:text-neutral-200">
             释放文件以添加为附件
@@ -1395,6 +1591,10 @@ export function WorkspaceApp() {
             session={session}
             groupId={activeGroupId}
             onOpenDrawer={openGroupDrawer}
+            onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
+            onInspectRun={(runId) => {
+              void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
+            }}
             onSelectCitation={(citation, siblings) => {
               setGroupDrawerOpen(false);
               setWorkflowDrawer(null);
@@ -1489,9 +1689,17 @@ export function WorkspaceApp() {
                     <div className="mb-6 flex justify-center">
                       <FluidOrb size={92} color="#6366F1" />
                     </div>
-                    <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100">
-                      今天要推进哪项任务？
+                    <h1
+                      data-testid="home-greeting"
+                      className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100 sm:text-3xl"
+                    >
+                      {session?.displayName
+                        ? `${getTimeGreeting()}，${session.displayName}`
+                        : getTimeGreeting()}
                     </h1>
+                    <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 sm:text-base">
+                      今天要推进哪项任务？
+                    </p>
                   </div>
                   </MessageScrollerItem>
                 )}
@@ -1502,6 +1710,7 @@ export function WorkspaceApp() {
                     messageId={msg.node_id}
                     scrollAnchor={msg.role === "user" && msg.node_id === [...messages].reverse().find((item) => item.role === "user")?.node_id}
                   >
+                  <div className="group/message">
                   <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
                     {msg.role === "system" && msg.references ? (
                       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -1516,33 +1725,100 @@ export function WorkspaceApp() {
                           );
                         })}
                       </div>
-                    ) : msg.role === "user" ? (
-                      <div className="max-w-[80%] space-y-2 rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
-                        {msg.attachments.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {msg.attachments.map((a) =>
-                              a.content_type.startsWith("audio/") ? (
-                                <VoiceAttachment key={a.file_id} session={session!} attachment={a} />
-                              ) : (
-                                <Attachment key={a.file_id} size="xs" className="max-w-[min(220px,100%)]">
-                                  <AttachmentMedia>
-                                    <FileText />
-                                  </AttachmentMedia>
-                                  <AttachmentContent>
-                                    <AttachmentTitle>{a.filename}</AttachmentTitle>
-                                    <AttachmentDescription>
-                                      {a.content_type.split("/").pop()?.toUpperCase()} ·{" "}
-                                      {Math.max(1, Math.round(a.size_bytes / 1024))} KB
-                                    </AttachmentDescription>
-                                  </AttachmentContent>
-                                </Attachment>
-                              ),
-                            )}
+                    ) : msg.role === "user" ? (() => {
+                      const imageAtts = msg.attachments.filter((a) => isImageAttachment(a));
+                      const videoAtts = msg.attachments.filter((a) => !isImageAttachment(a) && isVideoAttachment(a));
+                      const audioAtts = msg.attachments.filter(
+                        (a) => !isImageAttachment(a) && !isVideoAttachment(a) && isAudioAttachment(a),
+                      );
+                      const otherAtts = msg.attachments.filter(
+                        (a) => !isImageAttachment(a) && !isVideoAttachment(a) && !isAudioAttachment(a),
+                      );
+                      const hasText = msg.content.trim().length > 0;
+                      const hasMedia = imageAtts.length > 0 || videoAtts.length > 0 || audioAtts.length > 0;
+                      const workflowIntent = parseWorkflowPromptIntent(msg.content);
+                      const isPureMedia = hasMedia && otherAtts.length === 0 && !hasText;
+                      if (isPureMedia) {
+                        return (
+                          <div
+                            className="flex max-w-[80%] flex-col items-end gap-1.5"
+                            data-voice-bubble={audioAtts.length > 0 ? "true" : undefined}
+                            data-media-bubble="true"
+                          >
+                            {imageAtts.map((a) => (
+                              <ImageAttachment key={a.file_id} session={session!} attachment={a} />
+                            ))}
+                            {videoAtts.map((a) => (
+                              <VideoAttachment key={a.file_id} session={session!} attachment={a} />
+                            ))}
+                            {audioAtts.map((a) => (
+                              <VoiceAttachment
+                                key={a.file_id}
+                                session={session!}
+                                attachment={a}
+                                size="md"
+                                accent="#129bf2"
+                              />
+                            ))}
                           </div>
-                        )}
-                        <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
-                      </div>
-                    ) : (
+                        );
+                      }
+                      const renderedOtherAtts = otherAtts.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {otherAtts.map((a) => (
+                            <Attachment key={a.file_id} size="xs" className="max-w-[min(220px,100%)]">
+                              <AttachmentMedia>
+                                <FileText />
+                              </AttachmentMedia>
+                              <AttachmentContent>
+                                <AttachmentTitle>{a.filename}</AttachmentTitle>
+                                <AttachmentDescription>
+                                  {a.content_type.split("/").pop()?.toUpperCase()} ·{" "}
+                                  {Math.max(1, Math.round(a.size_bytes / 1024))} KB
+                                </AttachmentDescription>
+                              </AttachmentContent>
+                            </Attachment>
+                          ))}
+                        </div>
+                      );
+                      return (
+                        <div className="flex max-w-[80%] flex-col items-end gap-1.5">
+                          {hasMedia && (
+                            <div className="flex flex-col items-end gap-1.5">
+                              {imageAtts.map((a) => (
+                                <ImageAttachment key={a.file_id} session={session!} attachment={a} />
+                              ))}
+                              {videoAtts.map((a) => (
+                                <VideoAttachment key={a.file_id} session={session!} attachment={a} />
+                              ))}
+                              {audioAtts.map((a) => (
+                                <VoiceAttachment
+                                  key={a.file_id}
+                                  session={session!}
+                                  attachment={a}
+                                  size="md"
+                                  accent="#129bf2"
+                                />
+                              ))}
+                            </div>
+                          )}
+                          {workflowIntent ? (
+                            <WorkflowPromptBlock body={workflowIntent.body}>
+                              {renderedOtherAtts}
+                            </WorkflowPromptBlock>
+                          ) : (
+                            (hasText || otherAtts.length > 0) && (
+                              <div className="space-y-2 rounded-[20px] bg-[#129bf2] px-4 py-2 text-sm leading-relaxed text-white dark:bg-[#0ea5e9] dark:text-white">
+                                {renderedOtherAtts}
+                                {hasText && (
+                                  <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
+                                )}
+                              </div>
+                            )
+                          )}
+                        </div>
+                      );
+                    })() : (
                       <div className="space-y-3">
                         {msg.run_id && session && (
                           <RunTrace
@@ -1607,59 +1883,33 @@ export function WorkspaceApp() {
                   </div>
                   {msg.role !== "system" && (() => {
                     const ts = formatMessageTimestamp(msg.created_at);
-                    const totalTokens =
-                      msg.usage?.total_tokens ??
-                      ((msg.usage?.input_tokens ?? 0) + (msg.usage?.output_tokens ?? 0) || null);
-                    const tokenTitle = msg.usage
-                      ? [
-                          msg.usage.input_tokens ? `输入 ${msg.usage.input_tokens.toLocaleString()}` : "",
-                          msg.usage.output_tokens ? `输出 ${msg.usage.output_tokens.toLocaleString()}` : "",
-                          msg.usage.reasoning_tokens ? `思考 ${msg.usage.reasoning_tokens.toLocaleString()}` : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")
-                      : "";
                     return (
-                      <div
-                        className={
-                          msg.role === "user"
-                            ? "flex items-center justify-end gap-1.5"
-                            : "flex flex-wrap items-center gap-1.5"
+                      <MessageActionBar
+                        msg={msg}
+                        timestamp={ts}
+                        onFork={(nodeId) => void fork(nodeId)}
+                        onInspectExecution={
+                          session
+                            ? (target) => {
+                                if (!target.run_id) return;
+                                void modal.open(ExecutionDetailModal, {
+                                  session,
+                                  runId: target.run_id,
+                                  durationMs: target.duration_ms,
+                                });
+                              }
+                            : undefined
                         }
-                      >
-                        <div className="flex items-center gap-0.5">
-                          {msg.content && <CopyMessageButton text={msg.content} />}
-                          <button
-                            type="button"
-                            title="从这里创建分支"
-                            aria-label="从这里创建分支"
-                            onClick={() => void fork(msg.node_id)}
-                            className="rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                          >
-                            <GitBranch className="size-4" />
-                          </button>
-                        </div>
-                        {ts.label && (
-                          <time
-                            dateTime={msg.created_at}
-                            title={ts.full}
-                            className="text-sm leading-4 tabular-nums text-muted-foreground"
-                          >
-                            {ts.label}
-                          </time>
-                        )}
-                        {msg.role === "assistant" && totalTokens != null && totalTokens > 0 && (
-                          <span
-                            title={tokenTitle || undefined}
-                            data-testid="message-token-usage"
-                            className="text-sm leading-4 tabular-nums text-muted-foreground"
-                          >
-                            · {formatTokenCount(totalTokens)}
-                          </span>
-                        )}
-                      </div>
+                        onShowInfo={(target) => {
+                          void modal.open(MessageInfoModal, {
+                            msg: target,
+                            fullTimestamp: ts.full,
+                          });
+                        }}
+                      />
                     );
                   })()}
+                  </div>
                   </MessageScrollerItem>
                 ))}
 
@@ -1770,9 +2020,9 @@ export function WorkspaceApp() {
               </MessageScroller>
             </MessageScrollerProvider>
 
-            {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox */}
-            <div className="px-1 pb-[max(env(safe-area-inset-bottom),0.5rem)] pt-2 sm:px-4 sm:pb-6" onPaste={handlePaste}>
-              <div className="mx-auto w-[560px] max-w-full">
+            {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox (unified 1000px width) */}
+            <div className="px-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-1 sm:px-6" onPaste={handlePaste}>
+              <div className="mx-auto w-full max-w-[1000px]">
                 <AttachmentTray
                   attachments={attachments}
                   onRemove={removeAttachment}
@@ -1856,11 +2106,21 @@ export function WorkspaceApp() {
                   className="mx-auto"
                   value={promptInput}
                   onValueChange={setPromptInput}
+                  modeBadge={
+                    workflowComposeMode ? (
+                      <WorkflowComposeBanner onExit={() => setWorkflowComposeMode(false)} />
+                    ) : undefined
+                  }
                   onSubmit={async (prompt, effort) => {
+                    const finalPrompt =
+                      workflowComposeMode && !parseWorkflowPromptIntent(prompt)
+                        ? `${WORKFLOW_INTENT_PREFIX}${prompt}`
+                        : prompt;
                     setSending(true);
                     setSendError(null);
                     try {
-                      await handleSend(prompt, effort);
+                      await handleSend(finalPrompt, effort);
+                      if (workflowComposeMode) setWorkflowComposeMode(false);
                     } catch {
                       setPromptInput(prompt);
                       setSendError("未能确认任务已提交，请检查对话后再试。");
@@ -1872,26 +2132,30 @@ export function WorkspaceApp() {
                   onStop={() => {
                     if (session && activeRunId) void sendRunCommand(session, activeRunId, "cancel");
                   }}
-                  placeholder="输入任务或添加文件"
+                  placeholder={workflowComposeMode ? "描述触发条件、执行步骤和预期产出…" : "输入任务或添加文件"}
                   hint="长按选择思考深度"
                   actions={
                     <div className="flex w-full min-w-0 items-center gap-1">
-                      <VoiceRecorderButton
-                        disabled={!session}
-                        onRecorded={(file) => void uploadSingleFile(file)}
-                      />
-                      <AttachmentMenuButton
-                        onSelectLocalFiles={handleFilesSelected}
-                        onOpenLibrary={() => void handleOpenLibraryPicker()}
-                        onOpenKnowledge={() => void pickKnowledge()}
-                        globalMemoryEnabled={globalMemoryEnabled}
-                        onToggleGlobalMemory={(next) => void handleToggleGlobalMemory(next)}
-                        permissionMode={permissionMode}
-                        onTogglePermissionMode={setPermissionMode}
-                        disabled={!session}
-                      />
                       <ModelPicker models={pickerModels} value={selectedModelId} onChange={setSelectedModelId} />
                     </div>
+                  }
+                  voiceAction={
+                    <VoiceRecorderButton
+                      disabled={!session}
+                      onRecorded={(file) => void uploadSingleFile(file)}
+                    />
+                  }
+                  plusAction={
+                    <AttachmentMenuButton
+                      onSelectLocalFiles={handleFilesSelected}
+                      onOpenLibrary={() => void handleOpenLibraryPicker()}
+                      onOpenKnowledge={() => void pickKnowledge()}
+                      globalMemoryEnabled={globalMemoryEnabled}
+                      onToggleGlobalMemory={(next) => void handleToggleGlobalMemory(next)}
+                      permissionMode={permissionMode}
+                      onTogglePermissionMode={setPermissionMode}
+                      disabled={!session}
+                    />
                   }
                 />
               </div>
@@ -1972,8 +2236,7 @@ export function WorkspaceApp() {
             : undefined
         }
         onCreateWorkflowPrompt={() => {
-          setActiveView("chat");
-          setPromptInput("帮我创建一个自动化工作流：");
+          enterWorkflowComposeMode();
         }}
         onOpenLibrary={() => setActiveView("library")}
         onOpenSettings={() => openSettings()}

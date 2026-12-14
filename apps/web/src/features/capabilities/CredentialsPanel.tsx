@@ -7,7 +7,13 @@ import React, { useState } from "react";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { type AuthSession, type CredentialItem, credentialsApi } from "@/lib/api";
 
-export function CredentialsPanel({ session }: { session: AuthSession | null }) {
+export function CredentialsPanel({
+  session,
+  scopeFilter = "all",
+}: {
+  session: AuthSession | null;
+  scopeFilter?: "personal" | "all";
+}) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [scope, setScope] = useState<CredentialItem["scope"]>("personal");
@@ -18,11 +24,14 @@ export function CredentialsPanel({ session }: { session: AuthSession | null }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const { data: creds = [], isLoading, refetch } = useQuery({
+  const { data: allCreds = [], isLoading, refetch } = useQuery({
     queryKey: ["credentials", session?.tenantId],
     queryFn: () => credentialsApi(session!).list(),
     enabled: !!session,
   });
+
+  const creds = scopeFilter === "personal" ? allCreds.filter((c) => c.scope === "personal") : allCreds;
+  const effectiveScope: CredentialItem["scope"] = scopeFilter === "personal" ? "personal" : scope;
 
   if (!session) return <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>;
 
@@ -36,7 +45,7 @@ export function CredentialsPanel({ session }: { session: AuthSession | null }) {
       await credentialsApi(session).create({
         name: name.trim(),
         credential_type: credType,
-        scope,
+        scope: effectiveScope,
         secret_payload: { [keyName]: secretValue.trim() },
       });
       setCreating(false);
@@ -102,7 +111,7 @@ export function CredentialsPanel({ session }: { session: AuthSession | null }) {
 
       {creating && (
         <form onSubmit={handleCreate} className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className={`grid grid-cols-1 gap-2 ${scopeFilter === "personal" ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
             <input
               required
               value={name}
@@ -120,15 +129,17 @@ export function CredentialsPanel({ session }: { session: AuthSession | null }) {
                 { value: "service_account", label: "服务账号" },
               ]}
             />
-            <SelectMenu
-              ariaLabel="凭证范围"
-              value={scope}
-              onChange={(v) => setScope(v as CredentialItem["scope"])}
-              options={[
-                { value: "personal", label: "个人" },
-                { value: "organization", label: "组织" },
-              ]}
-            />
+            {scopeFilter !== "personal" && (
+              <SelectMenu
+                ariaLabel="凭证范围"
+                value={scope}
+                onChange={(v) => setScope(v as CredentialItem["scope"])}
+                options={[
+                  { value: "personal", label: "个人" },
+                  { value: "organization", label: "组织" },
+                ]}
+              />
+            )}
           </div>
           <div className="flex items-center gap-2">
             <input

@@ -1721,6 +1721,17 @@ export function fetchTenantMembers(session: AuthSession): Promise<TenantMemberIt
   return jsonRequest<TenantMemberItem[]>(`${API_BASE}/tenants/members`, { headers: authHeaders(session) });
 }
 
+export function updateProfile(
+  session: AuthSession,
+  body: { display_name: string },
+): Promise<{ principal_id: string; email: string; display_name: string }> {
+  return jsonRequest<{ principal_id: string; email: string; display_name: string }>(`${API_BASE}/me`, {
+    method: "PATCH",
+    headers: { ...authHeaders(session), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export interface GroupItem {
   group_id: string;
   tenant_id: string;
@@ -1768,6 +1779,40 @@ export interface GroupAgentItem {
   updated_at: string;
 }
 
+export interface GroupReactionReactor {
+  kind: "user" | "agent";
+  id: string;
+  name: string;
+}
+
+export interface GroupReactionSummary {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+  reactors: GroupReactionReactor[];
+}
+
+export interface GroupRolePreset {
+  role_id: string;
+  name: string;
+  role_description: string;
+}
+
+export interface GroupTeamPreset {
+  team_id: string;
+  name: string;
+  role_ids: string[];
+  role_names: string[];
+  default_role_id: string;
+  default_role_name: string;
+  goal: string;
+}
+
+export interface GroupPresetsResponse {
+  roles: GroupRolePreset[];
+  teams: GroupTeamPreset[];
+}
+
 export interface GroupMessageItem {
   node_id: string;
   branch_id: string;
@@ -1783,6 +1828,33 @@ export interface GroupMessageItem {
   reply_to_node_id: string | null;
   mentions: string[];
   proactive: boolean;
+  reactions?: GroupReactionSummary[];
+}
+
+export type GroupTaskStatus =
+  | "RUNNING"
+  | "WAITING_APPROVAL"
+  | "WAITING_INPUT"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED";
+
+export interface GroupTaskItem {
+  task_id: string;
+  group_id: string;
+  trigger_message_id: string | null;
+  initiator_principal_id: string;
+  owner_agent_id: string | null;
+  parent_task_id: string | null;
+  status: GroupTaskStatus;
+  round_count: number;
+  delegation_depth: number;
+  max_rounds: number;
+  max_depth: number;
+  run_id: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface GroupDetailResponse {
@@ -1797,6 +1869,12 @@ export function groupsApi(session: AuthSession) {
   return {
     list: (includeArchived = false) =>
       jsonRequest<GroupItem[]>(includeArchived ? `${root}?include_archived=true` : root, { headers }),
+    presets: () => jsonRequest<GroupPresetsResponse>(`${root}/presets`, { headers }),
+    applyTeamPreset: (groupId: string, teamId: string) =>
+      jsonRequest<GroupAgentItem[]>(`${root}/${groupId}/presets/${encodeURIComponent(teamId)}`, {
+        method: "POST",
+        headers,
+      }),
     create: (body: { name: string; description?: string; member_principal_ids?: string[]; knowledge_space_ids?: string[] }) =>
       jsonRequest<GroupItem>(root, {
         method: "POST",
@@ -1854,6 +1932,29 @@ export function groupsApi(session: AuthSession) {
     removeAgent: (groupId: string, agentId: string) =>
       jsonRequest<void>(`${root}/${groupId}/agents/${agentId}`, { method: "DELETE", headers }),
     messages: (groupId: string) => jsonRequest<GroupMessageItem[]>(`${root}/${groupId}/messages`, { headers }),
+    tasks: (groupId: string, limit = 80) =>
+      jsonRequest<GroupTaskItem[]>(`${root}/${groupId}/tasks?limit=${limit}`, { headers }),
+    stopTasks: (groupId: string) =>
+      jsonRequest<GroupTaskItem[]>(`${root}/${groupId}/tasks/stop`, {
+        method: "POST",
+        headers,
+      }),
+    reactMessage: (
+      groupId: string,
+      nodeId: string,
+      emoji: string,
+      action: "add" | "remove" | "toggle" = "toggle",
+    ) =>
+      jsonRequest<{
+        node_id: string;
+        emoji: string;
+        action: "add" | "remove";
+        reactions: GroupReactionSummary[];
+      }>(`${root}/${groupId}/messages/${encodeURIComponent(nodeId)}/reactions`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ emoji, action }),
+      }),
     postMessage: (
       groupId: string,
       body: { content: string; reply_to_node_id?: string | null; attachment_ids?: string[]; trigger_agents?: boolean },
@@ -1862,6 +1963,12 @@ export function groupsApi(session: AuthSession) {
         message: GroupMessageItem;
         routing_mode: string;
         triggered_agent_ids: string[];
+        tasks?: Array<{
+          task_id: string;
+          owner_agent_id: string | null;
+          status: string;
+          error_message?: string | null;
+        }>;
         replies: GroupMessageItem[];
       }>(`${root}/${groupId}/messages`, {
         method: "POST",
@@ -1869,4 +1976,56 @@ export function groupsApi(session: AuthSession) {
         body: JSON.stringify(body),
       }),
   };
+}
+
+export function subscribeGroupEvents(
+  session: AuthSession,
+  groupId: string,
+  onEvent: (event: { type: string; group_id: string; node_id?: string; emoji?: string }) => void,
+  signal: AbortSignal,
+): void {
+  const url = `${API_BASE}/groups/${encodeURIComponent(groupId)}/events`;
+  void (async () => {
+    try {
+      const resp = await fetch(url, {
+        method: "GET",
+        headers: { ...authHeaders(session), Accept: "text/event-stream" },
+        signal,
+      });
+      if (!resp.ok || !resp.body) return;
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() ?? "";
+        for (const chunk of chunks) {
+          const dataLine = chunk
+            .split("\n")
+            .find((line) => line.startsWith("data:"));
+          if (!dataLine) continue;
+          const raw = dataLine.slice(5).trim();
+          if (!raw) continue;
+          try {
+            const parsed = JSON.parse(raw) as { type?: string; group_id?: string; node_id?: string; emoji?: string };
+            if (parsed.type) {
+              onEvent({
+                type: parsed.type,
+                group_id: parsed.group_id ?? groupId,
+                node_id: parsed.node_id,
+                emoji: parsed.emoji,
+              });
+            }
+          } catch {
+            // Ignore malformed keepalive frames.
+          }
+        }
+      }
+    } catch {
+      // Aborted or disconnected; polling continues as fallback.
+    }
+  })();
 }

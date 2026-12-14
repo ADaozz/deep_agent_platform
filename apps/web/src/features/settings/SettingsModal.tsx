@@ -67,7 +67,7 @@ export function SettingsModal({
     settings.defaultPermissionMode === DEFAULT_USER_SETTINGS.defaultPermissionMode;
 
   return (
-    <div className="space-y-4" data-testid="settings-modal">
+    <div className="min-w-0 w-full space-y-4" data-testid="settings-modal">
       <div className="flex items-center gap-2 pr-8">
         <Settings className="size-4 text-muted-foreground" />
         <h2 className="text-base font-semibold">设置</h2>
@@ -76,7 +76,7 @@ export function SettingsModal({
       <div
         role="tablist"
         aria-label="设置分组"
-        className="grid grid-cols-2 gap-1 rounded-xl bg-muted p-1 text-xs font-medium sm:grid-cols-4"
+        className="grid grid-cols-2 gap-1 rounded-xl bg-black/[0.06] p-1 text-xs font-medium dark:bg-muted sm:grid-cols-4"
       >
         {TABS.map(({ id, label, icon: Icon }) => (
           <button
@@ -222,7 +222,7 @@ export function SettingsModal({
 
       {tab === "extensions" && (
         <div role="tabpanel" className="space-y-3">
-          <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+          <div className="inline-flex rounded-lg bg-black/[0.06] p-0.5 text-xs dark:bg-muted">
             <button
               type="button"
               aria-pressed={extTab === "skills"}
@@ -254,7 +254,7 @@ export function SettingsModal({
 
       {tab === "advanced" && (
         <div role="tabpanel" className="space-y-3">
-          <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+          <div className="inline-flex rounded-lg bg-black/[0.06] p-0.5 text-xs dark:bg-muted">
             <button
               type="button"
               aria-pressed={advTab === "models"}

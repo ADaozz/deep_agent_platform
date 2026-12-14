@@ -141,6 +141,9 @@ describe("GroupChatView (Dots-style IM layout)", () => {
       if (url.endsWith("/groups/grp_1/messages")) {
         return new Response(JSON.stringify(MESSAGES), { status: 200 });
       }
+      if (url.includes("/groups/grp_1/tasks")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
       return new Response("{}", { status: 404 });
     });
 
@@ -172,5 +175,376 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     expect(screen.getByText("测试官")).toBeInTheDocument();
     fireEvent.click(screen.getByText("测试官"));
     expect((input as HTMLTextAreaElement).value).toBe("@测试官 ");
+  });
+
+  it("supports floating hover actions, emoji reactions toggle, and inline quote jump highlight", async () => {
+    const msgsWithQuoteAndReaction: GroupMessageItem[] = [
+      {
+        ...MESSAGES[0],
+        reactions: [
+          {
+            emoji: "👍",
+            count: 2,
+            reacted_by_me: true,
+            reactors: [
+              { kind: "user", id: "usr_alice", name: "Alice" },
+              { kind: "agent", id: "gag_arch", name: "架构师" },
+            ],
+          },
+        ],
+      },
+      {
+        ...MESSAGES[1],
+        reply_to_node_id: "m1",
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(msgsWithQuoteAndReaction), { status: 200 });
+      }
+      if (url.includes("/messages/m1/reactions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            node_id: "m1",
+            emoji: "👍",
+            action: "remove",
+            reactions: [
+              {
+                emoji: "👍",
+                count: 1,
+                reacted_by_me: false,
+                reactors: [{ kind: "agent", id: "gag_arch", name: "架构师" }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("group-reactions-m1")).toBeInTheDocument();
+    });
+
+    // Reaction pill displays aggregated count & toggles on click
+    const rxPill = screen.getByRole("button", { name: /👍 2/ });
+    expect(rxPill).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(rxPill);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /👍 1/ })).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // Floating action bar opens emoji picker & composer quote preview
+    const m2Actions = screen.getByTestId("group-msg-actions-m2");
+    fireEvent.click(m2Actions.querySelector('button[aria-label="表情回应"]')!);
+    expect(screen.getByTestId("group-emoji-picker")).toBeInTheDocument();
+
+    fireEvent.click(m2Actions.querySelector('button[aria-label="引用回复"]')!);
+    expect(screen.getByTestId("group-composer-reply-preview")).toHaveTextContent("架构师");
+
+    // Clicking quote block inside m2 highlights original message m1
+    fireEvent.click(screen.getByTestId("group-quote-m2"));
+    expect(screen.getByTestId("group-msg-m1")).toHaveAttribute("data-highlighted", "true");
+
+    // Self bubble uses sky blue with white text, and @Mention opens inline info popover
+    expect(screen.getByTestId("group-bubble-m1")).toHaveClass("bg-[#129bf2]", "text-white");
+    expect(screen.getByTestId("group-bubble-m2")).toHaveClass("bg-[#f6f6f7]");
+    const mentionBtn = screen.getByRole("button", { name: "@架构师" });
+    expect(mentionBtn).toHaveAttribute("data-mention-kind", "member");
+    fireEvent.click(mentionBtn);
+    expect(screen.getByTestId("group-mention-info-popover")).toHaveTextContent("评审系统架构");
+
+    // Count=1 reaction hides numeric "1" while keeping aria-label
+    const singleRx = screen.getByRole("button", { name: /👍 1/ });
+    expect(singleRx.textContent).toBe("👍");
+  });
+
+  it("removes '成员与配置' button, lets stacked avatars open drawer, assigns distinct Agent avatar colors, and collapses >3 reactions", async () => {
+    const onOpenDrawer = vi.fn();
+    const richMessages: GroupMessageItem[] = [
+      {
+        ...MESSAGES[0],
+        content: "@架构师 @团队 @全体 请确认发布状态",
+        reactions: [
+          { emoji: "❤️", count: 1, reacted_by_me: true, reactors: [{ kind: "user", id: "usr_alice", name: "Alice" }] },
+          { emoji: "👍", count: 2, reacted_by_me: false, reactors: [{ kind: "agent", id: "gag_arch", name: "架构师" }, { kind: "user", id: "usr_bob", name: "Bob" }] },
+          { emoji: "😂", count: 1, reacted_by_me: false, reactors: [{ kind: "agent", id: "gag_qa", name: "测试官" }] },
+          { emoji: "✅", count: 1, reacted_by_me: false, reactors: [{ kind: "user", id: "usr_bob", name: "Bob" }] },
+        ],
+      },
+      MESSAGES[1],
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(richMessages), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={onOpenDrawer}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("group-members-trigger")).toBeInTheDocument();
+    });
+
+    // Old "成员与配置" button is removed; stacked avatars button triggers drawer
+    expect(screen.queryByRole("button", { name: "群组管理" })).not.toBeInTheDocument();
+    const membersBtn = screen.getByTestId("group-members-trigger");
+    fireEvent.click(membersBtn);
+    expect(onOpenDrawer).toHaveBeenCalledTimes(1);
+
+    // Distinct agent tones in header stacked avatars
+    const agentAvatars = membersBtn.querySelectorAll("[data-agent-tone]");
+    expect(agentAvatars.length).toBe(2);
+    expect(agentAvatars[0].getAttribute("data-agent-tone")).not.toBe(
+      agentAvatars[1].getAttribute("data-agent-tone"),
+    );
+
+    // Semantic @mention kinds: member / team / all
+    expect(screen.getByRole("button", { name: "@架构师" })).toHaveAttribute("data-mention-kind", "member");
+    expect(screen.getByRole("button", { name: "@团队" })).toHaveAttribute("data-mention-kind", "team");
+    expect(screen.getByRole("button", { name: "@全体" })).toHaveAttribute("data-mention-kind", "all");
+
+    // >3 reactions collapse into +1 overflow pill
+    expect(screen.getByRole("button", { name: "还有 1 种表情回应" })).toHaveTextContent("+1");
+
+    // Permission-differentiated actions: self has direct Copy button, Agent has More menu
+    const m1Actions = screen.getByTestId("group-msg-actions-m1");
+    expect(m1Actions.querySelector('button[aria-label="复制消息"]')).toBeInTheDocument();
+    expect(m1Actions.querySelector('button[aria-label="更多操作"]')).not.toBeInTheDocument();
+
+    const m2Actions = screen.getByTestId("group-msg-actions-m2");
+    expect(m2Actions.querySelector('button[aria-label="更多操作"]')).toBeInTheDocument();
+
+    // Quick emoji capsule has Dot's 6 emojis + More panel
+    fireEvent.click(m2Actions.querySelector('button[aria-label="表情回应"]')!);
+    const picker = screen.getByTestId("group-emoji-picker");
+    for (const emoji of ["❤️", "👍", "👎", "‼️", "😂", "✅"]) {
+      expect(picker.querySelector(`button[aria-label="回应 ${emoji}"]`)).toBeInTheDocument();
+    }
+    fireEvent.click(picker.querySelector('button[aria-label="更多表情"]')!);
+    expect(screen.getByTestId("group-emoji-panel")).toBeInTheDocument();
+  });
+
+  it("shows floating execution status bubble, non-blocking stop button, centered sticky title, and GroupActivityPanel", async () => {
+    const stopSpy = vi.fn();
+    const tasks = [
+      {
+        task_id: "gtk_run_1",
+        group_id: "grp_1",
+        trigger_message_id: "m1",
+        initiator_principal_id: "usr_alice",
+        owner_agent_id: "gag_arch",
+        parent_task_id: null,
+        status: "RUNNING",
+        round_count: 1,
+        delegation_depth: 0,
+        max_rounds: 4,
+        max_depth: 2,
+        run_id: null,
+        error_message: null,
+        created_at: "2026-12-14T02:05:00Z",
+        updated_at: "2026-12-14T02:05:05Z",
+      },
+      {
+        task_id: "gtk_run_2",
+        group_id: "grp_1",
+        trigger_message_id: "m1",
+        initiator_principal_id: "usr_alice",
+        owner_agent_id: "gag_qa",
+        parent_task_id: null,
+        status: "WAITING_APPROVAL",
+        round_count: 1,
+        delegation_depth: 0,
+        max_rounds: 4,
+        max_depth: 2,
+        run_id: null,
+        error_message: null,
+        created_at: "2026-12-14T02:05:01Z",
+        updated_at: "2026-12-14T02:05:06Z",
+      },
+      {
+        task_id: "gtk_done_removed",
+        group_id: "grp_1",
+        trigger_message_id: "m1",
+        initiator_principal_id: "usr_alice",
+        owner_agent_id: null,
+        parent_task_id: null,
+        status: "COMPLETED",
+        round_count: 1,
+        delegation_depth: 0,
+        max_rounds: 4,
+        max_depth: 2,
+        run_id: null,
+        error_message: null,
+        created_at: "2026-12-12T08:00:00Z",
+        updated_at: "2026-12-12T08:01:00Z",
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify(MESSAGES), { status: 200 });
+      }
+      if (url.includes("/groups/grp_1/tasks/stop") && init?.method === "POST") {
+        stopSpy();
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/groups/grp_1/tasks")) {
+        return new Response(JSON.stringify(tasks), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Floating status bubble shows "2 个 Agent 执行中"
+    await waitFor(() => {
+      expect(screen.getByTestId("group-status-bubble")).toHaveTextContent("2 个 Agent 执行中");
+    });
+
+    // Pill composer shows circular Stop button while text input stays enabled
+    const textarea = screen.getByPlaceholderText(/发送群组消息/) as HTMLTextAreaElement;
+    expect(textarea).not.toBeDisabled();
+    fireEvent.change(textarea, { target: { value: "补充一个约束条件" } });
+    expect(screen.getByRole("button", { name: "追加发送消息" })).toBeInTheDocument();
+
+    const stopBtn = screen.getByTestId("group-stop-button");
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Group chat does not expose reasoning effort toggle
+    expect(screen.queryByTestId("group-effort-toggle")).not.toBeInTheDocument();
+
+    // Centered sticky title toggles right-side GroupActivityPanel
+    fireEvent.click(screen.getByTestId("group-title-activity-trigger"));
+    const panel = screen.getByTestId("group-activity-panel");
+    expect(panel).toBeInTheDocument();
+    expect(screen.getByTestId("group-activity-active-count")).toHaveTextContent("2 个执行中");
+    // Removed Agent's historical activity is preserved
+    expect(screen.getByTestId("group-activity-item-gtk_done_removed")).toHaveTextContent("已移出");
+
+    // Filter bar is collapsed by default and opens on click
+    expect(screen.queryByTestId("group-activity-filters")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("group-activity-filter-toggle"));
+    expect(screen.getByTestId("group-activity-filters")).toBeInTheDocument();
+
+    // Clicking an activity item closes panel and highlights target message
+    fireEvent.click(screen.getByTestId("group-activity-item-gtk_run_1"));
+    expect(screen.queryByTestId("group-activity-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("group-msg-m1")).toHaveAttribute("data-highlighted", "true");
+  });
+
+  it("renders user voice messages directly as Rare UI VoiceNote bubbles", async () => {
+    const voiceMsg: GroupMessageItem = {
+      ...MESSAGES[0],
+      node_id: "m_voice",
+      content: "",
+      attachments: [
+        {
+          file_id: "file_voice_1",
+          filename: "voice-8s-1700000000.webm",
+          content_type: "audio/webm",
+          size_bytes: 12345,
+        },
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/groups/grp_1")) {
+        return new Response(JSON.stringify(DETAIL), { status: 200 });
+      }
+      if (url.endsWith("/groups/grp_1/messages")) {
+        return new Response(JSON.stringify([voiceMsg]), { status: 200 });
+      }
+      if (url.includes("/groups/grp_1/tasks")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/files/file_voice_1/content")) {
+        return new Response(new Blob(["fake-audio"], { type: "audio/webm" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createObjectURL = vi.fn(() => "blob:voice-1");
+    URL.createObjectURL = createObjectURL;
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { unmount } = render(
+        <QueryClientProvider client={qc}>
+          <GroupChatView
+            session={SESSION}
+            groupId="grp_1"
+            onOpenDrawer={vi.fn()}
+            onSelectCitation={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("group-bubble-m_voice")).toHaveAttribute("data-voice-bubble", "true");
+      });
+      await waitFor(() => {
+        expect(createObjectURL).toHaveBeenCalled();
+      });
+      unmount();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 });

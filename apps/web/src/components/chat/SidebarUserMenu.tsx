@@ -10,10 +10,12 @@ import {
   Plus,
   Settings,
   SlidersHorizontal,
+  UserRound,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { UserAvatar } from "@/components/ui/user-avatar";
 import type { SettingsTab } from "@/features/settings/SettingsModal";
 import type { AuthSession, TenantSpace } from "@/lib/api";
 
@@ -22,19 +24,10 @@ export interface SidebarUserMenuProps {
   spaceLabel?: string;
   onSwitchSpace?: (space: TenantSpace) => void;
   onCreateSpace?: (name: string) => Promise<void> | void;
+  onOpenProfile?: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onOpenAbout: () => void;
   onLogout?: () => void;
-}
-
-function getInitials(displayName: string): string {
-  const cleaned = displayName.trim();
-  if (!cleaned) return "U";
-  const parts = cleaned.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
 }
 
 function formatSpaceDisplayName(space: TenantSpace, index: number): string {
@@ -49,6 +42,7 @@ export function SidebarUserMenu({
   spaceLabel,
   onSwitchSpace,
   onCreateSpace,
+  onOpenProfile,
   onOpenSettings,
   onOpenAbout,
   onLogout,
@@ -72,7 +66,7 @@ export function SidebarUserMenu({
       : "个人空间");
 
   const displayName = session?.displayName ?? "正在连接...";
-  const initials = getInitials(session?.displayName ?? "U");
+  const avatarName = session?.displayName ?? "U";
   const email = session?.email ?? "未连接邮箱";
 
   const closeAll = useCallback(() => {
@@ -196,9 +190,12 @@ export function SidebarUserMenu({
               }`}
             >
               {isPersonal ? (
-                <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-[#c24136] text-[10px] font-semibold text-white">
-                  {initials}
-                </span>
+                <UserAvatar
+                  name={avatarName}
+                  principalId={session?.principalId}
+                  isCurrentUser
+                  size="xs"
+                />
               ) : (
                 <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-neutral-700 text-white dark:bg-neutral-600">
                   <Building2 className="size-3.5" />
@@ -285,9 +282,12 @@ export function SidebarUserMenu({
                 : "hover:bg-neutral-100 dark:hover:bg-white/10"
             }`}
           >
-            <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-[#c24136] text-[11px] font-semibold text-white">
-              {initials}
-            </span>
+            <UserAvatar
+              name={avatarName}
+              principalId={session?.principalId}
+              isCurrentUser
+              size="sm"
+            />
             <span className="min-w-0 flex-1 leading-tight">
               <span className="block truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100">
                 {displayName}
@@ -311,6 +311,20 @@ export function SidebarUserMenu({
         <div className="my-1.5 border-t border-neutral-200/80 dark:border-white/10" />
 
         <div className="space-y-0.5">
+          {onOpenProfile && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeAll();
+                onOpenProfile();
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-neutral-800 transition-colors hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-white/10"
+            >
+              <UserRound className="size-4 shrink-0 text-neutral-500 dark:text-neutral-300" />
+              <span>个人信息</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -386,9 +400,12 @@ export function SidebarUserMenu({
             : "hover:bg-neutral-200/60 dark:hover:bg-neutral-800/75"
         }`}
       >
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[#c24136] text-xs font-semibold tracking-tight text-white">
-          {initials}
-        </span>
+        <UserAvatar
+          name={avatarName}
+          principalId={session?.principalId}
+          isCurrentUser
+          size="md"
+        />
         <span className="min-w-0 flex-1 leading-tight">
           <span className="block truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100">
             {displayName}

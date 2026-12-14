@@ -17,7 +17,7 @@ import {
   AttachmentTitle,
 } from "@/components/ui/attachment";
 import { Switch } from "@/components/ui/switch";
-import { AlertCircle, BookOpen, Brain, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, Loader2, Paperclip, Plus, RotateCcw, ShieldCheck, Upload, X } from "lucide-react";
+import { AlertCircle, BookOpen, Brain, FileSpreadsheet, FileText, Film, FolderOpen, Image as ImageIcon, Loader2, Music, Paperclip, Plus, RotateCcw, ShieldCheck, Upload, X } from "lucide-react";
 import React, { useRef, useState } from "react";
 
 import type { ComposerAttachment } from "@/lib/store";
@@ -28,12 +28,20 @@ function fileExtensionLabel(filename: string, contentType: string): string {
     return filename.slice(dot + 1).toUpperCase().slice(0, 6);
   }
   if (contentType.startsWith("image/")) return "IMG";
+  if (contentType.startsWith("video/")) return "VID";
+  if (contentType.startsWith("audio/")) return "AUD";
   return "FILE";
 }
 
 function FileTypeIcon({ filename, contentType }: { filename: string; contentType: string }) {
   const lower = filename.toLowerCase();
   if (contentType.startsWith("image/")) return <ImageIcon className="size-4 text-sky-600" />;
+  if (contentType.startsWith("video/") || /\.(mp4|mov|m4v|mkv|avi|ogv)$/.test(lower)) {
+    return <Film className="size-4 text-violet-600 dark:text-violet-400" />;
+  }
+  if (contentType.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|aac|opus|webm)$/.test(lower)) {
+    return <Music className="size-4 text-amber-600 dark:text-amber-400" />;
+  }
   if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv")) {
     return <FileSpreadsheet className="size-4 text-emerald-600" />;
   }
@@ -143,21 +151,32 @@ export function AttachmentMenuButton({
           setOpen(false);
         }}
       />
-      <button
-        type="button"
-        aria-label="添加附件"
-        aria-expanded={open}
-        aria-haspopup="menu"
-        disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
-        className="flex size-8 items-center justify-center rounded-full border border-neutral-200 bg-white text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-40 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-300 dark:hover:bg-neutral-800"
-      >
-        <Plus className="size-4" />
-      </button>
+      <div className="group/plus relative inline-flex items-center">
+        <button
+          type="button"
+          title="添加附件与设置"
+          aria-label="添加附件"
+          aria-expanded={open}
+          aria-haspopup="menu"
+          disabled={disabled}
+          onClick={() => setOpen((v) => !v)}
+          className="inline-flex size-8 cursor-pointer items-center justify-center bg-transparent text-neutral-500 transition-colors hover:text-neutral-900 focus-visible:outline-none disabled:opacity-40 dark:text-neutral-400 dark:hover:text-neutral-100"
+        >
+          <Plus className="size-5" strokeWidth={1.75} />
+        </button>
+        {!open && (
+          <span
+            role="tooltip"
+            className="pointer-events-none absolute bottom-full left-1/2 z-20 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-lg bg-popover px-2 py-1 text-[11px] text-popover-foreground opacity-0 shadow-md ring-1 ring-border/80 transition-opacity duration-150 group-hover/plus:opacity-100"
+          >
+            添加附件与设置
+          </span>
+        )}
+      </div>
       {open && (
         <div
           role="menu"
-          className="absolute bottom-10 left-0 z-30 w-52 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-lg dark:border-neutral-800 dark:bg-neutral-900"
+          className="animate-in fade-in-0 zoom-in-95 duration-150 absolute bottom-10 left-0 z-30 w-52 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-lg dark:border-neutral-800 dark:bg-neutral-900"
         >
           <button
             type="button"
@@ -165,7 +184,7 @@ export function AttachmentMenuButton({
             onClick={() => inputRef.current?.click()}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-neutral-800 hover:bg-neutral-100 dark:text-neutral-100 dark:hover:bg-neutral-800"
           >
-            <Upload className="size-3.5" /> 上传本地文件
+            <Upload className="size-3.5" /> 上传图片 / 音视频 / 文件
           </button>
           <button
             type="button"

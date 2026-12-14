@@ -12,6 +12,8 @@ from packages.platform_core.domain.groups import (
     GroupAgentRecord,
     GroupMemberRecord,
     GroupMessageMeta,
+    GroupMessageReaction,
+    GroupReactorKind,
     GroupRecord,
     GroupTaskRecord,
     GroupTaskStatus,
@@ -108,6 +110,19 @@ def _to_meta(row: Any) -> GroupMessageMeta:
         reply_to_node_id=row["reply_to_node_id"],
         mentions=list(row["mentions"] or []),
         proactive=bool(row["proactive"]),
+        created_at=row["created_at"],
+    )
+
+
+def _to_reaction(row: Any) -> GroupMessageReaction:
+    return GroupMessageReaction(
+        group_id=row["group_id"],
+        node_id=row["node_id"],
+        tenant_id=row["tenant_id"],
+        reactor_kind=row["reactor_kind"],
+        reactor_id=row["reactor_id"],
+        reactor_name=row["reactor_name"],
+        emoji=row["emoji"],
         created_at=row["created_at"],
     )
 
@@ -576,3 +591,98 @@ class PostgresGroupRepository:
                 {"gid": group_id},
             ).mappings().all()
             return {r["node_id"]: _to_meta(r) for r in rows}
+
+    def clear_default_agents(self, ctx: TenantContext, group_id: str, *, except_agent_id: str | None = None) -> None:
+        with self._db.tenant_transaction(ctx) as conn:
+            if except_agent_id:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE collab.group_agents
+                        SET is_default = false, updated_at = NOW()
+                        WHERE group_id = :gid AND agent_id <> :aid AND is_default = true
+                        """
+                    ),
+                    {"gid": group_id, "aid": except_agent_id},
+                )
+            else:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE collab.group_agents
+                        SET is_default = false, updated_at = NOW()
+                        WHERE group_id = :gid AND is_default = true
+                        """
+                    ),
+                    {"gid": group_id},
+                )
+
+    def add_reaction(self, ctx: TenantContext, reaction: GroupMessageReaction) -> GroupMessageReaction:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    INSERT INTO collab.message_reactions (
+                        group_id, node_id, tenant_id, reactor_kind, reactor_id, reactor_name, emoji
+                    ) VALUES (
+                        :gid, :nid, :tid, :rk, :rid, :rname, :emoji
+                    )
+                    ON CONFLICT (node_id, reactor_kind, reactor_id, emoji) DO UPDATE SET
+                        reactor_name = EXCLUDED.reactor_name
+                    RETURNING *
+                    """
+                ),
+                {
+                    "gid": reaction.group_id,
+                    "nid": reaction.node_id,
+                    "tid": ctx.tenant_id,
+                    "rk": reaction.reactor_kind,
+                    "rid": reaction.reactor_id,
+                    "rname": reaction.reactor_name,
+                    "emoji": reaction.emoji,
+                },
+            ).mappings().one()
+            return _to_reaction(row)
+
+    def remove_reaction(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        node_id: str,
+        reactor_kind: GroupReactorKind,
+        reactor_id: str,
+        emoji: str,
+    ) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text(
+                    """
+                    DELETE FROM collab.message_reactions
+                    WHERE group_id = :gid
+                      AND node_id = :nid
+                      AND reactor_kind = :rk
+                      AND reactor_id = :rid
+                      AND emoji = :emoji
+                    """
+                ),
+                {"gid": group_id, "nid": node_id, "rk": reactor_kind, "rid": reactor_id, "emoji": emoji},
+            )
+            return (res.rowcount or 0) > 0
+
+    def list_reactions(self, ctx: TenantContext, group_id: str) -> dict[str, list[GroupMessageReaction]]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT * FROM collab.message_reactions
+                    WHERE group_id = :gid
+                    ORDER BY created_at ASC
+                    """
+                ),
+                {"gid": group_id},
+            ).mappings().all()
+            grouped: dict[str, list[GroupMessageReaction]] = {}
+            for r in rows:
+                item = _to_reaction(r)
+                grouped.setdefault(item.node_id, []).append(item)
+            return grouped

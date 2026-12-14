@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
@@ -155,6 +156,17 @@ class DelegateGroupBody(BaseModel):
     parent_task_id: str | None = None
 
 
+class ReactionBody(BaseModel):
+    emoji: str
+    action: Literal["add", "remove", "toggle"] = "toggle"
+
+
+@router.get("/presets")
+def list_group_presets(ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    del ctx
+    return container.group_service.list_presets()
+
+
 @router.get("")
 def list_groups(ctx: TenantCtxDep, container: ContainerDep, include_archived: bool = False) -> list[dict[str, Any]]:
     return [_group_dto(g) for g in container.group_service.list_groups(ctx, include_archived=include_archived)]
@@ -211,6 +223,12 @@ def remove_member(group_id: str, principal_id: str, ctx: TenantCtxDep, container
 def add_agent(group_id: str, body: CreateGroupAgentBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     a = container.group_service.add_agent(ctx, group_id, **body.model_dump())
     return _agent_dto(a)
+
+
+@router.post("/{group_id}/presets/{team_id}", status_code=201)
+def apply_team_preset(group_id: str, team_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    agents = container.group_service.apply_team_preset(ctx, group_id, team_id)
+    return [_agent_dto(a) for a in agents]
 
 
 @router.patch("/{group_id}/agents/{agent_id}")
@@ -270,6 +288,64 @@ def delegate_group_task(
     )
 
 
+@router.post("/{group_id}/messages/{node_id}/reactions")
+def set_message_reaction(
+    group_id: str,
+    node_id: str,
+    body: ReactionBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.set_reaction(
+        ctx,
+        group_id,
+        node_id=node_id,
+        emoji=body.emoji,
+        action=body.action,
+    )
+
+
+@router.delete("/{group_id}/messages/{node_id}/reactions")
+def remove_message_reaction(
+    group_id: str,
+    node_id: str,
+    emoji: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.set_reaction(
+        ctx,
+        group_id,
+        node_id=node_id,
+        emoji=emoji,
+        action="remove",
+    )
+
+
+@router.get("/{group_id}/events")
+def stream_group_events(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> StreamingResponse:
+    container.group_service.get_group_detail(ctx, group_id)
+
+    def _event_gen():
+        yield "event: connected\ndata: {\"ok\": true}\n\n"
+        for raw in container.event_bus.subscribe_run(ctx.tenant_id, f"group:{group_id}", poll_timeout=15.0):
+            if raw is None:
+                yield ": keepalive\n\n"
+                continue
+            yield f"data: {raw}\n\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.get("/{group_id}/tasks")
 def list_group_tasks(group_id: str, ctx: TenantCtxDep, container: ContainerDep, limit: int = 30) -> list[dict[str, Any]]:
-    return [_task_dto(t) for t in container.group_service.list_tasks(ctx, group_id, limit=limit)]
+    return [_task_dto(t) for t in container.group_service.list_tasks(ctx, group_id, limit=min(100, max(1, limit)))]
+
+
+@router.post("/{group_id}/tasks/stop")
+def stop_group_tasks(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_task_dto(t) for t in container.group_service.stop_active_tasks(ctx, group_id)]

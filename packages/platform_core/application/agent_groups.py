@@ -32,6 +32,11 @@ _GROUP_KEYWORDS = (
     "委托",
     "成员",
     "主动汇报",
+    "表情",
+    "回应",
+    "点赞",
+    "reaction",
+    "emoji",
     "group",
     "delegate",
     "collaborate",
@@ -40,7 +45,8 @@ _GROUP_KEYWORDS = (
 
 GROUP_INSTRUCTIONS = (
     "你已按需加载群组协作工具：仅在需要另一位专业 Agent 协作时调用 delegate_to_group_agent，"
-    "系统会自动限制委派深度与协作轮数以防无限循环；禁止泄露任何成员的个人私有数据。"
+    "系统会自动限制委派深度与协作轮数以防无限循环；可使用 react_to_group_message 对指定消息添加或撤销轻量级表情回应"
+    "（如 👍、👀、✅、🤔），表达认可、关注或疑问而无需刷屏；禁止泄露任何成员的个人私有数据。"
 )
 
 
@@ -51,6 +57,7 @@ class GroupCapabilityProvider:
         "list_group_agents",
         "delegate_to_group_agent",
         "post_proactive_group_update",
+        "react_to_group_message",
     )
 
     def __init__(
@@ -94,6 +101,7 @@ class GroupCapabilityProvider:
                 ("list_group_agents", "列出当前群组启用的持久化 Agent 成员及其职责"),
                 ("delegate_to_group_agent", "在受控轮数与委派深度预算内将子任务委派给群组内另一位 Agent"),
                 ("post_proactive_group_update", "在后台任务完成或关键变化时向群组发送简洁主动汇报"),
+                ("react_to_group_message", "对群组中指定消息添加或撤销轻量级表情回应（不触发新对话轮次）"),
             ),
             discovery_keywords=_GROUP_KEYWORDS,
             scope_summary=f"群组 {self._group_id} 授权协作范围",
@@ -168,4 +176,22 @@ class GroupCapabilityProvider:
                 return {"error": "Current run has no group agent identity"}
             return service.post_proactive_update(ctx, group_id, agent_id=current_agent_id, content=content)
 
-        return (list_group_agents, delegate_to_group_agent, post_proactive_group_update)
+        @tool
+        def react_to_group_message(node_id: str, emoji: str, action: str = "add") -> dict[str, Any]:
+            """对群组内指定消息（node_id）添加或撤销轻量级表情回应（如 👍、👎、❤️、👀、✅、🤔）。action 为 add 或 remove。"""
+            ctx = resolve_ctx(scope.principal_id, scope.tenant_id)
+            if not current_agent_id:
+                return {"error": "Current run has no group agent identity"}
+            try:
+                return service.set_agent_reaction(
+                    ctx,
+                    group_id,
+                    agent_id=current_agent_id,
+                    node_id=node_id,
+                    emoji=emoji,
+                    action="remove" if str(action).strip().lower() == "remove" else "add",
+                )
+            except (AuthorizationError, ResourceNotFoundError, ValueError) as exc:
+                return {"error": str(exc)}
+
+        return (list_group_agents, delegate_to_group_agent, post_proactive_group_update, react_to_group_message)

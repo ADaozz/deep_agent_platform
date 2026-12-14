@@ -13,7 +13,99 @@ from packages.platform_core.domain.tenancy import TenantContext
 
 GroupMemberRole = Literal["owner", "member"]
 GroupSenderKind = Literal["user", "agent", "system"]
+GroupReactorKind = Literal["user", "agent"]
 GroupTaskStatus = Literal["RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "COMPLETED", "FAILED", "CANCELLED"]
+
+COMMON_GROUP_COLLAB_PRINCIPLE = (
+    "你是团队中的独立协作成员。根据自身职责、共享上下文与用户意图自主开展工作，保持独立判断，不盲目附和。"
+    "避免重复其他成员已经完成的工作，优先提供新增信息、有效判断或实际成果。"
+    "根据任务需要灵活协作，不受角色名称机械限制。"
+)
+
+
+@dataclass(frozen=True)
+class GroupRolePreset:
+    role_id: str
+    name: str
+    role_description: str
+
+
+@dataclass(frozen=True)
+class GroupTeamPreset:
+    team_id: str
+    name: str
+    role_ids: tuple[str, ...]
+    default_role_id: str
+    goal: str
+
+
+DEFAULT_GROUP_ROLES: tuple[GroupRolePreset, ...] = (
+    GroupRolePreset(
+        role_id="researcher",
+        name="研究员",
+        role_description="负责信息检索、资料调研、事实核查与来源验证，提供可靠、可追溯的信息与证据，明确区分事实和推测。",
+    ),
+    GroupRolePreset(
+        role_id="analyst",
+        name="分析师",
+        role_description="负责数据分析、逻辑推演、方案比较与结论提炼，从已有信息中发现规律、问题和潜在价值。",
+    ),
+    GroupRolePreset(
+        role_id="planner",
+        name="规划师",
+        role_description="负责目标分析、需求定义、方案设计、任务拆解与验收标准制定，权衡成本、收益和可行性。",
+    ),
+    GroupRolePreset(
+        role_id="engineer",
+        name="工程师",
+        role_description="负责技术实现、代码编写、系统构建、故障排查与自动化执行，以实际可运行、可验证的成果为目标。",
+    ),
+    GroupRolePreset(
+        role_id="designer",
+        name="设计师",
+        role_description="负责视觉设计、交互体验、信息表达与创意构思，兼顾审美、功能、可用性与一致性。",
+    ),
+    GroupRolePreset(
+        role_id="reviewer",
+        name="审查员",
+        role_description="负责独立审查方案与交付成果，识别错误、风险、遗漏及不合理假设，提供有证据支撑的修改建议。",
+    ),
+)
+
+DEFAULT_GROUP_ROLES_BY_ID: dict[str, GroupRolePreset] = {r.role_id: r for r in DEFAULT_GROUP_ROLES}
+
+DEFAULT_GROUP_TEAMS: tuple[GroupTeamPreset, ...] = (
+    GroupTeamPreset(
+        team_id="research",
+        name="研究团队",
+        role_ids=("researcher", "analyst", "reviewer"),
+        default_role_id="researcher",
+        goal="可信的信息、知识与研究结论",
+    ),
+    GroupTeamPreset(
+        team_id="engineering",
+        name="研发团队",
+        role_ids=("planner", "engineer", "reviewer"),
+        default_role_id="engineer",
+        goal="可运行、可验证的技术成果",
+    ),
+    GroupTeamPreset(
+        team_id="creative",
+        name="创意团队",
+        role_ids=("researcher", "designer", "reviewer"),
+        default_role_id="designer",
+        goal="具有质量与创意的设计作品",
+    ),
+    GroupTeamPreset(
+        team_id="decision",
+        name="决策团队",
+        role_ids=("researcher", "analyst", "planner", "reviewer"),
+        default_role_id="planner",
+        goal="有依据的决策与行动方案",
+    ),
+)
+
+DEFAULT_GROUP_TEAMS_BY_ID: dict[str, GroupTeamPreset] = {t.team_id: t for t in DEFAULT_GROUP_TEAMS}
 
 # Strict Fail-Closed Privacy Policy for ALL Group Agent executions (Section 11):
 # Group Agents NEVER access any member's personal memory, personal Base files,
@@ -113,6 +205,18 @@ class GroupMessageMeta:
     reply_to_node_id: str | None
     mentions: list[str]
     proactive: bool
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class GroupMessageReaction:
+    group_id: str
+    node_id: str
+    tenant_id: str
+    reactor_kind: GroupReactorKind
+    reactor_id: str
+    reactor_name: str
+    emoji: str
     created_at: datetime
 
 
@@ -236,6 +340,7 @@ class GroupRepositoryPort(Protocol):
         enabled: bool | None = None,
     ) -> GroupAgentRecord: ...
     def delete_agent(self, ctx: TenantContext, agent_id: str) -> bool: ...
+    def clear_default_agents(self, ctx: TenantContext, group_id: str, *, except_agent_id: str | None = None) -> None: ...
 
     def create_task(self, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord: ...
     def update_task(
@@ -254,3 +359,15 @@ class GroupRepositoryPort(Protocol):
 
     def put_message_meta(self, ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta: ...
     def list_message_meta(self, ctx: TenantContext, group_id: str) -> dict[str, GroupMessageMeta]: ...
+
+    def add_reaction(self, ctx: TenantContext, reaction: GroupMessageReaction) -> GroupMessageReaction: ...
+    def remove_reaction(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        node_id: str,
+        reactor_kind: GroupReactorKind,
+        reactor_id: str,
+        emoji: str,
+    ) -> bool: ...
+    def list_reactions(self, ctx: TenantContext, group_id: str) -> dict[str, list[GroupMessageReaction]]: ...

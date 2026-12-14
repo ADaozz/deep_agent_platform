@@ -307,6 +307,7 @@ def build_container(
         connectors=connector_service,
         skills=skill_service,
         files=file_service,
+        event_bus=event_bus,
         quota_check=quota_service.enforce,
     )
     skill_builder_service = SkillBuilderService(

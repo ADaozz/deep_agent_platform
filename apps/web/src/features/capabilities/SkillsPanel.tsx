@@ -137,7 +137,7 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
   };
 
   return (
-    <div className="space-y-3" data-testid="skills-panel">
+    <div className="min-w-0 space-y-3" data-testid="skills-panel">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">启用后的技能会由助手按任务自动识别使用</div>
         <div className="flex items-center gap-1.5">
@@ -180,7 +180,7 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
             <span className="text-xs font-medium">
               {mode === "zip" ? "导入 ZIP 技能包" : mode === "upload" ? "编写技能说明" : "从 Git 固定版本导入"}
             </span>
-            <div className="w-32">
+            <div className="flex shrink-0 justify-end">
               <SelectMenu
                 ariaLabel="技能作用域"
                 value={scope}
@@ -283,7 +283,7 @@ export function SkillsPanel({ session }: { session: AuthSession | null }) {
                         {skill.scope === "builtin" ? "内置" : skill.scope === "organization" ? "组织" : "个人"}
                       </span>
                     </div>
-                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{skill.description}</div>
+                    <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{skill.description}</div>
                   </div>
                   {skill.scope !== "builtin" && (
                     <div className="flex shrink-0 items-center gap-1">

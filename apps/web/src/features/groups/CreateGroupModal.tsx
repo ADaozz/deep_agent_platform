@@ -1,48 +1,144 @@
 "use client";
 
+import { useQuery } from "@tanstack/react-query";
+import { Check, MessageSquarePlus, Sparkles } from "lucide-react";
 import React, { useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
+import { FALLBACK_GROUP_TEAMS } from "@/features/groups/presets";
+import { type AuthSession, groupsApi } from "@/lib/api";
 
-export function CreateGroupModal({ resolve, dismiss }: ModalComponentProps<string>) {
-  const [name, setName] = useState("");
+export interface CreateGroupResult {
+  name: string;
+  teamId: string | null;
+}
+
+export function CreateGroupModal({
+  session,
+  resolve,
+  dismiss,
+}: {
+  session?: AuthSession | null;
+} & ModalComponentProps<CreateGroupResult>) {
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>("engineering");
+  const [name, setName] = useState("研发团队");
+  const [nameEdited, setNameEdited] = useState(false);
+
+  const { data: presets } = useQuery({
+    queryKey: ["group-presets", session?.tenantId],
+    queryFn: () => groupsApi(session!).presets(),
+    enabled: !!session,
+    staleTime: 300_000,
+  });
+
+  const teams = presets?.teams ?? FALLBACK_GROUP_TEAMS;
+
+  const handleSelectTeam = (teamId: string | null) => {
+    setSelectedTeamId(teamId);
+    if (!nameEdited) {
+      if (teamId === null) {
+        setName("新协作群组");
+      } else {
+        const found = teams.find((t) => t.team_id === teamId);
+        if (found) setName(found.name);
+      }
+    }
+  };
+
   return (
     <form
-      className="space-y-4"
+      data-testid="create-group-modal"
+      className="min-w-0 space-y-4"
       onSubmit={(e) => {
         e.preventDefault();
         const clean = name.trim();
-        if (clean) resolve(clean);
+        if (clean) resolve({ name: clean, teamId: selectedTeamId });
       }}
     >
-      <div className="space-y-1">
-        <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">新建协作群组</h2>
-        <p className="text-xs text-muted-foreground">
-          邀请组织成员并配置持久化 Agent，仅使用群组显式授权的组织共享资料。
-        </p>
+      <div className="pr-8">
+        <h2 className="text-base font-semibold text-foreground">新建群聊</h2>
       </div>
-      <input
-        type="text"
-        autoFocus
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        placeholder="例如：后端发布协同群"
-        className="w-full rounded-xl border border-neutral-200 bg-white px-3 py-2 text-sm outline-none focus:border-neutral-400 dark:border-neutral-800 dark:bg-neutral-900"
-      />
-      <div className="flex justify-end gap-2">
+
+      <div className="space-y-1.5">
+        <label className="text-xs font-medium text-muted-foreground">群组名称</label>
+        <input
+          type="text"
+          autoFocus
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+            setNameEdited(true);
+          }}
+          placeholder="输入群组名称"
+          className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm outline-none focus:border-foreground/40"
+        />
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <Sparkles className="size-3.5" />
+          选择初始团队
+        </div>
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {teams.map((team) => {
+            const active = selectedTeamId === team.team_id;
+            return (
+              <button
+                key={team.team_id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleSelectTeam(team.team_id)}
+                className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition-colors ${
+                  active
+                    ? "border-indigo-500/70 bg-indigo-500/10"
+                    : "border-border/80 bg-background/60 hover:bg-muted/60"
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-1">
+                  <span className="text-xs font-medium text-foreground">{team.name}</span>
+                  {active && <Check className="size-3.5 text-indigo-500" />}
+                </div>
+                <span className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
+                  {team.role_names.join(" · ")}
+                </span>
+                <span className="mt-0.5 line-clamp-1 text-[10px] text-muted-foreground/75">{team.goal}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          aria-pressed={selectedTeamId === null}
+          onClick={() => handleSelectTeam(null)}
+          className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+            selectedTeamId === null
+              ? "border-indigo-500/70 bg-indigo-500/10 text-foreground"
+              : "border-border/80 bg-background/60 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <MessageSquarePlus className="size-3.5" />
+            空白群聊（稍后手动添加成员）
+          </span>
+          {selectedTeamId === null && <Check className="size-3.5 text-indigo-500" />}
+        </button>
+      </div>
+
+      <div className="flex justify-end gap-2 pt-1">
         <button
           type="button"
           onClick={dismiss}
-          className="rounded-xl px-3.5 py-1.5 text-sm text-neutral-600 hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800"
+          className="rounded-xl px-3.5 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           取消
         </button>
         <button
           type="submit"
           disabled={!name.trim()}
-          className="rounded-xl bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white disabled:opacity-40 dark:bg-neutral-100 dark:text-neutral-900"
+          className="rounded-xl bg-foreground px-4 py-1.5 text-sm font-medium text-background disabled:opacity-40"
         >
-          创建
+          {selectedTeamId ? "开始对话" : "创建"}
         </button>
       </div>
     </form>

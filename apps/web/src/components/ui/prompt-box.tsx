@@ -85,7 +85,10 @@ export type PromptBoxProps = Omit<React.ComponentProps<'div'>, 'onSubmit' | 'chi
     efforts?: PromptEffort[]
     placeholder?: string | string[]
     hint?: React.ReactNode
+    modeBadge?: React.ReactNode
     actions?: React.ReactNode
+    voiceAction?: React.ReactNode
+    plusAction?: React.ReactNode
     disabled?: boolean
     inputRef?: React.Ref<HTMLTextAreaElement>
     inputProps?: Omit<React.ComponentProps<'textarea'>, 'ref' | 'value' | 'defaultValue' | 'onChange' | 'disabled' | 'rows'>
@@ -106,7 +109,10 @@ function PromptBox({
     efforts: effortsProp = DEFAULT_EFFORTS,
     placeholder = 'Ask anything',
     hint = 'Hold to think harder',
+    modeBadge,
     actions,
+    voiceAction,
+    plusAction,
     disabled = false,
     inputRef,
     inputProps,
@@ -124,6 +130,7 @@ function PromptBox({
     const streaming = status === 'streaming'
     const canSend = !disabled && !streaming && value.trim().length > 0
 
+    const rootRef = useRef<HTMLDivElement>(null)
     const fieldRef = useRef<HTMLDivElement>(null)
     const textareaRef = useRef<HTMLTextAreaElement>(null)
     const ghostRef = useRef<HTMLDivElement>(null)
@@ -137,12 +144,28 @@ function PromptBox({
     const pointered = useRef(false)
     const unlisten = useRef<(() => void) | null>(null)
 
+    const [focused, setFocused] = useState(false)
     const [charging, setCharging] = useState(false)
     const [level, setLevel] = useState(0)
     const [ghost, setGhost] = useState<Ghost | null>(null)
     const [sent, setSent] = useState<RGB>(NEUTRAL)
     const [placeholderIndex, setPlaceholderIndex] = useState(0)
     const [fieldWidth, setFieldWidth] = useState(0)
+
+    const expanded = focused || value.trim().length > 0 || streaming || charging
+
+    useEffect(() => {
+        if (!focused) return
+        const onPointerDown = (event: MouseEvent) => {
+            const target = event.target as HTMLElement | null
+            if (!target) return
+            if (rootRef.current?.contains(target)) return
+            if (target.closest('[role="menu"], [role="listbox"], [role="dialog"], [data-base-ui-portal]')) return
+            setFocused(false)
+        }
+        document.addEventListener('mousedown', onPointerDown)
+        return () => document.removeEventListener('mousedown', onPointerDown)
+    }, [focused])
 
     const progress = useMotionValue(0)
     // steps per level rather than blending, so the button never shows a color the label hasn't reached
@@ -356,19 +379,62 @@ function PromptBox({
 
     return (
         <div
+            ref={rootRef}
             data-slot="prompt-box"
             data-status={status}
+            data-expanded={expanded ? 'true' : 'false'}
             data-charging={charging || undefined}
             data-disabled={disabled || undefined}
+            onClick={(event) => {
+                props.onClick?.(event)
+                if (!expanded) {
+                    setFocused(true)
+                    if (!(event.target as HTMLElement | null)?.closest('button, [role="menu"]')) {
+                        textareaRef.current?.focus()
+                    }
+                }
+            }}
+            onFocusCapture={(event) => {
+                props.onFocusCapture?.(event)
+                setFocused(true)
+            }}
+            onBlurCapture={(event) => {
+                props.onBlurCapture?.(event)
+                const next = event.relatedTarget as HTMLElement | null
+                if (next && rootRef.current?.contains(next)) return
+                if (next?.closest('[role="menu"], [role="listbox"], [role="dialog"], [data-base-ui-portal]')) return
+                if (!next && document.querySelector('[role="menu"], [role="listbox"]')) return
+                setFocused(false)
+            }}
             className={cn(
-                'relative flex w-[560px] max-w-full flex-col rounded-[24px] border border-black/[0.12] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04),0_12px_32px_-12px_rgba(0,0,0,0.18)] dark:border-white/[0.14] dark:bg-[#0f0f0f] dark:text-white dark:shadow-[0_1px_2px_rgba(0,0,0,0.4),0_18px_40px_-16px_rgba(0,0,0,0.8)]',
+                'relative flex w-full max-w-[1000px] flex-wrap items-center rounded-[28px] border border-black/[0.08] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.12)] transition-all duration-200 focus-within:border-black/[0.18] dark:border-white/[0.1] dark:bg-[#2a2a2d] dark:text-white dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)] dark:focus-within:border-white/[0.2]',
+                expanded ? 'gap-x-1.5' : 'min-h-[50px] cursor-text gap-1.5 py-1.5 pr-2 pl-2.5',
                 disabled && 'opacity-60',
                 className,
             )}
             {...props}
         >
-            <div className="relative px-4 pt-4">
-                <motion.div ref={fieldRef} className="relative overflow-hidden" style={{ height: LINE }}>
+            {/* Stable single-mounted + button (never unmounts when expanding, so 1 click expands box + opens menu) */}
+            {plusAction && (
+                <div
+                    className={cn('flex shrink-0 items-center', expanded ? 'order-2 pt-2.5 pb-2.5 pl-3' : 'order-1')}
+                >
+                    {plusAction}
+                </div>
+            )}
+
+            <div
+                className={cn(
+                    'relative',
+                    expanded
+                        ? 'order-1 w-full px-4 pt-3.5'
+                        : 'order-2 flex min-w-0 flex-1 items-center gap-1.5 py-1',
+                )}
+            >
+                {modeBadge && (
+                    <div className={cn('flex shrink-0 items-center', expanded && 'mb-2')}>{modeBadge}</div>
+                )}
+                <motion.div ref={fieldRef} className={cn('relative overflow-hidden', !expanded && 'min-w-0 flex-1')} style={{ height: LINE }}>
                     <AnimatePresence initial={false}>
                         {!value && (
                             <motion.span
@@ -459,10 +525,16 @@ function PromptBox({
                 )}
             </div>
 
-            <div className="flex items-center gap-2 px-3 pt-3 pb-3">
-                <div data-slot="prompt-box-actions" className="flex min-w-0 flex-1 items-center gap-1">
+            {expanded && (
+                <div
+                    data-slot="prompt-box-actions"
+                    className="order-3 flex min-w-0 flex-1 items-center gap-1 pt-2.5 pb-2.5"
+                >
                     {actions}
                 </div>
+            )}
+
+            <div className={cn('flex shrink-0 items-center gap-2', expanded ? 'order-4 pt-2.5 pr-3 pb-2.5' : 'order-3')}>
 
                 {/* only the effort is announced; the hint repeats the button's label and would speak on every first keystroke */}
                 <span aria-live="polite" className="sr-only">
@@ -533,7 +605,10 @@ function PromptBox({
                     </AnimatePresence>
                 </span>
 
-                <div className="relative flex size-9 shrink-0 items-center justify-center">
+                <div className="flex shrink-0 items-center gap-1.5">
+                    {voiceAction}
+
+                    <div className="relative flex size-9 shrink-0 items-center justify-center">
                     <AnimatePresence>
                         {streaming && (
                             <motion.span
@@ -684,6 +759,7 @@ function PromptBox({
                             </AnimatePresence>
                         </motion.span>
                     </motion.button>
+                    </div>
                 </div>
             </div>
         </div>

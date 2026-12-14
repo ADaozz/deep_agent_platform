@@ -13,6 +13,10 @@ from packages.platform_core.domain.tenancy import ProjectRole, TenantRole
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 
+class UpdateProfileRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=80)
+
+
 class CreateTenantRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     slug: str = Field(min_length=2, max_length=64)
@@ -99,6 +103,33 @@ def me(principal: PrincipalDep, container: ContainerDep) -> dict[str, object]:
         "email": principal.email,
         "display_name": principal.display_name,
         "memberships": enriched,
+    }
+
+
+@router.patch("/me")
+def update_me(
+    body: UpdateProfileRequest,
+    principal: PrincipalDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    cleaned = body.display_name.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="display_name cannot be blank")
+    with container.db.unscoped_transaction() as conn:
+        row = conn.execute(
+            text(
+                "UPDATE identity.users SET display_name = :name "
+                "WHERE principal_id = :pid "
+                "RETURNING principal_id, email, display_name"
+            ),
+            {"name": cleaned, "pid": principal.principal_id},
+        ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {
+        "principal_id": str(row["principal_id"]),
+        "email": str(row["email"]),
+        "display_name": str(row["display_name"]),
     }
 
 

@@ -17,20 +17,27 @@ Strictly enforces:
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 
 from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.groups import (
+    COMMON_GROUP_COLLAB_PRINCIPLE,
+    DEFAULT_GROUP_ROLES,
+    DEFAULT_GROUP_ROLES_BY_ID,
+    DEFAULT_GROUP_TEAMS,
+    DEFAULT_GROUP_TEAMS_BY_ID,
     GROUP_SAFE_MEMORY_POLICY,
     GroupAgentRecord,
     GroupMemberRecord,
     GroupMessageMeta,
+    GroupMessageReaction,
     GroupRecord,
     GroupRepositoryPort,
     GroupTaskRecord,
@@ -57,6 +64,7 @@ class GroupService:
         connectors: Any = None,
         skills: Any = None,
         files: Any = None,
+        event_bus: Any = None,
         quota_check: Callable[[TenantContext, str], None] | None = None,
     ) -> None:
         self._repo = repo
@@ -68,7 +76,76 @@ class GroupService:
         self._connectors = connectors
         self._skills = skills
         self._files = files
+        self._event_bus = event_bus
         self._quota_check = quota_check
+
+    def _publish_group_event(self, tenant_id: str, group_id: str, event_type: str, payload: dict[str, Any]) -> None:
+        if self._event_bus is None:
+            return
+        try:
+            self._event_bus.publish_event(
+                tenant_id,
+                f"group:{group_id}",
+                json.dumps({"type": event_type, "group_id": group_id, **payload}, ensure_ascii=False),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("group.event_publish_failed", group_id=group_id, event_type=event_type, error=str(exc))
+
+    @staticmethod
+    def _aggregate_reactions(
+        reactions: Sequence[GroupMessageReaction],
+        *,
+        viewer_principal_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for item in reactions:
+            bucket = buckets.get(item.emoji)
+            if bucket is None:
+                bucket = {
+                    "emoji": item.emoji,
+                    "count": 0,
+                    "reacted_by_me": False,
+                    "reactors": [],
+                }
+                buckets[item.emoji] = bucket
+                order.append(item.emoji)
+            bucket["count"] += 1
+            if viewer_principal_id and item.reactor_kind == "user" and item.reactor_id == viewer_principal_id:
+                bucket["reacted_by_me"] = True
+            bucket["reactors"].append(
+                {
+                    "kind": item.reactor_kind,
+                    "id": item.reactor_id,
+                    "name": item.reactor_name,
+                }
+            )
+        return [buckets[e] for e in order]
+
+    @staticmethod
+    def list_presets() -> dict[str, Any]:
+        return {
+            "roles": [
+                {
+                    "role_id": r.role_id,
+                    "name": r.name,
+                    "role_description": r.role_description,
+                }
+                for r in DEFAULT_GROUP_ROLES
+            ],
+            "teams": [
+                {
+                    "team_id": t.team_id,
+                    "name": t.name,
+                    "role_ids": list(t.role_ids),
+                    "role_names": [DEFAULT_GROUP_ROLES_BY_ID[rid].name for rid in t.role_ids],
+                    "default_role_id": t.default_role_id,
+                    "default_role_name": DEFAULT_GROUP_ROLES_BY_ID[t.default_role_id].name,
+                    "goal": t.goal,
+                }
+                for t in DEFAULT_GROUP_TEAMS
+            ],
+        }
 
     def _audit(
         self,
@@ -394,6 +471,7 @@ class GroupService:
         safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids)
         safe_conns = self._validate_org_connectors(ctx, connector_ids)
         now = datetime.now(UTC)
+        should_be_default = bool(is_default or group.default_agent_id is None)
         agent = self._repo.create_agent(
             ctx,
             GroupAgentRecord(
@@ -408,16 +486,57 @@ class GroupService:
                 connector_ids=safe_conns,
                 knowledge_space_ids=safe_spaces,
                 max_tokens=max(4000, min(200000, int(max_tokens))),
-                is_default=is_default,
+                is_default=should_be_default,
                 enabled=True,
                 created_at=now,
                 updated_at=now,
             ),
         )
-        if is_default or group.default_agent_id is None:
+        if should_be_default:
+            self._repo.clear_default_agents(ctx, group_id, except_agent_id=agent.agent_id)
             self._repo.update_group(ctx, group_id, default_agent_id=agent.agent_id)
         self._audit(ctx, "group.agent.add", "group_agent", agent.agent_id, {"group_id": group_id, "name": agent.name})
         return agent
+
+    def apply_team_preset(self, ctx: TenantContext, group_id: str, team_id: str) -> list[GroupAgentRecord]:
+        """Batch-add persistent Agent members from a built-in team preset.
+
+        Deduplicates existing members by name and preserves any existing default responder.
+        Only assigns the team's default role as responder when the group has no default yet.
+        """
+        group, _ = self._require_group_member(ctx, group_id, require_owner_or_admin=True)
+        team = DEFAULT_GROUP_TEAMS_BY_ID.get(team_id)
+        if team is None:
+            raise ResourceNotFoundError(f"Unknown team preset '{team_id}'")
+
+        existing = self._repo.list_agents(ctx, group_id)
+        existing_by_name = {a.name.strip().casefold(): a for a in existing}
+        has_existing_default = bool(group.default_agent_id) or any(a.is_default for a in existing)
+        chosen_default: GroupAgentRecord | None = None
+
+        for role_id in team.role_ids:
+            preset = DEFAULT_GROUP_ROLES_BY_ID[role_id]
+            want_default = (not has_existing_default) and (role_id == team.default_role_id)
+            found = existing_by_name.get(preset.name.casefold())
+            if found is not None:
+                if want_default:
+                    chosen_default = self.update_agent(ctx, group_id, found.agent_id, is_default=True, enabled=True)
+                continue
+            created = self.add_agent(
+                ctx,
+                group_id,
+                name=preset.name,
+                role_description=preset.role_description,
+                is_default=want_default,
+            )
+            existing_by_name[preset.name.casefold()] = created
+            if want_default:
+                chosen_default = created
+
+        if chosen_default is not None:
+            self._repo.clear_default_agents(ctx, group_id, except_agent_id=chosen_default.agent_id)
+            self._repo.update_group(ctx, group_id, default_agent_id=chosen_default.agent_id)
+        return self._repo.list_agents(ctx, group_id)
 
     def update_agent(
         self,
@@ -426,7 +545,7 @@ class GroupService:
         agent_id: str,
         **kwargs: Any,
     ) -> GroupAgentRecord:
-        self._require_group_member(ctx, group_id, require_owner_or_admin=True)
+        group, _ = self._require_group_member(ctx, group_id, require_owner_or_admin=True)
         existing = self._repo.get_agent(ctx, agent_id)
         if existing is None or existing.group_id != group_id:
             raise ResourceNotFoundError(f"Agent '{agent_id}' not found in group '{group_id}'")
@@ -436,7 +555,10 @@ class GroupService:
             kwargs["connector_ids"] = self._validate_org_connectors(ctx, kwargs["connector_ids"])
         updated = self._repo.update_agent(ctx, agent_id, **kwargs)
         if updated.is_default:
+            self._repo.clear_default_agents(ctx, group_id, except_agent_id=updated.agent_id)
             self._repo.update_group(ctx, group_id, default_agent_id=updated.agent_id)
+        elif kwargs.get("is_default") is False and group.default_agent_id == updated.agent_id:
+            self._repo.update_group(ctx, group_id, clear_default_agent=True)
         return updated
 
     def remove_agent(self, ctx: TenantContext, group_id: str, agent_id: str) -> bool:
@@ -457,6 +579,7 @@ class GroupService:
         group, _ = self._require_group_member(ctx, group_id)
         raw_msgs = self._agent_runs.list_group_branch_messages(ctx, group.default_branch_id, limit=limit)
         meta_map = self._repo.list_message_meta(ctx, group_id)
+        reactions_map = self._repo.list_reactions(ctx, group_id)
         out: list[dict[str, Any]] = []
         for m in raw_msgs:
             meta = meta_map.get(m.node_id)
@@ -484,13 +607,160 @@ class GroupService:
                     "reply_to_node_id": meta.reply_to_node_id if meta else None,
                     "mentions": meta.mentions if meta else [],
                     "proactive": meta.proactive if meta else False,
+                    "reactions": self._aggregate_reactions(
+                        reactions_map.get(m.node_id, ()),
+                        viewer_principal_id=ctx.principal_id,
+                    ),
                 }
             )
         return out
 
+    def _validate_reaction_target(self, ctx: TenantContext, group: GroupRecord, node_id: str, emoji: str) -> str:
+        clean_emoji = (emoji or "").strip()
+        if not clean_emoji or len(clean_emoji) > 16:
+            raise ValueError("Invalid reaction emoji")
+        raw_msgs = self._agent_runs.list_group_branch_messages(ctx, group.default_branch_id, limit=500)
+        if not any(m.node_id == node_id for m in raw_msgs):
+            raise ResourceNotFoundError(f"Message '{node_id}' not found in group")
+        return clean_emoji
+
+    def set_reaction(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        node_id: str,
+        emoji: str,
+        action: Literal["add", "remove", "toggle"] = "toggle",
+    ) -> dict[str, Any]:
+        """Add, remove, or toggle a human member's lightweight reaction. Never triggers agent runs."""
+        group, member = self._require_group_member(ctx, group_id)
+        clean_emoji = self._validate_reaction_target(ctx, group, node_id, emoji)
+        reactor_name = member.display_name or member.email or ctx.principal_id
+
+        existing = self._repo.list_reactions(ctx, group_id).get(node_id, [])
+        already_reacted = any(
+            r.reactor_kind == "user" and r.reactor_id == ctx.principal_id and r.emoji == clean_emoji
+            for r in existing
+        )
+        effective_action: Literal["add", "remove"]
+        if action == "toggle":
+            effective_action = "remove" if already_reacted else "add"
+        else:
+            effective_action = action
+
+        if effective_action == "remove":
+            self._repo.remove_reaction(ctx, group_id, node_id, "user", ctx.principal_id, clean_emoji)
+        else:
+            self._repo.add_reaction(
+                ctx,
+                GroupMessageReaction(
+                    group_id=group_id,
+                    node_id=node_id,
+                    tenant_id=ctx.tenant_id,
+                    reactor_kind="user",
+                    reactor_id=ctx.principal_id,
+                    reactor_name=reactor_name,
+                    emoji=clean_emoji,
+                    created_at=datetime.now(UTC),
+                ),
+            )
+
+        updated_rows = self._repo.list_reactions(ctx, group_id).get(node_id, [])
+        aggregated = self._aggregate_reactions(updated_rows, viewer_principal_id=ctx.principal_id)
+        self._publish_group_event(
+            ctx.tenant_id,
+            group_id,
+            "reaction_updated",
+            {
+                "node_id": node_id,
+                "emoji": clean_emoji,
+                "action": effective_action,
+                "reactor_kind": "user",
+                "reactor_id": ctx.principal_id,
+                "reactor_name": reactor_name,
+            },
+        )
+        return {"node_id": node_id, "emoji": clean_emoji, "action": effective_action, "reactions": aggregated}
+
+    def set_agent_reaction(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        agent_id: str,
+        node_id: str,
+        emoji: str,
+        action: Literal["add", "remove"] = "add",
+    ) -> dict[str, Any]:
+        """Allow a persistent Group Agent to add or remove a reaction without creating a message or triggering runs."""
+        group, _ = self._require_group_member(ctx, group_id)
+        agent = self._repo.get_agent(ctx, agent_id)
+        if agent is None or agent.group_id != group_id:
+            raise ResourceNotFoundError(f"Agent '{agent_id}' not found in group")
+        clean_emoji = self._validate_reaction_target(ctx, group, node_id, emoji)
+
+        if action == "remove":
+            self._repo.remove_reaction(ctx, group_id, node_id, "agent", agent.agent_id, clean_emoji)
+        else:
+            self._repo.add_reaction(
+                ctx,
+                GroupMessageReaction(
+                    group_id=group_id,
+                    node_id=node_id,
+                    tenant_id=ctx.tenant_id,
+                    reactor_kind="agent",
+                    reactor_id=agent.agent_id,
+                    reactor_name=agent.name,
+                    emoji=clean_emoji,
+                    created_at=datetime.now(UTC),
+                ),
+            )
+
+        updated_rows = self._repo.list_reactions(ctx, group_id).get(node_id, [])
+        aggregated = self._aggregate_reactions(updated_rows, viewer_principal_id=ctx.principal_id)
+        self._publish_group_event(
+            ctx.tenant_id,
+            group_id,
+            "reaction_updated",
+            {
+                "node_id": node_id,
+                "emoji": clean_emoji,
+                "action": action,
+                "reactor_kind": "agent",
+                "reactor_id": agent.agent_id,
+                "reactor_name": agent.name,
+            },
+        )
+        return {"node_id": node_id, "emoji": clean_emoji, "action": action, "reactions": aggregated}
+
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]:
         self._require_group_member(ctx, group_id)
         return self._repo.list_tasks(ctx, group_id, limit=limit)
+
+    def stop_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]:
+        """Cancel all active (RUNNING / WAITING_APPROVAL / WAITING_INPUT) tasks in this group."""
+        self._require_group_member(ctx, group_id)
+        tasks = self._repo.list_tasks(ctx, group_id, limit=50)
+        cancelled: list[GroupTaskRecord] = []
+        active_statuses = {"RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
+        for task in tasks:
+            if task.status not in active_statuses:
+                continue
+            if task.run_id and hasattr(self._agent_runs, "send_command"):
+                try:
+                    self._agent_runs.send_command(ctx, task.run_id, "stop", {})
+                except Exception:  # noqa: BLE001
+                    pass
+            updated = self._repo.update_task(ctx, task.task_id, status="CANCELLED")
+            cancelled.append(updated)
+            self._publish_group_event(
+                ctx.tenant_id,
+                group_id,
+                "task_updated",
+                {"task_id": updated.task_id, "status": updated.status, "owner_agent_id": updated.owner_agent_id},
+            )
+        return cancelled
 
     def post_message(
         self,
@@ -536,6 +806,13 @@ class GroupService:
             ),
         )
 
+        self._publish_group_event(
+            ctx.tenant_id,
+            group_id,
+            "message_created",
+            {"node_id": user_node.node_id, "sender_kind": "user"},
+        )
+
         agents = self._repo.list_agents(ctx, group_id)
         members = self._repo.list_members(ctx, group_id)
         routing = resolve_group_routing(
@@ -559,6 +836,7 @@ class GroupService:
                     trigger_message_id=user_node.node_id,
                     prompt=clean_text,
                     reply_to_node_id=user_node.node_id,
+                    quoted_node_id=reply_to_node_id,
                     parent_task_id=None,
                     round_count=1,
                     delegation_depth=0,
@@ -572,10 +850,17 @@ class GroupService:
                         "round_count": task.round_count,
                         "delegation_depth": task.delegation_depth,
                         "run_id": task.run_id,
+                        "error_message": task.error_message,
                     }
                 )
                 if reply_msg is not None:
                     agent_replies.append(reply_msg)
+                    self._publish_group_event(
+                        ctx.tenant_id,
+                        group_id,
+                        "message_created",
+                        {"node_id": reply_msg["node_id"], "sender_kind": "agent"},
+                    )
 
         return {
             "message": {
@@ -705,6 +990,7 @@ class GroupService:
         round_count: int,
         delegation_depth: int,
         proactive: bool,
+        quoted_node_id: str | None = None,
     ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
         if self._quota_check is not None:
             self._quota_check(ctx, "group_concurrency")
@@ -734,14 +1020,28 @@ class GroupService:
                 updated_at=now,
             ),
         )
+        self._publish_group_event(
+            ctx.tenant_id,
+            group.group_id,
+            "task_updated",
+            {"task_id": task.task_id, "status": task.status, "owner_agent_id": task.owner_agent_id},
+        )
 
         # Build strictly group-scoped conversation history (ONLY messages visible inside this group!)
-        recent_msgs = self.list_messages(ctx, group.group_id, limit=20)
+        recent_msgs = self.list_messages(ctx, group.group_id, limit=40)
         transcript_lines = [
-            f"[{m['sender_name']}]: {m['content'][:600]}"
+            f"[node_id={m['node_id']}] [{m['sender_name']}]: {m['content'][:600]}"
             for m in recent_msgs[-12:]
             if m.get("content")
         ]
+        quoted_block = ""
+        if quoted_node_id:
+            quoted_msg = next((m for m in recent_msgs if m["node_id"] == quoted_node_id), None)
+            if quoted_msg is not None:
+                quoted_block = (
+                    f"\n\n用户引用的原消息（[node_id={quoted_msg['node_id']}] [{quoted_msg['sender_name']}]）：\n"
+                    f"{quoted_msg['content'][:600]}"
+                )
         # Re-check LIVE org knowledge spaces & org connectors — NEVER personal!
         live_spaces = self._resolve_live_group_spaces(
             ctx,
@@ -755,6 +1055,7 @@ class GroupService:
         system_persona = (
             f"你是群组「{group.name}」中的持久化协作 Agent「{agent.name}」。\n"
             f"职责：{agent.role_description or '协助群组成员完成协作任务与结论汇总'}\n"
+            f"协作原则：{COMMON_GROUP_COLLAB_PRINCIPLE}\n"
             "严格隐私边界：你只能基于本群组对话内容和群组明确授权的组织共享资料回答；"
             "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证。"
             "若所需信息不在群组共享资料中，直接明确说明群组共享范围内未找到相关依据。"
@@ -762,6 +1063,7 @@ class GroupService:
         full_prompt = (
             "以下是本群组最近的对话上下文：\n"
             + ("\n".join(transcript_lines) if transcript_lines else "（暂无历史消息）")
+            + quoted_block
             + f"\n\n当前需要你响应的任务：\n{prompt}"
         )
 
@@ -807,6 +1109,12 @@ class GroupService:
                 ),
             )
             done_task = self._repo.update_task(ctx, task.task_id, status="COMPLETED", run_id=run_id)
+            self._publish_group_event(
+                ctx.tenant_id,
+                group.group_id,
+                "task_updated",
+                {"task_id": done_task.task_id, "status": done_task.status, "owner_agent_id": done_task.owner_agent_id},
+            )
             return done_task, {
                 "node_id": node.node_id,
                 "branch_id": node.branch_id,
@@ -825,5 +1133,11 @@ class GroupService:
         except Exception as exc:  # noqa: BLE001
             err = str(exc)[:300] or type(exc).__name__
             failed = self._repo.update_task(ctx, task.task_id, status="FAILED", error_message=err)
+            self._publish_group_event(
+                ctx.tenant_id,
+                group.group_id,
+                "task_updated",
+                {"task_id": failed.task_id, "status": failed.status, "owner_agent_id": failed.owner_agent_id},
+            )
             logger.warning("group.agent_turn_failed", group_id=group.group_id, agent_id=agent.agent_id, error=err)
             return failed, None

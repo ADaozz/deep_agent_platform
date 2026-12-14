@@ -128,7 +128,7 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
         </AlertDialog>
       ) : (
         <Dialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, null); }}>
-          <DialogContent className={`max-h-[90dvh] overflow-y-auto rounded-2xl p-5 ${entry.wide ? "sm:max-w-5xl" : "sm:max-w-lg"}`}>
+          <DialogContent className={`max-h-[90dvh] overflow-x-hidden overflow-y-auto rounded-2xl bg-[#ebebeb] p-5 dark:bg-popover ${entry.wide ? "sm:max-w-5xl" : "sm:max-w-lg"}`}>
             <DialogTitle className="sr-only">工作空间</DialogTitle>
             {entry.render?.(
               (val) => closeById(entry.id, val),
