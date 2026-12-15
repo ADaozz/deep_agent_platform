@@ -4,10 +4,14 @@ import hashlib
 import re
 import subprocess
 import threading
+from functools import lru_cache
 from pathlib import Path
 from time import monotonic
+from weakref import WeakValueDictionary
 
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.rbac import AuthorizationResolver
+from packages.platform_core.domain.scope import OrgPermission
 from packages.platform_core.domain.tenancy import ProjectRole
 
 
@@ -54,10 +58,14 @@ def supported(query: set[str], evidence: set[str]) -> bool:
     return bool(matches) and units(matches) == units(query)
 
 
-def vector(words):
+def _bucket(word):
+    return int.from_bytes(hashlib.blake2s(word.encode(), digest_size=4).digest()) % 384
+
+
+def vector(words, bucket=_bucket):
     result = [0] * 384
     for word in words:
-        result[int.from_bytes(hashlib.blake2s(word.encode(), digest_size=4).digest()) % 384] += 1
+        result[bucket(word)] += 1
     return result
 
 
@@ -70,15 +78,27 @@ class KnowledgeService:
         self.formats = formats
         self.tenancy = tenancy
         self._index_locks_guard = threading.Lock()
-        self._index_locks: dict[str, threading.Lock] = {}
+        self._index_locks = WeakValueDictionary()
 
     def _tenant_index_lock(self, tenant_id: str) -> threading.Lock:
         with self._index_locks_guard:
-            lock = self._index_locks.get(tenant_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._index_locks[tenant_id] = lock
-            return lock
+            return self._index_locks.setdefault(tenant_id, threading.Lock())
+
+    def _authorize_write(self, ctx, visibility, project_id=None, owner=None):
+        if visibility == "tenant":
+            AuthorizationResolver.require_org_permission(ctx, OrgPermission.MANAGE_PUBLIC_KNOWLEDGE)
+        elif visibility == "project":
+            if not project_id or not project_id.strip():
+                raise ValueError("Project knowledge space requires project_id")
+            return self.tenancy.require_project_access(ctx, project_id.strip(), minimum_role=ProjectRole.PROJECT_ADMIN)
+        elif visibility != "personal":
+            raise ValueError("visibility must be 'personal', 'project', or 'tenant'")
+        elif owner is not None and owner != ctx.principal_id:
+            raise AuthorizationError("Only the owner can modify a personal knowledge space")
+
+    def _writable_space(self, ctx, space):
+        row = self.index.require_space(ctx, space)
+        return self._authorize_write(ctx, row["visibility"], row["project_id"], row["principal_id"])
 
     def create_space(
         self,
@@ -88,27 +108,9 @@ class KnowledgeService:
         visibility: str = "personal",
         project_id: str | None = None,
     ) -> dict[str, object]:
-        from packages.platform_core.domain.rbac import AuthorizationResolver
-        from packages.platform_core.domain.scope import OrgPermission, ProjectPermission
-
-        vis = (visibility or "").strip().lower()
-        if vis not in {"personal", "project", "tenant"}:
-            raise ValueError("visibility must be 'personal', 'project', or 'tenant'")
-        if vis == "tenant":
-            AuthorizationResolver.require_org_permission(ctx, OrgPermission.MANAGE_PUBLIC_KNOWLEDGE)
-        elif vis == "project":
-            if not project_id or not project_id.strip():
-                raise ValueError("Project knowledge space requires project_id")
-            if self.tenancy is not None:
-                proj = self.tenancy.get_project(ctx, project_id.strip())
-                pm = self.tenancy.get_project_member(ctx, proj.project_id, ctx.principal_id)
-                AuthorizationResolver.require_project_permission(
-                    ctx,
-                    project_tenant_id=proj.tenant_id,
-                    membership=pm,
-                    permission=ProjectPermission.MANAGE_RESOURCES,
-                )
-        return self.index.create(ctx, name, visibility=vis, project_id=project_id)
+        visibility = (visibility or "").strip().lower()
+        self._authorize_write(ctx, visibility, project_id)
+        return self.index.create(ctx, name, visibility=visibility, project_id=project_id)
 
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
         if self.tenancy is not None:
@@ -140,33 +142,25 @@ class KnowledgeService:
                 return ()
         return self.index.project_space_ids(ctx, project_id)
 
+    def remove(self, ctx, space, file_id):
+        self._writable_space(ctx, space)
+        return self.index.remove(ctx, space, file_id)
+
     def include(self, ctx, space, file_id):
+        self._writable_space(ctx, space)
         item = self.files.get_file(ctx, file_id)
         if item.owner_principal_id != ctx.principal_id or item.source not in {"upload", "knowledge"}:
             raise ResourceNotFoundError("File not found")
         self.index.include(ctx, space, file_id)
 
     def upload(self, ctx, space, workspace_id, filename, data):
-        import inspect
-
-        self.index.require_space(ctx, space)
+        project = self._writable_space(ctx, space)
         if Path(filename).suffix.lower() not in self.formats:
             raise ValueError("Unsupported document")
-        upload_kwargs = {
-            "workspace_id": workspace_id,
-            "filename": filename,
-            "data": data,
-            "source": "knowledge",
-        }
-        if self.tenancy is not None and "authorized_project_write" in inspect.signature(self.files.upload_file).parameters:
-            sp_meta = next((s for s in self.index.spaces(ctx) if s.get("space_id") == space), None)
-            if sp_meta and sp_meta.get("visibility") == "project" and sp_meta.get("project_id"):
-                proj = self.tenancy.require_project_access(
-                    ctx, str(sp_meta["project_id"]), minimum_role=ProjectRole.EDITOR
-                )
-                if proj.workspace_id == workspace_id:
-                    upload_kwargs["authorized_project_write"] = True
-        item = self.files.upload_file(ctx, **upload_kwargs)
+        item = self.files.upload_file(
+            ctx, workspace_id=workspace_id, filename=filename, data=data, source="knowledge",
+            authorized_project_write=project is not None and project.workspace_id == workspace_id,
+        )
         self.index.include(ctx, space, item.file_id)
         return {"file_id": item.file_id}
 
@@ -179,15 +173,21 @@ class KnowledgeService:
         if Path(item.filename).suffix.lower() not in self.formats:
             self.index.progress(ctx, item, "unsupported", 0)
             return False
+        def chunks():
+            # Both caches belong to this stream only. Repeated text still emits one row per location.
+            bucket = lru_cache(maxsize=8192)(_bucket)
+
+            @lru_cache(maxsize=256)
+            def embed(body):
+                return vector(terms(body), bucket)
+
+            with self.files.open_version(ctx, file_id) as (live, stream):
+                if live.sha256 != item.sha256:
+                    raise ValueError("Version mismatch")
+                for location, body in self.parse(item.filename, stream):
+                    yield location, body, embed(body)
+
         try:
-
-            def chunks():
-                with self.files.open_version(ctx, file_id) as (live, stream):
-                    if live.sha256 != item.sha256:
-                        raise ValueError("Version mismatch")
-                    for location, body in self.parse(item.filename, stream):
-                        yield location, body, vector(terms(body))
-
             return self.index.store(ctx, item, chunks())
         except (ValueError, subprocess.SubprocessError, ResourceNotFoundError):
             self.index.progress(ctx, item, "unreadable", 0)

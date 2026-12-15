@@ -1,7 +1,7 @@
 """Full-stack Enterprise Audit & E2E Acceptance Suite for M1-M5 Scoped RBAC.
 
 Exercises REAL PostgreSQL 17 (FORCE RLS), REAL OpenBao KV-v2, REAL Temporal Server + Worker,
-REAL FastAPI HTTP endpoints (`http://127.0.0.1:28000`), and REAL Python code sandbox using:
+REAL FastAPI HTTP endpoints on an ephemeral loopback port, and REAL Python code sandbox using:
 - 3 distinct users: Zhang San (org_owner), Li Si (org member, Project A owner, Project B editor),
   Wang Wu (org member, Project B owner, Project A viewer)
 - 2 distinct projects: Project A & Project B
@@ -33,41 +33,54 @@ GROUP_SAFE_MEMORY_POLICY = MemoryPolicy(
     project_memory=False,
     base_library_search=False,
 )
+from apps.api.main import create_app
 from packages.platform_core.domain.tenancy import ProjectRole, TenantRole
+from tests.integration.live_api import live_api
+from tests.integration.worker_process import isolated_worker
 
-LIVE_API_URL = "http://127.0.0.1:28000"
+
+@pytest.fixture
+def live_stack(tmp_path):
+    """Ensure HTTP, direct calls and the Temporal worker share the test settings."""
+    settings = PlatformSettings(knowledge_model_id=None, agent_queue="audit-" + uuid.uuid4().hex,
+                                runtime_data_dir=str(tmp_path / "runtime"))
+    container = build_container(settings)
+    try:
+        with isolated_worker(None, settings), live_api(create_app(container)) as origin:
+            yield origin, container
+    finally:
+        container.close()
 
 
 def _live_login(client: httpx.Client, *, email: str, display_name: str) -> dict[str, Any]:
     resp = client.post(
-        f"{LIVE_API_URL}/api/v1/auth/dev-token",
+        "/api/v1/auth/dev-token",
         json={"email": email, "display_name": display_name},
     )
     assert resp.status_code == 200, resp.text
     data = resp.json()
     client.headers["Authorization"] = f"Bearer {data['access_token']}"
-    me = client.get(f"{LIVE_API_URL}/api/v1/me")
+    me = client.get("/api/v1/me")
     assert me.status_code == 200, me.text
     me_data = me.json()
     return {**data, **me_data}
 
 
 @pytest.mark.integration
-def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
+def test_enterprise_full_stack_scoped_rbac_audit_e2e(live_stack) -> None:
     """Real multi-user, multi-project, real Postgres + OpenBao + Temporal + Live API E2E acceptance."""
-    # Verify live API & infrastructure are healthy before starting
-    health = httpx.get(f"{LIVE_API_URL}/api/v1/health", timeout=5.0)
+    origin, container = live_stack
+    health = httpx.get(f"{origin}/api/v1/health", timeout=5.0)
     assert health.status_code == 200, health.text
     hjson = health.json()
     assert hjson["postgres"] is True and hjson["openbao"] is True, hjson
 
     suffix = uuid.uuid4().hex[:8]
-    container = build_container(PlatformSettings(knowledge_model_id=None))
 
     with (
-        httpx.Client(timeout=30.0) as zhang_http,
-        httpx.Client(timeout=30.0) as lisi_http,
-        httpx.Client(timeout=30.0) as wang_http,
+        httpx.Client(base_url=origin, timeout=30.0) as zhang_http,
+        httpx.Client(base_url=origin, timeout=30.0) as lisi_http,
+        httpx.Client(base_url=origin, timeout=30.0) as wang_http,
     ):
         zhang_email = f"audit_zhang_{suffix}@example.com"
         lisi_email = f"audit_lisi_{suffix}@example.com"
@@ -80,7 +93,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # 1. Create shared enterprise organization owned by Zhang San; invite Li Si by EMAIL & Wang Wu by principal_id
         org_resp = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/tenants",
+            "/api/v1/tenants",
             json={"name": f"ACME Enterprise {suffix}", "slug": f"acme-audit-{suffix}"},
         )
         assert org_resp.status_code == 201, org_resp.text
@@ -90,20 +103,20 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Invite Li Si by EMAIL (verifies Priority 6 email invite ergonomics!)
         inv_lisi = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/tenants/members",
+            "/api/v1/tenants/members",
             json={"email": lisi_email, "role": "member"},
         )
         assert inv_lisi.status_code == 201, inv_lisi.text
         assert inv_lisi.json()["principal_id"] == lisi["principal_id"]
 
         inv_wang = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/tenants/members",
+            "/api/v1/tenants/members",
             json={"principal_id": wang["principal_id"], "role": "member"},
         )
         assert inv_wang.status_code == 201, inv_wang.text
 
         # Regression check: GET /api/v1/tenants/members MUST strictly filter to active tenant_id (zero cross-tenant duplicate rows!)
-        org_members_list = zhang_http.get(f"{LIVE_API_URL}/api/v1/tenants/members")
+        org_members_list = zhang_http.get("/api/v1/tenants/members")
         assert org_members_list.status_code == 200, org_members_list.text
         member_rows = org_members_list.json()
         assert len(member_rows) == 3, f"Expected exactly 3 members in org, got {member_rows}"
@@ -112,50 +125,50 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Create shared team workspace
         team_ws_resp = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/workspaces",
+            "/api/v1/workspaces",
             json={"name": "ACME Team Workspace"},
         )
         assert team_ws_resp.status_code == 201, team_ws_resp.text
         team_ws_id = team_ws_resp.json()["workspace_id"]
 
-        lisi_workspaces = lisi_http.get(f"{LIVE_API_URL}/api/v1/workspaces").json()
+        lisi_workspaces = lisi_http.get("/api/v1/workspaces").json()
         lisi_personal_ws_id = next(w["workspace_id"] for w in lisi_workspaces if w["kind"] == "personal")
 
         # 2. Create Project A (Li Si = project_owner, Wang Wu = viewer) & Project B (Wang Wu = project_owner, Li Si = editor)
         proj_a = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/projects",
+            "/api/v1/projects",
             json={"workspace_id": team_ws_id, "name": "研发项目A", "description": "Core R&D"},
         )
         assert proj_a.status_code == 201, proj_a.text
         proj_a_id = proj_a.json()["project_id"]
 
         add_wang_a = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_a_id}/members",
+            f"/api/v1/projects/{proj_a_id}/members",
             json={"principal_id": wang["principal_id"], "role": "viewer"},
         )
         assert add_wang_a.status_code == 201, add_wang_a.text
 
         proj_b = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/projects",
+            "/api/v1/projects",
             json={"workspace_id": team_ws_id, "name": "数据分析项目B", "description": "Analytics"},
         )
         assert proj_b.status_code == 201, proj_b.text
         proj_b_id = proj_b.json()["project_id"]
 
         add_lisi_b = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_b_id}/members",
+            f"/api/v1/projects/{proj_b_id}/members",
             json={"principal_id": lisi["principal_id"], "role": "editor"},
         )
         assert add_lisi_b.status_code == 201, add_lisi_b.text
 
         # Verify org governance directory returns accurate owner_count (Priority 6 fix!)
-        gov_dir = zhang_http.get(f"{LIVE_API_URL}/api/v1/tenants/projects/directory")
+        gov_dir = zhang_http.get("/api/v1/tenants/projects/directory")
         assert gov_dir.status_code == 200, gov_dir.text
         gov_map = {p["project_id"]: p for p in gov_dir.json()}
         assert gov_map[proj_a_id]["owner_count"] == 1
         assert gov_map[proj_b_id]["owner_count"] == 1
         # Org Owner Zhang San is NOT a member of Project A -> cannot access Project A business content!
-        assert zhang_http.get(f"{LIVE_API_URL}/api/v1/projects/{proj_a_id}").status_code == 403
+        assert zhang_http.get(f"/api/v1/projects/{proj_a_id}").status_code == 403
 
         # =====================================================================
         # PRIORITY 1: ResourceLink Create / Widen-Attack / Narrow / Source-Revoke
@@ -194,15 +207,15 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             ],
         }
         wf_a_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": simple_code_dsl},
         )
         assert wf_a_resp.status_code == 201, wf_a_resp.text
         wf_a_id = wf_a_resp.json()["workflow_id"]
-        assert lisi_http.post(f"{LIVE_API_URL}/api/v1/workflows/{wf_a_id}/publish").status_code == 201
+        assert lisi_http.post(f"/api/v1/workflows/{wf_a_id}/publish").status_code == 201
 
         wf_org_resp = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={
                 "workspace_id": team_ws_id,
                 "visibility": "tenant",
@@ -214,7 +227,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Attack 1.1: Wang Wu (Project B owner, Project A viewer -> NO SHARE on Project A!) tries to link wf_a to Project B
         bad_link_create = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/resource-links",
+            "/api/v1/resource-links",
             json={
                 "resource_type": "workflow",
                 "resource_id": wf_a_id,
@@ -226,7 +239,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Wang Wu opt-in links org workflow to Project B with ["read"] -> allowed (<= {discover,read,use})
         org_link_resp = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/resource-links",
+            "/api/v1/resource-links",
             json={
                 "resource_type": "workflow",
                 "resource_id": wf_org_id,
@@ -240,18 +253,18 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Attack 1.2: Wang Wu (non-org-admin) tries PATCH to widen org link to include "edit" -> 403 DENIED!
         widen_org_edit = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/resource-links/{org_link_id}",
+            f"/api/v1/resource-links/{org_link_id}",
             json={"granted_actions": ["read", "edit"]},
         )
         assert widen_org_edit.status_code == 403, widen_org_edit.text
 
         # Legit cross-project share: temporarily make Li Si project_admin on Project B so Li Si links wf_a -> Project B with ["read"]
         assert wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
+            f"/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
             json={"role": "project_admin"},
         ).status_code == 200
         proj_a_link_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/resource-links",
+            "/api/v1/resource-links",
             json={
                 "resource_type": "workflow",
                 "resource_id": wf_a_id,
@@ -266,42 +279,42 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Demote Li Si back to editor on Project B
         assert wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
+            f"/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
             json={"role": "editor"},
         ).status_code == 200
 
         # Attack 1.3 (CRITICAL regression test): Wang Wu (Project B Owner, NO SHARE on Project A!) tries PATCH to widen link from ["read"] -> ["read", "use"] or ["edit"]
         widen_proj_use = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/resource-links/{proj_a_link_id}",
+            f"/api/v1/resource-links/{proj_a_link_id}",
             json={"granted_actions": ["read", "use"]},
         )
         assert widen_proj_use.status_code == 403, f"Target project admin MUST NOT widen source project link! Got: {widen_proj_use.status_code} {widen_proj_use.text}"
 
         widen_proj_edit = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/resource-links/{proj_a_link_id}",
+            f"/api/v1/resource-links/{proj_a_link_id}",
             json={"granted_actions": ["read", "edit"]},
         )
         assert widen_proj_edit.status_code == 403, widen_proj_edit.text
 
         widen_reveal = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/resource-links/{proj_a_link_id}",
+            f"/api/v1/resource-links/{proj_a_link_id}",
             json={"granted_actions": ["reveal"]},
         )
         assert widen_reveal.status_code == 403, widen_reveal.text
 
         # Wang Wu CAN narrow ["read"] -> [] without source SHARE!
         narrow_resp = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/resource-links/{proj_a_link_id}",
+            f"/api/v1/resource-links/{proj_a_link_id}",
             json={"granted_actions": []},
         )
         assert narrow_resp.status_code == 200, narrow_resp.text
         assert narrow_resp.json()["granted_actions"] == []
         # With empty granted_actions, Project B listing MUST NOT expose wf_a!
-        proj_b_wfs = wang_http.get(f"{LIVE_API_URL}/api/v1/workflows", params={"project_id": proj_b_id}).json()
+        proj_b_wfs = wang_http.get("/api/v1/workflows", params={"project_id": proj_b_id}).json()
         assert all(w["workflow_id"] != wf_a_id for w in proj_b_wfs)
 
         # Source-side revocation: Li Si (Project A Owner, NOT Project B Admin!) CAN revoke the link natively via 0027 RLS!
-        src_revoke = lisi_http.delete(f"{LIVE_API_URL}/api/v1/resource-links/{proj_a_link_id}")
+        src_revoke = lisi_http.delete(f"/api/v1/resource-links/{proj_a_link_id}")
         assert src_revoke.status_code == 204, src_revoke.text
 
         # =====================================================================
@@ -310,7 +323,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         # =====================================================================
         # Upload a strictly private file to Li Si's personal workspace (indexed into Li Si's personal 'base' KB)
         secret_doc = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/files/uploads",
+            "/api/v1/files/uploads",
             data={"workspace_id": lisi_personal_ws_id},
             files={"file": ("salary_secret.md", b"# Private\nExecutive bonus code SECRET_SALARY_999999\n", "text/markdown")},
         )
@@ -332,7 +345,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             ],
         }
         wf_personal_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": lisi_personal_ws_id, "visibility": "personal", "dsl": personal_kb_dsl},
         )
         assert wf_personal_resp.status_code == 201, wf_personal_resp.text
@@ -340,7 +353,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Create Li Si's personal Chrome browser session credential + connector via real OpenBao!
         m5_lisi = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/credentials/browser-session/import",
+            "/api/v1/credentials/browser-session/import",
             json={
                 "name": "李四个人内网会话",
                 "allowed_domains": ["127.0.0.1"],
@@ -348,7 +361,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
                 "payload": "session_id=lisi_top_secret_cookie_8888",
                 "user_confirmed": True,
                 "create_connector": True,
-                "base_url": "http://127.0.0.1:28000/api/v1/health",
+                "base_url": f"{origin}/api/v1/health",
             },
         )
         assert m5_lisi.status_code == 201, m5_lisi.text
@@ -359,7 +372,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Attack 3.1: Project A workflow trying empty knowledge_space_ids (would default to 'base'!) or explicit ['base']
         proj_kb_empty_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={
                 "workspace_id": team_ws_id,
                 "project_id": proj_a_id,
@@ -374,7 +387,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         )
         # Running it MUST be rejected!
         bad_run_empty_kb = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{proj_kb_empty_resp.json()['workflow_id']}/runs",
+            f"/api/v1/workflows/{proj_kb_empty_resp.json()['workflow_id']}/runs",
             json={"trigger_type": "test", "execute_inline": True},
         )
         assert bad_run_empty_kb.status_code in {400, 403, 422}, bad_run_empty_kb.text
@@ -390,7 +403,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             ],
         }
         proj_base_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": proj_kb_explicit_base},
         )
         assert proj_base_resp.status_code == 201
@@ -409,12 +422,12 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             "edges": [{"source": "inp", "target": "fp"}, {"source": "fp", "target": "out"}],
         }
         proj_fp_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": proj_file_parse_dsl},
         )
         assert proj_fp_resp.status_code == 201
         fp_run = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{proj_fp_resp.json()['workflow_id']}/runs",
+            f"/api/v1/workflows/{proj_fp_resp.json()['workflow_id']}/runs",
             json={"trigger_type": "test", "inputs": {"fid": personal_file_id}, "execute_inline": True},
         )
         assert fp_run.status_code == 201
@@ -422,7 +435,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         assert "SECRET_SALARY_999999" not in fp_run.text
 
         # Attack 3.4: Project A workflow trying to bind Li Si's personal Chrome connector!
-        proj_chrome_tools = lisi_http.get(f"{LIVE_API_URL}/api/v1/workflows/{wf_a_id}/tools").json()
+        proj_chrome_tools = lisi_http.get(f"/api/v1/workflows/{wf_a_id}/tools").json()
         assert all(t["connector_id"] != lisi_chrome_conn_id for t in proj_chrome_tools)
 
         # Attack 3.5: Python sandbox escape attempt in Project A workflow
@@ -442,13 +455,13 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             "edges": [{"source": "inp", "target": "evil"}, {"source": "evil", "target": "out"}],
         }
         esc_wf = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": sandbox_escape_dsl},
         )
         assert esc_wf.status_code == 201
         assert esc_wf.json()["validation"]["valid"] is False
         esc_run = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{esc_wf.json()['workflow_id']}/runs",
+            f"/api/v1/workflows/{esc_wf.json()['workflow_id']}/runs",
             json={"trigger_type": "test", "execute_inline": True},
         )
         assert esc_run.status_code == 422 or (esc_run.status_code == 201 and esc_run.json()["status"] == "FAILED")
@@ -475,7 +488,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             branch_id="br_audit_grp",
             runtime_thread_id="gth_audit_1",
             run_id="grun_audit_parent_001",
-            workspace_root=Path("/tmp/audit_grp"),
+            workspace_root=Path(container.settings.runtime_data_dir) / "audit_grp",
             memory_policy=GROUP_SAFE_MEMORY_POLICY,
             scope_type="project",
             project_id=proj_a_id,
@@ -521,7 +534,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         final_run_data: dict[str, Any] = {}
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            poll = lisi_http.get(f"{LIVE_API_URL}/api/v1/workflow-runs/{temporal_wfr_id}")
+            poll = lisi_http.get(f"/api/v1/workflow-runs/{temporal_wfr_id}")
             assert poll.status_code == 200, poll.text
             final_run_data = poll.json()
             if final_run_data["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
@@ -546,14 +559,14 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         # =====================================================================
         # Wang Wu is only VIEWER in Project A -> CANNOT execute wf_a!
         wang_exec_a = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{wf_a_id}/runs",
+            f"/api/v1/workflows/{wf_a_id}/runs",
             json={"trigger_type": "manual", "inputs": {"x": 5}, "execute_inline": True},
         )
         assert wang_exec_a.status_code == 403, wang_exec_a.text
 
         # Zhang San tightens Org Security Policy: model whitelist + max_workflow_loop_iterations=2 + blocked tools
         pol_resp = zhang_http.put(
-            f"{LIVE_API_URL}/api/v1/policies/org",
+            "/api/v1/policies/org",
             json={
                 "allowed_model_ids": ["deepseek-chat"],
                 "blocked_tool_patterns": ["prod_*"],
@@ -574,7 +587,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             "edges": [{"source": "inp", "target": "llm"}, {"source": "llm", "target": "out"}],
         }
         bad_model_wf = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": bad_model_dsl},
         )
         assert bad_model_wf.status_code == 201
@@ -599,7 +612,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             ],
         }
         loop_wf = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_a_id, "visibility": "project", "dsl": loop_exceed_dsl},
         )
         assert loop_wf.status_code == 201
@@ -611,7 +624,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         # =====================================================================
         # Li Si (editor in Project B) creates a Project B workflow + active schedule
         wf_b_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={
                 "workspace_id": team_ws_id,
                 "project_id": proj_b_id,
@@ -621,10 +634,10 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         )
         assert wf_b_resp.status_code == 201, wf_b_resp.text
         wf_b_id = wf_b_resp.json()["workflow_id"]
-        assert lisi_http.post(f"{LIVE_API_URL}/api/v1/workflows/{wf_b_id}/publish").status_code == 201
+        assert lisi_http.post(f"/api/v1/workflows/{wf_b_id}/publish").status_code == 201
 
         sched_b_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{wf_b_id}/schedules",
+            f"/api/v1/workflows/{wf_b_id}/schedules",
             json={
                 "name": "李四项目B定时任务",
                 "schedule_type": "once",
@@ -647,12 +660,12 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
             "edges": [{"source": "inp", "target": "rev"}, {"source": "rev", "target": "out"}],
         }
         wf_b_rev_id = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows",
+            "/api/v1/workflows",
             json={"workspace_id": team_ws_id, "project_id": proj_b_id, "visibility": "project", "dsl": review_dsl},
         ).json()["workflow_id"]
-        assert lisi_http.post(f"{LIVE_API_URL}/api/v1/workflows/{wf_b_rev_id}/publish").status_code == 201
+        assert lisi_http.post(f"/api/v1/workflows/{wf_b_rev_id}/publish").status_code == 201
         midrun_resp = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{wf_b_rev_id}/runs",
+            f"/api/v1/workflows/{wf_b_rev_id}/runs",
             json={"trigger_type": "manual", "execute_inline": True},
         )
         assert midrun_resp.status_code == 201
@@ -661,7 +674,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Wang Wu downgrades Li Si from editor -> viewer on Project B!
         demote = wang_http.patch(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
+            f"/api/v1/projects/{proj_b_id}/members/{lisi['principal_id']}",
             json={"role": "viewer"},
         )
         assert demote.status_code == 200, demote.text
@@ -678,7 +691,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # 5.2: Li Si can no longer start new runs on Project B -> 403!
         assert lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/workflows/{wf_b_id}/runs",
+            f"/api/v1/workflows/{wf_b_id}/runs",
             json={"trigger_type": "manual", "execute_inline": True},
         ).status_code == 403
 
@@ -713,7 +726,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         # =====================================================================
         # Remote (non-loopback) CDP URL MUST be rejected!
         bad_cdp = wang_http.post(
-            f"{LIVE_API_URL}/api/v1/credentials/browser-session/sync-cdp",
+            "/api/v1/credentials/browser-session/sync-cdp",
             json={
                 "name": "非法远程CDP",
                 "allowed_domains": ["example.com"],
@@ -725,7 +738,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Personal Chrome credential & connector CANNOT be linked to any project!
         bad_link_cred = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/resource-links",
+            "/api/v1/resource-links",
             json={
                 "resource_type": "credential",
                 "resource_id": lisi_chrome_cred_id,
@@ -736,7 +749,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
         assert bad_link_cred.status_code == 403, bad_link_cred.text
 
         bad_link_conn = lisi_http.post(
-            f"{LIVE_API_URL}/api/v1/resource-links",
+            "/api/v1/resource-links",
             json={
                 "resource_type": "connector",
                 "resource_id": lisi_chrome_conn_id,
@@ -748,42 +761,42 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e() -> None:
 
         # Org Owner Zhang San CANNOT view Li Si's personal Chrome credential metadata!
         zhang_peek_chrome = zhang_http.get(
-            f"{LIVE_API_URL}/api/v1/credentials/{lisi_chrome_cred_id}/browser-session/meta"
+            f"/api/v1/credentials/{lisi_chrome_cred_id}/browser-session/meta"
         )
         assert zhang_peek_chrome.status_code in {403, 404}, zhang_peek_chrome.text
 
         # =====================================================================
         # PRIORITY 5 (Part 2): Org Member Removal & Sole-Owner Project Handover
         # =====================================================================
-        rem_lisi = zhang_http.delete(f"{LIVE_API_URL}/api/v1/tenants/members/{lisi['principal_id']}")
+        rem_lisi = zhang_http.delete(f"/api/v1/tenants/members/{lisi['principal_id']}")
         assert rem_lisi.status_code == 204, rem_lisi.text
 
         # Li Si is immediately locked out of the org!
-        assert lisi_http.get(f"{LIVE_API_URL}/api/v1/projects").status_code == 403
+        assert lisi_http.get("/api/v1/projects").status_code == 403
 
         # Project A (Li Si was sole owner) is preserved with pending_owner_reassignment=True & owner_count=0!
         gov_after = {
             p["project_id"]: p
-            for p in zhang_http.get(f"{LIVE_API_URL}/api/v1/tenants/projects/directory").json()
+            for p in zhang_http.get("/api/v1/tenants/projects/directory").json()
         }
         assert gov_after[proj_a_id]["pending_owner_reassignment"] is True
         assert gov_after[proj_a_id]["owner_count"] == 0
 
         # Zhang San governance-reassigns Project A ownership to Wang Wu -> clears pending_owner_reassignment!
         reassign = zhang_http.post(
-            f"{LIVE_API_URL}/api/v1/projects/{proj_a_id}/governance/reassign-owner",
+            f"/api/v1/projects/{proj_a_id}/governance/reassign-owner",
             json={"new_owner_principal_id": wang["principal_id"]},
         )
         assert reassign.status_code == 200, reassign.text
         gov_final = {
             p["project_id"]: p
-            for p in zhang_http.get(f"{LIVE_API_URL}/api/v1/tenants/projects/directory").json()
+            for p in zhang_http.get("/api/v1/tenants/projects/directory").json()
         }
         assert gov_final[proj_a_id]["pending_owner_reassignment"] is False
         assert gov_final[proj_a_id]["owner_count"] == 1
 
         # Clean up test organization so live UI workspace remains spotless
-        cleanup = zhang_http.delete(f"{LIVE_API_URL}/api/v1/tenants/current")
+        cleanup = zhang_http.delete("/api/v1/tenants/current")
         assert cleanup.status_code == 204, cleanup.text
 
 
@@ -795,12 +808,12 @@ def test_workflow_autonomous_tool_policy_fail_closed_and_human_review_constraint
     3. ProjectRole.VIEWER is blocked from runtime connector access.
     4. Workflow human_review node enforces allow_agent_review and reviewer_roles constraints.
     """
-    from packages.platform_core.adapters.postgres.connectors import (
-        ConnectorAuthMode,
-        ConnectorAuthType,
-        ConnectorScope,
-        ConnectorTransport,
-    )
+    from packages.platform_core.domain.connectors import (
+    ConnectorAuthMode,
+    ConnectorAuthType,
+    ConnectorScope,
+    ConnectorTransport,
+)
     from packages.platform_core.domain.identity import AuthorizationError, Principal
 
     container = build_container(PlatformSettings(knowledge_model_id=None))

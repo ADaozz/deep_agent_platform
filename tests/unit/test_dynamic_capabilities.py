@@ -36,12 +36,13 @@ class _FakeIndex:
         self._spaces = dict(spaces)
         self._remaining = remaining
 
-    def require_space(self, ctx: TenantContext, space: str) -> None:
+    def require_space(self, ctx, space):
         if space not in self._spaces:
             raise ResourceNotFoundError("Knowledge space not found")
+        return {"name": self._spaces[space]}
 
-    def space_name(self, ctx: TenantContext, space: str) -> str | None:
-        return "个人文件库（Base）" if space == "base" else self._spaces.get(space)
+    def visible_spaces(self, ctx, ids):
+        return {sid: self.require_space(ctx, sid) for sid in ids if sid in self._spaces}
 
     def remaining_searches(self, ctx: TenantContext, run_id: str) -> int:
         return self._remaining

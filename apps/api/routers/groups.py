@@ -2,91 +2,49 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
+from apps.api.views import public_fields
 from packages.platform_core.domain.groups import GroupAgentRecord, GroupMemberRecord, GroupRecord, GroupTaskRecord
+from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, ResourceNotFoundError
 
 router = APIRouter(prefix="/api/v1/groups", tags=["groups"])
 
 
 def _group_dto(g: GroupRecord) -> dict[str, Any]:
-    return {
-        "group_id": g.group_id,
-        "tenant_id": g.tenant_id,
-        "workspace_id": g.workspace_id,
-        "scope": g.scope,
-        "project_id": g.project_id,
-        "conversation_id": g.conversation_id,
-        "default_branch_id": g.default_branch_id,
-        "name": g.name,
-        "description": g.description,
-        "default_agent_id": g.default_agent_id,
-        "knowledge_space_ids": g.knowledge_space_ids,
-        "connector_ids": g.connector_ids,
-        "max_collab_rounds": g.max_collab_rounds,
-        "max_concurrency": g.max_concurrency,
-        "max_delegation_depth": g.max_delegation_depth,
-        "token_budget": g.token_budget,
-        "archived": g.archived,
-        "created_by": g.created_by,
-        "created_at": g.created_at.isoformat(),
-        "updated_at": g.updated_at.isoformat(),
-    }
+    return public_fields(
+        g,
+        "group_id tenant_id workspace_id scope project_id conversation_id default_branch_id name "
+        "description default_agent_id knowledge_space_ids connector_ids max_collab_rounds max_concurrency "
+        "max_delegation_depth token_budget archived created_by created_at updated_at",
+    )
 
 
 def _member_dto(m: GroupMemberRecord) -> dict[str, Any]:
-    return {
-        "group_id": m.group_id,
-        "principal_id": m.principal_id,
-        "role": m.role,
-        "display_name": m.display_name,
-        "email": m.email,
-        "joined_at": m.joined_at.isoformat(),
-    }
+    return public_fields(m, "group_id principal_id role display_name email joined_at")
 
 
 def _agent_dto(a: GroupAgentRecord) -> dict[str, Any]:
-    return {
-        "agent_id": a.agent_id,
-        "group_id": a.group_id,
-        "name": a.name,
-        "avatar": a.avatar,
-        "role_description": a.role_description,
-        "model_id": a.model_id,
-        "skill_ids": a.skill_ids,
-        "connector_ids": a.connector_ids,
-        "knowledge_space_ids": a.knowledge_space_ids,
-        "max_tokens": a.max_tokens,
-        "is_default": a.is_default,
-        "enabled": a.enabled,
-        "created_at": a.created_at.isoformat(),
-        "updated_at": a.updated_at.isoformat(),
-    }
+    return public_fields(
+        a,
+        "agent_id group_id name avatar role_description model_id skill_ids connector_ids "
+        "knowledge_space_ids max_tokens is_default enabled created_at updated_at",
+    )
 
 
 def _task_dto(t: GroupTaskRecord) -> dict[str, Any]:
-    return {
-        "task_id": t.task_id,
-        "group_id": t.group_id,
-        "trigger_message_id": t.trigger_message_id,
-        "initiator_principal_id": t.initiator_principal_id,
-        "owner_agent_id": t.owner_agent_id,
-        "parent_task_id": t.parent_task_id,
-        "status": t.status,
-        "round_count": t.round_count,
-        "delegation_depth": t.delegation_depth,
-        "max_rounds": t.max_rounds,
-        "max_depth": t.max_depth,
-        "run_id": t.run_id,
-        "error_message": t.error_message,
-        "created_at": t.created_at.isoformat(),
-        "updated_at": t.updated_at.isoformat(),
-    }
+    return public_fields(
+        t,
+        "task_id group_id trigger_message_id initiator_principal_id owner_agent_id parent_task_id status "
+        "round_count delegation_depth max_rounds max_depth run_id error_message created_at updated_at",
+    )
 
 
 class CreateGroupBody(BaseModel):
@@ -183,41 +141,14 @@ def list_groups(
         ctx, include_archived=include_archived, project_id=project_id, scope=scope
     )
     return [
-        {
-            **_group_dto(item["group"]),
-            "project_name": item.get("project_name"),
-            "linked_project_ids": item.get("linked_project_ids", []),
-            "linked_project_names": item.get("linked_project_names", []),
-            "execution_source_summary": item.get("execution_source_summary"),
-            "agent_count": item["agent_count"],
-            "member_count": item["member_count"],
-            "last_message_preview": item["last_message_preview"],
-            "last_message_sender": item["last_message_sender"],
-            "last_activity_at": item["last_activity_at"],
-            "running_agent_count": item["running_agent_count"],
-            "waiting_action_count": item["waiting_action_count"],
-        }
+        {**_group_dto(item["group"]), **{k: v for k, v in item.items() if k != "group"}}
         for item in items
     ]
 
 
 @router.post("", status_code=201)
 def create_group(body: CreateGroupBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    g = container.group_service.create_group(
-        ctx,
-        name=body.name,
-        workspace_id=body.workspace_id,
-        scope=body.scope,
-        project_id=body.project_id,
-        description=body.description,
-        member_principal_ids=body.member_principal_ids,
-        knowledge_space_ids=body.knowledge_space_ids,
-        connector_ids=body.connector_ids,
-        max_collab_rounds=body.max_collab_rounds,
-        max_concurrency=body.max_concurrency,
-        max_delegation_depth=body.max_delegation_depth,
-        token_budget=body.token_budget,
-    )
+    g = container.group_service.create_group(ctx, **body.model_dump())
     return _group_dto(g)
 
 
@@ -239,7 +170,7 @@ def update_group(group_id: str, body: UpdateGroupBody, ctx: TenantCtxDep, contai
 
 @router.post("/{group_id}/members", status_code=201)
 def invite_member(group_id: str, body: InviteMemberBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    m = container.group_service.invite_member(ctx, group_id, principal_id=body.principal_id, role=body.role)
+    m = container.group_service.invite_member(ctx, group_id, **body.model_dump())
     return _member_dto(m)
 
 
@@ -293,14 +224,7 @@ def post_group_message(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    return container.group_service.post_message(
-        ctx,
-        group_id,
-        content=body.content,
-        reply_to_node_id=body.reply_to_node_id,
-        attachment_ids=body.attachment_ids,
-        trigger_agents=body.trigger_agents,
-    )
+    return container.group_service.post_message(ctx, group_id, **body.model_dump())
 
 
 @router.post("/{group_id}/delegate", status_code=201)
@@ -310,13 +234,7 @@ def delegate_group_task(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    return container.group_service.delegate_to_agent(
-        ctx,
-        group_id,
-        target_agent_id=body.target_agent_id,
-        instruction=body.instruction,
-        parent_task_id=body.parent_task_id,
-    )
+    return container.group_service.delegate_to_agent(ctx, group_id, **body.model_dump())
 
 
 @router.post("/{group_id}/messages/{node_id}/reactions")
@@ -327,13 +245,7 @@ def set_message_reaction(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    return container.group_service.set_reaction(
-        ctx,
-        group_id,
-        node_id=node_id,
-        emoji=body.emoji,
-        action=body.action,
-    )
+    return container.group_service.set_reaction(ctx, group_id, node_id=node_id, **body.model_dump())
 
 
 @router.delete("/{group_id}/messages/{node_id}/reactions")
@@ -355,15 +267,23 @@ def remove_message_reaction(
 
 @router.get("/{group_id}/events")
 def stream_group_events(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> StreamingResponse:
-    container.group_service.get_group_detail(ctx, group_id)
+    require_member = container.group_service.require_group_member
+    require_member(ctx, group_id)
 
-    def _event_gen():
-        yield "event: connected\ndata: {\"ok\": true}\n\n"
-        for raw in container.event_bus.subscribe_run(ctx.tenant_id, f"group:{group_id}", poll_timeout=15.0):
-            if raw is None:
-                yield ": keepalive\n\n"
-                continue
-            yield f"data: {raw}\n\n"
+    def reauthorize():
+        current = container.identity_service.worker_context(ctx.principal_id, ctx.tenant_id)
+        require_member(current, group_id)
+
+    async def _event_gen():
+        yield 'event: connected\ndata: {"ok": true}\n\n'
+        events = container.event_bus.subscribe_run(ctx.tenant_id, f"group:{group_id}", poll_timeout=15.0)
+        async with aclosing(events):
+            async for raw in events:
+                try:
+                    await run_in_threadpool(reauthorize)
+                except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
+                    return
+                yield ": keepalive\n\n" if raw is None else f"data: {raw}\n\n"
 
     return StreamingResponse(
         _event_gen(),

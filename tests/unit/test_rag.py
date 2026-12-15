@@ -51,3 +51,27 @@ def test_revocation_during_generation_stops_review_and_delivery():
     with pytest.raises(AuthorizationError):
         qa.ask(ctx, "base", "上限")
     assert factory.build_model.call_count == 1
+
+
+def test_retrieval_backfills_the_checked_snapshot_only_once():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from packages.platform_core.application.rag import HybridQA
+
+    first = SimpleNamespace(filename="x", location="a", body="甲")
+    index = Mock()
+    index.missing.return_value = [first]
+    index.hybrid.return_value = [], []
+    inference = Mock()
+    inference.embed.return_value = [[1]]
+    qa = HybridQA(index, inference, None, None, "v1", None)
+    assert qa.retrieve("owner", "space", "q") == []
+    index.missing.assert_called_once_with("owner", "space", "v1", limit=17)
+    assert next(iter(index.project.call_args.args[-1]))[0] is first
+    index.reset_mock()
+    index.missing.return_value = [first] * 17
+    index.unembedded_candidates.return_value = []
+    assert qa.retrieve("owner", "space", "q") == []
+    index.project.assert_not_called()
+    index.unembedded_candidates.assert_called_once()

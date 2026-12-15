@@ -40,19 +40,19 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
     container = build_container(PlatformSettings(knowledge_model_id=None))
     recorded_calls: list[dict[str, Any]] = []
 
-    def _fake_group_turn(ctx, **kwargs: Any) -> tuple[str, str, list[str]]:
+    def _fake_group_turn(ctx, **kwargs: Any) -> tuple[str, str, list[str], str, str | None]:
         recorded_calls.append(
             {
                 "principal_id": ctx.principal_id,
-                "agent_id": kwargs["agent_id"],
+                "agent_id": kwargs["agent"].agent_id,
                 "spaces": list(kwargs.get("authorized_knowledge_space_ids") or []),
                 "connectors": list(kwargs.get("authorized_connector_ids") or []),
                 "prompt": kwargs["prompt"],
             }
         )
-        return f"[{kwargs['agent_id']}] 已收到并完成处理（授权知识库={len(kwargs.get('authorized_knowledge_space_ids') or [])}）", f"grun_{uuid.uuid4().hex[:10]}", []
+        return f"[{kwargs['agent'].agent_id}] 已收到并完成处理（授权知识库={len(kwargs.get('authorized_knowledge_space_ids') or [])}）", f"grun_{uuid.uuid4().hex[:10]}", [], "COMPLETED", None
 
-    container.agent_run_service.execute_group_agent_turn = _fake_group_turn  # type: ignore[method-assign]
+    container.group_service._turn = _fake_group_turn  # type: ignore[method-assign]
     app = create_app(container)
 
     try:

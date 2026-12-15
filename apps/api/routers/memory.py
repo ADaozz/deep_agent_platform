@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
+from apps.api.views import public_fields
 from packages.contracts.runtime import MemoryPolicy
 from packages.platform_core.domain.memory import MemoryItem, MemoryKind, MemoryScope
 
@@ -16,26 +17,12 @@ router = APIRouter(prefix="/api/v1/memories", tags=["memory"])
 
 
 def _serialize_memory(item: MemoryItem) -> dict[str, Any]:
-    return {
-        "memory_id": item.memory_id,
-        "scope": item.scope.value,
-        "project_id": item.project_id,
-        "kind": item.kind.value,
-        "memory_key": item.memory_key,
-        "content": item.content,
-        "version": item.version,
-        "status": item.status.value,
-        "confidence": item.confidence,
-        "source_conversation_id": item.source_conversation_id,
-        "source_branch_id": item.source_branch_id,
-        "source_run_id": item.source_run_id,
-        "source_archive_id": item.source_archive_id,
-        "source_file_ids": list(item.source_file_ids),
-        "supersedes_memory_id": item.supersedes_memory_id,
-        "expires_at": item.expires_at.isoformat() if item.expires_at else None,
-        "created_at": item.created_at.isoformat(),
-        "updated_at": item.updated_at.isoformat(),
-    }
+    return public_fields(
+        item,
+        "memory_id scope project_id kind memory_key content version status confidence "
+        "source_conversation_id source_branch_id source_run_id source_archive_id source_file_ids "
+        "supersedes_memory_id expires_at created_at updated_at",
+    )
 
 
 class UpsertMemoryRequest(BaseModel):
@@ -101,18 +88,7 @@ def upsert_memory(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    item, outcome = container.memory_service.upsert_memory(
-        ctx,
-        scope=body.scope,
-        kind=body.kind,
-        memory_key=body.memory_key,
-        content=body.content,
-        project_id=body.project_id,
-        source_conversation_id=body.source_conversation_id,
-        source_branch_id=body.source_branch_id,
-        source_file_ids=body.source_file_ids,
-        expires_at=body.expires_at,
-    )
+    item, outcome = container.memory_service.upsert_memory(ctx, **body.model_dump())
     return {**_serialize_memory(item), "outcome": outcome}
 
 
@@ -123,14 +99,7 @@ def edit_memory(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    updated = container.memory_service.edit_memory(
-        ctx,
-        memory_id,
-        content=body.content,
-        kind=body.kind,
-        expires_at=body.expires_at,
-        update_expires=body.update_expires,
-    )
+    updated = container.memory_service.edit_memory(ctx, memory_id, **body.model_dump())
     return _serialize_memory(updated)
 
 
@@ -165,22 +134,11 @@ def search_memories(
         limit=body.limit,
     )
     return [
-        {
-            "key": h.key,
-            "source_type": h.source_type,
-            "record_id": h.record_id,
-            "scope": h.scope,
-            "kind": h.kind,
-            "memory_key": h.memory_key,
-            "content": h.content,
-            "version": h.version,
-            "score": h.score,
-            "conversation_id": h.conversation_id,
-            "branch_id": h.branch_id,
-            "project_id": h.project_id,
-            "checkpoint_ref": h.checkpoint_ref,
-            "updated_at": h.updated_at.isoformat(),
-        }
+        public_fields(
+            h,
+            "key source_type record_id scope kind memory_key content version score conversation_id "
+            "branch_id project_id checkpoint_ref updated_at",
+        )
         for h in hits
     ]
 
@@ -210,18 +168,13 @@ def search_conversation_index(
         limit=min(max(limit, 1), 20),
     )
     return [
-        {
-            "key": h.key,
-            "node_id": h.record_id,
-            "conversation_id": h.conversation_id,
-            "branch_id": h.branch_id,
-            "project_id": h.project_id,
-            "title": h.memory_key,
-            "role": h.kind.removeprefix("conversation_"),
-            "content": h.content,
-            "score": h.score,
-            "created_at": h.updated_at.isoformat(),
-        }
+        public_fields(
+            h, "key conversation_id branch_id project_id content score",
+            node_id=h.record_id,
+            title=h.memory_key,
+            role=h.kind.removeprefix("conversation_"),
+            created_at=h.updated_at.isoformat(),
+        )
         for h in hits
     ]
 
@@ -232,8 +185,4 @@ def propagate_revocation(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, int]:
-    return container.memory_service.propagate_revocation(
-        ctx,
-        resource_type=body.resource_type,
-        resource_id=body.resource_id,
-    )
+    return container.memory_service.propagate_revocation(ctx, **body.model_dump())

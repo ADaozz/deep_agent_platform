@@ -1,17 +1,15 @@
 "use client";
 
+import { WorkflowSchedulePanel } from "./WorkflowSchedulePanel";
+import { workflowQueries, useWorkflowCatalog } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   addEdge,
-  BaseEdge,
   ConnectionLineType,
   Controls,
-  EdgeLabelRenderer,
-  getBezierPath,
   ReactFlow,
   type Connection,
   type Edge,
-  type EdgeProps,
   type Node,
   type NodeChange,
   type NodePositionChange,
@@ -19,12 +17,8 @@ import {
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
-import ELK from "elkjs/lib/elk.bundled.js";
 import {
-  AlertCircle,
   AlertTriangle,
-  Check,
   Clock,
   History,
   Layers,
@@ -32,20 +26,15 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
-  Pause,
   Play,
   Plus,
   Redo2,
-  Repeat,
   Map as MapIcon,
-  ShieldCheck,
-  Trash2,
-  Undo2,
+  ShieldCheck, Undo2,
   Upload,
-  X,
+  X
 } from "lucide-react";
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { alignDrag, AlignmentGuides, type Guide } from "./WorkflowAlignment";
@@ -62,6 +51,8 @@ import {
   branchLabelFor,
   branchLabels,
   branchOf,
+  buildWorkflowGraph,
+  incomingNodes,
   canConnect,
   computeHoverHighlight,
   conditionBranchesOf,
@@ -79,10 +70,7 @@ import {
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
-  fetchModels,
-  knowledgeApi,
   type WorkflowDSL,
-  type WorkflowEdgeKind,
   type WorkflowNodeRunItem,
   type WorkflowNodeSpec,
   type WorkflowNodeType,
@@ -91,6 +79,9 @@ import {
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
 import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
+import "@xyflow/react/dist/style.css";
+import { runElkLayout } from "./workflowLayout";
+import { WorkflowDataEdge, type FlowEdgeData } from "./WorkflowDataEdge";
 
 const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   input: "#0ea5e9",
@@ -106,240 +97,10 @@ const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   output: "#14b8a6",
 };
 
-interface FlowEdgeData extends Record<string, unknown> {
-  edgeIndex: number;
-  branch?: Branch;
-  branchLabel?: string;
-  edgeKind?: WorkflowEdgeKind;
-  maxIterations?: number;
-  flowState?: "idle" | "running" | "waiting" | "completed" | "failed" | "skipped" | "loop_back";
-  highlighted?: boolean;
-  dimmed?: boolean;
-  readOnly?: boolean;
-  onInsert?: (edgeIndex: number) => void;
-  onRemove?: (edgeIndex: number) => void;
-}
-
-function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
-  const edgeData = props.data;
-  const highlightSet = useContext(WorkflowHighlightContext);
-  const isLoopBack = edgeData?.edgeKind === "loop_back";
-  const [bezierPath, bezierX, bezierY] = getBezierPath({
-    sourceX: props.sourceX,
-    sourceY: props.sourceY,
-    sourcePosition: props.sourcePosition,
-    targetX: props.targetX,
-    targetY: props.targetY,
-    targetPosition: props.targetPosition,
-    curvature: 0.35,
-  });
-
-  // Render bounded loop_back edges as a clean arching curve below the nodes so it never collides with forward edges.
-  const arcDepth = Math.max(96, Math.abs(props.sourceX - props.targetX) * 0.28);
-  const controlY = Math.max(props.sourceY, props.targetY) + arcDepth;
-  const edgePath = isLoopBack
-    ? `M ${props.sourceX} ${props.sourceY} C ${props.sourceX + 40} ${controlY}, ${props.targetX - 40} ${controlY}, ${props.targetX} ${props.targetY}`
-    : bezierPath;
-  const labelX = isLoopBack ? (props.sourceX + props.targetX) / 2 : bezierX;
-  const labelY = isLoopBack ? controlY - 22 : bezierY;
-
-  const edgeHighlighted = Boolean(
-    highlightSet && edgeData && highlightSet.edgeIndices.has(edgeData.edgeIndex),
-  );
-  const edgeDimmed = Boolean(
-    highlightSet && edgeData && !highlightSet.edgeIndices.has(edgeData.edgeIndex),
-  );
-  const isHighlighted = Boolean(edgeHighlighted || props.selected);
-  const flowState = edgeData?.flowState ?? (isLoopBack ? "loop_back" : "idle");
-  const edgeStyle = {
-    ...props.style,
-    ...(isHighlighted ? { stroke: "#6366f1", strokeWidth: 2.25 } : {}),
-    ...(edgeDimmed ? { opacity: 0.2 } : {}),
-  };
-  const showFlowOverlay = !edgeDimmed && flowState !== "skipped";
-  const flowStroke = isHighlighted
-    ? "#818cf8"
-    : isLoopBack
-      ? "#a78bfa"
-      : flowState === "running"
-        ? "#818cf8"
-        : flowState === "completed"
-          ? "#34d399"
-          : flowState === "waiting"
-            ? "#fbbf24"
-            : flowState === "failed"
-              ? "#f87171"
-              : "var(--wf-edge-flow-idle)";
-  const flowSpeedClass =
-    flowState === "running" || isHighlighted
-      ? "wf-edge-flow-fast"
-      : flowState === "completed" || flowState === "waiting" || isLoopBack
-        ? "wf-edge-flow-medium"
-        : "wf-edge-flow-calm";
-  // Condition CASE labels already live inside the aligned CASE rows on the card;
-  // only show explicit edge pill for loop_back or when selected/hovered.
-  const displayLabel = isLoopBack
-    ? `循环 · 最多 ${edgeData?.maxIterations ?? 3} 次`
-    : edgeData?.branchLabel
-      ? edgeData.branchLabel
-      : edgeData?.branch
-        ? (branchLabels[edgeData.branch] ?? edgeData.branch)
-        : props.label
-          ? String(props.label)
-          : null;
-
-  return (
-    <>
-      <BaseEdge
-        id={props.id}
-        path={edgePath}
-        style={edgeStyle}
-        markerEnd={props.markerEnd}
-        interactionWidth={22}
-      />
-      {showFlowOverlay && (
-        <path
-          d={edgePath}
-          fill="none"
-          data-testid={`wf-edge-flow-${edgeData?.edgeIndex ?? props.id}`}
-          className={`wf-edge-flow-overlay ${flowSpeedClass}`}
-          style={{
-            stroke: flowStroke,
-            strokeWidth: isHighlighted || flowState === "running" ? 2.5 : 2,
-            pointerEvents: "none",
-          }}
-        />
-      )}
-      <EdgeLabelRenderer>
-        <div
-          style={{
-            position: "absolute",
-            transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-            pointerEvents: "all",
-          }}
-          className={`nodrag nopan group/edge -m-2 flex items-center gap-1 p-2 transition-opacity ${
-            edgeDimmed ? "opacity-25" : "opacity-100"
-          }`}
-        >
-          {displayLabel && (isLoopBack || isHighlighted) && (
-            <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-2xs ${
-                isLoopBack
-                  ? "border-violet-500/40 bg-violet-50 text-violet-700 dark:bg-violet-950/90 dark:text-violet-300"
-                  : isHighlighted
-                    ? "border-indigo-500/40 bg-background/95 text-indigo-600 dark:text-indigo-300"
-                    : "border-border bg-background/95 text-muted-foreground"
-              }`}
-            >
-              {isLoopBack && <Repeat className="size-2.5" />}
-              {displayLabel}
-            </span>
-          )}
-          {!edgeData?.readOnly && edgeData && (
-            <div
-              className={`flex items-center gap-0.5 transition-opacity ${
-                props.selected ? "opacity-100" : "opacity-0 group-hover/edge:opacity-100"
-              }`}
-            >
-              {!isLoopBack && (
-                <button
-                  type="button"
-                  title="在此连线上插入节点"
-                  aria-label={`在连线 ${edgeData.edgeIndex + 1} 上插入节点`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    edgeData.onInsert?.(edgeData.edgeIndex);
-                  }}
-                  className="flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs hover:border-indigo-500 hover:bg-indigo-500 hover:text-white"
-                >
-                  <Plus className="size-3" />
-                </button>
-              )}
-              <button
-                type="button"
-                title="断开此连线"
-                aria-label={`断开连线 ${edgeData.edgeIndex + 1}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  edgeData.onRemove?.(edgeData.edgeIndex);
-                }}
-                className="flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs hover:border-destructive hover:bg-destructive hover:text-white"
-              >
-                <X className="size-3" />
-              </button>
-            </div>
-          )}
-        </div>
-      </EdgeLabelRenderer>
-    </>
-  );
-}
-
 const nodeTypes = { workflowNode: WorkflowNodeCard };
 const edgeTypes = { workflowEdge: WorkflowDataEdge };
 
-function estimateNodeHeight(dsl: WorkflowDSL, spec: WorkflowNodeSpec): number {
-  if (spec.type === "condition") {
-    return 56 + conditionBranchesOf(spec).length * 46;
-  }
-  if (spec.type === "input") {
-    const count = Math.min(4, Object.keys(dsl.inputs ?? {}).length);
-    return 62 + Math.max(1, count) * 28;
-  }
-  if (spec.type === "llm" || spec.type === "knowledge" || spec.type === "output" || spec.type === "code") {
-    return 144;
-  }
-  return 116;
-}
-
-async function runElkLayout(
-  dsl: WorkflowDSL,
-  measured?: Map<string, { width: number; height: number }>,
-): Promise<Map<string, { x: number; y: number }>> {
-  const elk = new ELK();
-  const forwardEdges = dsl.edges
-    .map((e, i) => ({ e, i }))
-    .filter(({ e }) => e.edge_kind !== "loop_back");
-  const graph = await elk.layout({
-    id: "workflow-root",
-    layoutOptions: {
-      "elk.algorithm": "layered",
-      "elk.direction": "RIGHT",
-      "elk.spacing.nodeNode": "44",
-      "elk.layered.spacing.nodeNodeBetweenLayers": "76",
-    },
-    children: dsl.nodes.map((n) => {
-      const m = measured?.get(n.id);
-      return {
-        id: n.id,
-        width: m?.width || 264,
-        height: m?.height || estimateNodeHeight(dsl, n),
-      };
-    }),
-    edges: forwardEdges.map(({ e, i }) => ({ id: `e_${i}`, sources: [e.source], targets: [e.target] })),
-  });
-  const map = new Map<string, { x: number; y: number }>();
-  for (const child of graph.children ?? []) {
-    map.set(child.id, { x: Math.round(child.x ?? 0), y: Math.round(child.y ?? 0) });
-  }
-  return map;
-}
-
-export function WorkflowCanvasDrawer({
-  session,
-  workflowId,
-  initialRunId = null,
-  embedded = false,
-  focusMode = false,
-  statusHost,
-  actionHost,
-  leftOverlayInset = 0,
-  topLeftInset = 0,
-  onPendingChange,
-  agentBusy = false,
-  onClose,
-  onWorkflowChanged,
-}: {
+interface CanvasProps {
   session: AuthSession;
   workflowId: string;
   initialRunId?: string | null;
@@ -356,7 +117,29 @@ export function WorkflowCanvasDrawer({
   agentBusy?: boolean;
   onClose?: () => void;
   onWorkflowChanged?: () => void;
-}) {
+}
+
+// A switch of tenant, principal, or workflow must not carry unsaved state to a different resource.
+export function WorkflowCanvasDrawer(props: CanvasProps) {
+  const { session, workflowId } = props;
+  return <WorkflowCanvas key={`${session.tenantId}:${session.principalId}:${workflowId}`} {...props} />;
+}
+
+function WorkflowCanvas({
+  session,
+  workflowId,
+  initialRunId = null,
+  embedded = false,
+  focusMode = false,
+  statusHost,
+  actionHost,
+  leftOverlayInset = 0,
+  topLeftInset = 0,
+  onPendingChange,
+  agentBusy = false,
+  onClose,
+  onWorkflowChanged,
+}: CanvasProps) {
   const { theme } = useTheme();
   const modal = useModalHost();
   const queryClient = useQueryClient();
@@ -418,11 +201,6 @@ export function WorkflowCanvasDrawer({
   }, [isFullscreen]);
 
   // Schedule creation form state
-  const [schedName, setSchedName] = useState("");
-  const [schedPreset, setSchedPreset] = useState<"daily" | "weekly" | "custom">("weekly");
-  const [schedCron, setSchedCron] = useState("0 17 * * 5");
-  const [schedTz, setSchedTz] = useState("Asia/Shanghai");
-
   const [rfNodes, setRfNodes, onRfNodesChange] = useNodesState<Node<FlowNodeData>>([]);
   const [rfEdges, setRfEdges, onRfEdgesChange] = useEdgesState<Edge<FlowEdgeData>>([]);
   const latestDsl = useRef(dsl);
@@ -432,21 +210,19 @@ export function WorkflowCanvasDrawer({
   const layoutSeededRef = useRef<string | null>(null);
 
   const { data: workflow, isLoading } = useQuery({
-    queryKey: ["workflow", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).get(workflowId),
+    ...workflowQueries(session, workflowId).detail,
     staleTime: 5_000,
   });
 
   const { data: runs = [], refetch: refetchRuns } = useQuery({
-    queryKey: ["workflow-runs", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).listRuns(workflowId, 20),
+    ...workflowQueries(session, workflowId).runs(20),
     refetchInterval: 4000,
   });
 
   const resolvedRunId = activeRunId ?? runs[0]?.workflow_run_id ?? null;
 
   const { data: runDetail, refetch: refetchRunDetail } = useQuery({
-    queryKey: ["workflow-run-detail", session.tenantId, resolvedRunId],
+    queryKey: ["workflow-run-detail", session.tenantId, resolvedRunId, session.principalId],
     queryFn: () => workflowsApi(session).getRun(resolvedRunId!),
     enabled: Boolean(resolvedRunId),
     refetchInterval: (q) => {
@@ -455,30 +231,12 @@ export function WorkflowCanvasDrawer({
     },
   });
 
-  const { data: schedules = [], refetch: refetchSchedules } = useQuery({
-    queryKey: ["workflow-schedules", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).listSchedules(workflowId),
-  });
-
   const hasLlmNodes = Boolean(dsl?.nodes.some((n) => n.type === "llm"));
   const hasKnowledgeNodes = Boolean(dsl?.nodes.some((n) => n.type === "knowledge"));
 
-  const { data: catalogModels } = useQuery({
-    queryKey: ["workflow-inspector-models", session.tenantId],
-    queryFn: () => fetchModels(session).catch(() => []),
-    enabled: hasLlmNodes,
-    staleTime: 60_000,
-    retry: false,
-  });
-
-  const { data: catalogSpaces } = useQuery({
-    queryKey: ["workflow-inspector-spaces", session.tenantId],
-    queryFn: () => knowledgeApi(session).spaces().catch(() => []),
-    enabled: hasKnowledgeNodes,
-    staleTime: 60_000,
-    retry: false,
-  });
-
+  const { models: catalogModels, knowledgeSpaces: catalogSpaces } = useWorkflowCatalog(
+    session, hasLlmNodes, hasKnowledgeNodes,
+  );
   const modelNameMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const m of catalogModels ?? []) map[m.model_id] = m.label || m.model_id;
@@ -491,9 +249,10 @@ export function WorkflowCanvasDrawer({
     return map;
   }, [catalogSpaces]);
 
+  const graph = useMemo(() => dsl ? buildWorkflowGraph(dsl) : null, [dsl]);
   const highlightSet = useMemo(
-    () => (dsl ? computeHoverHighlight(dsl, hoverFocus) : null),
-    [dsl, hoverFocus],
+    () => (dsl && graph ? computeHoverHighlight(dsl, hoverFocus, graph) : null),
+    [dsl, hoverFocus, graph],
   );
 
   const handleFocusNode = useCallback((nodeId: string) => {
@@ -607,8 +366,8 @@ export function WorkflowCanvasDrawer({
   const readOnly = agentBusy || !!workflow?.archived;
 
   const validationSummary = useMemo(
-    () => buildWorkflowValidationSummary(dsl, workflow?.validation?.issues, dirty),
-    [dsl, workflow?.validation?.issues, dirty],
+    () => buildWorkflowValidationSummary(dsl, workflow?.validation?.issues, dirty, graph),
+    [dsl, workflow?.validation?.issues, dirty, graph],
   );
   const hasValidationErrors = validationSummary.errorCount > 0;
 
@@ -626,7 +385,7 @@ export function WorkflowCanvasDrawer({
   // Build React Flow nodes & edges whenever DSL or run overlay updates.
   // Preserve existing React Flow node internals (measured, dragging) so updates NEVER flash/re-measure.
   useEffect(() => {
-    if (!dsl) return;
+    if (!dsl || !graph) return;
     setRfNodes((prevNodes) => {
       const prevById = new Map(prevNodes.map((n) => [n.id, n]));
       return dsl.nodes.map((spec, idx) => {
@@ -651,6 +410,7 @@ export function WorkflowCanvasDrawer({
           data: {
             spec,
             dsl,
+            graph,
             nodeRun: nodeRunMap.get(spec.id),
             runStatus: runDetail?.status,
             runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
@@ -666,7 +426,7 @@ export function WorkflowCanvasDrawer({
       });
     });
 
-    const nodeById = new Map(dsl.nodes.map((n) => [n.id, n]));
+    const nodeById = graph.byId;
     const defaultEdgeStroke = theme === "dark" ? "#64748b" : "#94a3b8";
     const nextEdges: Edge<FlowEdgeData>[] = dsl.edges.map((e, idx) => {
       const srcNode = nodeById.get(e.source);
@@ -738,6 +498,7 @@ export function WorkflowCanvasDrawer({
     setRfEdges(nextEdges);
   }, [
     dsl,
+    graph,
     seed,
     graphKey,
     selectedNodeId,
@@ -794,9 +555,9 @@ export function WorkflowCanvasDrawer({
     (conn: Connection | Edge) => {
       if (!dsl || !conn.source || !conn.target) return false;
       const branch = resolveConnectionBranch(conn);
-      return canConnect(dsl, conn.source, conn.target, branch);
+      return canConnect(dsl, conn.source, conn.target, branch, "normal", graph ?? undefined);
     },
-    [dsl, resolveConnectionBranch],
+    [dsl, resolveConnectionBranch, graph],
   );
 
   const handleConnect = useCallback(
@@ -919,7 +680,7 @@ export function WorkflowCanvasDrawer({
     error: saveError,
     flush,
   } = useWorkflowAutosave(dirty ? dsl : null, async (snapshot) => {
-    const key = ["workflow", session.tenantId, workflowId];
+    const key = workflowQueries(session, workflowId).detail.queryKey;
     const updated = await workflowsApi(session).updateDraft(workflowId, snapshot);
     await queryClient.cancelQueries({ queryKey: key });
     queryClient.setQueryData(key, { ...workflow, ...updated });
@@ -1014,32 +775,6 @@ export function WorkflowCanvasDrawer({
     }
   };
 
-  const handleCreateSchedule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy("schedule");
-    setStatusMessage(null);
-    try {
-      if (!workflow?.published_version_id) {
-        await workflowsApi(session).publish(workflowId);
-      }
-      const cron = schedPreset === "daily" ? "0 9 * * *" : schedPreset === "weekly" ? "0 17 * * 5" : schedCron.trim();
-      await workflowsApi(session).createSchedule(workflowId, {
-        name: schedName.trim() || `${workflow?.name ?? "工作流"}定时执行`,
-        schedule_type: "cron",
-        cron_expr: cron,
-        timezone: schedTz,
-      });
-      setSchedName("");
-      setStatusMessage("定时触发已创建");
-      await refetchSchedules();
-      void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
-    } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "定时任务创建失败");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const selectedSpec = dsl?.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const selectedRunNode = selectedNodeId ? (nodeRunMap.get(selectedNodeId) ?? null) : null;
   useEffect(() => {
@@ -1112,17 +847,13 @@ export function WorkflowCanvasDrawer({
     return () => ro.disconnect();
   }, [detailPanelOpen, activeTab]);
   const scopedVariables = useMemo(
-    () => (dsl && selectedSpec ? variablesFor(dsl, selectedSpec.id) : []),
-    [dsl, selectedSpec],
+    () => (dsl && graph && selectedSpec ? variablesFor(dsl, selectedSpec.id, graph) : []),
+    [dsl, graph, selectedSpec],
   );
-  const incomingSources = useMemo(() => {
-    if (!dsl || !selectedSpec) return [];
-    const byId = new Map(dsl.nodes.map((n) => [n.id, n]));
-    return dsl.edges
-      .filter((e) => e.target === selectedSpec.id)
-      .map((e) => byId.get(e.source))
-      .filter((n): n is WorkflowNodeSpec => Boolean(n));
-  }, [dsl, selectedSpec]);
+  const incomingSources = useMemo(
+    () => (graph && selectedSpec ? incomingNodes(graph, selectedSpec.id, true) : []),
+    [graph, selectedSpec],
+  );
   const stepPickerContextLabel = useMemo(() => {
     if (!stepPicker || !dsl) return null;
     if (stepPicker.edgeIndex !== undefined) {
@@ -1187,6 +918,7 @@ export function WorkflowCanvasDrawer({
     </>
   );
 
+  const message = statusMessage && <span role="status" className="max-w-48 break-words text-muted-foreground">{statusMessage}</span>;
   const actions = (
     <div
       className={
@@ -1210,7 +942,7 @@ export function WorkflowCanvasDrawer({
       ) : null}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
         {embedded && !statusHost ? statusIndicators : null}
-        {statusMessage && <span className="max-w-48 break-words text-muted-foreground">{statusMessage}</span>}
+        {message}
         {!workflow?.archived && (
           <>
             <button
@@ -1278,7 +1010,7 @@ export function WorkflowCanvasDrawer({
       {embedded ? (
         <>
           {statusHost && createPortal(statusIndicators, statusHost)}
-          {actionHost && createPortal(actions, actionHost)}
+          {actionHost ? createPortal(actions, actionHost) : message}
         </>
       ) : (
         actions
@@ -1715,11 +1447,12 @@ export function WorkflowCanvasDrawer({
                 </div>
               )}
 
-              {activeTab === "inspector" && selectedSpec && dsl && (
+              {activeTab === "inspector" && selectedSpec && dsl && graph && (
                 <WorkflowNodeInspector
                   session={session}
                   workflowId={workflowId}
                   dsl={dsl}
+                  graph={graph}
                   spec={selectedSpec}
                   readOnly={readOnly}
                   scopedVariables={scopedVariables}
@@ -1879,110 +1612,14 @@ export function WorkflowCanvasDrawer({
                 </div>
               )}
 
-              {activeTab === "schedules" && (
-                <div className="space-y-3">
-                  <form
-                    onSubmit={(e) => void handleCreateSchedule(e)}
-                    className="flex flex-wrap items-end gap-2 rounded-xl border border-border p-3"
-                  >
-                    <label className="min-w-[120px] flex-1 space-y-1">
-                      <span className="text-muted-foreground">名称</span>
-                      <input
-                        type="text"
-                        value={schedName}
-                        onChange={(e) => setSchedName(e.target.value)}
-                        placeholder="例如：每周五周报"
-                        className="w-full rounded-lg border border-border bg-background px-2 py-1 text-xs"
-                      />
-                    </label>
-                    <div className="min-w-[130px] space-y-1">
-                      <span className="block text-muted-foreground">周期</span>
-                      <SelectMenu
-                        ariaLabel="定时周期"
-                        value={schedPreset}
-                        onChange={(val) => setSchedPreset(val as "daily" | "weekly" | "custom")}
-                        options={[
-                          { value: "weekly", label: "每周五 17:00" },
-                          { value: "daily", label: "每日 09:00" },
-                          { value: "custom", label: "自定义 Cron" },
-                        ]}
-                        className="h-7 w-full text-xs"
-                      />
-                    </div>
-                    {schedPreset === "custom" && (
-                      <label className="w-28 space-y-1">
-                        <span className="text-muted-foreground">Cron</span>
-                        <input
-                          type="text"
-                          value={schedCron}
-                          onChange={(e) => setSchedCron(e.target.value)}
-                          className="w-full rounded-lg border border-border bg-background px-2 py-1 font-mono text-xs"
-                        />
-                      </label>
-                    )}
-                    <label className="w-32 space-y-1">
-                      <span className="text-muted-foreground">时区</span>
-                      <input
-                        type="text"
-                        value={schedTz}
-                        onChange={(e) => setSchedTz(e.target.value)}
-                        className="w-full rounded-lg border border-border bg-background px-2 py-1 text-xs"
-                      />
-                    </label>
-                    <button
-                      type="submit"
-                      disabled={busy !== null}
-                      className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
-                    >
-                      添加定时
-                    </button>
-                  </form>
-
-                  {schedules.map((sc) => (
-                    <div
-                      key={sc.schedule_id}
-                      className="flex items-center justify-between rounded-xl border border-border px-3 py-2"
-                    >
-                      <div>
-                        <div className="font-medium text-foreground">{sc.name}</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {sc.cron_expr || sc.schedule_type} · {sc.timezone} · 状态：
-                          {sc.status === "active" ? "运行中" : sc.status === "paused" ? "已暂停" : "已撤销"}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {sc.status !== "revoked" && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void workflowsApi(session)
-                                .updateSchedule(sc.schedule_id, {
-                                  status: sc.status === "active" ? "paused" : "active",
-                                })
-                                .then(() => refetchSchedules())
-                            }
-                            className="rounded-lg border border-border p-1.5 hover:bg-muted"
-                            title={sc.status === "active" ? "暂停" : "恢复"}
-                          >
-                            {sc.status === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void workflowsApi(session)
-                              .deleteSchedule(sc.schedule_id)
-                              .then(() => refetchSchedules())
-                          }
-                          className="rounded-lg border border-border p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                          title="删除定时任务"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              {activeTab === "schedules" && workflow && (
+                <WorkflowSchedulePanel
+                  session={session}
+                  workflow={workflow}
+                  disabled={busy !== null || dirty || saving || agentBusy || workflow.archived}
+                  onStatus={setStatusMessage}
+                  onBusy={setBusy}
+                />
               )}
             </div>
           </section>

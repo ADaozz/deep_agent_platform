@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
+from apps.api.views import public_fields
+from packages.platform_core.domain.workflows import WorkflowScheduleType, WorkflowTriggerType
 
 router = APIRouter(prefix="/api/v1", tags=["workflows"])
 
@@ -37,7 +39,7 @@ class ValidateWorkflowRequest(BaseModel):
 class StartWorkflowRunRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     version_id: str | None = None
-    trigger_type: str = "manual"
+    trigger_type: WorkflowTriggerType = "manual"
     execute_inline: bool = False
 
 
@@ -56,7 +58,7 @@ class ResumeWorkflowRunRequest(BaseModel):
 
 class CreateScheduleRequest(BaseModel):
     name: str = ""
-    schedule_type: str = "cron"
+    schedule_type: WorkflowScheduleType = "cron"
     cron_expr: str | None = None
     run_at: datetime | None = None
     timezone: str = "Asia/Shanghai"
@@ -73,57 +75,24 @@ class ArchiveWorkflowRequest(BaseModel):
 
 
 def _ser_workflow(wf: Any) -> dict[str, Any]:
-    return {
-        "workflow_id": wf.workflow_id,
-        "tenant_id": wf.tenant_id,
-        "workspace_id": wf.workspace_id,
-        "project_id": wf.project_id,
-        "owner_principal_id": wf.owner_principal_id,
-        "visibility": wf.visibility,
-        "name": wf.name,
-        "description": wf.description,
-        "draft_dsl": wf.draft_dsl,
-        "latest_version_num": wf.latest_version_num,
-        "published_version_id": wf.published_version_id,
-        "source_conversation_id": wf.source_conversation_id,
-        "source_branch_id": wf.source_branch_id,
-        "archived": wf.archived,
-        "created_at": wf.created_at.isoformat(),
-        "updated_at": wf.updated_at.isoformat(),
-    }
+    return public_fields(
+        wf,
+        "workflow_id tenant_id workspace_id project_id owner_principal_id visibility name description "
+        "draft_dsl latest_version_num published_version_id source_conversation_id source_branch_id "
+        "archived created_at updated_at",
+    )
 
 
 def _ser_version(ver: Any) -> dict[str, Any]:
-    return {
-        "version_id": ver.version_id,
-        "workflow_id": ver.workflow_id,
-        "version_num": ver.version_num,
-        "dsl": ver.dsl,
-        "dsl_hash": ver.dsl_hash,
-        "created_by": ver.created_by,
-        "created_at": ver.created_at.isoformat(),
-    }
+    return public_fields(ver, "version_id workflow_id version_num dsl dsl_hash created_by created_at")
 
 
 def _ser_run(run: Any) -> dict[str, Any]:
-    return {
-        "workflow_run_id": run.workflow_run_id,
-        "workflow_id": run.workflow_id,
-        "version_id": run.version_id,
-        "workspace_id": run.workspace_id,
-        "principal_id": run.principal_id,
-        "trigger_type": run.trigger_type,
-        "schedule_id": run.schedule_id,
-        "status": run.status.value,
-        "inputs": run.inputs,
-        "outputs": run.outputs,
-        "error_message": run.error_message,
-        "fencing_token": run.fencing_token,
-        "started_at": run.started_at.isoformat() if run.started_at else None,
-        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
-        "created_at": run.created_at.isoformat(),
-        "updated_at": run.updated_at.isoformat(),
-    }
+    return public_fields(
+        run,
+        "workflow_run_id workflow_id version_id workspace_id principal_id trigger_type schedule_id status "
+        "inputs outputs error_message fencing_token started_at completed_at created_at updated_at",
+    )
 
 
 def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
@@ -316,50 +285,23 @@ def _ser_node_logs(nr: Any, metrics: dict[str, Any] | None) -> list[dict[str, An
 
 def _ser_node_run(nr: Any) -> dict[str, Any]:
     metrics = _ser_node_metrics(nr)
-    return {
-        "node_run_id": nr.node_run_id,
-        "workflow_run_id": nr.workflow_run_id,
-        "node_id": nr.node_id,
-        "node_type": nr.node_type,
-        "attempt": nr.attempt,
-        "status": nr.status.value,
-        "inputs": nr.inputs,
-        "output_text": nr.output_text,
-        "output_data": nr.output_data,
-        "artifact_ids": nr.artifact_ids,
-        "agent_run_id": nr.agent_run_id,
-        "runtime_thread_id": nr.runtime_thread_id,
-        "pending_interaction": nr.pending_interaction,
-        "error_message": nr.error_message,
-        "side_effect_committed": nr.side_effect_committed,
-        "started_at": nr.started_at.isoformat() if nr.started_at else None,
-        "completed_at": nr.completed_at.isoformat() if nr.completed_at else None,
-        "metrics": metrics,
-        "logs": _ser_node_logs(nr, metrics),
-    }
+    return public_fields(
+        nr,
+        "node_run_id workflow_run_id node_id node_type attempt status inputs output_text output_data "
+        "artifact_ids agent_run_id runtime_thread_id pending_interaction error_message "
+        "side_effect_committed started_at completed_at",
+        metrics=metrics,
+        logs=_ser_node_logs(nr, metrics),
+    )
 
 
 def _ser_schedule(sc: Any) -> dict[str, Any]:
-    return {
-        "schedule_id": sc.schedule_id,
-        "workflow_id": sc.workflow_id,
-        "version_id": sc.version_id,
-        "workspace_id": sc.workspace_id,
-        "owner_principal_id": sc.owner_principal_id,
-        "execution_principal_id": sc.execution_principal_id,
-        "name": sc.name,
-        "schedule_type": sc.schedule_type,
-        "cron_expr": sc.cron_expr,
-        "run_at": sc.run_at.isoformat() if sc.run_at else None,
-        "timezone": sc.timezone,
-        "inputs": sc.inputs,
-        "status": sc.status,
-        "last_run_id": sc.last_run_id,
-        "last_run_at": sc.last_run_at.isoformat() if sc.last_run_at else None,
-        "next_run_at": sc.next_run_at.isoformat() if sc.next_run_at else None,
-        "created_at": sc.created_at.isoformat(),
-        "updated_at": sc.updated_at.isoformat(),
-    }
+    return public_fields(
+        sc,
+        "schedule_id workflow_id version_id workspace_id owner_principal_id execution_principal_id name "
+        "schedule_type cron_expr run_at timezone inputs status last_run_id last_run_at next_run_at "
+        "created_at updated_at",
+    )
 
 
 @router.get("/workflows")
@@ -379,24 +321,7 @@ def list_workflows(
         include_archived=include_archived,
     )
     return [
-        {
-            **_ser_workflow(item["workflow"]),
-            "project_name": item.get("project_name"),
-            "linked_project_ids": item.get("linked_project_ids", []),
-            "linked_project_names": item.get("linked_project_names", []),
-            "latest_trigger_type": item.get("latest_trigger_type"),
-            "definition_status": item["definition_status"],
-            "node_count": item["node_count"],
-            "schedule_status": item["schedule_status"],
-            "trigger_type": item["trigger_type"],
-            "cron_expr": item["cron_expr"],
-            "next_run_at": item["next_run_at"],
-            "latest_run_id": item["latest_run_id"],
-            "latest_run_status": item["latest_run_status"],
-            "latest_run_at": item["latest_run_at"],
-            "active_run_count": item["active_run_count"],
-            "waiting_human_count": item["waiting_human_count"],
-        }
+        {**_ser_workflow(item["workflow"]), **{k: v for k, v in item.items() if k != "workflow"}}
         for item in items
     ]
 
@@ -420,9 +345,7 @@ def create_workflow(body: CreateWorkflowRequest, ctx: TenantCtxDep, container: C
 
 @router.get("/workflows/{workflow_id}")
 def get_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    wf = container.workflow_service.get_workflow(ctx, workflow_id)
-    versions = container.workflow_service.list_versions(ctx, workflow_id)
-    schedules = container.workflow_service.list_schedules(ctx, workflow_id=workflow_id)
+    wf, versions, schedules = container.workflow_service.get_workflow_detail(ctx, workflow_id)
     return {
         **_ser_workflow(wf),
         "versions": [_ser_version(v) for v in versions],
@@ -497,14 +420,13 @@ def ensure_workflow_conversation(
 
 @router.post("/workflows/{workflow_id}/runs", status_code=201)
 def start_workflow_run(workflow_id: str, body: StartWorkflowRunRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    trig = body.trigger_type if body.trigger_type in {"manual", "schedule", "test"} else "manual"
     run = container.workflow_service.start_run(
         ctx,
         workflow_id,
         inputs=body.inputs,
         version_id=body.version_id,
-        trigger_type=trig,
-        execute_inline=body.execute_inline or trig == "test",
+        trigger_type=body.trigger_type,
+        execute_inline=body.execute_inline or body.trigger_type == "test",
     )
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
@@ -529,7 +451,7 @@ def cancel_workflow_run(workflow_run_id: str, ctx: TenantCtxDep, container: Cont
 
 @router.post("/workflow-runs/{workflow_run_id}/resume")
 def resume_workflow_run(workflow_run_id: str, body: ResumeWorkflowRunRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    run = container.workflow_service.resume_run(ctx, workflow_run_id, retry_failed=body.retry_failed, execute_inline=body.execute_inline)
+    run = container.workflow_service.resume_run(ctx, workflow_run_id, **body.model_dump())
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
 
@@ -542,34 +464,14 @@ def respond_workflow_human_review(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    run = container.workflow_service.respond_human_review(
-        ctx,
-        workflow_run_id,
-        node_id,
-        approved=body.approved,
-        action=body.action,
-        values=body.values,
-        comment=body.comment,
-        execute_inline=body.execute_inline,
-    )
+    run = container.workflow_service.respond_human_review(ctx, workflow_run_id, node_id, **body.model_dump())
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
 
 
 @router.post("/workflows/{workflow_id}/schedules", status_code=201)
 def create_workflow_schedule(workflow_id: str, body: CreateScheduleRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    st = body.schedule_type if body.schedule_type in {"once", "cron", "interval"} else "cron"
-    sc = container.workflow_service.create_schedule(
-        ctx,
-        workflow_id,
-        name=body.name,
-        schedule_type=st,
-        cron_expr=body.cron_expr,
-        run_at=body.run_at,
-        timezone=body.timezone,
-        inputs=body.inputs,
-        version_id=body.version_id,
-    )
+    sc = container.workflow_service.create_schedule(ctx, workflow_id, **body.model_dump())
     return _ser_schedule(sc)
 
 
@@ -582,3 +484,9 @@ def list_workflow_schedules(ctx: TenantCtxDep, container: ContainerDep, workflow
 def update_workflow_schedule(schedule_id: str, body: UpdateScheduleRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     sc = container.workflow_service.update_schedule_status(ctx, schedule_id, status=body.status)
     return _ser_schedule(sc)
+
+
+@router.delete("/workflow-schedules/{schedule_id}", status_code=204)
+def delete_workflow_schedule(schedule_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
+    container.workflow_service.update_schedule_status(ctx, schedule_id, status="cancelled")
+    return Response(status_code=204)

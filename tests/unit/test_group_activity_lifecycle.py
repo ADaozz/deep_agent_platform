@@ -111,6 +111,7 @@ class _StubGroupRepo:
         }
         self.tasks: dict[str, GroupTaskRecord] = {}
         self.meta: dict[str, GroupMessageMeta] = {}
+        self.messages: list[Any] = []
 
     def get_group(self, _ctx: TenantContext, group_id: str) -> GroupRecord | None:
         return self.groups.get(group_id)
@@ -180,15 +181,24 @@ class _StubGroupRepo:
         has_more = len(history) > offset + limit
         return (active + page_hist if offset == 0 else page_hist), has_more
 
-    def list_message_meta(self, _ctx: TenantContext, _group_id: str) -> list[GroupMessageMeta]:
-        return list(self.meta.values())
+    def list_message_meta(self, _ctx: TenantContext, _group_id: str, *, node_ids=None) -> dict[str, GroupMessageMeta]:
+        return {key: meta for key, meta in self.meta.items() if node_ids is None or key in node_ids}
 
-    def list_reactions(self, _ctx: TenantContext, _group_id: str) -> dict[str, list[Any]]:
+    def list_reactions(self, _ctx: TenantContext, _group_id: str, *, node_ids=None) -> dict[str, list[Any]]:
         return {}
 
-    def put_message_meta(self, _ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta:
-        self.meta[meta.node_id] = meta
-        return meta
+    def list_messages(self, ctx, branch_id, *, limit):
+        return self.messages[-limit:]
+
+    def append_message(self, ctx, node, meta, *, task_id=None):
+        task = None
+        if task_id:
+            task = self.update_task(ctx, task_id, run_id=node.run_id, status="COMPLETED", if_not_cancelled=True)
+            if task.status == "CANCELLED":
+                return None, task
+        self.meta[node.node_id] = meta
+        self.messages.append(node)
+        return node, task
 
 
 class _StubAgentRuns:
@@ -196,22 +206,9 @@ class _StubAgentRuns:
         self.run_conv: dict[str, str] = {}
         self.run_events: dict[str, list[PresentationEvent]] = {}
         self.turn_impl: Any = None
-        self.appended_messages: list[str] = []
 
-    def list_group_branch_messages(self, _ctx: TenantContext, _branch_id: str, *, limit: int = 200) -> list[Any]:
-        return []
-
-    def append_group_message(self, _ctx: TenantContext, **kwargs: Any) -> Any:
-        nid = f"msg_{len(self.appended_messages) + 1}"
-        self.appended_messages.append(nid)
-        return type("Node", (), {"node_id": nid, "branch_id": kwargs["branch_id"], "role": kwargs["role"], "content": kwargs["content"], "created_at": datetime.now(UTC)})()
-
-    def list_group_run_events(
-        self, _ctx: TenantContext, run_id: str, *, expected_conversation_id: str
-    ) -> list[PresentationEvent]:
-        if self.run_conv.get(run_id) != expected_conversation_id:
-            return []
-        return self.run_events.get(run_id, [])
+    def group_run_summaries(self, _ctx, run_ids, *, expected_conversation_id):
+        return {rid: self.run_events.get(rid, []) for rid in run_ids if self.run_conv.get(rid) == expected_conversation_id}
 
     def execute_group_agent_turn(
         self,
@@ -243,7 +240,7 @@ def test_failed_run_not_marked_completed_and_early_run_binding() -> None:
         return "", "grun_early_1", [], "FAILED", "上游模型超时"
 
     runs.turn_impl = _failing_turn
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits())
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
     ctx = _ctx()
     task, reply = svc._execute_agent_for_group(
         ctx,
@@ -262,7 +259,7 @@ def test_failed_run_not_marked_completed_and_early_run_binding() -> None:
     assert task.run_id == "grun_early_1"
     assert task.error_message == "上游模型超时"
     assert reply is None
-    assert runs.appended_messages == []
+    assert repo.messages == []
 
 
 def test_cancelled_task_not_overwritten_by_late_completion() -> None:
@@ -277,7 +274,7 @@ def test_cancelled_task_not_overwritten_by_late_completion() -> None:
         return "迟到的回复", "grun_cancel_1", [], "COMPLETED", None
 
     runs.turn_impl = _turn_cancelled_midflight
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits())
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
     task, reply = svc._execute_agent_for_group(
         _ctx(),
         group=repo.groups["grp_a"],
@@ -292,7 +289,7 @@ def test_cancelled_task_not_overwritten_by_late_completion() -> None:
     )
     assert task.status == "CANCELLED"
     assert reply is None
-    assert runs.appended_messages == []
+    assert repo.messages == []
 
 
 def test_real_trace_projection_and_cross_group_isolation() -> None:
@@ -347,7 +344,7 @@ def test_real_trace_projection_and_cross_group_isolation() -> None:
         ),
     ]
 
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits())
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
     ctx = _ctx()
 
     enriched, has_more = svc.list_tasks_enriched(ctx, "grp_a")

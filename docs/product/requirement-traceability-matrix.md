@@ -16,8 +16,8 @@
 | 状态 | 数量 |
 |---|---:|
 | VERIFIED | 62 |
-| IMPLEMENTED | 6 |
-| PARTIAL | 6 |
+| IMPLEMENTED | 7 |
+| PARTIAL | 5 |
 | PLANNED | 0 |
 | MISSING | 0 |
 | BROKEN | 0 |
@@ -49,7 +49,7 @@
 | CONV-07 | SubAgent | Core SubAgentRuntime | `agent/subagents/*` | 无平台测试 | 未执行 | IMPLEMENTED | 平台配额、日志隔离、UI 投影 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-08 | Artifact 交付与预览 | 通用成果及 PDF 预览 | artifact_service.py | test_phase2_web_agent_artifact | DOCX、XLSX、PPTX 下载解析、PDF 页、派生继承 | PARTIAL | 版本 Diff、指定历史版下载 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-09 | SSE 断线续传/去重 | `Last-Event-ID` + sequence | `v1_agent.py`、`api.ts` | Gate 2 + stream.test | 通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
-| CONV-10 | 分支 DAG | 父边、派生点、引用/综合/采纳/应用收束边、归档恢复 | `phase2_repositories.py`、`branch_convergence.py`、`0010–0012`、`0020` | `test_branch_fork` + `test_sprint_f2_spaces_projects_convergence` + Case 22 | 210 节点、重复引用、过期头冲突、自然语言综合收束实测通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
+| CONV-10 | 分支 DAG | 父边、派生点、引用/综合/采纳/应用收束边、归档恢复 | `conversations.py`、`branch_convergence.py`、`0010–0012`、`0020` | `test_branch_fork` + `test_sprint_f2_spaces_projects_convergence` + Case 22 | 210 节点、重复引用、过期头冲突、自然语言综合收束实测通过 | VERIFIED | — | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-11 | 分支运行隔离 | 分支线程、租约、唯一索引 | agent_run_service.py | test_branch_fork | 三个模型调用同步屏障通过 | VERIFIED | 多机压力测试 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-12 | 分支树 UI/快捷切换 | 右侧分支树、React Flow 和 ELK | features/conversation-graph、store.ts | branch-graph、branch-state | 真实 Chromium 切换、深浅色和窄屏 | VERIFIED | 超大图性能验证 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
 | CONV-13 | Context Fork / Workspace Fork | 可见消息重建、附件和成果版本独立复制 | runner_factory.py、file_service.py | test_branch_fork | 同名文件变更、嵌套分支和跨 200 条历史 | PARTIAL | Git、完整目录及旧消息无快照 | Core、Run、分支 | Gate 3 三分支并行、收束可追溯 |
@@ -131,8 +131,8 @@
 |---|---|---|---|---|---|---|---|---|---|
 | OPS-01 | API 与 Agent Worker 分离 | 独立进程执行 + 对账与快照清理 | `apps/agent_worker/main.py`、`worker_reconciler.py` | `test_worker_restart`、`test_v3_wrapup.py` | 提交后关闭 API、强杀 API 及过期任务对账均通过 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
 | OPS-02 | Temporal 外层编排 | 外层 AgentTurn、隔离 Activity 与未派发重派对账 | `temporal_dispatch.py`、`worker_reconciler.py` | `test_worker_restart`、`test_v3_wrapup.py` | 独立 Temporal 执行与未派发重派实测通过 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
-| OPS-03 | Execution Lease/Fencing | 单调租约、心跳与关键写路径 `fencing_token` 强校验 | `leases.py`、`phase2_repositories.py`、`agent_run_service.py`、`0019` | `test_worker_restart`、`test_v3_wrapup.py` | 同分支冲突拒绝、陈旧 token 写状态/消息均被拒绝 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
-| OPS-04 | 崩溃恢复 | 超时隔离 `CLEANUP_PENDING`、快照定时清理、动态能力与预算持久化恢复 | `phase2_repositories.py`、`worker_reconciler.py`、`agent_connectors.py` | `test_worker_restart`、`test_v3_wrapup.py`、`test_connector_center_and_dynamic_mcp.py` | 强杀不重放、重启后预算不重置、外部写操作审批防盲目重试通过 | VERIFIED | PTY 后台进程恢复 | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| OPS-03 | Execution Lease/Fencing | 单调租约、心跳与关键写路径 `fencing_token` 强校验 | `leases.py`、`runs.py`、`agent_run_service.py`、`0019` | `test_worker_restart`、`test_v3_wrapup.py` | 同分支冲突拒绝、陈旧 token 写状态/消息均被拒绝 | VERIFIED | — | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
+| OPS-04 | 崩溃恢复 | 超时隔离 `CLEANUP_PENDING`、快照定时清理、动态能力与预算持久化恢复 | `runs.py`、`worker_reconciler.py`、`agent_connectors.py` | `test_worker_restart`、`test_v3_wrapup.py`、`test_connector_center_and_dynamic_mcp.py` | 强杀不重放、重启后预算不重置、外部写操作审批防盲目重试通过 | VERIFIED | PTY 后台进程恢复 | PostgreSQL、Temporal | [Capability Center 验收](../acceptance/capability-center-report.md) |
 | OPS-05 | 部署 | 原生 systemd 模板 + API/Web 手动 | `infrastructure/systemd/native` | 健康探针 | 五服务运行 | PARTIAL | Agent/Workflow/Knowledge Worker 单元 | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
 | OPS-06 | 可观测性 | `telemetry.py` 后端 OpenTelemetry Span + `structlog.contextvars` 关联（`tenant_id`/`run_id`/`workflow_run_id`/`group_id`）与凭证自动脱敏 | `packages/platform_core/telemetry.py` | `test_stage5_hardening.py` | 脱敏与上下文关联单测通过，严禁透出到用户对话 UI | VERIFIED | 可按需配置 OTLP Exporter | PostgreSQL、Temporal | Gate R3/9 故障与恢复验证 |
 

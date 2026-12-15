@@ -55,6 +55,8 @@ def test_run_pins_scope_and_limits_evidence():
         assert result["evidence"][0]["key"] == "K1"
         assert "810" in str(tool.invoke({"around": "K1"}))
         assert len(c.knowledge_service.index.sources(ctx, run.run_id)) == 3
+        for allowed in ((), ("base",), ("other",)):
+            assert c.knowledge_service.index.sources(ctx, run.run_id, allowed_spaces=allowed) == []
         for _ in range(4):
             tool.invoke({"query": "CT-88", "exact": True})
         rebuilt = knowledge_tool(c.knowledge_service, ctx, run, c.identity_service.worker_context)

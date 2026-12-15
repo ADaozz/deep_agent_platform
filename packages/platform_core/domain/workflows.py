@@ -11,8 +11,9 @@ import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
@@ -559,6 +560,70 @@ class WorkflowValidationReport:
 _CRON_FIVE_FIELD_RE = re.compile(r"^\s*(\S+\s+){4}\S+\s*$")
 
 
+class WorkflowGraph:
+    """The validator and execution planner share the same forward edges and bounded back-edges."""
+
+    def __init__(self, dsl: WorkflowDSL) -> None:
+        issues: list[WorkflowValidationIssue] = []
+        node_by_id: dict[str, WorkflowNodeSpec] = {}
+        for node in dsl.nodes:
+            if node.id in node_by_id:
+                issues.append(WorkflowValidationIssue("duplicate_node_id", "error", f"Duplicate node id '{node.id}'", node.id))
+            node_by_id[node.id] = node
+
+        adj: dict[str, list[str]] = {nid: [] for nid in node_by_id}
+        indegree: dict[str, int] = {nid: 0 for nid in node_by_id}
+        incoming: dict[str, list[WorkflowEdgeSpec]] = {nid: [] for nid in node_by_id}
+        edge_pairs: set[tuple[str, str, str | None, str]] = set()
+        loop_edges: list[WorkflowEdgeSpec] = []
+        for edge in dsl.edges:
+            if edge.source not in node_by_id:
+                issues.append(WorkflowValidationIssue("missing_edge_source", "error", f"Edge source '{edge.source}' not found"))
+                continue
+            if edge.target not in node_by_id:
+                issues.append(WorkflowValidationIssue("missing_edge_target", "error", f"Edge target '{edge.target}' not found"))
+                continue
+            if edge.source == edge.target:
+                issues.append(WorkflowValidationIssue("self_loop", "error", f"Self-loop on node '{edge.source}'", edge.source))
+                continue
+            key = (edge.source, edge.target, edge.condition_label, edge.edge_kind)
+            if key in edge_pairs:
+                issues.append(WorkflowValidationIssue("duplicate_edge", "warning", f"Duplicate edge {edge.source}->{edge.target}"))
+                continue
+            edge_pairs.add(key)
+            if edge.edge_kind == "loop_back":
+                loop_edges.append(edge)
+                continue
+            adj[edge.source].append(edge.target)
+            indegree[edge.target] += 1
+            incoming[edge.target].append(edge)
+
+        # Topological sort (Kahn) on normal edges to enforce an acyclic forward backbone.
+        queue: deque[str] = deque(sorted(nid for nid, deg in indegree.items() if deg == 0))
+        topo: list[str] = []
+        while queue:
+            cur = queue.popleft()
+            topo.append(cur)
+            for nxt in adj[cur]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+        self.nodes, self.incoming, self.outgoing = node_by_id, incoming, adj
+        self.order, self.loops, self.issues = topo, loop_edges, issues
+        inputs = [n.id for n in dsl.nodes if n.type == "input"]
+        self.disconnected = node_by_id.keys() - self.reachable(inputs) if inputs else set()
+
+    def reachable(self, sources: Sequence[str]) -> set[str]:
+        seen = set()
+        stack = list(sources)
+        while stack:
+            key = stack.pop()
+            if key not in seen:
+                seen.add(key)
+                stack.extend(self.outgoing[key])
+        return seen
+
+
 def validate_workflow_dsl(
     raw: WorkflowDSL | Mapping[str, Any],
     *,
@@ -576,49 +641,9 @@ def validate_workflow_dsl(
             issues.append(WorkflowValidationIssue("schema_error", "error", str(exc)))
             return None, WorkflowValidationReport(valid=False, issues=tuple(issues))
 
-    node_by_id: dict[str, WorkflowNodeSpec] = {}
-    for node in dsl.nodes:
-        if node.id in node_by_id:
-            issues.append(WorkflowValidationIssue("duplicate_node_id", "error", f"Duplicate node id '{node.id}'", node.id))
-        node_by_id[node.id] = node
-
-    adj: dict[str, list[str]] = {nid: [] for nid in node_by_id}
-    indegree: dict[str, int] = {nid: 0 for nid in node_by_id}
-    parents: dict[str, set[str]] = {nid: set() for nid in node_by_id}
-    edge_pairs: set[tuple[str, str, str | None, str]] = set()
-    loop_edges: list[WorkflowEdgeSpec] = []
-    for edge in dsl.edges:
-        if edge.source not in node_by_id:
-            issues.append(WorkflowValidationIssue("missing_edge_source", "error", f"Edge source '{edge.source}' not found"))
-            continue
-        if edge.target not in node_by_id:
-            issues.append(WorkflowValidationIssue("missing_edge_target", "error", f"Edge target '{edge.target}' not found"))
-            continue
-        if edge.source == edge.target:
-            issues.append(WorkflowValidationIssue("self_loop", "error", f"Self-loop on node '{edge.source}'", edge.source))
-            continue
-        key = (edge.source, edge.target, edge.condition_label, edge.edge_kind)
-        if key in edge_pairs:
-            issues.append(WorkflowValidationIssue("duplicate_edge", "warning", f"Duplicate edge {edge.source}->{edge.target}"))
-            continue
-        edge_pairs.add(key)
-        if edge.edge_kind == "loop_back":
-            loop_edges.append(edge)
-            continue
-        adj[edge.source].append(edge.target)
-        indegree[edge.target] += 1
-        parents[edge.target].add(edge.source)
-
-    # Topological sort (Kahn) on normal edges to enforce an acyclic forward backbone.
-    queue: deque[str] = deque(sorted(nid for nid, deg in indegree.items() if deg == 0))
-    topo: list[str] = []
-    while queue:
-        cur = queue.popleft()
-        topo.append(cur)
-        for nxt in adj[cur]:
-            indegree[nxt] -= 1
-            if indegree[nxt] == 0:
-                queue.append(nxt)
+    graph = WorkflowGraph(dsl)
+    issues.extend(graph.issues)
+    node_by_id, topo = graph.nodes, graph.order
     if len(topo) != len(node_by_id):
         issues.append(
             WorkflowValidationIssue(
@@ -632,13 +657,13 @@ def validate_workflow_dsl(
     ancestors: dict[str, set[str]] = {nid: set() for nid in node_by_id}
     for nid in topo:
         anc: set[str] = set()
-        for p in parents[nid]:
-            anc.add(p)
-            anc.update(ancestors[p])
+        for edge in graph.incoming[nid]:
+            anc.add(edge.source)
+            anc.update(ancestors[edge.source])
         ancestors[nid] = anc
 
     # Validate explicit bounded loop_back edges: target must be a forward ancestor of source.
-    for edge in loop_edges:
+    for edge in graph.loops:
         if len(topo) == len(node_by_id) and edge.target not in ancestors[edge.source]:
             issues.append(
                 WorkflowValidationIssue(
@@ -649,22 +674,9 @@ def validate_workflow_dsl(
                 )
             )
 
-    # Enforce strict forward connectivity from `input` entry nodes so disconnected nodes
-    # cannot silently execute without an actual incoming dataflow wire.
-    input_node_ids = [n.id for n in dsl.nodes if n.type == "input"]
-    if input_node_ids:
-        reachable: set[str] = set()
-        reach_q: deque[str] = deque(input_node_ids)
-        while reach_q:
-            cur = reach_q.popleft()
-            if cur in reachable:
-                continue
-            reachable.add(cur)
-            for nxt in adj.get(cur, ()):
-                if nxt not in reachable:
-                    reach_q.append(nxt)
+    if graph.disconnected:
         for node in dsl.nodes:
-            if node.id not in reachable:
+            if node.id in graph.disconnected:
                 issues.append(
                     WorkflowValidationIssue(
                         "disconnected_node",
@@ -985,6 +997,31 @@ class NodeRunRecord:
     updated_at: datetime
 
 
+@dataclass
+class WorkflowProgress:
+    """One consistent view of an execution. Replace immutable records instead of mutating their payloads."""
+
+    run: WorkflowRunRecord
+    nodes: dict[str, NodeRunRecord]
+
+    def update(self, **fields: Any) -> None:
+        self.run = replace(self.run, updated_at=datetime.now(UTC), **fields)
+
+    def change_node(self, node_id: str, **fields: Any) -> NodeRunRecord:
+        node = replace(self.nodes[node_id], updated_at=datetime.now(UTC), **fields)
+        self.nodes[node_id] = node
+        return node
+
+    def cancel(self, now: datetime, reason: str | None = None) -> None:
+        for key, node in self.nodes.items():
+            if node.status not in TERMINAL_WORKFLOW_STATUSES:
+                self.change_node(key, status=WorkflowRunStatus.CANCELLED, pending_interaction=None, completed_at=now)
+        self.update(status=WorkflowRunStatus.CANCELLED, completed_at=now, error_message=reason)
+
+    def expired(self, token: int | None) -> bool:
+        return token is not None and self.run.fencing_token != token
+
+
 @dataclass(frozen=True)
 class WorkflowScheduleRecord:
     schedule_id: str
@@ -1010,7 +1047,33 @@ class WorkflowScheduleRecord:
     updated_at: datetime
 
 
+@dataclass(frozen=True)
+class ScheduleOccurrence:
+    plan: WorkflowScheduleRecord
+    fired_at: datetime
+    next_run_at: datetime | None
+
+
+class StaleScheduleError(RuntimeError):
+    """A concurrent worker or user already changed the observed plan."""
+
+
+@dataclass(frozen=True)
+class WorkflowActivity:
+    workflow_id: str
+    active_run_count: int
+    waiting_human_count: int
+    latest_run_id: str | None
+    latest_run_status: str | None
+    latest_run_at: datetime | None
+    latest_trigger_type: WorkflowTriggerType | None
+    schedule_status: str
+    cron_expr: str | None
+    next_run_at: datetime | None
+
+
 class WorkflowRepositoryPort(Protocol):
+    def list_activity(self, ctx: TenantContext, workflow_ids: Sequence[str]) -> dict[str, WorkflowActivity]: ...
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord: ...
     def get_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowRecord | None: ...
     def list_workflows(self, ctx: TenantContext, *, workspace_id: str | None = None, include_archived: bool = False) -> list[WorkflowRecord]: ...
@@ -1019,15 +1082,23 @@ class WorkflowRepositoryPort(Protocol):
     def publish_version(self, ctx: TenantContext, workflow_id: str, version: WorkflowVersionRecord) -> WorkflowVersionRecord: ...
     def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None: ...
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]: ...
-    def create_run(self, ctx: TenantContext, run: WorkflowRunRecord) -> WorkflowRunRecord: ...
+    def create_run(
+        self, ctx: TenantContext, run: WorkflowRunRecord, *, occurrence: ScheduleOccurrence | None = None
+    ) -> WorkflowRunRecord:
+        """Atomically advance this occurrence, persist the snapshot and seed all PENDING nodes."""
+        ...
     def get_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord | None: ...
     def list_runs(self, ctx: TenantContext, workflow_id: str, *, limit: int = 30) -> list[WorkflowRunRecord]: ...
-    def list_pending_review_runs(self, ctx: TenantContext) -> list[WorkflowRunRecord]: ...
-    def update_run(self, ctx: TenantContext, workflow_run_id: str, **fields: Any) -> WorkflowRunRecord: ...
-    def upsert_node_run(self, ctx: TenantContext, node_run: NodeRunRecord) -> NodeRunRecord: ...
-    def list_node_runs(self, ctx: TenantContext, workflow_run_id: str) -> list[NodeRunRecord]: ...
+    def execution_scope(self, ctx: TenantContext, workflow_run_id: str) -> tuple[WorkflowRecord, bool]: ...
+    def progress(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowProgress: ...
+    def edit_run(
+        self, ctx: TenantContext, workflow_run_id: str, *, node_id: str | None = None,
+    ) -> AbstractContextManager[WorkflowProgress]:
+        """Serialize short mutations. Commit changed records together on normal exit, roll back on error."""
+        ...
     def create_schedule(self, ctx: TenantContext, sched: WorkflowScheduleRecord) -> WorkflowScheduleRecord: ...
     def get_schedule(self, ctx: TenantContext, schedule_id: str) -> WorkflowScheduleRecord | None: ...
     def list_schedules(self, ctx: TenantContext, *, workflow_id: str | None = None) -> list[WorkflowScheduleRecord]: ...
     def update_schedule(self, ctx: TenantContext, schedule_id: str, **fields: Any) -> WorkflowScheduleRecord: ...
-    def claim_due_schedules(self, now: datetime, *, limit: int = 10) -> list[WorkflowScheduleRecord]: ...
+    def deactivate_due_schedule(self, plan: WorkflowScheduleRecord, *, reason: str) -> None: ...
+    def list_due_schedules(self, now: datetime, *, limit: int = 10) -> list[WorkflowScheduleRecord]: ...

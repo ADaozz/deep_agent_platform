@@ -712,3 +712,49 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     expect(screen.getByRole("button", { name: /^运行$/ })).toBeDisabled();
   });
 });
+
+it("submits the schedule before any publication, handles rejection, then deletes and refreshes the list", async () => {
+  const workflow = makeWorkflow({
+    name: "定时演示", nodes: [{ id: "a", type: "input" }, { id: "b", type: "output" }],
+    edges: [{ source: "a", target: "b" }],
+  });
+  const mutations: string[] = [];
+  let scheduled = false;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "GET") {
+      const schedules = scheduled ? [
+        { name: "计划一", schedule_id: "sched-1", status: "active", cron_expr: "0 9 * * *", timezone: "UTC" },
+      ] : [];
+      if (url.endsWith(`/workflows/${workflow.workflow_id}`)) return Response.json({ ...workflow, schedules });
+      return Response.json(url.includes("workflow-schedules") ? schedules : []);
+    }
+    mutations.push(method + " " + url);
+    if (url.endsWith("/schedules")) {
+      if (!scheduled) {
+        scheduled = true;
+        return Response.json({ schedule_id: "sched-1" });
+      }
+      return Response.json({detail: "定时配置无效"}, { status: 422 });
+    }
+    if (method === "DELETE") {
+      scheduled = false;
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({});
+  });
+  renderCanvas(workflow);
+  fireEvent.click(await screen.findByTitle("定时配置"));
+  const add = await screen.findByRole("button", { name: "添加定时" });
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  const remove = await screen.findByTitle("删除定时任务");
+  expect(mutations).toEqual([`POST /api/v1/workflows/${workflow.workflow_id}/schedules`]);
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  expect(await screen.findByText("定时配置无效")).toBeVisible();
+  fireEvent.click(remove);
+  await waitFor(() => expect(screen.queryByText("计划一")).toBeNull());
+  expect(mutations.at(-1)).toBe("DELETE /api/v1/workflow-schedules/sched-1");
+});

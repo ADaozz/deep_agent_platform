@@ -41,6 +41,18 @@ class Membership:
     principal_id: str
     role: TenantRole
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    display_name: str = field(default="", repr=False, compare=False)
+    email: str = field(default="", repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class MembershipSpace:
+    tenant_id: str
+    role: TenantRole
+    tenant_name: str
+    tenant_slug: str
+    is_personal: bool
+    workspace_id: str
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,11 @@ class Project:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass(frozen=True, kw_only=True)
+class MemberProject(Project):
+    my_role: ProjectRole
+
+
 @dataclass(frozen=True)
 class ProjectMember:
     project_id: str
@@ -72,6 +89,8 @@ class ProjectMember:
     principal_id: str
     role: ProjectRole
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    display_name: str = field(default="", repr=False, compare=False)
+    email: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -83,7 +102,7 @@ class TenantContext:
     role: TenantRole
 
     def __post_init__(self) -> None:
-        if not self.tenant_id or not self.principal_id:
+        if not (self.tenant_id or "").strip() or not (self.principal_id or "").strip():
             raise ValueError("TenantContext requires non-empty tenant_id and principal_id")
 
     @property

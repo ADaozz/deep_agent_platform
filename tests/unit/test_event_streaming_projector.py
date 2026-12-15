@@ -13,7 +13,7 @@ from packages.contracts.runtime import (
     PresentationEventType,
     RuntimeScope,
 )
-from packages.platform_core.application.agent_run_service import _CoalescingRunEventSink
+from packages.platform_core.application.run_events import CoalescingRunEventSink
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole
 from packages.runtime_adapter.event_projector import PresentationProjector, project_run_trace
 
@@ -269,7 +269,7 @@ def test_coalescing_sink_orders_thinking_and_message_deltas(tmp_path: Path) -> N
             published.append(data)
 
     ctx = TenantContext(tenant_id="ten_stream", principal_id="usr_stream", role=TenantRole.ORG_ADMIN)
-    sink = _CoalescingRunEventSink(
+    sink = CoalescingRunEventSink(
         ctx=ctx,
         run_id="run_stream",
         conversation_id="conv_stream",
@@ -429,3 +429,63 @@ def test_projector_merges_consecutive_tools_silences_internal_and_simplifies_com
     assert trace[4]["source_refs"][0]["url"] == "https://example.com"
 
 
+
+
+def test_persisted_stream_survives_a_missed_notification_and_keeps_contiguous_sequences() -> None:
+    persisted = []
+    ctx = TenantContext("t", "p", TenantRole.MEMBER)
+
+    class Journal:
+        def append_event(self, _ctx, event):
+            persisted.append(event)
+
+    class Outage:
+        def publish_event(self, *args):
+            raise ConnectionError("notification transport unavailable")
+
+    sink = CoalescingRunEventSink(
+        ctx=ctx, run_id="run", conversation_id="c", branch_id="b", runs=Journal(), event_bus=Outage()
+    )
+    sink.emit_custom(PresentationEventType.MESSAGE_DELTA, {"text": "完成"})
+    sink.emit_custom(PresentationEventType.RUN_COMPLETED, {"status": "COMPLETED"})
+    assert [(entry.sequence, entry.event_type.value) for entry in persisted] == [(1, "MessageDelta"), (2, "RunCompleted")]
+
+
+def test_trace_keeps_distinct_ids_across_step_kinds_and_earlier_file_hits() -> None:
+    def summary(seq, **payload):
+        return PresentationEvent(
+            str(seq), seq, "1.0", "t", "c", "b", "r", PresentationEventType.ACTIVITY_SUMMARY_UPDATED, payload
+        )
+
+    events = [
+        summary(1, step_id="same", summary="正在读取", active=True),
+        summary(2, search_id="same", summary="已找到 2 条相关依据", source_count=2,
+                search_kind="file", status="done", source_refs=[{"id": "doc"}]),
+        summary(3, search_id="same", summary="未检索到相关依据", source_count=0, search_kind="file", status="done"),
+        summary(4, step_id="same", summary="已读取", duration_ms=10),
+    ]
+    step, search = project_run_trace(events)
+    assert (step["kind"], step["summary"], step["sequence"], step["duration_ms"]) == ("step", "已读取", 1, 10)
+    assert (search["kind"], search["source_count"], search["summary"]) == ("search", 2, "已找到 2 条相关依据")
+    assert search["source_refs"] == [{"id": "doc"}]
+
+
+def test_trace_reset_restarts_round_and_legacy_steps_close_last_matching_phase() -> None:
+    def event(kind, seq, **payload):
+        return PresentationEvent(str(seq), seq, "1.0", "t", "c", "b", "r", kind, payload)
+
+    step = PresentationEventType.ACTIVITY_SUMMARY_UPDATED
+    delta = PresentationEventType.THINKING_DELTA
+    events = [
+        event(step, 1, phase="a", summary="first", active=True),
+        event(delta, 2, text="old", done=True, duration_ms=10),
+        event(step, 3, phase="b", summary="second", active=True),
+        event(step, 4, phase="a", summary="third", active=True),
+        event(delta, 5, text="new", reset=True),
+        event(step, 6, phase="a", summary="done", duration_ms=11),
+        event(delta, 7, text="…"),
+    ]
+    first, thinking, second, third = project_run_trace(events, is_active=True)
+    assert first["active"] and second["active"] and not third["active"]
+    assert third["summary"] == "done" and third["duration_ms"] == 11
+    assert thinking["text"] == "new…" and thinking["active"] and "duration_ms" not in thinking

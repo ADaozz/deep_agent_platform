@@ -20,7 +20,7 @@ from fastmcp.server.dependencies import get_http_headers
 from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
-from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
+from packages.platform_core.adapters.postgres.runs import PostgresRunRepository
 from tests.integration.test_knowledge import login
 
 

@@ -9,7 +9,8 @@ from typing import Any
 from sqlalchemy import text
 
 from packages.contracts.runtime import ContextArchiveRecord, RuntimeScope
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.db import PostgresDatabase, PostgresRepository
+from packages.platform_core.adapters.postgres.records import record
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.memory import ArchiveSummaryEntry
 from packages.platform_core.domain.tenancy import TenantContext
@@ -90,97 +91,40 @@ class PostgresArchiveSink:
 def _to_archive_entry(row: Any) -> ArchiveSummaryEntry:
     raw_constraints = row["constraints"] or []
     raw_decisions = row["decisions"] or []
-    return ArchiveSummaryEntry(
-        archive_id=row["archive_id"],
-        tenant_id=row["tenant_id"],
-        principal_id=row["principal_id"],
-        conversation_id=row["conversation_id"],
-        branch_id=row["branch_id"],
-        runtime_thread_id=row["runtime_thread_id"],
-        checkpoint_ref=row["checkpoint_ref"],
-        parent_id=row["parent_id"],
-        project_id=row["project_id"],
+    return record(
+        ArchiveSummaryEntry, row,
         source_message_ids=tuple(row["source_message_ids"] or ()),
         summary_text=str(row["summary_text"] or ""),
         constraints=tuple(str(c) for c in raw_constraints if str(c).strip()),
         decisions=tuple(str(d) for d in raw_decisions if str(d).strip()),
         raw_message_count=int(row["raw_message_count"] or 0),
-        created_at=row["created_at"],
     )
 
 
-def list_active_archives(
-    db: PostgresDatabase,
-    ctx: TenantContext,
-    *,
-    branch_id: str | None = None,
-    include_cross_session: bool = False,
-    allowed_project_ids: tuple[str, ...] = (),
-    limit: int = 80,
-) -> list[ArchiveSummaryEntry]:
-    """List non-revoked compaction archives strictly within authorized scope and PostgreSQL RLS."""
-    with db.tenant_transaction(ctx) as conn:
-        if not include_cross_session:
-            if not branch_id:
-                return []
-            rows = conn.execute(
-                text("""
-                    SELECT archive_id, tenant_id, principal_id, conversation_id, branch_id,
-                           runtime_thread_id, checkpoint_ref, parent_id, project_id,
-                           source_message_ids, summary_text, constraints, decisions,
-                           raw_message_count, created_at
-                    FROM runtime.context_archives
-                    WHERE revoked_at IS NULL AND branch_id = :branch_id
-                    ORDER BY created_at DESC
-                    LIMIT :lim
-                """),
-                {"branch_id": branch_id, "lim": limit},
-            ).mappings().all()
-        else:
-            rows = conn.execute(
-                text("""
-                    SELECT archive_id, tenant_id, principal_id, conversation_id, branch_id,
-                           runtime_thread_id, checkpoint_ref, parent_id, project_id,
-                           source_message_ids, summary_text, constraints, decisions,
-                           raw_message_count, created_at
-                    FROM runtime.context_archives
-                    WHERE revoked_at IS NULL
-                      AND (
-                          branch_id = :branch_id
-                          OR project_id IS NULL
-                          OR project_id = ANY(CAST(:project_ids AS text[]))
-                      )
-                    ORDER BY created_at DESC
-                    LIMIT :lim
-                """),
-                {"branch_id": branch_id or "", "project_ids": list(allowed_project_ids), "lim": limit},
-            ).mappings().all()
-    return [_to_archive_entry(r) for r in rows]
+class PostgresArchiveRepository(PostgresRepository):
+    def list_active(
+        self, ctx: TenantContext, *, branch_id: str | None = None, include_cross_session: bool = False,
+        allowed_project_ids: tuple[str, ...] = (), limit: int = 80,
+    ) -> list[ArchiveSummaryEntry]:
+        if not branch_id and not include_cross_session:
+            return []
+        rows = self._db.rows(ctx, """
+            SELECT archive_id, tenant_id, principal_id, conversation_id, branch_id,
+                   runtime_thread_id, checkpoint_ref, parent_id, project_id,
+                   source_message_ids, summary_text, constraints, decisions,
+                   raw_message_count, created_at
+            FROM runtime.context_archives
+            WHERE revoked_at IS NULL AND (
+                branch_id=:branch OR (:cross AND (project_id IS NULL OR project_id=ANY(CAST(:projects AS text[]))))
+            )
+            ORDER BY created_at DESC LIMIT :lim
+        """, branch=branch_id, cross=include_cross_session, projects=list(allowed_project_ids), lim=limit)
+        return [_to_archive_entry(row) for row in rows]
 
-
-def revoke_archives(
-    db: PostgresDatabase,
-    ctx: TenantContext,
-    *,
-    conversation_id: str | None = None,
-    branch_id: str | None = None,
-    archive_id: str | None = None,
-) -> int:
-    """Mark matching context archives as revoked under RLS so they never reappear in recall."""
-    clauses: list[str] = ["revoked_at IS NULL"]
-    params: dict[str, Any] = {}
-    if conversation_id:
-        clauses.append("conversation_id = :cid")
-        params["cid"] = conversation_id
-    if branch_id:
-        clauses.append("branch_id = :bid")
-        params["bid"] = branch_id
-    if archive_id:
-        clauses.append("archive_id = :aid")
-        params["aid"] = archive_id
-    if not params:
-        return 0
-    sql = "UPDATE runtime.context_archives SET revoked_at = NOW() WHERE " + " AND ".join(clauses)
-    with db.tenant_transaction(ctx) as conn:
-        result = conn.execute(text(sql), params)
-        return int(result.rowcount or 0)
+    def revoke(self, ctx: TenantContext, resource_type: str, resource_id: str) -> int:
+        if not resource_id or resource_type not in {"conversation", "branch", "archive"}:
+            return 0
+        return self._db.execute(ctx, f"""
+            UPDATE runtime.context_archives SET revoked_at=NOW()
+            WHERE revoked_at IS NULL AND {resource_type}_id=:resource
+        """, resource=resource_id)

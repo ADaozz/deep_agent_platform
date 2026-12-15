@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from threading import RLock
 from typing import Any
 
 import pytest
@@ -20,6 +22,7 @@ from packages.platform_core.domain.tenancy import TenantContext, TenantRole, Wor
 from packages.platform_core.domain.workflows import (
     NodeRunRecord,
     UnsafeCodeError,
+    WorkflowProgress,
     WorkflowRecord,
     WorkflowRunRecord,
     WorkflowRunStatus,
@@ -36,6 +39,7 @@ class _FakeAuditRepo:
 
 class _InMemoryWorkflowRepo:
     def __init__(self) -> None:
+        self._lock = RLock()
         self.workflows: dict[str, WorkflowRecord] = {}
         self.versions: dict[str, WorkflowVersionRecord] = {}
         self.runs: dict[str, WorkflowRunRecord] = {}
@@ -77,8 +81,16 @@ class _InMemoryWorkflowRepo:
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
         return [v for v in self.versions.values() if v.workflow_id == workflow_id]
 
-    def create_run(self, ctx: TenantContext, run: WorkflowRunRecord) -> WorkflowRunRecord:
+    def create_run(self, ctx: TenantContext, run: WorkflowRunRecord, *, occurrence=None) -> WorkflowRunRecord:
         self.runs[run.workflow_run_id] = run
+        for spec in run.dsl_snapshot["nodes"]:
+            self.upsert_node_run(ctx, NodeRunRecord(
+                node_run_id=f"wfn_{spec['id']}", tenant_id=ctx.tenant_id, workflow_run_id=run.workflow_run_id,
+                node_id=spec["id"], node_type=spec["type"], attempt=0, status=WorkflowRunStatus.PENDING,
+                inputs={}, output_text="", output_data={}, artifact_ids=[], agent_run_id=None,
+                runtime_thread_id=None, pending_interaction=None, error_message=None, side_effect_committed=False,
+                started_at=None, completed_at=None, created_at=run.created_at, updated_at=run.updated_at,
+            ))
         return run
 
     def get_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord | None:
@@ -87,14 +99,25 @@ class _InMemoryWorkflowRepo:
     def list_runs(self, ctx: TenantContext, workflow_id: str, *, limit: int = 30) -> list[WorkflowRunRecord]:
         return [r for r in self.runs.values() if r.workflow_id == workflow_id][:limit]
 
-    def list_pending_review_runs(self, ctx: TenantContext) -> list[WorkflowRunRecord]:
-        return [r for r in self.runs.values() if r.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}]
+    def execution_scope(self, ctx: TenantContext, workflow_run_id: str) -> tuple[WorkflowRecord, bool]:
+        run = self.runs[workflow_run_id]
+        return self.workflows[run.workflow_id], any(e.get("edge_kind") == "loop_back" for e in run.dsl_snapshot["edges"])
 
-    def update_run(self, ctx: TenantContext, workflow_run_id: str, **fields: Any) -> WorkflowRunRecord:
-        cur = self.runs[workflow_run_id]
-        nxt = WorkflowRunRecord(**{**cur.__dict__, **fields, "updated_at": datetime.now(UTC)})
-        self.runs[workflow_run_id] = nxt
-        return nxt
+    def progress(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowProgress:
+        with self._lock:
+            nodes = self.list_node_runs(ctx, workflow_run_id)
+            return WorkflowProgress(self.runs[workflow_run_id], {n.node_id: n for n in nodes})
+
+    @contextmanager
+    def edit_run(self, ctx, workflow_run_id, *, node_id=None):
+        with self._lock:
+            state = self.progress(ctx, workflow_run_id)
+            if node_id is not None:
+                state.nodes = {node_id: state.nodes[node_id]}
+            yield state
+            for node in state.nodes.values():
+                self.upsert_node_run(ctx, node)
+            self.runs[workflow_run_id] = state.run
 
     def upsert_node_run(self, ctx: TenantContext, node_run: NodeRunRecord) -> NodeRunRecord:
         self.node_runs[(node_run.workflow_run_id, node_run.node_id)] = node_run
@@ -115,7 +138,7 @@ class _InMemoryWorkflowRepo:
     def update_schedule(self, ctx: TenantContext, schedule_id: str, **fields: Any) -> Any:
         return None
 
-    def claim_due_schedules(self, now: datetime, *, limit: int = 10) -> list[Any]:
+    def list_due_schedules(self, now: datetime, *, limit: int = 10) -> list[Any]:
         return []
 
 
@@ -124,9 +147,14 @@ class _FakeLlmRunner:
         self.handler = handler
         self.calls: list[dict[str, Any]] = []
 
-    def execute_workflow_llm_node(self, ctx: TenantContext, **kwargs: Any) -> tuple[str, dict[str, Any], str]:
+    def __call__(self, ctx: TenantContext, spec, **kwargs: Any):
+        from packages.platform_core.application.workflow_model import ModelOutput
+
+        kwargs.update(node_id=spec.id)
         self.calls.append(kwargs)
-        return self.handler(kwargs)
+        text, data, run_id = self.handler(kwargs)
+        data = dict(data)
+        return ModelOutput(text, data, data.pop("_model", spec.model_id or "default"), data.pop("_usage", {}), run_id)
 
 
 def _ctx() -> TenantContext:
@@ -154,7 +182,8 @@ def _make_service(llm_handler: Any) -> tuple[WorkflowService, _FakeLlmRunner, _I
         repo=repo,
         tenancy=tenancy,
         audits=_FakeAuditRepo(),
-        agent_run_service=fake_llm,
+        agent_run_service=None,
+        workflow_model=fake_llm,
         file_service=None,
     )
     return svc, fake_llm, repo

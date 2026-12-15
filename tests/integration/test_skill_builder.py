@@ -113,6 +113,7 @@ def test_skill_builder_distill_security_sandbox_publish_and_reuse() -> None:
             pj = pub.json()
             assert pj["status"] == "published"
             assert pj["version_sha256"].startswith("sha256:")
+            assert pj["version_sha256"] == unconfirmed.json()["version_sha256"] == vj["version_sha256"]
 
             # Verify fresh run pins include the newly published skill and materialize cleanly!
             alice_ctx = container.identity_service.worker_context(a["principal_id"], a["tenant_id"])
@@ -124,6 +125,21 @@ def test_skill_builder_distill_security_sandbox_publish_and_reuse() -> None:
             assert len(materialized) == 1
             assert (materialized[0].source_dir / "SKILL.md").is_file()
             assert (materialized[0].source_dir / "scripts/check.sh").is_file()
+
+            assert (materialized[0].source_dir / "scripts/check.sh").stat().st_mode & 0o111
+
+            project = alice.post("/api/v1/projects", json={"workspace_id": a["workspace_id"], "name": "Skill"}).json()
+            draft = {**valid_payload, "scope": "project", "confirmed_by_user": True}
+            assert alice.post("/api/v1/skills/builder/publish", json=draft).status_code in {400, 422}
+            draft["project_id"] = project["project_id"]
+            assert bob.post("/api/v1/skills/builder/publish", json=draft).status_code in {403, 404}
+            published = alice.post("/api/v1/skills/builder/publish", json=draft)
+            assert published.status_code == 201, published.text
+            assert published.json()["skill_id"] != pj["skill_id"]
+            actual = container.skill_service.list_skills(alice_ctx, project_id=project["project_id"])
+            item = next(skill for skill in actual if skill["skill_id"] == published.json()["skill_id"])
+            assert item["project_id"] == project["project_id"]
+            assert item["scope"] == "project"
 
             # 6. Lazy discovery check: ZERO default pre_discovery_hint & normal Q&A does NOT match!
             provider = SkillBuilderCapabilityProvider(

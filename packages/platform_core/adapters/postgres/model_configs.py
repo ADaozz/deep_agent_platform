@@ -1,50 +1,19 @@
-"""Online Model Configuration domain model and PostgreSQL RLS repository."""
+"""Online Model Configuration PostgreSQL RLS repository."""
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import text
 
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.records import record
+from packages.platform_core.domain.model_configs import (
+    ModelConfig,
+    ModelScope,
+)
 from packages.platform_core.domain.tenancy import TenantContext
-
-
-class ModelScope(StrEnum):
-    PERSONAL = "personal"
-    ORGANIZATION = "organization"
-    PROJECT = "project"
-
-
-@dataclass(frozen=True)
-class ModelConfig:
-    config_id: str
-    tenant_id: str
-    owner_principal_id: str
-    scope: ModelScope
-    model_id: str
-    display_name: str
-    provider: str
-    model_name: str
-    api_format: str
-    base_url: str
-    project_id: str | None = None
-    credential_id: str | None = None
-    static_credential_key: str | None = None
-    context_window: int = 128000
-    input_modalities: tuple[str, ...] = ("text",)
-    reasoning_efforts: tuple[str, ...] = ()
-    is_default: bool = False
-    enabled: bool = True
-    last_test_status: str | None = None
-    last_tested_at: datetime | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-
 
 _COLS = """
     config_id, tenant_id, owner_principal_id, scope, project_id, model_id,
@@ -55,36 +24,16 @@ _COLS = """
 
 
 def _to_config(row: Any) -> ModelConfig:
-    return ModelConfig(
-        config_id=row["config_id"],
-        tenant_id=row["tenant_id"],
-        owner_principal_id=row["owner_principal_id"],
+    return record(
+        ModelConfig, row,
         scope=ModelScope(row["scope"]),
-        project_id=row["project_id"],
-        model_id=row["model_id"],
-        display_name=row["display_name"],
-        provider=row["provider"],
-        model_name=row["model_name"],
-        api_format=row["api_format"],
-        base_url=row["base_url"],
-        credential_id=row["credential_id"],
-        static_credential_key=row["static_credential_key"],
         context_window=int(row["context_window"] or 0),
         input_modalities=tuple(row["input_modalities"] or ("text",)),
         reasoning_efforts=tuple(row["reasoning_efforts"] or ()),
-        is_default=bool(row["is_default"]),
-        enabled=bool(row["enabled"]),
-        last_test_status=row["last_test_status"],
-        last_tested_at=row["last_tested_at"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
     )
 
 
-class PostgresModelConfigRepository:
-    def __init__(self, db: PostgresDatabase) -> None:
-        self._db = db
-
+class PostgresModelConfigRepository(PostgresRepository):
     def create(self, ctx: TenantContext, config: ModelConfig) -> ModelConfig:
         with self._db.tenant_transaction(ctx) as conn:
             if config.is_default:
@@ -145,11 +94,7 @@ class PostgresModelConfigRepository:
             conn.execute(text("UPDATE capability.model_configs SET is_default = false WHERE scope = 'organization'"))
 
     def get(self, ctx: TenantContext, config_id: str) -> ModelConfig | None:
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(f"SELECT {_COLS} FROM capability.model_configs WHERE config_id = :cid"),
-                {"cid": config_id},
-            ).mappings().first()
+        row = self._db.row(ctx, f"SELECT {_COLS} FROM capability.model_configs WHERE config_id = :cid", cid=config_id)
         return _to_config(row) if row else None
 
     def list(self, ctx: TenantContext, *, project_id: str | None = None, enabled_only: bool = False) -> list[ModelConfig]:
@@ -163,11 +108,9 @@ class PostgresModelConfigRepository:
         else:
             clauses.append("project_id IS NULL")
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(f"SELECT {_COLS} FROM capability.model_configs {where_sql} ORDER BY is_default DESC, updated_at DESC"),
-                params,
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_COLS} FROM capability.model_configs {where_sql} ORDER BY is_default DESC, updated_at DESC
+        """, **params)
         return [_to_config(r) for r in rows]
 
     def list_all_visible(self, ctx: TenantContext, *, project_id: str | None = None) -> list[ModelConfig]:
@@ -176,11 +119,9 @@ class PostgresModelConfigRepository:
         if project_id is not None:
             where = "WHERE project_id IS NULL OR project_id = :pid"
             params["pid"] = project_id
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(f"SELECT {_COLS} FROM capability.model_configs {where} ORDER BY is_default DESC, updated_at DESC"),
-                params,
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_COLS} FROM capability.model_configs {where} ORDER BY is_default DESC, updated_at DESC
+        """, **params)
         return [_to_config(r) for r in rows]
 
     def update(self, ctx: TenantContext, config_id: str, patch: dict[str, Any]) -> ModelConfig | None:

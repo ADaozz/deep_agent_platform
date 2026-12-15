@@ -15,9 +15,7 @@ import {
   SlidersHorizontal,
   Star,
   Trash2,
-  UserPlus,
-  Users,
-  X,
+  UserPlus, X
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
@@ -32,6 +30,9 @@ import {
   groupsApi,
   knowledgeApi,
 } from "@/lib/api";
+
+import { useDismiss } from "@/components/ui/useDismiss";
+import { useGroupDetail } from "./groupFeed";
 
 export function GroupDrawer({
   session,
@@ -64,18 +65,14 @@ export function GroupDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const { data: detail, refetch } = useQuery({
-    queryKey: ["group-detail", session.tenantId, groupId],
-    queryFn: () => groupsApi(session).detail(groupId),
-  });
-
+  const { data: detail, refetch } = useGroupDetail(session, groupId);
   const { data: tenantMembers = [] } = useQuery({
-    queryKey: ["tenant-members", session.tenantId],
+    queryKey: ["tenant-members", session.tenantId, session.principalId],
     queryFn: () => fetchTenantMembers(session),
   });
 
   const { data: spaces = [] } = useQuery({
-    queryKey: ["knowledge-spaces", session.tenantId],
+    queryKey: ["knowledge-spaces", session.tenantId, session.principalId],
     queryFn: () => knowledgeApi(session).spaces(),
   });
 
@@ -97,31 +94,14 @@ export function GroupDrawer({
     setDepthDraft(group.max_delegation_depth ?? 2);
   }, [group]);
 
-  useEffect(() => {
-    if (!headerMenuOpen && !agentMenuId) return;
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("[data-drawer-menu]")) return;
-      setHeaderMenuOpen(false);
-      setAgentMenuId(null);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setHeaderMenuOpen(false);
-        setAgentMenuId(null);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [headerMenuOpen, agentMenuId]);
+  useDismiss(headerMenuOpen || !!agentMenuId, "[data-drawer-menu]", () => {
+    setHeaderMenuOpen(false);
+    setAgentMenuId(null);
+  });
 
   const sync = async () => {
     await refetch();
-    void queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId] });
+    void queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId, session.principalId] });
   };
 
   const handleOpenAddAgent = async () => {
@@ -247,7 +227,7 @@ export function GroupDrawer({
     setBusy(true);
     try {
       await groupsApi(session).update(groupId, { archived: true });
-      void queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId] });
+      void queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId, session.principalId] });
       onGroupArchived();
       onClose();
     } finally {

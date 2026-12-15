@@ -385,7 +385,7 @@ def test_worker_restart_restores_dynamic_rag_preserves_budget_and_no_side_effect
             # Budget MUST be 4 (2 calls total; never reset on Worker 2)!
             assert container.knowledge_service.index.remaining_searches(ctx, run_id) == 4
             # Side-effect command executed EXACTLY ONCE!
-            log_path = container.agent_run_service._workspace_sandbox_root(ctx.tenant_id, branch_id) / "side_effect.log"
+            log_path = container.runtime.workspace(ctx.tenant_id, branch_id) / "side_effect.log"
             assert log_path.read_text(encoding="utf-8").splitlines() == ["ONCE"]
             # Sources endpoint resolves [K1]!
             sources = api.get(f"/api/v1/knowledge/runs/{run_id}/sources", headers=headers).json()

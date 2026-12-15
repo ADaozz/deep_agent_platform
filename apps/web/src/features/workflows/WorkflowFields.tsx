@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { Braces, ChevronDown, Plus, Search, X } from "lucide-react";
+import { Braces, Plus, Search, X } from "lucide-react";
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
+import { conditionPath } from "./workflowConditions";
 import type { WorkflowVariable } from "./workflowGraph";
 
 export const fieldClass = "block min-w-0 w-full rounded-lg border border-border bg-background px-2.5 py-2 text-xs leading-5 text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-indigo-500/70 focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-60";
@@ -49,15 +50,6 @@ export function Section({
       )}
     </section>
   );
-}
-
-export function Disclosure({title,defaultOpen,children}:{title:string; defaultOpen?:boolean; children:React.ReactNode}) {
-  return <details open={defaultOpen} className="group/details min-w-0 border-t border-border/60">
-    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-3 font-medium [&::-webkit-details-marker]:hidden">
-      {title}<ChevronDown className="size-3.5 text-muted-foreground transition-transform group-open/details:rotate-180"/>
-    </summary>
-    <div className="space-y-4 pb-3">{children}</div>
-  </details>;
 }
 
 const kinds:Record<string,string> = {string:"文本",boolean:"布尔值",number:"数字",json:"JSON",file:"文件",date_range:"日期范围"};
@@ -145,10 +137,6 @@ export function TemplateField({
       </div>
     </div>}
   </Section>
-}
-
-export function conditionPath(path:string){
-  return path.split(".").map((part,i)=>i===0 ? part : /^[a-zA-Z][a-zA-Z0-9_]*$/.test(part) ? "."+part : "["+JSON.stringify(part)+"]").join("");
 }
 
 type Entry = [string,unknown];

@@ -3,136 +3,95 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import text
 
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.conversations import branch_messages, insert_message, lock_branch
+from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.records import record
+from packages.platform_core.domain.conversations import MessageNode, RunConflictError
 from packages.platform_core.domain.groups import (
+    GroupActivity,
     GroupAgentRecord,
     GroupMemberRecord,
     GroupMessageMeta,
     GroupMessageReaction,
-    GroupReactorKind,
     GroupRecord,
     GroupTaskRecord,
     GroupTaskStatus,
+    ReactionAction,
 )
 from packages.platform_core.domain.identity import ResourceNotFoundError
 from packages.platform_core.domain.tenancy import TenantContext
 
 
 def _to_group(row: Any) -> GroupRecord:
-    return GroupRecord(
-        group_id=row["group_id"],
-        tenant_id=row["tenant_id"],
-        workspace_id=row["workspace_id"],
-        conversation_id=row["conversation_id"],
-        default_branch_id=row["default_branch_id"],
-        name=row["name"],
+    return record(
+        GroupRecord, row,
         description=row["description"] or "",
-        default_agent_id=row["default_agent_id"],
         knowledge_space_ids=list(row["knowledge_space_ids"] or []),
         connector_ids=list(row["connector_ids"] or []),
-        max_collab_rounds=int(row["max_collab_rounds"]),
-        max_concurrency=int(row["max_concurrency"]),
-        max_delegation_depth=int(row["max_delegation_depth"]),
-        token_budget=int(row["token_budget"]),
-        archived=bool(row["archived"]),
-        created_by=row["created_by"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
         scope=str(row.get("scope") or "organization"),
-        project_id=row.get("project_id"),
     )
 
 
 def _to_member(row: Any) -> GroupMemberRecord:
-    return GroupMemberRecord(
-        group_id=row["group_id"],
-        tenant_id=row["tenant_id"],
-        principal_id=row["principal_id"],
-        role=row["role"],
-        joined_at=row["joined_at"],
+    return record(
+        GroupMemberRecord, row,
         display_name=row.get("display_name") or "",
         email=row.get("email") or "",
     )
 
 
 def _to_agent(row: Any) -> GroupAgentRecord:
-    return GroupAgentRecord(
-        agent_id=row["agent_id"],
-        tenant_id=row["tenant_id"],
-        group_id=row["group_id"],
-        name=row["name"],
+    return record(
+        GroupAgentRecord, row,
         avatar=row["avatar"] or "bot",
         role_description=row["role_description"] or "",
         model_id=row["model_id"] or "default",
         skill_ids=list(row["skill_ids"] or []),
         connector_ids=list(row["connector_ids"] or []),
         knowledge_space_ids=list(row["knowledge_space_ids"] or []),
-        max_tokens=int(row["max_tokens"]),
-        is_default=bool(row["is_default"]),
-        enabled=bool(row["enabled"]),
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
     )
 
 
 def _to_task(row: Any) -> GroupTaskRecord:
-    return GroupTaskRecord(
-        task_id=row["task_id"],
-        tenant_id=row["tenant_id"],
-        group_id=row["group_id"],
-        trigger_message_id=row["trigger_message_id"],
-        initiator_principal_id=row["initiator_principal_id"],
-        owner_agent_id=row["owner_agent_id"],
-        parent_task_id=row["parent_task_id"],
-        status=row["status"],
-        round_count=int(row["round_count"]),
-        delegation_depth=int(row["delegation_depth"]),
-        max_rounds=int(row["max_rounds"]),
-        max_depth=int(row["max_depth"]),
-        run_id=row["run_id"],
-        error_message=row["error_message"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-    )
+    return record(GroupTaskRecord, row)
 
 
 def _to_meta(row: Any) -> GroupMessageMeta:
-    return GroupMessageMeta(
-        node_id=row["node_id"],
-        tenant_id=row["tenant_id"],
-        group_id=row["group_id"],
-        sender_kind=row["sender_kind"],
-        sender_id=row["sender_id"],
-        sender_name=row["sender_name"],
+    return record(
+        GroupMessageMeta, row,
         sender_avatar=row["sender_avatar"] or "",
-        reply_to_node_id=row["reply_to_node_id"],
         mentions=list(row["mentions"] or []),
-        proactive=bool(row["proactive"]),
-        created_at=row["created_at"],
     )
 
 
 def _to_reaction(row: Any) -> GroupMessageReaction:
-    return GroupMessageReaction(
-        group_id=row["group_id"],
-        node_id=row["node_id"],
-        tenant_id=row["tenant_id"],
-        reactor_kind=row["reactor_kind"],
-        reactor_id=row["reactor_id"],
-        reactor_name=row["reactor_name"],
-        emoji=row["emoji"],
-        created_at=row["created_at"],
-    )
+    return record(GroupMessageReaction, row)
 
 
-class PostgresGroupRepository:
-    def __init__(self, db: PostgresDatabase) -> None:
-        self._db = db
+def _lock_tasks(conn: Any, ctx: TenantContext, group_id: str) -> None:
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                 {"key": f"tasks:{ctx.tenant_id}:{group_id}"})
 
+
+def _require_message(conn: Any, group_id: str, node_id: str) -> None:
+    # Serialize momentary toggle requests on this target only. No 500-message history scan.
+    found = conn.execute(text("""
+        SELECT 1 FROM conversation.message_nodes m
+        JOIN collab.groups g ON g.tenant_id=m.tenant_id AND g.conversation_id=m.conversation_id
+                             AND g.default_branch_id=m.branch_id
+        WHERE g.group_id=:gid AND m.node_id=:nid FOR UPDATE OF m
+    """), {"gid": group_id, "nid": node_id}).first()
+    if not found:
+        raise ResourceNotFoundError(f"Message '{node_id}' not found in group")
+
+
+class PostgresGroupRepository(PostgresRepository):
     def create_group(self, ctx: TenantContext, group: GroupRecord) -> GroupRecord:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
@@ -184,7 +143,7 @@ class PostgresGroupRepository:
             return _to_group(row) if row else None
 
     def list_groups_for_principal(self, ctx: TenantContext, *, include_archived: bool = False) -> list[GroupRecord]:
-        with self._db.tenant_transaction(ctx) as conn:
+        with self._db.tenant_transaction(ctx, reuse_plan=True) as conn:
             where = "AND g.archived = false" if not include_archived else ""
             rows = conn.execute(
                 text(
@@ -199,6 +158,58 @@ class PostgresGroupRepository:
                 {"pid": ctx.principal_id},
             ).mappings().all()
             return [_to_group(r) for r in rows]
+
+    def list_activity(self, ctx: TenantContext, group_ids: Sequence[str]) -> dict[str, GroupActivity]:
+        """Project the authorized branch head only, irrespective of the length of its lineage."""
+        if not group_ids:
+            return {}
+        with self._db.tenant_transaction(ctx, reuse_plan=True) as conn:
+            rows = conn.execute(text("""
+                SELECT g.group_id, members.member_count, agents.agent_count,
+                       tasks.running_agent_count, tasks.waiting_action_count, latest.status AS task_status,
+                       greatest(g.updated_at, latest.updated_at, n.created_at) AS last_activity_at,
+                       n.content, coalesce(jsonb_array_length(n.attachments), 0) > 0 AS has_attachments,
+                       meta.sender_name
+                FROM collab.groups g
+                JOIN LATERAL (
+                    SELECT count(*) AS member_count FROM collab.group_members m
+                    WHERE m.tenant_id=g.tenant_id AND m.group_id=g.group_id
+                    HAVING bool_or(m.principal_id=:pid)
+                ) members ON true
+                CROSS JOIN LATERAL (
+                    SELECT count(*) AS agent_count FROM collab.group_agents a
+                    WHERE a.tenant_id=g.tenant_id AND a.group_id=g.group_id AND a.enabled
+                ) agents
+                CROSS JOIN LATERAL (
+                    SELECT count(*) AS running_agent_count,
+                           count(*) FILTER (WHERE status IN ('WAITING_APPROVAL','WAITING_INPUT'))
+                               AS waiting_action_count
+                    FROM collab.group_tasks t WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
+                      AND status IN ('RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                ) tasks
+                LEFT JOIN LATERAL (
+                    SELECT updated_at,status FROM collab.group_tasks t
+                    WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
+                    ORDER BY updated_at DESC, created_at DESC, task_id LIMIT 1
+                ) latest ON true
+                LEFT JOIN conversation.conversations c ON c.tenant_id=g.tenant_id
+                    AND c.conversation_id=g.conversation_id AND c.workspace_id=g.workspace_id AND c.status != 'deleted'
+                    AND EXISTS (SELECT 1 FROM identity.workspaces w
+                                WHERE w.tenant_id=c.tenant_id AND w.workspace_id=c.workspace_id)
+                    AND (c.project_id IS NULL OR EXISTS (
+                        SELECT 1 FROM identity.projects p JOIN identity.project_members pm
+                            ON pm.tenant_id=p.tenant_id AND pm.project_id=p.project_id
+                        WHERE p.tenant_id=c.tenant_id AND p.project_id=c.project_id
+                            AND p.workspace_id=c.workspace_id AND pm.principal_id=:pid))
+                LEFT JOIN conversation.branches b ON b.tenant_id=c.tenant_id
+                    AND b.conversation_id=c.conversation_id AND b.branch_id=g.default_branch_id
+                LEFT JOIN conversation.message_nodes n ON n.tenant_id=b.tenant_id
+                    AND n.conversation_id=b.conversation_id AND n.node_id=b.head_node_id
+                LEFT JOIN collab.message_meta meta ON meta.tenant_id=g.tenant_id
+                    AND meta.group_id=g.group_id AND meta.node_id=n.node_id
+                WHERE g.group_id=ANY(:ids)
+            """), {"pid": ctx.principal_id, "ids": list(group_ids)}).mappings()
+            return {row.group_id: GroupActivity(**row) for row in rows}
 
     def update_group(
         self,
@@ -459,40 +470,55 @@ class PostgresGroupRepository:
             return res.rowcount > 0
 
     def create_task(self, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord:
+        params = {**vars(task), "tenant_id": ctx.tenant_id}
         with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    """
-                    INSERT INTO collab.group_tasks (
-                        task_id, tenant_id, group_id, trigger_message_id, initiator_principal_id,
-                        owner_agent_id, parent_task_id, status, round_count, delegation_depth,
-                        max_rounds, max_depth, run_id, error_message
-                    ) VALUES (
-                        :tkid, :tid, :gid, :tmid, :ipid,
-                        :oaid, :ptid, :st, :rc, :dd,
-                        :mr, :md, :rid, :err
-                    )
-                    RETURNING *
-                    """
-                ),
-                {
-                    "tkid": task.task_id,
-                    "tid": ctx.tenant_id,
-                    "gid": task.group_id,
-                    "tmid": task.trigger_message_id,
-                    "ipid": task.initiator_principal_id,
-                    "oaid": task.owner_agent_id,
-                    "ptid": task.parent_task_id,
-                    "st": task.status,
-                    "rc": task.round_count,
-                    "dd": task.delegation_depth,
-                    "mr": task.max_rounds,
-                    "md": task.max_depth,
-                    "rid": task.run_id,
-                    "err": task.error_message,
-                },
-            ).mappings().one()
+            # A member can start a task without the group UPDATE privilege required by FOR UPDATE.
+            # Read after the lock in a new READ COMMITTED statement so waiters see prior reservations.
+            _lock_tasks(conn, ctx, task.group_id)
+            limit = conn.execute(text("""
+                SELECT g.max_concurrency FROM collab.groups g
+                JOIN collab.group_members m ON m.group_id=g.group_id AND m.principal_id=:principal
+                WHERE g.group_id=:group_id AND NOT g.archived
+            """), {"group_id": task.group_id, "principal": ctx.principal_id}).scalar_one_or_none()
+            if limit is None:
+                raise RunConflictError("Group unavailable")
+            active = conn.execute(text("""
+                WITH RECURSIVE ancestors AS (
+                    SELECT task_id, parent_task_id FROM collab.group_tasks
+                    WHERE group_id=:group_id AND task_id=:parent_task_id
+                    UNION
+                    SELECT t.task_id, t.parent_task_id FROM collab.group_tasks t
+                    JOIN ancestors a ON t.task_id=a.parent_task_id WHERE t.group_id=:group_id
+                )
+                SELECT count(*) FROM collab.group_tasks t WHERE group_id=:group_id
+                  AND status IN ('RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                  AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.task_id=t.task_id)
+            """), params).scalar_one()
+            if active >= limit:
+                raise RunConflictError(f"Group concurrency limit reached ({active}/{limit})")
+            row = conn.execute(text("""
+                INSERT INTO collab.group_tasks (
+                    task_id, tenant_id, group_id, trigger_message_id, initiator_principal_id,
+                    owner_agent_id, parent_task_id, status, round_count, delegation_depth,
+                    max_rounds, max_depth, run_id, error_message
+                ) VALUES (
+                    :task_id, :tenant_id, :group_id, :trigger_message_id, :initiator_principal_id,
+                    :owner_agent_id, :parent_task_id, :status, :round_count, :delegation_depth,
+                    :max_rounds, :max_depth, :run_id, :error_message
+                ) RETURNING *
+            """), params).mappings().one()
             return _to_task(row)
+
+    def task_active(self, ctx: TenantContext, task_id: str) -> bool:
+        return bool(self._db.scalar(ctx, """
+            SELECT EXISTS (
+                SELECT 1 FROM collab.group_tasks t
+                JOIN collab.groups g ON g.group_id=t.group_id AND NOT g.archived
+                JOIN collab.group_agents a ON a.agent_id=t.owner_agent_id AND a.group_id=t.group_id AND a.enabled
+                JOIN collab.group_members m ON m.group_id=t.group_id AND m.principal_id=:principal
+                WHERE t.task_id=:tid AND t.status='RUNNING'
+            )
+        """, principal=ctx.principal_id, tid=task_id))
 
     def update_task(
         self,
@@ -601,44 +627,69 @@ class PostgresGroupRepository:
             ).scalar_one()
             return int(val or 0)
 
-    def put_message_meta(self, ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta:
+    def cancel_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]:
         with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    """
-                    INSERT INTO collab.message_meta (
-                        node_id, tenant_id, group_id, sender_kind, sender_id,
-                        sender_name, sender_avatar, reply_to_node_id, mentions, proactive
-                    ) VALUES (
-                        :nid, :tid, :gid, :sk, :sid,
-                        :sname, :sava, :rep, CAST(:m AS jsonb), :pro
-                    )
-                    ON CONFLICT (node_id) DO UPDATE SET
-                        sender_name = EXCLUDED.sender_name,
-                        mentions = EXCLUDED.mentions
+            _lock_tasks(conn, ctx, group_id)
+            rows = conn.execute(text("""
+                WITH stopped AS (
+                    UPDATE collab.group_tasks SET status='CANCELLED', updated_at=NOW()
+                    WHERE group_id=:gid AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
                     RETURNING *
-                    """
-                ),
-                {
-                    "nid": meta.node_id,
-                    "tid": ctx.tenant_id,
-                    "gid": meta.group_id,
-                    "sk": meta.sender_kind,
-                    "sid": meta.sender_id,
-                    "sname": meta.sender_name,
-                    "sava": meta.sender_avatar,
-                    "rep": meta.reply_to_node_id,
-                    "m": json.dumps(meta.mentions),
-                    "pro": meta.proactive,
-                },
-            ).mappings().one()
-            return _to_meta(row)
+                ), cancelled_runs AS (
+                    UPDATE runtime.runs r SET status='CANCELLED', completed_at=NOW(), updated_at=NOW(), pending_interaction=NULL
+                    FROM stopped s JOIN collab.groups g ON g.group_id=s.group_id
+                    WHERE r.run_id=s.run_id AND r.conversation_id=g.conversation_id AND r.completed_at IS NULL
+                      AND r.status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
+                )
+                SELECT * FROM stopped ORDER BY created_at DESC
+            """), {"gid": group_id}).mappings().all()
+        return [_to_task(row) for row in rows]
 
-    def list_message_meta(self, ctx: TenantContext, group_id: str) -> dict[str, GroupMessageMeta]:
+    def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int) -> list[MessageNode]:
+        return branch_messages(self._db, ctx, branch_id, limit)
+
+    def append_message(
+        self, ctx: TenantContext, node: MessageNode, meta: GroupMessageMeta, *, task_id: str | None = None,
+    ) -> tuple[MessageNode | None, GroupTaskRecord | None]:
+        with self._db.tenant_transaction(ctx) as conn:
+            branch = lock_branch(conn, node.branch_id)
+            if branch["archived"] or branch["conversation_id"] != node.conversation_id:
+                raise RunConflictError("Group branch unavailable")
+            if meta.reply_to_node_id is not None:
+                _require_message(conn, meta.group_id, meta.reply_to_node_id)
+            task = None
+            if task_id:
+                params = {"tid": task_id, "gid": meta.group_id, "rid": node.run_id}
+                row = conn.execute(text("""
+                    UPDATE collab.group_tasks SET status='COMPLETED', run_id=:rid, updated_at=NOW()
+                    WHERE task_id=:tid AND group_id=:gid AND status='RUNNING' RETURNING *
+                """), params).mappings().first()
+                if row is None:
+                    current = conn.execute(text("""
+                        SELECT * FROM collab.group_tasks WHERE task_id=:tid AND group_id=:gid
+                    """), params).mappings().first()
+                    if current is None:
+                        raise ResourceNotFoundError("Group task unavailable")
+                    return None, _to_task(current)
+                task = _to_task(row)
+            saved = insert_message(conn, replace(node, tenant_id=ctx.tenant_id, parent_node_id=branch["head_node_id"]))
+            conn.execute(text("""
+                INSERT INTO collab.message_meta (
+                    node_id, tenant_id, group_id, sender_kind, sender_id,
+                    sender_name, sender_avatar, reply_to_node_id, mentions, proactive
+                ) VALUES (
+                    :node_id, :tenant_id, :group_id, :sender_kind, :sender_id,
+                    :sender_name, :sender_avatar, :reply_to_node_id, CAST(:mentions AS jsonb), :proactive
+                )
+            """), {**vars(meta), "tenant_id": ctx.tenant_id, "node_id": saved.node_id, "mentions": json.dumps(meta.mentions)})
+            return saved, task
+
+    def list_message_meta(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, GroupMessageMeta]:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
-                text("SELECT * FROM collab.message_meta WHERE group_id = :gid ORDER BY created_at ASC"),
-                {"gid": group_id},
+                text("SELECT * FROM collab.message_meta WHERE group_id = :gid "
+                     "AND (CAST(:nodes AS text[]) IS NULL OR node_id=ANY(:nodes)) ORDER BY created_at ASC"),
+                {"gid": group_id, "nodes": list(node_ids) if node_ids is not None else None},
             ).mappings().all()
             return {r["node_id"]: _to_meta(r) for r in rows}
 
@@ -667,69 +718,45 @@ class PostgresGroupRepository:
                     {"gid": group_id},
                 )
 
-    def add_reaction(self, ctx: TenantContext, reaction: GroupMessageReaction) -> GroupMessageReaction:
+    def change_reaction(
+        self, ctx: TenantContext, reaction: GroupMessageReaction, action: ReactionAction,
+    ) -> tuple[ReactionAction, list[GroupMessageReaction]]:
+        params = {**vars(reaction), "tenant_id": ctx.tenant_id}
         with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    """
+            _require_message(conn, reaction.group_id, reaction.node_id)
+            if action != "add":
+                deleted = conn.execute(text("""
+                    DELETE FROM collab.message_reactions
+                    WHERE group_id=:group_id AND node_id=:node_id AND reactor_kind=:reactor_kind
+                      AND reactor_id=:reactor_id AND emoji=:emoji
+                """), params).rowcount
+                if action == "toggle":
+                    action = "remove" if deleted else "add"
+            if action == "add":
+                conn.execute(text("""
                     INSERT INTO collab.message_reactions (
                         group_id, node_id, tenant_id, reactor_kind, reactor_id, reactor_name, emoji
                     ) VALUES (
-                        :gid, :nid, :tid, :rk, :rid, :rname, :emoji
-                    )
-                    ON CONFLICT (node_id, reactor_kind, reactor_id, emoji) DO UPDATE SET
-                        reactor_name = EXCLUDED.reactor_name
-                    RETURNING *
-                    """
-                ),
-                {
-                    "gid": reaction.group_id,
-                    "nid": reaction.node_id,
-                    "tid": ctx.tenant_id,
-                    "rk": reaction.reactor_kind,
-                    "rid": reaction.reactor_id,
-                    "rname": reaction.reactor_name,
-                    "emoji": reaction.emoji,
-                },
-            ).mappings().one()
-            return _to_reaction(row)
+                        :group_id, :node_id, :tenant_id, :reactor_kind, :reactor_id, :reactor_name, :emoji
+                    ) ON CONFLICT (node_id, reactor_kind, reactor_id, emoji)
+                    DO UPDATE SET reactor_name=EXCLUDED.reactor_name
+                """), params)
+            rows = conn.execute(text("""
+                SELECT * FROM collab.message_reactions WHERE group_id=:group_id AND node_id=:node_id ORDER BY created_at
+            """), params).mappings()
+            return action, [_to_reaction(row) for row in rows]
 
-    def remove_reaction(
-        self,
-        ctx: TenantContext,
-        group_id: str,
-        node_id: str,
-        reactor_kind: GroupReactorKind,
-        reactor_id: str,
-        emoji: str,
-    ) -> bool:
-        with self._db.tenant_transaction(ctx) as conn:
-            res = conn.execute(
-                text(
-                    """
-                    DELETE FROM collab.message_reactions
-                    WHERE group_id = :gid
-                      AND node_id = :nid
-                      AND reactor_kind = :rk
-                      AND reactor_id = :rid
-                      AND emoji = :emoji
-                    """
-                ),
-                {"gid": group_id, "nid": node_id, "rk": reactor_kind, "rid": reactor_id, "emoji": emoji},
-            )
-            return (res.rowcount or 0) > 0
-
-    def list_reactions(self, ctx: TenantContext, group_id: str) -> dict[str, list[GroupMessageReaction]]:
+    def list_reactions(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, list[GroupMessageReaction]]:
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(
                 text(
                     """
                     SELECT * FROM collab.message_reactions
-                    WHERE group_id = :gid
+                    WHERE group_id = :gid AND (CAST(:nodes AS text[]) IS NULL OR node_id=ANY(:nodes))
                     ORDER BY created_at ASC
                     """
                 ),
-                {"gid": group_id},
+                {"gid": group_id, "nodes": list(node_ids) if node_ids is not None else None},
             ).mappings().all()
             grouped: dict[str, list[GroupMessageReaction]] = {}
             for r in rows:

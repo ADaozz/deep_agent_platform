@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy import text
 
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.domain.tenancy import TenantContext
 
 
@@ -50,10 +50,7 @@ def _row_to_policy(row: Any) -> QuotaPolicy:
     )
 
 
-class PostgresQuotaRepository:
-    def __init__(self, db: PostgresDatabase) -> None:
-        self._db = db
-
+class PostgresQuotaRepository(PostgresRepository):
     def get_effective_policy(self, ctx: TenantContext, principal_id: str | None = None) -> QuotaPolicy:
         pid = principal_id or ctx.principal_id
         with self._db.tenant_transaction(ctx) as conn:

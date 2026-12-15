@@ -106,6 +106,7 @@ class _InMemoryConvRepo:
         workspace_id: str | None = None,
         limit: int = 50,
         include_archived: bool = False,
+        include_internal: bool = False,
     ) -> list[Conversation]:
         items = [c for c in self.convs.values() if c.status != "deleted"]
         if not include_archived:
@@ -115,8 +116,11 @@ class _InMemoryConvRepo:
     def list_branches(self, ctx: TenantContext, conversation_id: str) -> list[Branch]:
         return [b for b in self.branches.values() if b.conversation_id == conversation_id]
 
-    def update_conversation_title(self, ctx: TenantContext, conversation_id: str, title: str) -> None:
+    def update_conversation_title(self, ctx, conversation_id, title, *, expected=None):
+        if expected is not None and self.convs[conversation_id].title != expected:
+            return False
         self.convs[conversation_id] = replace(self.convs[conversation_id], title=title)
+        return True
 
     def update_conversation(
         self,
@@ -162,6 +166,7 @@ def _make_service(conv: Conversation, proj: Project | None = None) -> tuple[Agen
     svc._workspaces = ws_repo
     svc._tenancy = tenancy
     svc._audits = audits
+    svc._runtime = MagicMock()
     return svc, conv_repo
 
 
@@ -183,8 +188,8 @@ def test_core_title_update_preserves_manual_rename() -> None:
     settings = Settings(llm_default="openai/test-model", llm_profiles=(_profile(),))
 
     # Case 1: untouched fallback title gets upgraded to Core LLM summary
-    with patch(
-        "packages.platform_core.application.agent_run_service.generate_core_conversation_title",
+    with patch.object(
+        svc._runtime, "generate_title",
         return_value="排查 Postgres 连接池泄漏",
     ):
         applied = svc._generate_and_apply_core_title(
@@ -201,8 +206,8 @@ def test_core_title_update_preserves_manual_rename() -> None:
 
     # Case 2: user manually renamed before async summary returned -> must NOT overwrite
     repo.update_conversation_title(ctx, "conv_1", "用户自定义标题")
-    with patch(
-        "packages.platform_core.application.agent_run_service.generate_core_conversation_title",
+    with patch.object(
+        svc._runtime, "generate_title",
         return_value="自动生成的迟到标题",
     ):
         skipped = svc._generate_and_apply_core_title(

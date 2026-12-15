@@ -13,9 +13,8 @@ from temporalio.worker import Worker
 
 from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
-from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
 from packages.platform_core.adapters.temporal_dispatch import AgentTurn, WorkflowExecution
-from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots
+from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
 
 logger = structlog.get_logger(__name__)
 
@@ -27,7 +26,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
     @activity.defn(name="quarantine_agent_turn")
     async def quarantine(ref: dict[str, str]) -> None:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-        await asyncio.to_thread(PostgresRunRepository(container.db).quarantine, ctx, ref["run"], ref["revision"])
+        await asyncio.to_thread(container.runs.quarantine, ctx, ref["run"], ref["revision"])
 
     @activity.defn(name="execute_agent_turn")
     async def execute(ref: dict[str, str]) -> None:
@@ -79,13 +78,19 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
     @activity.defn(name="plan_workflow_wave")
     async def plan_workflow_wave(ref: dict[str, str]) -> dict[str, Any]:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-        return await asyncio.to_thread(container.workflow_service.plan_next_wave, ctx, ref["workflow_run_id"])
+        return await asyncio.to_thread(
+            container.workflow_service.plan_next_wave, ctx, ref["workflow_run_id"],
+            fencing_token=int(ref.get("fencing_token", "1")), advance_controls=True,
+        )
 
     @activity.defn(name="execute_workflow_node")
     async def execute_workflow_node(ref: dict[str, str]) -> dict[str, Any]:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         task = asyncio.create_task(
-            asyncio.to_thread(container.workflow_service.execute_single_node, ctx, ref["workflow_run_id"], ref["node_id"])
+            asyncio.to_thread(
+                container.workflow_service.execute_single_node, ctx, ref["workflow_run_id"], ref["node_id"],
+                fencing_token=int(ref.get("fencing_token", "1")),
+            )
         )
         while not task.done():
             activity.heartbeat()
@@ -100,6 +105,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             ctx,
             ref["workflow_run_id"],
             str(ref.get("error_message") or "Workflow execution failed"),
+            fencing_token=int(ref.get("fencing_token", "1")),
         )
 
     runtime_dir = Path(settings.runtime_data_dir).resolve()

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from agent.execution.policy import BindMount
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -16,42 +17,41 @@ from packages.contracts.runtime import SkillPin
 from packages.platform_core.adapters import documents
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
+from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
+from packages.platform_core.adapters.models.completion import complete
 from packages.platform_core.adapters.models.retrieval import QwenRetrieval
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
-from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
+from packages.platform_core.adapters.postgres.archives import PostgresArchiveRepository, PostgresArchiveSink
+from packages.platform_core.adapters.postgres.artifacts import PostgresArtifactRepository
+from packages.platform_core.adapters.postgres.attention import PostgresAttentionInbox
+from packages.platform_core.adapters.postgres.audit import PostgresAuditRepository
 from packages.platform_core.adapters.postgres.branch_convergence import PostgresBranchConvergenceRepository
 from packages.platform_core.adapters.postgres.checkpointer import TenantScopedCheckpointer
 from packages.platform_core.adapters.postgres.connectors import PostgresConnectorRepository
+from packages.platform_core.adapters.postgres.conversations import PostgresConversationRepository
+from packages.platform_core.adapters.postgres.credentials import PostgresCredentialRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.files import PostgresFileRepository
 from packages.platform_core.adapters.postgres.groups import PostgresGroupRepository
+from packages.platform_core.adapters.postgres.identity import PostgresPrincipalRepository
 from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.leases import PostgresExecutionLeaseProvider
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
 from packages.platform_core.adapters.postgres.model_configs import PostgresModelConfigRepository
-from packages.platform_core.adapters.postgres.phase2_repositories import (
-    PostgresArtifactRepository,
-    PostgresConversationRepository,
-    PostgresFileRepository,
-    PostgresRunRepository,
-)
 from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
+from packages.platform_core.adapters.postgres.projects import PostgresProjectRepository, PostgresWorkspaceRepository
 from packages.platform_core.adapters.postgres.quotas import PostgresQuotaRepository
-from packages.platform_core.adapters.postgres.repositories import (
-    PostgresAuditRepository,
-    PostgresCredentialRepository,
-    PostgresPrincipalRepository,
-    PostgresProjectRepository,
-    PostgresRuntimeThreadRegistry,
-    PostgresTenantRepository,
-    PostgresWorkspaceRepository,
-)
 from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
+from packages.platform_core.adapters.postgres.runs import PostgresRunRepository
 from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
+from packages.platform_core.adapters.postgres.tenants import PostgresTenantRepository
+from packages.platform_core.adapters.postgres.threads import PostgresRuntimeThreadRegistry
 from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowRepository
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
 from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
 from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch, TemporalWorkflowDispatch
+from packages.platform_core.adapters.workspace_files import WorkspaceFiles
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.browser_session_service import BrowserSessionService
@@ -59,6 +59,7 @@ from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.group_service import GroupService
+from packages.platform_core.application.group_turn import GroupTurnExecutor
 from packages.platform_core.application.identity_service import IdentityService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
@@ -72,9 +73,13 @@ from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.storage_service import TenantStorageService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.application.workflow_model import WorkflowModel
 from packages.platform_core.application.workflow_service import WorkflowService
-from packages.platform_core.domain.ports import ModelFactoryPort
+from packages.platform_core.domain.attention import AttentionInbox
+from packages.platform_core.domain.ports import ArtifactPreviewPort, ModelFactoryPort, RunRepository
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.runtime_adapter.agent_runtime import CoreRuntime
+from packages.runtime_adapter.skill_packages import SkillPackages
 from packages.runtime_adapter.skills_mount import skill_version
 
 
@@ -92,6 +97,9 @@ def discover_builtin_skills(skills_root: Path) -> tuple[SkillPin, ...]:
 class PlatformContainer:
     settings: PlatformSettings
     db: PostgresDatabase
+    runs: RunRepository
+    attention: AttentionInbox
+    runtime: CoreRuntime
     checkpoint_pool: ConnectionPool
     redis: RedisCacheAdapter
     event_bus: RedisRunEventBus
@@ -109,6 +117,8 @@ class PlatformContainer:
     connector_service: ConnectorService
     browser_session_service: BrowserSessionService
     cache_service: TenantCacheService
+    spreadsheet_preview: Callable[[BinaryIO], list[dict[str, Any]]]
+    previewer: ArtifactPreviewPort
     file_service: LibraryFileService
     knowledge_service: KnowledgeService
     memory_service: MemoryService
@@ -179,15 +189,6 @@ def build_container(
     files = PostgresFileRepository(db)
     artifacts = PostgresArtifactRepository(db)
 
-    file_service = LibraryFileService(files=files, storage=s3_adapter, workspaces=workspaces, audits=audits, upload_limit_mib=cfg.upload_limit_mib)
-    artifact_service = ArtifactService(
-        artifacts=artifacts,
-        file_service=file_service,
-        storage=s3_adapter,
-        workspaces=workspaces,
-        previewer=LibreOfficePreviewAdapter(),
-    )
-
     def _make_checkpointer(ctx: TenantContext) -> Any:
         return TenantScopedCheckpointer(inner=raw_saver, registry=thread_registry, ctx=ctx)
 
@@ -223,6 +224,19 @@ def build_container(
         audits=audits,
         policy_service=policy_service,
     )
+    previewer = LibreOfficePreviewAdapter()
+    file_service = LibraryFileService(
+        files=files, storage=s3_adapter, tenancy=tenancy, workspace=WorkspaceFiles(), audits=audits,
+        upload_limit_mib=cfg.upload_limit_mib,
+    )
+    artifact_service = ArtifactService(
+        artifacts=artifacts,
+        file_service=file_service,
+        storage=s3_adapter,
+        workspaces=workspaces,
+        previewer=previewer,
+    )
+
     resource_link_service = ResourceLinkService(
         repo=PostgresResourceLinkRepository(db), tenancy=tenancy, audits=audits
     )
@@ -233,8 +247,7 @@ def build_container(
     model_catalog_service = ModelCatalogService(
         repo=PostgresModelConfigRepository(db),
         vault_service=vault_service,
-        vault_port=vault_adapter,
-        static_models=cfg.models,
+        provider=DeepAgentModelFactory(cfg.models, vault_adapter),
         tenancy=tenancy,
         audits=audits,
     )
@@ -246,7 +259,7 @@ def build_container(
     knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa, tenancy=tenancy)
     memory_repo = PostgresMemoryRepository(db)
     memory_service = MemoryService(
-        db=db,
+        archives=PostgresArchiveRepository(db),
         repo=memory_repo,
         tenancy=tenancy,
         audits=audits,
@@ -256,7 +269,7 @@ def build_container(
     skill_service = SkillService(
         repo=PostgresSkillRepository(db),
         storage=s3_adapter,
-        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
+        packages=SkillPackages(Path(cfg.runtime_data_dir).resolve()),
         builtin_skills=builtin_skills,
         tenancy=tenancy,
         audits=audits,
@@ -278,7 +291,13 @@ def build_container(
         audits=audits,
     )
     connector_service.set_browser_session_service(browser_session_service)
+    runtime = CoreRuntime(
+        data_dir=Path(cfg.runtime_data_dir).resolve(), toolchain_mounts=toolchain_mounts, sandbox_env=sandbox_env,
+        checkpointer=_make_checkpointer, leases=_make_lease_provider,
+        archives=lambda ctx, pid, notify: PostgresArchiveSink(db, ctx, project_id=pid, on_archive_written=notify),
+    )
     agent_run_service = AgentRunService(
+        runtime=runtime,
         knowledge=knowledge,
         memory_service=memory_service,
         skill_service=skill_service,
@@ -298,18 +317,13 @@ def build_container(
         artifact_service=artifact_service,
         event_bus=event_bus,
         model_factory=factory,
-        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
         builtin_skills=builtin_skills,
-        sandbox_toolchain_mounts=toolchain_mounts,
-        sandbox_env_set=sandbox_env,
-        checkpointer_factory=_make_checkpointer,
-        archive_sink_factory=lambda ctx: PostgresArchiveSink(db, ctx),
-        lease_provider_factory=_make_lease_provider,
         branch_convergences=PostgresBranchConvergenceRepository(db),
         policy_service=policy_service,
     )
 
     workflow_service = WorkflowService(
+        workflow_model=WorkflowModel(factory, complete),
         repo=PostgresWorkflowRepository(db),
         tenancy=tenancy,
         audits=audits,
@@ -330,26 +344,33 @@ def build_container(
         repo=PostgresGroupRepository(db),
         tenancy=tenancy,
         agent_runs=agent_run_service,
-        identity=identity,
+        turn=GroupTurnExecutor(
+            conversations=conversations, runs=runs, audits=audits, bus=event_bus, tenancy=tenancy,
+            policies=policy_service, skills=skill_service, knowledge=knowledge, connectors=connector_service,
+            files=file_service, models=factory, runtime=runtime, workflows=workflow_service,
+            resolve_context=identity.worker_context,
+        ),
         audits=audits,
         knowledge=knowledge,
         connectors=connector_service,
-        skills=skill_service,
         files=file_service,
         event_bus=event_bus,
         quota_check=quota_service.enforce,
         resource_links=resource_link_service,
-        policy_service=policy_service,
     )
     skill_builder_service = SkillBuilderService(
         skill_service=skill_service,
         agent_runs=agent_run_service,
-        runtime_data_dir=Path(cfg.runtime_data_dir).resolve(),
         audits=audits,
     )
     agent_run_service.set_skill_builder_service(skill_builder_service)
 
     return PlatformContainer(
+        spreadsheet_preview=documents.spreadsheet_preview,
+        previewer=previewer,
+        attention=PostgresAttentionInbox(db),
+        runtime=runtime,
+        runs=runs,
         settings=cfg,
         db=db,
         checkpoint_pool=checkpoint_pool,

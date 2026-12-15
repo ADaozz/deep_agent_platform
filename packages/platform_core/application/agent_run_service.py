@@ -5,11 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from pathlib import Path
 from threading import Lock, Thread
 from typing import Any, Never
 
@@ -20,7 +18,7 @@ from agent.tools.human_input import validate_human_input_values
 from packages.contracts.capabilities import DynamicToolCapabilityProvider
 from packages.contracts.runtime import (
     RUN_FAILURE_MESSAGE,
-    ContextArchiveSink,
+    ContextArchiveRecord,
     MemoryPolicy,
     PlatformRunStatus,
     PresentationEvent,
@@ -37,10 +35,12 @@ from packages.platform_core.application.agent_knowledge import (
     resolve_knowledge_scope,
 )
 from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
+from packages.platform_core.application.agent_runtime import AgentHandle, AgentRuntime
 from packages.platform_core.application.agent_skill_builder import SkillBuilderCapabilityProvider
 from packages.platform_core.application.agent_web import WebSearchCapabilityProvider
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.audit import audit
 from packages.platform_core.application.branch_convergence import (
     BranchConvergenceCapabilityProvider,
     BranchConvergenceRepositoryPort,
@@ -52,13 +52,14 @@ from packages.platform_core.application.connector_service import ConnectorServic
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
+from packages.platform_core.application.model_resolution import resolve_model
+from packages.platform_core.application.run_events import CoalescingRunEventSink
 from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.tenancy_service import TenancyService
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import (
     Branch,
     Conversation,
-    FileAttachmentRef,
+    ConversationSummary,
     GraphNode,
     MessageNode,
     ModelOption,
@@ -78,236 +79,12 @@ from packages.platform_core.domain.ports import (
     WorkspaceRepository,
 )
 from packages.platform_core.domain.rbac import authorize_workspace_access
+from packages.platform_core.domain.search_sources import needs_file_sources, with_live_sources
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
-from packages.runtime_adapter import (
-    DynamicCapabilityMiddleware,
-    PlatformRunnerFactory,
-    ScopedAgentRunner,
-    extract_summary_profile,
-    fallback_conversation_title,
-    generate_core_conversation_title,
-    map_run_result_status,
-)
 
 logger = structlog.get_logger(__name__)
 
-_DELTA_FLUSH_CHARS = 32
-_DELTA_FLUSH_INTERVAL_SEC = 0.06
 _DEFAULT_CONVERSATION_TITLES = frozenset({"New Conversation", "新对话", ""})
-
-
-def serialize_presentation_event(event: PresentationEvent) -> str:
-    return json.dumps(
-        {
-            "event_id": event.event_id,
-            "sequence": event.sequence,
-            "schema_version": event.schema_version,
-            "tenant_id": event.tenant_id,
-            "conversation_id": event.conversation_id,
-            "branch_id": event.branch_id,
-            "run_id": event.run_id,
-            "event_type": event.event_type.value,
-            "payload": dict(event.payload),
-            "timestamp": event.timestamp.isoformat(),
-        },
-        ensure_ascii=False,
-    )
-
-
-class _CoalescingRunEventSink:
-    """Persists PresentationEvents to PostgreSQL + Redis PubSub without per-token DB transactions."""
-
-    def __init__(
-        self,
-        *,
-        ctx: TenantContext,
-        run_id: str,
-        conversation_id: str,
-        branch_id: str,
-        runs: RunRepository,
-        event_bus: RunEventBusPort,
-        initial_sequence: int = 0,
-    ) -> None:
-        self._ctx = ctx
-        self._run_id = run_id
-        self._conversation_id = conversation_id
-        self._branch_id = branch_id
-        self._runs = runs
-        self._bus = event_bus
-        self._seq = initial_sequence
-        self._lock = Lock()
-        self._delta_buf: list[str] = []
-        self._delta_reset = False
-        self._thinking_buf: list[str] = []
-        self._thinking_round: int | None = None
-        self._thinking_reset = False
-        self._deferred_terminal: PresentationEvent | None = None
-        now = time.monotonic()
-        self._last_flush = now
-        self._last_thinking_flush = now
-
-    def _persist_and_publish(self, event: PresentationEvent) -> None:
-        self._seq += 1
-        numbered = replace(event, sequence=self._seq)
-        self._runs.append_event(self._ctx, numbered)
-        self._bus.publish_event(self._ctx.tenant_id, self._run_id, serialize_presentation_event(numbered))
-
-    def emit(self, event: PresentationEvent) -> None:
-        with self._lock:
-            if event.event_type is PresentationEventType.MESSAGE_DELTA:
-                self._flush_thinking_locked()
-                text = str(event.payload.get("text") or "")
-                did_reset = bool(event.payload.get("reset", False))
-                if not text and not did_reset:
-                    return
-                if did_reset:
-                    self._delta_buf.clear()
-                    self._delta_reset = True
-                    if not text:
-                        self._flush_delta_locked()
-                        return
-                if text:
-                    self._delta_buf.append(text)
-                buf_len = sum(len(x) for x in self._delta_buf)
-                now = time.monotonic()
-                if buf_len >= _DELTA_FLUSH_CHARS or (now - self._last_flush) >= _DELTA_FLUSH_INTERVAL_SEC:
-                    self._flush_delta_locked()
-                return
-
-            if event.event_type is PresentationEventType.THINKING_DELTA:
-                self._flush_delta_locked()
-                round_num = int(event.payload.get("round") or 1)
-                text = str(event.payload.get("text") or "")
-                did_reset = bool(event.payload.get("reset", False))
-                done = bool(event.payload.get("done", False))
-                if self._thinking_round is not None and self._thinking_round != round_num:
-                    self._flush_thinking_locked()
-                if did_reset:
-                    self._thinking_buf.clear()
-                    self._thinking_round = round_num
-                    self._thinking_reset = True
-                    if not text and not done:
-                        self._flush_thinking_locked()
-                        return
-                if text:
-                    self._thinking_round = round_num
-                    self._thinking_buf.append(text)
-                if done:
-                    self._flush_thinking_locked()
-                    self._persist_and_publish(
-                        PresentationEvent(
-                            event_id=f"evt_{uuid.uuid4().hex[:16]}",
-                            sequence=0,
-                            schema_version="1.0",
-                            tenant_id=self._ctx.tenant_id,
-                            conversation_id=self._conversation_id,
-                            branch_id=self._branch_id,
-                            run_id=self._run_id,
-                            event_type=PresentationEventType.THINKING_DELTA,
-                            payload={"text": "", "round": round_num, "done": True},
-                        )
-                    )
-                    return
-                buf_len = sum(len(x) for x in self._thinking_buf)
-                now = time.monotonic()
-                if buf_len >= _DELTA_FLUSH_CHARS or (now - self._last_thinking_flush) >= _DELTA_FLUSH_INTERVAL_SEC:
-                    self._flush_thinking_locked()
-                return
-
-            # Defer terminal / interrupt boundary events until artifacts & DB state are committed.
-            if event.event_type in {
-                PresentationEventType.RUN_COMPLETED,
-                PresentationEventType.HUMAN_INPUT_REQUIRED,
-            }:
-                self._flush_all_locked()
-                self._deferred_terminal = event
-                return
-            self._flush_all_locked()
-            self._persist_and_publish(event)
-
-    def flush_terminal(self, extra_payload: Mapping[str, Any] | None = None) -> None:
-        with self._lock:
-            self._flush_all_locked()
-            if self._deferred_terminal is not None:
-                evt = self._deferred_terminal
-                self._deferred_terminal = None
-                if extra_payload:
-                    merged = {**dict(evt.payload), **dict(extra_payload)}
-                    evt = replace(evt, payload=merged)
-                self._persist_and_publish(evt)
-
-    def _flush_all_locked(self) -> None:
-        self._flush_thinking_locked()
-        self._flush_delta_locked()
-
-    def _flush_thinking_locked(self) -> None:
-        if not self._thinking_buf and not self._thinking_reset:
-            return
-        merged = "".join(self._thinking_buf)
-        round_num = self._thinking_round or 1
-        did_reset = self._thinking_reset
-        self._thinking_buf.clear()
-        self._thinking_reset = False
-        self._last_thinking_flush = time.monotonic()
-        payload: dict[str, Any] = {"text": merged, "round": round_num}
-        if did_reset:
-            payload["reset"] = True
-        evt = PresentationEvent(
-            event_id=f"evt_{uuid.uuid4().hex[:16]}",
-            sequence=0,
-            schema_version="1.0",
-            tenant_id=self._ctx.tenant_id,
-            conversation_id=self._conversation_id,
-            branch_id=self._branch_id,
-            run_id=self._run_id,
-            event_type=PresentationEventType.THINKING_DELTA,
-            payload=payload,
-        )
-        self._persist_and_publish(evt)
-
-    def _flush_delta_locked(self) -> None:
-        if not self._delta_buf and not self._delta_reset:
-            return
-        merged = "".join(self._delta_buf)
-        did_reset = self._delta_reset
-        self._delta_buf.clear()
-        self._delta_reset = False
-        self._last_flush = time.monotonic()
-        payload: dict[str, Any] = {"text": merged}
-        if did_reset:
-            payload["reset"] = True
-        evt = PresentationEvent(
-            event_id=f"evt_{uuid.uuid4().hex[:16]}",
-            sequence=0,
-            schema_version="1.0",
-            tenant_id=self._ctx.tenant_id,
-            conversation_id=self._conversation_id,
-            branch_id=self._branch_id,
-            run_id=self._run_id,
-            event_type=PresentationEventType.MESSAGE_DELTA,
-            payload=payload,
-        )
-        self._persist_and_publish(evt)
-
-    def flush(self) -> None:
-        with self._lock:
-            self._flush_all_locked()
-
-    def emit_custom(self, event_type: PresentationEventType, payload: Mapping[str, Any]) -> None:
-        with self._lock:
-            self._flush_all_locked()
-            evt = PresentationEvent(
-                event_id=f"evt_{uuid.uuid4().hex[:16]}",
-                sequence=0,
-                schema_version="1.0",
-                tenant_id=self._ctx.tenant_id,
-                conversation_id=self._conversation_id,
-                branch_id=self._branch_id,
-                run_id=self._run_id,
-                event_type=event_type,
-                payload=dict(payload),
-            )
-            self._persist_and_publish(evt)
 
 
 class AgentRunService:
@@ -325,7 +102,6 @@ class AgentRunService:
         artifact_service: ArtifactService,
         event_bus: RunEventBusPort,
         model_factory: ModelFactoryPort,
-        runtime_data_dir: Path,
         knowledge: KnowledgeService | None = None,
         memory_service: MemoryService | None = None,
         skill_service: SkillService | None = None,
@@ -339,11 +115,7 @@ class AgentRunService:
         ) = None,
         memory_policy_resolver: Callable[[TenantContext, Conversation], MemoryPolicy] | None = None,
         builtin_skills: tuple[SkillPin, ...] = (),
-        sandbox_toolchain_mounts: tuple[Any, ...] = (),
-        sandbox_env_set: Mapping[str, str] | None = None,
-        checkpointer_factory: Callable[[TenantContext], Any] | None = None,
-        archive_sink_factory: Callable[[TenantContext], ContextArchiveSink] | None = None,
-        lease_provider_factory: Callable[[TenantContext], Any] | None = None,
+        runtime: AgentRuntime,
         branch_convergences: BranchConvergenceRepositoryPort | None = None,
         policy_service: Any = None,
         dispatch: Callable[[dict[str, str]], None],
@@ -369,13 +141,8 @@ class AgentRunService:
         self._artifacts = artifact_service
         self._bus = event_bus
         self._models = model_factory
-        self._runtime_data_dir = runtime_data_dir
         self._builtin_skills = builtin_skills
-        self._sandbox_toolchain_mounts = sandbox_toolchain_mounts
-        self._sandbox_env_set = dict(sandbox_env_set or {})
-        self._checkpointer_factory = checkpointer_factory
-        self._archive_sink_factory = archive_sink_factory
-        self._lease_provider_factory = lease_provider_factory
+        self._runtime = runtime
         self._branch_convergences = branch_convergences
         self._dispatch = dispatch
         self._vault = vault
@@ -401,13 +168,6 @@ class AgentRunService:
         if project_id is not None:
             self._tenancy.get_project(ctx, project_id)
         return self._models.list_models(ctx, project_id)
-
-    def _workspace_sandbox_root(self, tenant_id: str, branch_id: str) -> Path:
-        root = self._runtime_data_dir / "workspaces" / tenant_id / branch_id
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "files").mkdir(parents=True, exist_ok=True)
-        (root / "tmp").mkdir(parents=True, exist_ok=True)
-        return root
 
     def create_conversation(
         self,
@@ -465,18 +225,7 @@ class AgentRunService:
             is_default=True,
         )
         created_conv, created_branch = self._conversations.create_conversation(ctx, conv, branch)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="conversation.create",
-                resource_type="conversation",
-                resource_id=created_conv.conversation_id,
-                outcome=AuditOutcome.ALLOW,
-            ),
-        )
+        audit(self._audits, ctx, "conversation.create", "conversation", created_conv.conversation_id)
         return created_conv, created_branch
 
     def list_conversations(
@@ -486,7 +235,8 @@ class AgentRunService:
         workspace_id: str | None = None,
         limit: int = 50,
         include_archived: bool = False,
-    ) -> list[Conversation]:
+        include_internal: bool = False,
+    ) -> list[ConversationSummary]:
         if workspace_id is not None:
             ws = self._workspaces.get_workspace(ctx, workspace_id)
             if ws is None:
@@ -497,9 +247,13 @@ class AgentRunService:
             workspace_id=workspace_id,
             limit=limit,
             include_archived=include_archived,
+            include_internal=include_internal,
         )
 
     def get_conversation(self, ctx: TenantContext, conversation_id: str) -> tuple[Conversation, list[Branch]]:
+        return self._require_conversation(ctx, conversation_id), self._conversations.list_branches(ctx, conversation_id)
+
+    def _require_conversation(self, ctx: TenantContext, conversation_id: str) -> Conversation:
         conv = self._conversations.get_conversation(ctx, conversation_id)
         if conv is None:
             raise ResourceNotFoundError(f"Conversation '{conversation_id}' not found")
@@ -509,7 +263,7 @@ class AgentRunService:
         authorize_workspace_access(ctx, ws, write=False)
         if conv.project_id is not None and self._tenancy.get_project(ctx, conv.project_id).workspace_id != ws.workspace_id:
             raise AuthorizationError("Project does not belong to this workspace")
-        return conv, self._conversations.list_branches(ctx, conv.conversation_id)
+        return conv
 
     def update_conversation_memory_policy(
         self,
@@ -521,23 +275,14 @@ class AgentRunService:
         if conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Only the conversation owner can update memory policy")
         updated = self._conversations.update_conversation_memory_policy(ctx, conv.conversation_id, policy)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="conversation.update_memory_policy",
-                resource_type="conversation",
-                resource_id=conv.conversation_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata={
-                    "global_read": policy.global_read,
-                    "global_write": policy.global_write,
-                    "archive_recall": policy.archive_recall,
-                    "project_memory": policy.project_memory,
-                },
-            ),
+        audit(
+            self._audits, ctx, "conversation.update_memory_policy", "conversation", conv.conversation_id,
+            metadata={
+                "global_read": policy.global_read,
+                "global_write": policy.global_write,
+                "archive_recall": policy.archive_recall,
+                "project_memory": policy.project_memory,
+            },
         )
         return updated
 
@@ -576,22 +321,13 @@ class AgentRunService:
             update_project_id=update_project_id,
             status=status,
         )
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="conversation.update",
-                resource_type="conversation",
-                resource_id=conv.conversation_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata={
-                    "title_updated": clean_title is not None,
-                    "project_updated": update_project_id,
-                    "status": updated.status,
-                },
-            ),
+        audit(
+            self._audits, ctx, "conversation.update", "conversation", conv.conversation_id,
+            metadata={
+                "title_updated": clean_title is not None,
+                "project_updated": update_project_id,
+                "status": updated.status,
+            },
         )
         return updated
 
@@ -600,18 +336,7 @@ class AgentRunService:
         if conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Only the conversation owner can delete this conversation")
         self._conversations.delete_conversation(ctx, conv.conversation_id)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="conversation.delete",
-                resource_type="conversation",
-                resource_id=conv.conversation_id,
-                outcome=AuditOutcome.ALLOW,
-            ),
-        )
+        audit(self._audits, ctx, "conversation.delete", "conversation", conv.conversation_id)
 
     def _generate_and_apply_core_title(
         self,
@@ -627,21 +352,17 @@ class AgentRunService:
         session_store: Any = None,
     ) -> str | None:
         try:
-            summary = generate_core_conversation_title(
+            summary = self._runtime.generate_title(
                 thread_id=thread_id,
                 user_request=user_request,
                 model_id=model_id,
                 settings=settings,
                 summary_request=summary_request,
             )
-            if not summary:
+            if not summary or summary == expected_title:
                 return None
-            latest = self._conversations.get_conversation(ctx, conversation_id)
-            if latest is None:
+            if not self._conversations.update_conversation_title(ctx, conversation_id, summary, expected=expected_title):
                 return None
-            if latest.title != expected_title or summary == latest.title:
-                return None
-            self._conversations.update_conversation_title(ctx, conversation_id, summary)
             if session_store is not None:
                 try:
                     session_store.set_summary_if_empty(thread_id, summary)
@@ -657,7 +378,7 @@ class AgentRunService:
             return None
 
     def graph_nodes(self, ctx: TenantContext, conversation_id: str) -> list[GraphNode]:
-        self.get_conversation(ctx, conversation_id)
+        self._require_conversation(ctx, conversation_id)
         return self._conversations.graph_nodes(ctx, conversation_id)
 
     def _reference_scope(self, ctx: TenantContext, target: str, sources: Sequence[str]) -> dict[str, Branch]:
@@ -805,7 +526,7 @@ class AgentRunService:
 
         # Apply file snapshot to target branch sandbox workspace when mutating files.
         if rec["mode"] in {"adopt", "apply"}:
-            root = self._workspace_sandbox_root(ctx.tenant_id, target_branch_id)
+            root = self._runtime.workspace(ctx.tenant_id, target_branch_id)
             self._files.apply_snapshot(ctx, root, final_plan)
 
         effective_summary = summary.strip() or str(rec["summary"] or "").strip() or f"分支收束（{rec['mode']}）"
@@ -846,7 +567,7 @@ class AgentRunService:
         branch = self._conversations.get_branch(ctx, branch_id)
         if branch is None:
             raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
-        self.get_conversation(ctx, branch.conversation_id)
+        self._require_conversation(ctx, branch.conversation_id)
         return self._convergence_repo().list_for_branch(ctx, target_branch_id=branch_id)
 
     def update_branch(
@@ -880,9 +601,9 @@ class AgentRunService:
             runtime_thread_id=f"th_{uuid.uuid4().hex[:20]}", parent_branch_id=branch_id,
             fork_from_node_id=node_id, head_node_id=node_id,
         )
-        root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+        root = self._runtime.workspace(ctx.tenant_id, branch.branch_id)
         try:
-            self._files.restore_snapshot(ctx, root, node.file_snapshot or {})
+            self._files.apply_snapshot(ctx, root, node.file_snapshot or {}, exclusive=True)
             return self._conversations.create_branch(ctx, branch)
         except Exception:
             shutil.rmtree(root, ignore_errors=True)
@@ -892,14 +613,14 @@ class AgentRunService:
         branch = self._conversations.get_branch(ctx, branch_id)
         if branch is None:
             raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
-        self.get_conversation(ctx, branch.conversation_id)
+        self._require_conversation(ctx, branch.conversation_id)
         return self._conversations.list_messages(ctx, branch.branch_id)
 
     def get_run(self, ctx: TenantContext, run_id: str) -> RunRecord:
         run = self._runs.get_run(ctx, run_id)
         if run is None:
             raise ResourceNotFoundError(f"Run '{run_id}' not found")
-        self.get_conversation(ctx, run.conversation_id)
+        self._require_conversation(ctx, run.conversation_id)
         return run
 
     def resolve_run_knowledge_spaces(self, ctx: TenantContext, run: RunRecord) -> tuple[str, ...]:
@@ -925,19 +646,35 @@ class AgentRunService:
         branch = self._conversations.get_branch(ctx, branch_id)
         if branch is None:
             raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
-        self.get_conversation(ctx, branch.conversation_id)
+        self._require_conversation(ctx, branch.conversation_id)
         return self._runs.list_runs_for_branch(ctx, branch_id)
 
-    def list_run_events(
-        self,
-        ctx: TenantContext,
-        run_id: str,
-        *,
-        after_sequence: int = 0,
-        limit: int = 500,
-    ) -> list[PresentationEvent]:
-        self.get_run(ctx, run_id)
-        return self._runs.list_events(ctx, run_id, after_sequence=after_sequence, limit=limit)
+    def run_sources(self, ctx: TenantContext, run: RunRecord) -> list[dict[str, Any]]:
+        spaces = self.resolve_run_knowledge_spaces(ctx, run)
+        return self._knowledge.index.sources(ctx, run.run_id, allowed_spaces=spaces) if spaces else []
+
+    def _visible_events(self, ctx, run, events):
+        # A replay page with one or many file searches needs just one lookup of live sources.
+        hits = None
+        for i, event in enumerate(events):
+            if needs_file_sources(event):
+                if hits is None:
+                    hits = self.run_sources(ctx, run)
+                events[i] = with_live_sources(event, hits)
+        return run, events
+
+    def run_event_page(
+        self, ctx: TenantContext, run_id: str, *, after_sequence: int, limit: int,
+    ) -> tuple[RunRecord, list[PresentationEvent]]:
+        # Terminal state is committed after the final event. Read state first to avoid a lost tail.
+        run = self.get_run(ctx, run_id)
+        events = self._runs.list_events(ctx, run_id, after_sequence=after_sequence, limit=limit)
+        return self._visible_events(ctx, run, events)
+
+    def run_trace(self, ctx: TenantContext, run_id: str) -> tuple[RunRecord, list[PresentationEvent]]:
+        run = self.get_run(ctx, run_id)
+        events = self._runs.trace_events(ctx, run.conversation_id, [run_id]).get(run_id, [])
+        return self._visible_events(ctx, run, events)
 
     def start_run(
         self,
@@ -1008,13 +745,13 @@ class AgentRunService:
             branch = self._conversations.get_branch(ctx, branch_id)
             if branch is None:
                 raise ResourceNotFoundError("Branch no longer available")
-            sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+            sandbox_root = self._runtime.workspace(ctx.tenant_id, branch.branch_id)
             effective_attachment_ids = list(attachment_ids)
             if conv.project_id:
                 for pfid in self._files.list_project_file_ids(ctx, conv.project_id):
                     if pfid not in effective_attachment_ids:
                         effective_attachment_ids.append(pfid)
-            attachment_refs, hashes = self._files.materialize_attachments_to_workspace(
+            attachment_refs, paths = self._files.materialize_attachments_to_workspace(
                 ctx,
                 workspace_id=conv.workspace_id,
                 attachment_ids=effective_attachment_ids,
@@ -1024,10 +761,10 @@ class AgentRunService:
             # Auto-title new conversations and newly forked branches using Core's redacted fallback;
             # Core's session summary model call refines the title asynchronously during execution.
             if conv.title in _DEFAULT_CONVERSATION_TITLES and clean_prompt:
-                initial_title = fallback_conversation_title(clean_prompt) or clean_prompt[:48]
-                self._conversations.update_conversation_title(ctx, conv.conversation_id, initial_title)
+                initial_title = self._runtime.fallback_title(clean_prompt) or clean_prompt[:48]
+                self._conversations.update_conversation_title(ctx, conv.conversation_id, initial_title, expected=conv.title)
             if not branch.is_default and branch.name == "新分支" and clean_prompt:
-                branch_title = fallback_conversation_title(clean_prompt) or clean_prompt[:32]
+                branch_title = self._runtime.fallback_title(clean_prompt) or clean_prompt[:32]
                 self._conversations.update_branch(ctx, branch.branch_id, name=branch_title, archived=None)
 
             previous = self._conversations.list_messages(ctx, branch_id, limit=1)
@@ -1042,7 +779,7 @@ class AgentRunService:
                 role="user",
                 content=clean_prompt,
                 attachments=attachment_refs,
-                file_snapshot={key: value for key, value in snapshot.items() if key in hashes},
+                file_snapshot={key: value for key, value in snapshot.items() if key in paths},
                 run_id=run_id,
             )
             self._conversations.append_message(ctx, user_msg)
@@ -1193,31 +930,22 @@ class AgentRunService:
             run=run,
             form={"values": dict(values), "secrets": secret_map},
         )
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="run.human_input",
-                resource_type="run",
-                resource_id=run.run_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata={"secret_fields": sorted(secret_map)},
-            ),
+        audit(
+            self._audits, ctx, "run.human_input", "run", run.run_id,
+            metadata={"secret_fields": sorted(secret_map)},
         )
 
     @staticmethod
     def _build_resume_action(
         command_type: RunCommandType,
         payload: Mapping[str, Any],
-    ) -> Callable[[ScopedAgentRunner], RunResult]:
+    ) -> Callable[[AgentHandle], RunResult]:
         del payload
         if command_type is RunCommandType.CONTINUE:
             return lambda r: r.continue_run()
         raise ValueError(f"Unsupported resume command: {command_type}")
 
-    def deliver_controls(self, ctx: TenantContext, runner: ScopedAgentRunner) -> None:
+    def deliver_controls(self, ctx: TenantContext, runner: AgentHandle) -> None:
         for cmd in self._runs.controls(ctx, runner.scope.run_id):
             if cmd.command_type is RunCommandType.CANCEL:
                 runner.request_cancel()
@@ -1230,9 +958,8 @@ class AgentRunService:
             self._runs.mark_command_processed(ctx, cmd.command_id)
 
     def execute_turn(
-        self, ctx: TenantContext, ref: dict[str, str], monitor: Callable[[ScopedAgentRunner], Any],
+        self, ctx: TenantContext, ref: dict[str, str], monitor: Callable[[AgentHandle], Any],
     ) -> None:
-        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
 
         run = self.get_run(ctx, ref["run"])
         if run.principal_id != ctx.principal_id or run.updated_at.isoformat() != ref["revision"]:
@@ -1241,7 +968,7 @@ class AgentRunService:
             return
         command_id = ref["command"] or None
         initial_seq = self._runs.get_last_sequence(ctx, run.run_id)
-        sink = _CoalescingRunEventSink(
+        sink = CoalescingRunEventSink(
             ctx=ctx,
             run_id=run.run_id,
             conversation_id=run.conversation_id,
@@ -1250,7 +977,7 @@ class AgentRunService:
             event_bus=self._bus,
             initial_sequence=initial_seq,
         )
-        runner: ScopedAgentRunner | None = None
+        runner: AgentHandle | None = None
         connector_providers: list[ConnectorCapabilityProvider] = []
         try:
             if self._runs.update_run_state(
@@ -1263,7 +990,7 @@ class AgentRunService:
             authorize_workspace_access(ctx, ws, write=True)
             if conv.owner_principal_id != ctx.principal_id or branch.runtime_thread_id != run.runtime_thread_id:
                 raise AuthorizationError("Invalid execution scope")
-            sandbox_root = self._workspace_sandbox_root(ctx.tenant_id, branch.branch_id)
+            sandbox_root = self._runtime.workspace(ctx.tenant_id, branch.branch_id)
             if self._skill_service is not None:
                 pins = self._skill_service.materialize_pinned_skills(ctx, run.skill_versions)
             else:
@@ -1294,12 +1021,6 @@ class AgentRunService:
                     raise ValueError("Missing form")
                 self._vault.delete_secret(path)
                 action = lambda r: r.submit_human_input(form["values"], secrets=form["secrets"] or None)
-            lease_provider = self._lease_provider_factory(ctx) if self._lease_provider_factory else None
-            factory = PlatformRunnerFactory(
-                runtime_data_dir=self._runtime_data_dir,
-                lease_provider=lease_provider,
-                owner_id=f"agent-worker-{run.run_id}",
-            )
             memory_policy = (
                 self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
             )
@@ -1340,14 +1061,6 @@ class AgentRunService:
                 org_policy=org_pol,
                 project_policy=proj_pol,
             )
-            if (
-                envelope.allowed_model_ids is not None
-                and run.model_id
-                and run.model_id != "default"
-                and run.model_id not in envelope.allowed_model_ids
-            ):
-                raise AuthorizationError(f"Model '{run.model_id}' is not allowed by organization/project security policy")
-
             scope = RuntimeScope(
                 tenant_id=ctx.tenant_id,
                 principal_id=ctx.principal_id,
@@ -1368,14 +1081,10 @@ class AgentRunService:
                 blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
                 allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
             )
-            model = self._models.build_model(
-                run.model_id,
-                ctx=ctx,
-                project_id=conv.project_id,
-                session_id=branch.runtime_thread_id,
-                reasoning_effort=run.reasoning_effort,
+            model = resolve_model(
+                self._models, run.model_id, ctx=ctx, project_id=scope.project_id, session_id=scope.runtime_thread_id,
+                reasoning_effort=run.reasoning_effort, allowed=scope.allowed_model_ids,
             )
-            checkpointer = self._checkpointer_factory(ctx) if self._checkpointer_factory else None
 
             if run.knowledge_space_id:
                 if not self._knowledge or not self._resolve_context:
@@ -1483,22 +1192,11 @@ class AgentRunService:
             if self._extra_capability_providers is not None:
                 providers.extend(self._extra_capability_providers(ctx, run, scope))
 
-            extra_middleware = (
-                [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
-            )
-            archive_sink = None
-            if self._archive_sink_factory:
-                archive_sink = self._archive_sink_factory(ctx)
-                if hasattr(archive_sink, "_project_id"):
-                    archive_sink._project_id = conv.project_id
-                if self._memory is not None and hasattr(archive_sink, "_on_archive_written"):
-                    mem_svc = self._memory
+            def on_archive(record: ContextArchiveRecord) -> None:
+                if self._memory is not None:
+                    live_policy, project = _resolve_live_memory_policy(ctx)
+                    self._memory.extract_from_archive(ctx, record=record, policy=live_policy, project_id=project)
 
-                    def _on_archive_committed(rec: Any) -> None:
-                        live_pol, live_proj = _resolve_live_memory_policy(ctx)
-                        mem_svc.extract_from_archive(ctx, record=rec, policy=live_pol, project_id=live_proj)
-
-                    archive_sink._on_archive_written = _on_archive_committed
             summary_lock = Lock()
             summary_dispatched = False
             expected_summary_title = conv.title
@@ -1506,9 +1204,9 @@ class AgentRunService:
             if (
                 first_turn_prompt
                 and not (conv.title or "").startswith(("群组 · ", "工作流 · "))
-                and extract_summary_profile(model.settings) is not None
+                and self._runtime.can_summarize(model)
             ):
-                fallback_title = fallback_conversation_title(first_turn_prompt) or first_turn_prompt[:48]
+                fallback_title = self._runtime.fallback_title(first_turn_prompt) or first_turn_prompt[:48]
                 if conv.title in _DEFAULT_CONVERSATION_TITLES or conv.title == fallback_title:
                     needs_core_summary = True
 
@@ -1537,25 +1235,16 @@ class AgentRunService:
                     daemon=True,
                 ).start()
 
-            runner = factory.create_runner(
-                extra_middleware=extra_middleware,
-                instructions=model.settings.agent_instructions if model.settings else None,
-                scope=scope,
-                model=model.client,
-                settings=model.settings,
-                checkpointer=checkpointer,
-                archive_sink=archive_sink,
-                event_sink=sink,
-                extra_read_only_mounts=self._sandbox_toolchain_mounts,
-                sandbox_env_set=self._sandbox_env_set,
-                on_session_summary_requested=_dispatch_core_summary if needs_core_summary else None,
+            runner = self._runtime.create_runner(
+                ctx, scope, model, providers=providers, event_sink=sink, on_archive=on_archive,
+                on_summary=_dispatch_core_summary if needs_core_summary else None,
             )
             if branch.fork_from_node_id and run.status is PlatformRunStatus.QUEUED and not runner.has_checkpoint():
                 history = self._conversations.list_messages(ctx, branch.branch_id)
                 if not history or history[-1].node_id != message.node_id:
                     raise RunConflictError("Fork head changed")
                 runner.seed_history([(m.node_id, m.role, m.content) for m in history[:-1]])
-            baseline_hashes = snapshot_workspace_files_hashes(sandbox_root)
+            baseline_hashes = self._files.workspace.snapshot(sandbox_root)
             fencing_token = int(getattr(runner.lease, "fencing_token", 0) or 0) or None
             if (
                 self._runs.update_run_state(
@@ -1576,6 +1265,7 @@ class AgentRunService:
             sink.flush()
 
             # Capture any new/modified deliverables in `<workspace>/files/` as versioned Artifacts.
+            hashes = self._files.workspace.snapshot(sandbox_root)
             captured = self._artifacts.capture_workspace_deliverables(
                 ctx,
                 workspace_id=conv.workspace_id,
@@ -1583,7 +1273,7 @@ class AgentRunService:
                 branch_id=branch.branch_id,
                 run_id=run.run_id,
                 sandbox_workspace_root=sandbox_root,
-                baseline_hashes=baseline_hashes,
+                baseline_hashes=baseline_hashes, current_hashes=hashes,
             )
             for art, ver in captured:
                 sink.emit_custom(
@@ -1598,7 +1288,7 @@ class AgentRunService:
                     },
                 )
 
-            final_status = map_run_result_status(result.status)
+            final_status = runner.status
             pending_interaction: dict[str, Any] | None = None
             if final_status is PlatformRunStatus.WAITING_INPUT:
                 pending_interaction = {
@@ -1638,7 +1328,6 @@ class AgentRunService:
                 latest_head = latest_nodes[0] if latest_nodes else source
                 snapshot = dict(latest_head.file_snapshot or source.file_snapshot or {})
                 snapshot.update({art.relative_path: ver.file_id for art, ver in captured})
-                hashes = snapshot_workspace_files_hashes(sandbox_root)
                 assistant_msg = MessageNode(
                     node_id=f"msg_{uuid.uuid4().hex[:20]}",
                     conversation_id=conv.conversation_id,
@@ -1702,693 +1391,8 @@ class AgentRunService:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("agent_run.runner_close_failed", run_id=run.run_id, error_type=type(exc).__name__)
 
-    def execute_workflow_llm_node(
-        self,
-        ctx: TenantContext,
-        *,
-        runtime_thread_id: str,
-        workflow_run_id: str,
-        node_id: str,
-        user_prompt: str,
-        system_prompt: str = "",
-        model_id: str = "default",
-        project_id: str | None = None,
-        allowed_model_ids: Sequence[str] | None = None,
-        reasoning_effort: str = "quick",
-        temperature: float | None = None,
-        response_format: str = "text",
-        output_schema: Mapping[str, Any] | None = None,
-    ) -> tuple[str, dict[str, Any], str]:
-        """Execute a lightweight, deterministic-friendly workflow LLM node directly via the unified model catalog."""
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        llm_run_id = f"wfl_{uuid.uuid4().hex[:20]}"
-        allowed_set = (
-            {str(m).strip().lower() for m in allowed_model_ids if str(m).strip()}
-            if allowed_model_ids is not None
-            else None
-        )
-        req_model = (model_id or "default").strip()
-        if allowed_set is not None and req_model.lower() != "default" and req_model.lower() not in allowed_set:
-            raise AuthorizationError(f"模型 '{req_model}' 不在组织或项目安全策略允许的模型白名单内")
-        runtime_model = self._models.build_model(
-            req_model,
-            ctx=ctx,
-            project_id=project_id,
-            session_id=runtime_thread_id,
-            reasoning_effort=reasoning_effort,
-        )
-        if allowed_set is not None:
-            resolved_candidates = {
-                str(getattr(getattr(runtime_model, "option", None), "model_id", "") or "").strip().lower(),
-                str(getattr(getattr(runtime_model, "option", None), "model_name", "") or "").strip().lower(),
-                req_model.lower(),
-            } - {"", "default"}
-            if resolved_candidates and not (resolved_candidates & allowed_set):
-                resolved_label = (
-                    getattr(getattr(runtime_model, "option", None), "model_id", None) or req_model
-                )
-                raise AuthorizationError(
-                    f"模型 '{resolved_label}' 不在组织或项目安全策略允许的模型白名单内"
-                )
-        client = runtime_model.client
-        if temperature is not None and hasattr(client, "bind"):
-            try:
-                client = client.bind(temperature=float(temperature))
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow_llm_node.bind_temperature_skipped", error=str(exc))
-
-        sys_parts: list[str] = []
-        if system_prompt.strip():
-            sys_parts.append(system_prompt.strip())
-
-        want_json = response_format == "json_schema" and bool(output_schema)
-        if want_json and output_schema:
-            schema_lines = []
-            for fname, fspec in output_schema.items():
-                spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
-                ftype = spec_dict.get("type", "string")
-                fdesc = spec_dict.get("description", "")
-                req_flag = "必填" if spec_dict.get("required", True) else "可选"
-                enum_vals = spec_dict.get("enum") or []
-                enum_hint = f"，允许值={enum_vals}" if enum_vals else ""
-                schema_lines.append(f'- "{fname}" ({ftype}, {req_flag}{enum_hint}): {fdesc}')
-            sys_parts.append(
-                "你必须严格只输出一个合法 JSON 对象（不要包含 Markdown 代码块或任何额外解释文字），字段契约如下：\n"
-                + "\n".join(schema_lines)
-            )
-
-        messages: list[Any] = []
-        if sys_parts:
-            messages.append(SystemMessage(content="\n\n".join(sys_parts)))
-        messages.append(HumanMessage(content=user_prompt))
-
-        def _extract_text(resp: Any) -> str:
-            content = getattr(resp, "content", resp)
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                chunks: list[str] = []
-                for item in content:
-                    if isinstance(item, str):
-                        chunks.append(item)
-                    elif isinstance(item, dict) and item.get("type") == "text":
-                        chunks.append(str(item.get("text") or ""))
-                return "".join(chunks)
-            return str(content or "")
-
-        def _parse_json_obj(raw: str) -> dict[str, Any] | None:
-            cleaned = raw.strip()
-            if cleaned.startswith("```"):
-                lines = cleaned.splitlines()
-                if len(lines) >= 2:
-                    cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
-            try:
-                parsed = json.loads(cleaned)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end > start:
-                    try:
-                        parsed = json.loads(cleaned[start : end + 1])
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except json.JSONDecodeError:
-                        return None
-            return None
-
-        def _extract_usage(resp_obj: Any) -> dict[str, int] | None:
-            meta = getattr(resp_obj, "usage_metadata", None)
-            resp_meta = getattr(resp_obj, "response_metadata", None) or {}
-            token_usage = resp_meta.get("token_usage") or resp_meta.get("usage") if isinstance(resp_meta, dict) else None
-            src = meta if isinstance(meta, dict) and meta else (token_usage if isinstance(token_usage, dict) and token_usage else None)
-            if not src:
-                return None
-
-            def _as_int(val: Any) -> int | None:
-                return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0 else None
-
-            inp = _as_int(src.get("input_tokens") if "input_tokens" in src else src.get("prompt_tokens"))
-            out = _as_int(src.get("output_tokens") if "output_tokens" in src else src.get("completion_tokens"))
-            tot = _as_int(src.get("total_tokens"))
-            if tot is None and inp is not None and out is not None:
-                tot = inp + out
-            if inp is None and out is None and tot is None:
-                return None
-            cached: int | None = None
-            details = src.get("input_token_details") or src.get("prompt_tokens_details")
-            if isinstance(details, dict):
-                cached = _as_int(details.get("cache_read") if "cache_read" in details else details.get("cached_tokens"))
-            if cached is None and "cached_tokens" in src:
-                cached = _as_int(src.get("cached_tokens"))
-            result: dict[str, int] = {}
-            if inp is not None:
-                result["input_tokens"] = inp
-            if out is not None:
-                result["output_tokens"] = out
-            if tot is not None:
-                result["total_tokens"] = tot
-            if cached is not None and cached > 0:
-                result["cached_tokens"] = cached
-            return result or None
-
-        def _merge_usage(a: dict[str, int] | None, b: dict[str, int] | None) -> dict[str, int] | None:
-            if not a:
-                return b
-            if not b:
-                return a
-            merged: dict[str, int] = {}
-            for key in ("input_tokens", "output_tokens", "total_tokens", "cached_tokens"):
-                if key in a or key in b:
-                    merged[key] = int(a.get(key, 0)) + int(b.get(key, 0))
-            return merged or None
-
-        settings_obj = getattr(runtime_model, "settings", None)
-        profiles = tuple(getattr(settings_obj, "llm_profiles", ()) or ()) if settings_obj is not None else ()
-        profile_model_id = getattr(profiles[0], "id", None) or getattr(profiles[0], "model", None) if profiles else None
-        resolved_model = (
-            profile_model_id
-            or getattr(runtime_model, "model_name", None)
-            or getattr(runtime_model, "display_name", None)
-            or getattr(runtime_model, "model_id", None)
-            or model_id
-            or "default"
-        )
-
-        def _validate_schema_payload(obj: dict[str, Any]) -> list[str]:
-            errs: list[str] = []
-            for fname, fspec in (output_schema or {}).items():
-                spec_dict = fspec.model_dump() if hasattr(fspec, "model_dump") else dict(fspec)
-                if fname not in obj or obj[fname] is None:
-                    if spec_dict.get("required", True):
-                        errs.append(f"缺少必填字段 '{fname}'")
-                    continue
-                val = obj[fname]
-                ftype = spec_dict.get("type", "string")
-                if ftype == "string" and not isinstance(val, str):
-                    errs.append(f"字段 '{fname}' 必须为 string")
-                elif ftype == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
-                    errs.append(f"字段 '{fname}' 必须为 number")
-                elif ftype == "boolean" and not isinstance(val, bool):
-                    errs.append(f"字段 '{fname}' 必须为 boolean")
-                elif ftype == "array" and not isinstance(val, list):
-                    errs.append(f"字段 '{fname}' 必须为 array")
-                elif ftype == "object" and not isinstance(val, dict):
-                    errs.append(f"字段 '{fname}' 必须为 object")
-                enum_vals = spec_dict.get("enum") or []
-                if enum_vals and val not in enum_vals:
-                    errs.append(f"字段 '{fname}' 值 {val!r} 不在允许集合 {enum_vals} 中")
-            return errs
-
-        resp = client.invoke(messages)
-        usage = _extract_usage(resp)
-        text = _extract_text(resp).strip()
-        if not want_json:
-            meta_out: dict[str, Any] = {"_model": str(resolved_model)}
-            if usage:
-                meta_out["_usage"] = usage
-            return text, meta_out, llm_run_id
-
-        parsed = _parse_json_obj(text)
-        schema_errors = _validate_schema_payload(parsed) if parsed is not None else ["输出不是合法 JSON 对象"]
-        if parsed is None or schema_errors:
-            repair_msgs = [
-                *messages,
-                HumanMessage(
-                    content=(
-                        f"上一次输出未满足 JSON 字段契约（问题：{'; '.join(schema_errors)}）：\n{text[:1800]}\n\n"
-                        "请修复上述问题并严格仅输出一个合法 JSON 对象，不要包含任何其他文字或 Markdown 代码块。"
-                    )
-                ),
-            ]
-            repaired_resp = client.invoke(repair_msgs)
-            usage = _merge_usage(usage, _extract_usage(repaired_resp))
-            repaired_text = _extract_text(repaired_resp).strip()
-            parsed = _parse_json_obj(repaired_text)
-            if parsed is None:
-                raise ValueError(f"LLM node '{node_id}' failed to produce valid JSON matching output_schema")
-            schema_errors = _validate_schema_payload(parsed)
-            if schema_errors:
-                raise ValueError(f"LLM node '{node_id}' JSON output failed schema validation: {'; '.join(schema_errors)}")
-            text = repaired_text
-
-        out_payload: dict[str, Any] = {**parsed, "_model": str(resolved_model)}
-        if usage:
-            out_payload["_usage"] = usage
-        return json.dumps(parsed, ensure_ascii=False), out_payload, llm_run_id
-
-    def append_group_message(
-        self,
-        ctx: TenantContext,
-        *,
-        conversation_id: str,
-        branch_id: str,
-        role: str,
-        content: str,
-        run_id: str | None = None,
-        attachment_ids: Sequence[str] = (),
-    ) -> MessageNode:
-        """Append a message node directly onto a group's backing conversation branch."""
-        existing = self._conversations.list_messages(ctx, branch_id, limit=1)
-        parent_id = existing[-1].node_id if existing else None
-        atts: list[FileAttachmentRef] = []
-        for fid in attachment_ids:
-            f = self._files.get_file(ctx, fid)
-            atts.append(
-                FileAttachmentRef(
-                    file_id=f.file_id,
-                    filename=f.filename,
-                    content_type=f.content_type,
-                    size_bytes=f.size_bytes,
-                )
-            )
-        return self._conversations.append_message(
-            ctx,
-            MessageNode(
-                node_id=f"msg_{uuid.uuid4().hex[:20]}",
-                conversation_id=conversation_id,
-                branch_id=branch_id,
-                tenant_id=ctx.tenant_id,
-                role=role,
-                content=content,
-                parent_node_id=parent_id,
-                attachments=tuple(atts),
-                run_id=run_id,
-            ),
-        )
-
-    def list_group_branch_messages(self, ctx: TenantContext, branch_id: str, *, limit: int = 200) -> list[MessageNode]:
-        """List messages for a group's shared branch (caller MUST verify group membership first)."""
-        return self._conversations.list_messages(ctx, branch_id, limit=limit)
-
-    def get_group_run(
-        self,
-        ctx: TenantContext,
-        run_id: str,
-        *,
-        expected_conversation_id: str,
-    ) -> RunRecord | None:
-        """Fetch a Run strictly belonging to a group's shared conversation (caller MUST verify group membership)."""
-        run = self._runs.get_run(ctx, run_id)
-        if run is None or run.conversation_id != expected_conversation_id:
-            return None
-        return run
-
-    def list_group_run_events(
-        self,
-        ctx: TenantContext,
-        run_id: str,
-        *,
-        expected_conversation_id: str,
-    ) -> list[PresentationEvent]:
-        """List persisted PresentationEvents for a group run after verifying conversation ownership."""
-        run = self.get_group_run(ctx, run_id, expected_conversation_id=expected_conversation_id)
-        if run is None:
-            return []
-        return self._runs.list_events(ctx, run.run_id, after_sequence=0)
-
-    def execute_group_agent_turn(
-        self,
-        ctx: TenantContext,
-        *,
-        workspace_id: str,
-        conversation_id: str,
-        branch_id: str,
-        group_id: str,
-        agent_id: str,
-        agent_instructions: str,
-        prompt: str,
-        model_id: str = "default",
-        authorized_knowledge_space_ids: Sequence[str] = (),
-        authorized_connector_ids: Sequence[str] = (),
-        allowed_skill_ids: Sequence[str] = (),
-        group_service: Any = None,
-        parent_task_id: str | None = None,
-        project_id: str | None = None,
-        group_scope: str = "organization",
-        initiator_principal_id: str | None = None,
-        parent_run_id: str | None = None,
-        parent_envelope: Any = None,
-        on_run_created: Callable[[str], None] | None = None,
-        on_activity_event: Callable[[PresentationEvent], None] | None = None,
-    ) -> tuple[str, str, list[str], str, str | None]:
-        """Execute a persistent Group Agent strictly through unified Core AgentRunner with Group Privacy & Attenuation."""
-        from packages.platform_core.application.agent_groups import GroupCapabilityProvider
-        from packages.platform_core.application.file_service import snapshot_workspace_files_hashes
-        from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY
-        from packages.platform_core.domain.rbac import AuthorizationResolver
-        from packages.platform_core.domain.scope import (
-            ExecutionAuthContext,
-            ExecutionSource,
-            ResourceScope,
-        )
-
-        # Build server-trusted ResourceScope & attenuated EffectiveCapabilityEnvelope
-        proj_member = None
-        if group_scope == "project" or project_id:
-            if not project_id:
-                raise AuthorizationError("Project group execution missing project_id; fail-closed")
-            proj_member = self._tenancy.get_project_member(ctx, project_id, ctx.principal_id)
-            if proj_member is None:
-                raise AuthorizationError("Project membership revoked; cannot execute group agent in this project")
-            res_scope = ResourceScope.project(ctx.tenant_id, project_id)
-        elif group_scope == "personal":
-            res_scope = ResourceScope.personal(ctx.tenant_id, ctx.principal_id)
-        else:
-            res_scope = ResourceScope.organization(ctx.tenant_id)
-
-        org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
-        proj_pol = (
-            self._policy_service.get_project_policy(ctx, project_id)
-            if (self._policy_service is not None and project_id)
-            else None
-        )
-        exec_auth = ExecutionAuthContext(
-            tenant_id=ctx.tenant_id,
-            initiator_principal_id=initiator_principal_id or ctx.principal_id,
-            executor_principal_id=ctx.principal_id,
-            resource_scope=res_scope,
-            execution_source=ExecutionSource.GROUP,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            group_id=group_id,
-            parent_run_id=parent_run_id,
-            parent_envelope=parent_envelope,
-            permission_mode="allow",
-        )
-        envelope = AuthorizationResolver.resolve_effective_envelope(
-            ctx,
-            execution_ctx=exec_auth,
-            project_membership=proj_member,
-            org_policy=org_pol,
-            project_policy=proj_pol,
-            allowed_knowledge_space_ids=authorized_knowledge_space_ids,
-            allowed_connector_ids=authorized_connector_ids,
-        )
-        if (
-            envelope.allowed_model_ids is not None
-            and model_id
-            and model_id != "default"
-            and model_id not in envelope.allowed_model_ids
-        ):
-            raise AuthorizationError(f"Model '{model_id}' is not allowed by organization/project security policy")
-
-        # Intersect spaces & connectors with attenuated parent envelope (downstream NEVER widens upstream!)
-        if envelope.allowed_knowledge_space_ids is not None:
-            authorized_knowledge_space_ids = [
-                sid for sid in authorized_knowledge_space_ids if sid in envelope.allowed_knowledge_space_ids
-            ]
-        if envelope.allowed_connector_ids is not None:
-            authorized_connector_ids = [
-                cid for cid in authorized_connector_ids if cid in envelope.allowed_connector_ids
-            ]
-
-        sandbox_dir = self._workspace_sandbox_root(ctx.tenant_id, f"grp_{group_id}_{agent_id}")
-        agent_run_id = f"grun_{uuid.uuid4().hex[:20]}"
-        branch = self._conversations.get_branch(ctx, branch_id)
-        agent_branch_id = branch_id
-        db_thread_id = branch.runtime_thread_id if branch is not None else f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
-        if branch is not None and hasattr(self._conversations, "create_branch"):
-            # Isolate each persistent Group Agent onto its own execution lane branch inside the
-            # group's shared conversation so multi-agent parallel execution and nested delegation
-            # never collide on the single-active-run-per-branch unique index, while preserving
-            # single-active-run protection for 1-on-1 chats and conversation-level RLS isolation.
-            lane_branch_id = f"gbr_{agent_id}"
-            lane_branch = self._conversations.get_branch(ctx, lane_branch_id)
-            if lane_branch is None:
-                try:
-                    lane_branch = self._conversations.create_branch(
-                        ctx,
-                        Branch(
-                            branch_id=lane_branch_id,
-                            conversation_id=conversation_id,
-                            tenant_id=ctx.tenant_id,
-                            name=f"agent:{agent_id}",
-                            runtime_thread_id=f"gth_{group_id}_{agent_id}",
-                            parent_branch_id=branch_id,
-                            is_default=False,
-                        ),
-                    )
-                except Exception:  # noqa: BLE001 - concurrent first turn on same agent
-                    lane_branch = self._conversations.get_branch(ctx, lane_branch_id)
-            if lane_branch is not None:
-                agent_branch_id = lane_branch.branch_id
-                db_thread_id = lane_branch.runtime_thread_id
-        runtime_thread_id = f"gth_{group_id}_{agent_id}_{uuid.uuid4().hex[:10]}"
-
-        # Filter skills strictly: ONLY built-in skills or explicitly allowed tenant/project skills (NEVER personal private skills!)
-        if self._skill_service:
-            pin_map = self._skill_service.resolve_active_skill_pins(ctx, project_id=project_id)
-            all_pins = self._skill_service.materialize_pinned_skills(ctx, pin_map)
-        else:
-            all_pins = self._builtin_skills
-        allowed_set = set(allowed_skill_ids)
-        if allowed_set:
-            pins = tuple(p for p in all_pins if p.skill_id in allowed_set)
-        else:
-            pins = self._builtin_skills
-
-        scope = RuntimeScope(
-            tenant_id=ctx.tenant_id,
-            principal_id=ctx.principal_id,
-            workspace_id=workspace_id,
-            conversation_id=conversation_id,
-            branch_id=branch_id,
-            runtime_thread_id=runtime_thread_id,
-            run_id=agent_run_id,
-            workspace_root=sandbox_dir,
-            sandbox_mode="restricted",
-            permission_mode="allow",
-            skill_pins=pins,
-            memory_policy=GROUP_SAFE_MEMORY_POLICY,
-            scope_type=res_scope.scope_type.value,
-            project_id=project_id,
-            execution_source=ExecutionSource.GROUP.value,
-            initiator_principal_id=initiator_principal_id or ctx.principal_id,
-            agent_id=agent_id,
-            parent_run_id=parent_run_id,
-            blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
-            allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
-        )
-        model = self._models.build_model(
-            model_id,
-            ctx=ctx,
-            project_id=project_id,
-            session_id=runtime_thread_id,
-            reasoning_effort="quick",
-        )
-        resolved_model_id = getattr(getattr(model, "option", None), "model_id", None) or model_id
-        explicit_kb = authorized_knowledge_space_ids[0] if len(authorized_knowledge_space_ids) == 1 else None
-        persisted_run: RunRecord | None = None
-        if branch is not None:
-            persisted_run = self._runs.create_run(
-                ctx,
-                RunRecord(
-                    run_id=agent_run_id,
-                    tenant_id=ctx.tenant_id,
-                    principal_id=ctx.principal_id,
-                    conversation_id=conversation_id,
-                    branch_id=agent_branch_id,
-                    runtime_thread_id=db_thread_id,
-                    status=PlatformRunStatus.RUNNING,
-                    model_id=resolved_model_id,
-                    permission_mode="allow",
-                    reasoning_effort="quick",
-                    prompt_text=prompt[:4000],
-                    knowledge_space_id=explicit_kb,
-                ),
-            )
-            self._runs.update_run_state(ctx, agent_run_id, status=PlatformRunStatus.RUNNING)
-        if on_run_created is not None:
-            on_run_created(agent_run_id)
-
-        sink = _CoalescingRunEventSink(
-            ctx=ctx,
-            run_id=agent_run_id,
-            conversation_id=conversation_id,
-            branch_id=agent_branch_id,
-            runs=self._runs,
-            event_bus=self._bus,
-            initial_sequence=0,
-        )
-
-        class _ForwardingGroupEventSink:
-            def emit(self, event: PresentationEvent) -> None:
-                sink.emit(event)
-                if on_activity_event is not None and event.event_type in (
-                    PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
-                    PresentationEventType.HUMAN_INPUT_REQUIRED,
-                    PresentationEventType.RUN_STATE_CHANGED,
-                    PresentationEventType.RUN_COMPLETED,
-                ):
-                    try:
-                        on_activity_event(event)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("group.activity_event_forward_skipped", error=str(exc))
-
-        event_sink = _ForwardingGroupEventSink() if persisted_run is not None else None
-
-        providers: list[DynamicToolCapabilityProvider] = []
-
-        # ONLY enable knowledge retrieval if the group explicitly authorized tenant-shared spaces!
-        # GROUP_SAFE_MEMORY_POLICY.base_library_search=False guarantees personal Base is NEVER reachable.
-        if authorized_knowledge_space_ids and self._knowledge and self._resolve_context:
-            allowed_spaces_tuple = tuple(authorized_knowledge_space_ids)
-            run_for_kb = persisted_run or RunRecord(
-                run_id=agent_run_id,
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                conversation_id=conversation_id,
-                branch_id=branch_id,
-                runtime_thread_id=db_thread_id,
-                status=PlatformRunStatus.RUNNING,
-                model_id=resolved_model_id,
-                permission_mode="allow",
-                reasoning_effort="quick",
-                knowledge_space_id=explicit_kb,
-            )
-            providers.append(
-                KnowledgeRagCapabilityProvider(
-                    service=self._knowledge,
-                    run=run_for_kb,
-                    resolve_context=self._resolve_context,
-                    project_id="__group__" if len(allowed_spaces_tuple) > 1 else None,
-                    project_space_resolver=(lambda _c, _p: allowed_spaces_tuple) if len(allowed_spaces_tuple) > 1 else None,
-                )
-            )
-
-        # ONLY enable explicitly authorized organization/project connectors! NEVER personal connectors!
-        connector_providers: list[Any] = []
-        if authorized_connector_ids and self._connector_service and self._resolve_context:
-            allowed_conn_set = set(authorized_connector_ids)
-            all_cp = build_connector_providers(
-                service=self._connector_service,
-                ctx=ctx,
-                project_id=project_id,
-                resolve_context=self._resolve_context,
-                runs=self._runs,
-                audits=self._audits,
-            )
-            for cp in all_cp:
-                if getattr(cp, "installation_id", None) in allowed_conn_set:
-                    connector_providers.append(cp)
-                else:
-                    try:
-                        cp.close()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("group_agent.unused_connector_close", error=str(exc))
-            providers.extend(connector_providers)
-
-        if group_service is not None and self._resolve_context is not None:
-            providers.append(
-                GroupCapabilityProvider(
-                    group_service=group_service,
-                    group_id=group_id,
-                    current_agent_id=agent_id,
-                    parent_task_id=parent_task_id,
-                    resolve_context=self._resolve_context,
-                )
-            )
-        if self._workflow_service is not None and self._resolve_context is not None:
-            providers.append(
-                WorkflowCapabilityProvider(
-                    workflow_service=self._workflow_service,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    conversation_id=conversation_id,
-                    branch_id=branch_id,
-                    resolve_context=self._resolve_context,
-                    restrict_to_workspace=True,
-                    attach_source_conversation=False,
-                    allowed_knowledge_space_ids=tuple(authorized_knowledge_space_ids),
-                    allowed_connector_ids=tuple(authorized_connector_ids),
-                )
-            )
-
-        extra_middleware = [DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None
-        base_instr = (model.settings.agent_instructions or "") if model.settings else ""
-        merged_instr = f"{base_instr}\n\n{agent_instructions}".strip() if base_instr else agent_instructions
-
-        factory = PlatformRunnerFactory(
-            runtime_data_dir=self._runtime_data_dir,
-            lease_provider=None,
-            owner_id=f"grp-worker-{agent_run_id}",
-        )
-        runner = factory.create_runner(
-            extra_middleware=extra_middleware,
-            instructions=merged_instr,
-            scope=scope,
-            model=model.client,
-            settings=model.settings,
-            checkpointer=None,
-            event_sink=event_sink,
-            extra_read_only_mounts=self._sandbox_toolchain_mounts,
-            sandbox_env_set=self._sandbox_env_set,
-        )
-        baseline = snapshot_workspace_files_hashes(sandbox_dir)
-        try:
-            result = runner.invoke(prompt)
-            if persisted_run is not None:
-                sink.flush()
-            after = snapshot_workspace_files_hashes(sandbox_dir)
-            artifact_file_ids: list[str] = []
-            for rel_path, digest in after.items():
-                if baseline.get(rel_path) == digest:
-                    continue
-                fp = sandbox_dir / rel_path
-                if fp.is_file():
-                    stored = self._files.upload_file(
-                        ctx,
-                        workspace_id=workspace_id,
-                        filename=fp.name,
-                        content_type="application/octet-stream",
-                        data=fp.read_bytes(),
-                        source="artifact",
-                    )
-                    artifact_file_ids.append(stored.file_id)
-            out_text = result.output or ""
-            raw_status = str(getattr(result, "status", "completed") or "completed").lower()
-            err_msg = (getattr(result, "error", None) or None)
-            if raw_status == "failed":
-                final_run_status = PlatformRunStatus.FAILED
-                final_task_status = "FAILED"
-                err_msg = str(err_msg or "执行失败")[:300]
-            elif raw_status == "cancelled":
-                final_run_status = PlatformRunStatus.CANCELLED
-                final_task_status = "CANCELLED"
-            elif raw_status in {"waiting_input", "interrupted"}:
-                final_run_status = PlatformRunStatus.WAITING_INPUT
-                final_task_status = "WAITING_INPUT"
-            else:
-                final_run_status = PlatformRunStatus.COMPLETED
-                final_task_status = "COMPLETED"
-
-            if persisted_run is not None:
-                sink.flush_terminal()
-                self._runs.update_run_state(
-                    ctx,
-                    agent_run_id,
-                    status=final_run_status,
-                    output_text=out_text,
-                    error_message=err_msg,
-                )
-            return out_text, agent_run_id, artifact_file_ids, final_task_status, err_msg
-        except Exception as exc:
-            if persisted_run is not None:
-                sink.flush()
-                self._runs.update_run_state(
-                    ctx,
-                    agent_run_id,
-                    status=PlatformRunStatus.FAILED,
-                    error_message=str(exc)[:300],
-                )
-            raise
-        finally:
-            for cp in connector_providers:
-                try:
-                    cp.close()
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("group_agent.connector_close_failed", error=str(exc))
-            runner.close()
+    def group_run_summaries(
+        self, ctx: TenantContext, run_ids: Sequence[str], *, expected_conversation_id: str,
+    ) -> dict[str, list[PresentationEvent]]:
+        """The caller verifies group membership. Only Level-1 summaries enter a group trace."""
+        return self._runs.trace_events(ctx, expected_conversation_id, run_ids, summaries_only=True)

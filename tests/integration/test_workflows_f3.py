@@ -172,11 +172,14 @@ def test_f3_workflow_lifecycle_parallel_human_review_docx_recovery_and_schedule_
             # Remove Bob from tenant
             rem_b = alice.delete(f"/api/v1/tenants/members/{b['principal_id']}")
             assert rem_b.status_code == 204
-            fired_after_revoke = container.workflow_service.tick_due_schedules(execute_inline=True)
-            assert all(True for _ in fired_after_revoke)  # Bob's schedule MUST NOT trigger
+            container.workflow_service.tick_due_schedules(execute_inline=True)
             alice_ctx = container.identity_service.worker_context(a["principal_id"], a["tenant_id"])
             sc_row = container.workflow_service._repo.get_schedule(alice_ctx, b_sc)
             assert sc_row is not None and sc_row.status in {"paused", "revoked"}
+            assert sc_row.last_run_id is None
+            assert container.db.scalar(
+                alice_ctx, "SELECT count(*) FROM workflow.runs WHERE schedule_id=:sid", sid=b_sc,
+            ) == 0
 
             # 7. Lazy Dynamic Discovery check: ZERO pre_discovery_hint; normal Q&A does NOT match workflow!
             provider = WorkflowCapabilityProvider(

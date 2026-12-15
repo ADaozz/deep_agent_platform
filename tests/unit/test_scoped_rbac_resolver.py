@@ -353,3 +353,17 @@ def test_policy_monotonic_tightening_and_runtime_attenuation() -> None:
     assert "prod_*" in child_env.blocked_tool_patterns
     assert child_env.allow_personal_memory is False
     assert child_env.allow_credential_reveal is False
+
+
+def test_project_permissions_are_bound_to_the_current_principal() -> None:
+    from packages.platform_core.domain.rbac import authorize_project_action
+
+    actor = _ctx("usr_1", TenantRole.MEMBER)
+    other = _pm("project", "usr_2", ProjectRole.PROJECT_OWNER)
+    assert not AuthorizationResolver.has_project_permission(
+        actor, project_tenant_id=actor.tenant_id, membership=other, permission=ProjectPermission.MANAGE_MEMBERS,
+    )
+    with pytest.raises(AuthorizationError):
+        authorize_project_action(
+            actor, project_tenant_id=actor.tenant_id, membership=other, minimum_role=ProjectRole.VIEWER,
+        )

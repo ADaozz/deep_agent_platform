@@ -11,12 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from packages.platform_core.application.connector_service import ConnectorService
-from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.network_policy import validate_git_repo_url, validate_outbound_http_url
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole
 from packages.runtime_adapter.event_projector import approval_risk_level
-from packages.runtime_adapter.skills_mount import acquire_snapshot_lock, release_snapshot_lock
+from packages.runtime_adapter.skills_mount import acquire_snapshot_lock, cleanup_stale_snapshots, release_snapshot_lock
 
 
 def test_ssrf_blocks_metadata_private_and_prod_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -46,7 +45,7 @@ def test_ssrf_blocks_metadata_private_and_prod_loopback(monkeypatch: pytest.Monk
 
 def test_connector_tool_policies_only_allow_or_deny_and_risk_level_helper() -> None:
     # Connector tool_policies no longer support CLI-style 'ask' approval prompts; only allow/deny are valid.
-    from packages.platform_core.adapters.postgres.connectors import ConnectorScope
+    from packages.platform_core.domain.connectors import ConnectorScope
 
     ctx = TenantContext(tenant_id="ten_1", principal_id="usr_1", role=TenantRole.ORG_ADMIN)
     repo = MagicMock()
@@ -86,7 +85,7 @@ def test_oauth_complete_requires_matching_state_redirect_and_ttl() -> None:
             "client_id": "cid",
         },
     )
-    from packages.platform_core.adapters.postgres.connectors import ConnectorAuthType
+    from packages.platform_core.domain.connectors import ConnectorAuthType
 
     repo.get_definition.return_value.auth_type = ConnectorAuthType.OAUTH
     vault_port = MagicMock()

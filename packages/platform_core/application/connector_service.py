@@ -31,7 +31,11 @@ from agent.mcp.config import MCPServerConfig
 from agent.mcp.contracts import external_tool_name, valid_server_name
 from agent.redaction import SecretRef
 
-from packages.platform_core.adapters.postgres.connectors import (
+from packages.platform_core.application.audit import audit
+from packages.platform_core.application.tenancy_service import TenancyService
+from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.domain.audit import AuditOutcome
+from packages.platform_core.domain.connectors import (
     ConnectionStatus,
     ConnectorAuthMode,
     ConnectorAuthType,
@@ -39,13 +43,10 @@ from packages.platform_core.adapters.postgres.connectors import (
     ConnectorDefinition,
     ConnectorGrant,
     ConnectorInstallation,
+    ConnectorRepository,
     ConnectorScope,
     ConnectorTransport,
-    PostgresConnectorRepository,
 )
-from packages.platform_core.application.tenancy_service import TenancyService
-from packages.platform_core.application.vault_service import CredentialVaultService
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url
@@ -122,7 +123,7 @@ class ConnectorService:
     def __init__(
         self,
         *,
-        repo: PostgresConnectorRepository,
+        repo: ConnectorRepository,
         vault_service: CredentialVaultService,
         vault_port: CredentialVaultPort,
         tenancy: TenancyService | None = None,
@@ -164,30 +165,6 @@ class ConnectorService:
 
         return merge_policies(SecurityPolicy.default_org(ctx.tenant_id))
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        action: str,
-        resource_type: str,
-        resource_id: str,
-        outcome: AuditOutcome = AuditOutcome.ALLOW,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                outcome=outcome,
-                metadata=dict(metadata or {}),
-            ),
-        )
 
     @staticmethod
     def _require_org_admin(ctx: TenantContext, message: str) -> None:
@@ -301,7 +278,10 @@ class ConnectorService:
             api_key_header=clean_header,
             oauth_config=oauth_cfg,
         )
-        self._audit(ctx, "connector.definition.create", "connector_definition", created.definition_id, metadata={"slug": clean_slug, "transport": transport.value, "scope": scope.value, "project_id": clean_pid})
+        audit(
+            self._audits, ctx, "connector.definition.create", "connector_definition", created.definition_id,
+            metadata={"slug": clean_slug, "transport": transport.value, "scope": scope.value, "project_id": clean_pid},
+        )
         return created
 
     def list_definitions(self, ctx: TenantContext) -> list[ConnectorDefinition]:
@@ -319,7 +299,7 @@ class ConnectorService:
             raise AuthorizationError("Cannot delete another user's connector definition")
         deleted = self._repo.delete_definition(ctx, definition_id)
         if deleted:
-            self._audit(ctx, "connector.definition.delete", "connector_definition", definition_id)
+            audit(self._audits, ctx, "connector.definition.delete", "connector_definition", definition_id)
         return deleted
 
     # ------------------------------------------------------------------
@@ -392,11 +372,8 @@ class ConnectorService:
             auth_mode=eff_mode,
             service_credential_id=service_credential_id if eff_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY else None,
         )
-        self._audit(
-            ctx,
-            "connector.installation.create",
-            "connector_installation",
-            inst.installation_id,
+        audit(
+            self._audits, ctx, "connector.installation.create", "connector_installation", inst.installation_id,
             metadata={"definition_id": definition_id, "scope": scope.value, "auth_mode": eff_mode.value},
         )
         return inst
@@ -447,7 +424,10 @@ class ConnectorService:
             ctx, installation_id, enabled=enabled, tool_policies=clean_policies
         )
         assert updated is not None
-        self._audit(ctx, "connector.installation.update", "connector_installation", installation_id, metadata={"enabled": updated.enabled})
+        audit(
+            self._audits, ctx, "connector.installation.update", "connector_installation", installation_id,
+            metadata={"enabled": updated.enabled},
+        )
         return updated
 
     def revoke_installation(self, ctx: TenantContext, installation_id: str) -> bool:
@@ -462,7 +442,7 @@ class ConnectorService:
             raise AuthorizationError("Cannot revoke another user's installation")
         revoked = self._repo.revoke_installation(ctx, installation_id)
         if revoked:
-            self._audit(ctx, "connector.installation.revoke", "connector_installation", installation_id)
+            audit(self._audits, ctx, "connector.installation.revoke", "connector_installation", installation_id)
         return revoked
 
     # ------------------------------------------------------------------
@@ -518,11 +498,8 @@ class ConnectorService:
             scopes=scopes,
             token_expires_at=token_expires_at,
         )
-        self._audit(
-            ctx,
-            "connector.connection.upsert",
-            "connector_connection",
-            conn.connection_id,
+        audit(
+            self._audits, ctx, "connector.connection.upsert", "connector_connection", conn.connection_id,
             metadata={"installation_id": installation_id, "account_label": account_label},
         )
         return conn
@@ -538,7 +515,10 @@ class ConnectorService:
             raise AuthorizationError("Cannot revoke another user's connector connection")
         revoked = self._repo.revoke_connection(ctx, connection_id)
         if revoked:
-            self._audit(ctx, "connector.connection.revoke", "connector_connection", connection_id, metadata={"installation_id": existing.installation_id})
+            audit(
+                self._audits, ctx, "connector.connection.revoke", "connector_connection", connection_id,
+                metadata={"installation_id": existing.installation_id},
+            )
         return revoked
 
     def start_oauth(
@@ -674,7 +654,10 @@ class ConnectorService:
             scopes=scopes,
             token_expires_at=expires_at,
         )
-        self._audit(ctx, "connector.oauth.connected", "connector_connection", conn.connection_id, metadata={"installation_id": installation_id})
+        audit(
+            self._audits, ctx, "connector.oauth.connected", "connector_connection", conn.connection_id,
+            metadata={"installation_id": installation_id},
+        )
         return conn
 
     def _resolve_oauth_client_secret(self, ctx: TenantContext, defn: ConnectorDefinition) -> str | None:
@@ -736,13 +719,10 @@ class ConnectorService:
                 raise RuntimeError("Missing access_token in refresh response")
         except Exception as exc:
             self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
-            self._audit(
-                ctx,
-                "connector.oauth.refresh",
-                "connector_connection",
-                conn.connection_id,
-                outcome=AuditOutcome.DENY,
+            audit(
+                self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
                 metadata={"error": str(exc)[:160]},
+                outcome=AuditOutcome.DENY,
             )
             raise AuthorizationError("OAuth token refresh failed; reconnect required") from exc
 
@@ -771,7 +751,10 @@ class ConnectorService:
             status=ConnectionStatus.ACTIVE,
             token_expires_at=new_exp,
         )
-        self._audit(ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id, metadata={"installation_id": conn.installation_id})
+        audit(
+            self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
+            metadata={"installation_id": conn.installation_id},
+        )
         return rotated_secret
 
     # ------------------------------------------------------------------
@@ -816,7 +799,10 @@ class ConnectorService:
             tool_policies=clean_policies,
             max_calls_per_run=max_calls_per_run,
         )
-        self._audit(ctx, "connector.grant.create", "connector_grant", grant.grant_id, metadata={"installation_id": installation_id, "principal_id": principal_id})
+        audit(
+            self._audits, ctx, "connector.grant.create", "connector_grant", grant.grant_id,
+            metadata={"installation_id": installation_id, "principal_id": principal_id},
+        )
         return grant
 
     def list_grants(self, ctx: TenantContext, *, installation_id: str | None = None) -> list[ConnectorGrant]:
@@ -837,7 +823,10 @@ class ConnectorService:
             raise AuthorizationError("Cannot revoke grant on another user's installation")
         revoked = self._repo.revoke_grant(ctx, grant_id)
         if revoked:
-            self._audit(ctx, "connector.grant.revoke", "connector_grant", grant_id, metadata={"installation_id": grant.installation_id})
+            audit(
+                self._audits, ctx, "connector.grant.revoke", "connector_grant", grant_id,
+                metadata={"installation_id": grant.installation_id},
+            )
         return revoked
 
     # ------------------------------------------------------------------
@@ -991,7 +980,10 @@ class ConnectorService:
             if raw is None:
                 raise AuthorizationError("Service credential secret missing in OpenBao")
             secret = {str(k): str(v) for k, v in raw.items()}
-            self._audit(ctx, "connector.service_credential.use", "credential", meta.credential_id, metadata={"installation_id": auth_ctx.installation.installation_id})
+            audit(
+                self._audits, ctx, "connector.service_credential.use", "credential", meta.credential_id,
+                metadata={"installation_id": auth_ctx.installation.installation_id},
+            )
         else:
             secret = self._vault_service.resolve_for_runtime_use(ctx, auth_ctx.credential_id)
         if auth_ctx.definition.auth_type is ConnectorAuthType.OAUTH and auth_ctx.connection is not None:
@@ -1186,7 +1178,10 @@ class ConnectorService:
                     "tools": discovered,
                 }
             self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
-            self._audit(ctx, "connector.test", "connector_installation", installation_id, metadata={"tool_count": len(discovered), "transport": "http_session"})
+            audit(
+                self._audits, ctx, "connector.test", "connector_installation", installation_id,
+                metadata={"tool_count": len(discovered), "transport": "http_session"},
+            )
             return {
                 "ok": True,
                 "installation_id": installation_id,
@@ -1216,11 +1211,18 @@ class ConnectorService:
         except Exception as exc:  # noqa: BLE001 - record remote test failure cleanly
             err = str(exc)[:240]
             self._repo.record_test_result(ctx, installation_id, status="error", error=err)
-            self._audit(ctx, "connector.test", "connector_installation", installation_id, outcome=AuditOutcome.DENY, metadata={"error": err})
+            audit(
+                self._audits, ctx, "connector.test", "connector_installation", installation_id,
+                metadata={"error": err},
+                outcome=AuditOutcome.DENY,
+            )
             return {"ok": False, "installation_id": installation_id, "error": err, "tools": []}
 
         self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
-        self._audit(ctx, "connector.test", "connector_installation", installation_id, metadata={"tool_count": len(discovered)})
+        audit(
+            self._audits, ctx, "connector.test", "connector_installation", installation_id,
+            metadata={"tool_count": len(discovered)},
+        )
         return {
             "ok": True,
             "installation_id": installation_id,
@@ -1319,11 +1321,8 @@ class ConnectorService:
                 json_body=args.get("json_body"),
                 connection_id=auth_ctx.connection.connection_id if auth_ctx.connection else None,
             )
-            self._audit(
-                ctx,
-                "connector.tool.invoke",
-                "connector_installation",
-                installation_id,
+            audit(
+                self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
                 metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "http_session"},
             )
             return result
@@ -1339,11 +1338,8 @@ class ConnectorService:
             if target is None:
                 raise ResourceNotFoundError(f"Tool '{tool_name}' not found on connector '{auth_ctx.definition.slug}'")
             result = target.invoke(dict(arguments or {}))
-            self._audit(
-                ctx,
-                "connector.tool.invoke",
-                "connector_installation",
-                installation_id,
+            audit(
+                self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
                 metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug},
             )
             return result

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from apps.api.composition import build_container
 from apps.api.main import create_app
 from packages.contracts.runtime import RuntimeModel
-from packages.platform_core.adapters.postgres.phase2_repositories import PostgresConversationRepository
+from packages.platform_core.adapters.postgres.conversations import PostgresConversationRepository
 from packages.platform_core.domain.conversations import MessageNode
 from tests.integration.test_phase0_spikes import EchoHistoryChatModel
 from tests.integration.test_phase2_human_input import HumanInputModelFactory, _wait_for_status

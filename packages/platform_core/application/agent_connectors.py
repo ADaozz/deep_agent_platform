@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -27,12 +26,13 @@ from packages.contracts.capabilities import (
     ToolCapabilityManifest,
 )
 from packages.contracts.runtime import RuntimeScope
+from packages.platform_core.application.audit import audit
 from packages.platform_core.application.connector_service import (
     ActiveMCPSession,
     AuthorizedConnectorContext,
     ConnectorService,
 )
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.domain.connectors import CONNECTOR_CAPABILITY_PREFIX
 from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError
 from packages.platform_core.domain.ports import AuditRepository, RunRepository
 from packages.platform_core.domain.tenancy import TenantContext
@@ -61,7 +61,7 @@ class ConnectorCapabilityProvider:
         self._project_id = project_id
         self._audits = audits
 
-        self.capability_id = f"connector.{self._installation_id}"
+        self.capability_id = CONNECTOR_CAPABILITY_PREFIX + self._installation_id
         self.capability_version = f"{initial_auth.installation.updated_at.isoformat()}"
         filtered = ConnectorService.filter_tools_for_auth(initial_auth)
         self.tool_names: tuple[str, ...] = tuple(item["name"] for item in filtered)
@@ -192,7 +192,7 @@ class ConnectorCapabilityProvider:
             return ()
 
         with self._lock:
-            from packages.platform_core.adapters.postgres.connectors import ConnectorTransport
+            from packages.platform_core.domain.connectors import ConnectorTransport
 
             if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
                 if self._wrapped_tools is not None:
@@ -320,20 +320,10 @@ class ConnectorCapabilityProvider:
                     provider.close()
                     raise AuthorizationError("连接器绑定的凭证已被撤销，拒绝继续调用。")
             result = raw_tool.invoke(kwargs)
-            if provider._audits is not None:
-                provider._audits.append(
-                    live_ctx,
-                    AuditEvent(
-                        audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                        tenant_id=live_ctx.tenant_id,
-                        principal_id=live_ctx.principal_id,
-                        action="connector.tool_call",
-                        resource_type="connector_installation",
-                        resource_id=provider._installation_id,
-                        outcome=AuditOutcome.ALLOW,
-                        metadata={"tool": raw_tool.name, "remote_tool": remote_name, "remaining_budget": remaining},
-                    ),
-                )
+            audit(
+                provider._audits, live_ctx, "connector.tool_call", "connector_installation", provider._installation_id,
+                metadata={"tool": raw_tool.name, "remote_tool": remote_name, "remaining_budget": remaining},
+            )
             return result
 
         return StructuredTool(
@@ -360,6 +350,7 @@ def build_connector_providers(
     resolve_context: Callable[[str, str], TenantContext],
     runs: RunRepository,
     audits: AuditRepository | None = None,
+    allowed_ids: set[str] | None = None,
 ) -> list[ConnectorCapabilityProvider]:
     """Build lazy ConnectorCapabilityProviders for all live-authorized installations (zero network I/O)."""
     authorized = service.list_runtime_installations(ctx, project_id=project_id)
@@ -373,4 +364,5 @@ def build_connector_providers(
             audits=audits,
         )
         for auth_ctx in authorized
+        if allowed_ids is None or auth_ctx.installation.installation_id in allowed_ids
     ]

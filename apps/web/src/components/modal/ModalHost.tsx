@@ -11,7 +11,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 
 export interface ModalComponentProps<TResult> {
   resolve: (value: TResult) => void;
@@ -25,19 +25,17 @@ interface Confirmation {
   destructive?: boolean;
 }
 
-interface ActiveModalEntry {
+interface ModalOptions {
   wide?: boolean;
   confirmation?: Confirmation;
-  id: string;
   render?: (resolve: (val: unknown) => void, dismiss: () => void) => React.ReactNode;
-  resolvePromise: (val: unknown) => void;
 }
 
 export interface ModalHostApi {
   open: <TProps extends object, TResult>(
     Component: React.ComponentType<TProps & ModalComponentProps<TResult>>,
     props: TProps,
-    options?: { wide?: boolean },
+    options?: { wide?: boolean; signal?: AbortSignal },
   ) => Promise<TResult | null>;
   confirm: (options: Confirmation, signal?: AbortSignal) => Promise<boolean>;
   closeAll: () => void;
@@ -53,58 +51,100 @@ export function useModalHost(): ModalHostApi {
   return ctx;
 }
 
-export function ModalHostProvider({ children }: { children: React.ReactNode }) {
-  const [stack, setStack] = useState<ActiveModalEntry[]>([]);
+type Pending<P> = P & { id: number; resolvePromise: (value: unknown) => void };
 
-  const closeById = useCallback((id: string, value: unknown) => {
-    setStack((prev) => {
-      const target = prev.find((m) => m.id === id);
-      if (target) {
-        queueMicrotask(() => target.resolvePromise(value));
-      }
-      return prev.filter((m) => m.id !== id);
-    });
-  }, []);
+function createQueue<P extends object>(publish: (entries: Pending<P>[]) => void) {
+  const pending = new Map<number, Pending<P>>();
+  let nextId = 0;
+  let active = true;
 
-  const open = useCallback<ModalHostApi["open"]>(
-    (Component, props, options) => {
-      return new Promise((resolvePromise) => {
-        const id = `modal_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const entry: ActiveModalEntry = {
-          wide: options?.wide,
-          id,
-          resolvePromise: resolvePromise as (v: unknown) => void,
-          render: (res, dis) => <Component {...props} resolve={res} dismiss={dis} />,
-        };
-        setStack((prev) => [...prev, entry]);
-      });
-    },
-    [],
-  );
+  function closeById(id: number, value: unknown) {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    publish([...pending.values()]);
+    entry.resolvePromise(value);
+  }
 
-  const confirm = useCallback<ModalHostApi["confirm"]>((confirmation, signal) => {
-    if (signal?.aborted) return Promise.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      const id = crypto.randomUUID();
-      const dismiss = () => closeById(id, false);
+  function closeAll() {
+    if (!pending.size) return;
+    for (const entry of pending.values()) entry.resolvePromise(null);
+    pending.clear();
+    if (active) publish([]);
+  }
+
+  function enqueue<T>(entry: P, signal?: AbortSignal) {
+    if (!active || signal?.aborted) return Promise.resolve(null);
+    return new Promise<T | null>((resolve) => {
+      const id = ++nextId;
+      const dismiss = () => closeById(id, null);
       signal?.addEventListener("abort", dismiss, { once: true });
-      const resolvePromise = (value: unknown) => {
-        signal?.removeEventListener("abort", dismiss);
-        resolve(value === true && !signal?.aborted);
-      };
-      setStack((prev) => [...prev, { id, confirmation, resolvePromise }]);
+      pending.set(id, {
+        ...entry, id,
+        resolvePromise(value) {
+          signal?.removeEventListener("abort", dismiss);
+          resolve(value as T | null);
+        },
+      });
+      publish([...pending.values()]);
     });
-  }, [closeById]);
+  }
 
-  const closeAll = useCallback(() => {
-    setStack((prev) => {
-      prev.forEach((entry) => queueMicrotask(() => entry.resolvePromise(null)));
-      return [];
-    });
-  }, []);
+  return {
+    enqueue, closeAll, closeById,
+    mount() {
+      if (!active) publish([...pending.values()]);
+      active = true;
+      return () => { active = false; closeAll(); };
+    },
+  };
+}
+
+function useQueue<P extends object>() {
+  const [stack, setStack] = useState<Pending<P>[]>([]);
+  const [queue] = useState(() => createQueue<P>(setStack));
+  useLayoutEffect(queue.mount, [queue]);
+  return { stack, queue };
+}
+
+/** A single dialog backed by live parent data, such as navigation or a file preview. */
+export function useDialog<P = void, R = void>() {
+  const { stack, queue } = useQueue<{ params: P }>();
+  const open = useCallback((params: P, signal?: AbortSignal) => {
+    if (signal?.aborted) return Promise.resolve(null);
+    queue.closeAll();
+    return queue.enqueue<R>({ params }, signal);
+  }, [queue]);
+  const current = stack[0];
+  const resolve = useCallback((value: R | null) => {
+    if (current) queue.closeById(current.id, value);
+  }, [current, queue]);
+  const dismiss = useCallback(() => resolve(null), [resolve]);
+  return { isOpen: !!current, params: current?.params, open, resolve, dismiss, reset: queue.closeAll };
+}
+
+export function useDialogState() {
+  const { isOpen, open, reset } = useDialog();
+  const setOpen = useCallback((next: boolean) => {
+    if (next) void open();
+    else reset();
+  }, [open, reset]);
+  return [isOpen, setOpen] as const;
+}
+
+export function ModalHostProvider({ children }: { children: React.ReactNode }) {
+  const { stack, queue: { enqueue, closeById, closeAll } } = useQueue<ModalOptions>();
+  const api = useMemo<ModalHostApi>(() => ({
+    open: (Component, props, options) => enqueue({
+      wide: options?.wide,
+      render: (resolve, dismiss) => <Component {...props} resolve={resolve} dismiss={dismiss} />,
+    }, options?.signal),
+    confirm: async (confirmation, signal) => (await enqueue<boolean>({ confirmation }, signal)) === true,
+    closeAll,
+  }), [enqueue, closeAll]);
 
   return (
-    <ModalHostContext.Provider value={{ open, confirm, closeAll }}>
+    <ModalHostContext.Provider value={api}>
       {children}
       {stack.map((entry) => entry.confirmation ? (
         <AlertDialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, false); }}>

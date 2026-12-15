@@ -121,7 +121,9 @@ def test_project_knowledge_binding_crud_rls_and_dynamic_scope() -> None:
             trace_resp = client_a.get(f"/api/v1/runs/{run_id}/trace")
             assert trace_resp.status_code == 200
             trace_items = trace_resp.json()["items"]
-            assert any(item["kind"] == "step" and "依据" in item["summary"] for item in trace_items)
+            searches = [item for item in trace_items if item["kind"] == "search" and item["search_kind"] == "file"]
+            assert any("依据" in item["summary"] and not item["active"] for item in searches)
+            assert {ref["file_id"] for item in searches for ref in item["source_refs"]} == {cited_file_id}
 
             # Verify spreadsheet preview endpoint returns sheet rows and enforces RLS.
             wb = openpyxl.Workbook()

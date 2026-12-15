@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { type AuthSession, type PresentationEventEnvelope, streamRunPresentationEvents } from "@/lib/api";
+import { type AuthSession, type PresentationEventEnvelope, streamRunPresentationEvents, subscribeGroupEvents } from "@/lib/api";
 
 const SESSION: AuthSession = {
   token: "test-token",
@@ -80,4 +80,88 @@ describe("SSE PresentationEvent stream", () => {
     expect(received).toEqual(["ApprovalRequired", "RunStateChanged"]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+});
+
+function fragmented(value: string, bytes = 1): Response {
+  const encoded = new TextEncoder().encode(value);
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < encoded.length; i += bytes) controller.enqueue(encoded.slice(i, i + bytes));
+      controller.close();
+    },
+  }));
+}
+
+it("decodes split Unicode, CRLF, CR, comments and multiple data lines across arbitrary reads", async () => {
+  const first = { ...envelope(1, "MessageDelta"), payload: { text: "潮汐 🌊" } };
+  const payload = JSON.stringify(first).replace(',"payload":', ',\r\ndata: "payload":');
+  const response = fragmented(
+    `: ping\r\ndata: ${payload}\r\n\r\ndata: ${JSON.stringify(envelope(2, "ThinkingDelta"))}\r\r` +
+    `\n\ndata: ${JSON.stringify(envelope(3, "RunCompleted"))}\n\n`,
+  );
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+  const received: PresentationEventEnvelope[] = [];
+  await streamRunPresentationEvents(SESSION, "run_test", (e) => received.push(e), new AbortController().signal);
+  expect(received.map((e) => e.sequence)).toEqual([1, 2, 3]);
+  expect(received[0].payload).toEqual(first.payload);
+  expect(response.body?.locked).toBe(false);
+});
+
+it("does not deliver queued events after abort and releases the stream lock", async () => {
+  const request = new AbortController();
+  const response = sseResponse([envelope(1, "MessageDelta"), envelope(2, "RunCompleted")]);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+  const received: number[] = [];
+  await streamRunPresentationEvents(SESSION, "run_test", (event) => {
+    received.push(event.sequence);
+    request.abort();
+  }, request.signal);
+  expect(received).toEqual([1]);
+  expect(response.body?.locked).toBe(false);
+});
+
+it("validates scope and integer sequence before advancing the cursor", async () => {
+  const response = sseResponse([
+    { ...envelope(5, "MessageDelta"), tenant_id: "other" },
+    { ...envelope(6, "MessageDelta"), run_id: "other" },
+    envelope(7.5, "MessageDelta"), envelope(2, "MessageDelta"), envelope(2, "MessageDelta"),
+    envelope(1, "MessageDelta"), envelope(8, "RunCompleted"),
+  ]);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+  const seen: number[] = [];
+  await streamRunPresentationEvents(SESSION, "run_test", (e) => seen.push(e.sequence), new AbortController().signal);
+  expect(seen).toEqual([2, 8]);
+});
+
+it("cancels a pending group reader and accepts only complete events for its own group", async () => {
+  const request = new AbortController();
+  const cancel = vi.fn();
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(
+        'data: {"type":"other","group_id":"outside"}\n\ndata: nope\n\n' +
+        ': ping\r\ndata: {"group_id":"mine",\r\ndata: "type":"message","emoji":"👍"}\r\n\r\n',
+      ));
+    },
+    cancel,
+  }));
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response));
+  const seen = vi.fn();
+  subscribeGroupEvents(SESSION, "mine", seen, request.signal);
+  await vi.waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
+  request.abort();
+  await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+  expect(response.body?.locked).toBe(false);
+  expect(seen).toHaveBeenCalledWith(expect.objectContaining({ type: "message", group_id: "mine", emoji: "👍" }));
+});
+
+it("does not keep retrying a permanently denied stream", async () => {
+  const request = new AbortController();
+  const fetchMock = vi.fn().mockImplementation(async () => {
+    if (fetchMock.mock.calls.length > 1) request.abort();
+    return new Response("forbidden", { status: 403 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  await expect(streamRunPresentationEvents(SESSION, "run_test", vi.fn(), request.signal)).rejects.toThrow();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });

@@ -24,23 +24,17 @@ import {
   Users,
   Workflow,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { ArtifactInspector } from "@/components/chat/ArtifactInspector";
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
-import { CitationPreviewDrawer } from "@/components/citation/CitationPreviewDrawer";
 import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
 import type { KnowledgeSpace } from "@/lib/api";
 import { ListPagination } from "@/components/ui/list-pagination";
-import { KnowledgePanel } from "@/features/knowledge/KnowledgePanel";
 import { AttentionPopover } from "@/features/attention/AttentionPopover";
 import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
-import { GroupChatView } from "@/features/groups/GroupChatView";
-import { GroupDrawer } from "@/features/groups/GroupDrawer";
-import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
-import { ProjectDrawer } from "@/features/projects/ProjectDrawer";
 import { ProfileModal, type ProfileTab } from "@/features/profile/ProfileModal";
 import {
   ScopeManagementModal,
@@ -48,10 +42,7 @@ import {
   type ScopeManagementTab,
 } from "@/features/management/ScopeManagementModal";
 import { SettingsModal, type AdvancedSubTab, type ExtensionsSubTab, type SettingsTab } from "@/features/settings/SettingsModal";
-import { WorkflowCanvasDrawer } from "@/features/workflows/WorkflowCanvasDrawer";
 import { WorkflowCard, extractWorkflowIds } from "@/features/workflows/WorkflowCard";
-import { WorkflowDetailView } from "@/features/workflows/WorkflowDetailView";
-import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
 import {
   WORKFLOW_INTENT_PREFIX,
   WorkflowComposeBanner,
@@ -64,16 +55,10 @@ import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/comp
 import { RunTrace } from "@/components/chat/RunTrace";
 import { SidebarConversationItem } from "@/components/chat/SidebarConversationItem";
 import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
-import {
-  ImageAttachment,
-  VideoAttachment,
-  isImageAttachment,
-  isVideoAttachment,
-} from "@/components/chat/MediaAttachment";
-import { VoiceAttachment, isAudioAttachment } from "@/components/chat/VoiceAttachment";
+import { messageAttachments, MessageMedia } from "@/components/chat/MediaAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
-import { useModalHost } from "@/components/modal/ModalHost";
+import { useDialogState, useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
 import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment";
@@ -91,7 +76,6 @@ import {
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
 import { ScrollToBottomButton } from "@/components/ui/scroll-to-bottom-button";
 import { StreamingResponse } from "@/components/ui/streaming-response";
-import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   type ArtifactItem,
@@ -131,7 +115,7 @@ import {
   workflowsApi,
 } from "@/lib/api";
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
-import { BranchNavigation, BranchNameDialog } from "@/features/conversation-graph/BranchNavigation";
+import { BranchNavigation } from "@/features/conversation-graph/BranchNavigation";
 import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
 import {
   type NavPreferences,
@@ -146,6 +130,17 @@ import { getTimeGreeting } from "@/lib/profile";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
 import { useTheme } from "@/lib/theme";
+
+const WorkflowCanvasDrawer = dynamic(() => import("@/features/workflows/WorkflowCanvasDrawer").then(m => m.WorkflowCanvasDrawer));
+const WorkflowDetailView = dynamic(() => import("@/features/workflows/WorkflowDetailView").then(m => m.WorkflowDetailView));
+const GroupChatView = dynamic(() => import("@/features/groups/GroupChatView").then(m => m.GroupChatView));
+const ArtifactInspector = dynamic(() => import("@/components/chat/ArtifactInspector").then(m => m.ArtifactInspector));
+const CitationPreviewDrawer = dynamic(() => import("@/components/citation/CitationPreviewDrawer").then(m => m.CitationPreviewDrawer));
+const GroupDrawer = dynamic(() => import("@/features/groups/GroupDrawer").then(m => m.GroupDrawer));
+const KnowledgePanel = dynamic(() => import("@/features/knowledge/KnowledgePanel").then(m => m.KnowledgePanel));
+const ProjectDrawer = dynamic(() => import("@/features/projects/ProjectDrawer").then(m => m.ProjectDrawer));
+const GroupsHomeView = dynamic(() => import("@/features/groups/GroupsHomeView").then(m => m.GroupsHomeView));
+const WorkflowsHomeView = dynamic(() => import("@/features/workflows/WorkflowsHomeView").then(m => m.WorkflowsHomeView));
 
 function mapPhaseToAiStatus(phase: string, status: string | null): AiStatusState {
   if (status === "FAILED") return "error";
@@ -223,7 +218,7 @@ export function WorkspaceApp() {
   const [libraryPage, setLibraryPage] = useState(1);
   const [libraryPageSize, setLibraryPageSize] = useState(10);
   const libraryScrollRef = useRef<HTMLElement | null>(null);
-  const [navOpen, setNavOpen] = useState(false);
+  const [navOpen, setNavOpen] = useDialogState();
   const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
   useEffect(() => {
@@ -236,7 +231,7 @@ export function WorkspaceApp() {
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  const [commandOpen, setCommandOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useDialogState();
   const [isMac, setIsMac] = useState(false);
   const commandReturnFocus = useRef<HTMLElement | null>(null);
   const searchButtonRef = useRef<HTMLButtonElement>(null);
@@ -467,11 +462,6 @@ export function WorkspaceApp() {
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<{ text: string; convId: string | null } | null>(null);
 
-  const enterWorkflowComposeMode = useCallback(() => {
-    setWorkflowComposeMode(true);
-    navigateTo({ kind: "chat-new" });
-  }, [navigateTo]);
-  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
   const navMoreRef = useRef<HTMLDivElement>(null);
@@ -590,11 +580,6 @@ export function WorkspaceApp() {
     [modal, openScopeManagement, session],
   );
 
-  const activeProject: ProjectItem | null = useMemo(
-    () => projects.find((p) => p.project_id === activeProjectId) ?? null,
-    [projects, activeProjectId],
-  );
-
   const drawerProject: ProjectItem | null = useMemo(
     () => projects.find((p) => p.project_id === projectDrawerId) ?? null,
     [projects, projectDrawerId],
@@ -657,7 +642,6 @@ export function WorkspaceApp() {
         refetchGroups(),
         queryClient.invalidateQueries({ queryKey: ["groups-list-all"] }),
       ]);
-      setActiveGroupId(created.group_id);
       navigateTo({ kind: "group", groupId: created.group_id });
       if (!result.teamId) {
         openGroupDrawer();
@@ -703,7 +687,6 @@ export function WorkspaceApp() {
       setInspectedCitation(null);
       setProjectDrawerId(null);
       setWorkflowDrawer(null);
-      setActiveGroupId(null);
       setGroupDrawerOpen(false);
       clearAttachments();
       setKnowledge(null);
@@ -829,7 +812,6 @@ export function WorkspaceApp() {
       return;
     }
     if (route.kind === "group") {
-      setActiveGroupId(route.groupId);
       setActiveView("group");
       updateNavPrefs((prev) => ({
         ...prev,
@@ -975,18 +957,15 @@ export function WorkspaceApp() {
       if (event.isComposing || event.keyCode === 229) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setCommandOpen((current) => {
-          if (!current) {
-            commandReturnFocus.current =
-              document.activeElement instanceof HTMLElement ? document.activeElement : null;
-          }
-          return !current;
-        });
+        if (!commandOpen) {
+          commandReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        setCommandOpen(!commandOpen);
       }
     };
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, []);
+  }, [commandOpen, setCommandOpen]);
 
   const { data: models = [] } = useQuery({
     queryKey: ["models", session?.tenantId, session?.principalId],
@@ -2296,16 +2275,9 @@ export function WorkspaceApp() {
                         })}
                       </div>
                     ) : msg.role === "user" ? (() => {
-                      const imageAtts = msg.attachments.filter((a) => isImageAttachment(a));
-                      const videoAtts = msg.attachments.filter((a) => !isImageAttachment(a) && isVideoAttachment(a));
-                      const audioAtts = msg.attachments.filter(
-                        (a) => !isImageAttachment(a) && !isVideoAttachment(a) && isAudioAttachment(a),
-                      );
-                      const otherAtts = msg.attachments.filter(
-                        (a) => !isImageAttachment(a) && !isVideoAttachment(a) && !isAudioAttachment(a),
-                      );
+                      const media = messageAttachments(msg.attachments);
+                      const { files: otherAtts, hasMedia, audio: audioAtts } = media;
                       const hasText = msg.content.trim().length > 0;
-                      const hasMedia = imageAtts.length > 0 || videoAtts.length > 0 || audioAtts.length > 0;
                       const workflowIntent = parseWorkflowPromptIntent(msg.content);
                       const isPureMedia = hasMedia && otherAtts.length === 0 && !hasText;
                       if (isPureMedia) {
@@ -2315,20 +2287,7 @@ export function WorkspaceApp() {
                             data-voice-bubble={audioAtts.length > 0 ? "true" : undefined}
                             data-media-bubble="true"
                           >
-                            {imageAtts.map((a) => (
-                              <ImageAttachment key={a.file_id} session={session!} attachment={a} />
-                            ))}
-                            {videoAtts.map((a) => (
-                              <VideoAttachment key={a.file_id} session={session!} attachment={a} />
-                            ))}
-                            {audioAtts.map((a) => (
-                              <VoiceAttachment
-                                key={a.file_id}
-                                session={session!}
-                                attachment={a}
-                                size="md"
-                              />
-                            ))}
+                            <MessageMedia session={session!} media={media} />
                           </div>
                         );
                       }
@@ -2354,20 +2313,7 @@ export function WorkspaceApp() {
                         <div className="flex max-w-[80%] flex-col items-end gap-1.5">
                           {hasMedia && (
                             <div className="flex flex-col items-end gap-1.5">
-                              {imageAtts.map((a) => (
-                                <ImageAttachment key={a.file_id} session={session!} attachment={a} />
-                              ))}
-                              {videoAtts.map((a) => (
-                                <VideoAttachment key={a.file_id} session={session!} attachment={a} />
-                              ))}
-                              {audioAtts.map((a) => (
-                                <VoiceAttachment
-                                  key={a.file_id}
-                                  session={session!}
-                                  attachment={a}
-                                  size="md"
-                                />
-                              ))}
+                              <MessageMedia session={session!} media={media} />
                             </div>
                           )}
                           {workflowIntent ? (
@@ -2822,7 +2768,6 @@ export function WorkspaceApp() {
           groupId={route.groupId}
           onClose={() => setGroupDrawerOpen(false)}
           onGroupArchived={() => {
-            setActiveGroupId(null);
             setGroupDrawerOpen(false);
             void refetchGroups();
             void queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId, session.principalId] });

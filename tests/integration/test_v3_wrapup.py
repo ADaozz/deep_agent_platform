@@ -26,16 +26,15 @@ from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
 from packages.contracts.runtime import ContextArchiveRecord, MemoryPolicy, PlatformRunStatus
-from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink
+from packages.platform_core.adapters.postgres.archives import PostgresArchiveRepository, PostgresArchiveSink
+from packages.platform_core.adapters.postgres.conversations import PostgresConversationRepository
 from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
-from packages.platform_core.adapters.postgres.phase2_repositories import (
-    PostgresConversationRepository,
-    PostgresRunRepository,
-)
+from packages.platform_core.adapters.postgres.runs import PostgresRunRepository
 from packages.platform_core.application.memory_service import MemoryService
-from packages.platform_core.application.worker_reconciler import cleanup_stale_snapshots, reconcile_tenant_runs
+from packages.platform_core.application.worker_reconciler import reconcile_tenant_runs
 from packages.platform_core.domain.conversations import MessageNode, RunConflictError
 from packages.platform_core.domain.memory import MemoryKind, MemoryScope
+from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
 from tests.integration.test_dynamic_agent_runtime import _TurnScriptFactory
 from tests.integration.test_knowledge import login
 
@@ -74,7 +73,7 @@ def test_hybrid_vector_memory_beyond_200_nl_lifecycle_and_archive_scrubbing() ->
             ctx_a = container.identity_service.worker_context(me_a["principal_id"], client_a.headers["X-Tenant-Id"])
 
             mem_svc = MemoryService(
-                db=container.db,
+                archives=PostgresArchiveRepository(container.db),
                 repo=PostgresMemoryRepository(container.db),
                 tenancy=container.tenancy_service,
                 embedder=_semantic_test_embedder,
@@ -265,7 +264,7 @@ def test_live_memory_policy_change_during_run_and_fencing_token_and_reconciler(t
                     {"rid": r2_id},
                 )
             dispatched: list[dict[str, str]] = []
-            report = reconcile_tenant_runs(container.db, ctx_a, dispatch=dispatched.append, stale_after_seconds=10)
+            report = reconcile_tenant_runs(run_repo, ctx_a, dispatch=dispatched.append, stale_after_seconds=10)
             assert report.quarantined == 1
             assert run_repo.get_run(ctx_a, r2_id).status is PlatformRunStatus.CLEANUP_PENDING  # type: ignore[union-attr]
 

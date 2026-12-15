@@ -25,13 +25,18 @@ export function useWorkflowAutosave(draft: WorkflowDSL | null, save: (value: Wor
       try {
         while (pending.current) {
           const snapshot = pending.current;
-          await persist.current(snapshot);
+          try {
+            await persist.current(snapshot);
+          } catch (err) {
+            // Draft updates replace the whole DSL. A superseded failure must
+            // never suppress the next draft already waiting in this queue.
+            if (pending.current !== snapshot) continue;
+            setError(err instanceof Error ? err.message || "保存失败" : "保存失败");
+            return false;
+          }
           if (pending.current === snapshot) pending.current = null;
         }
         return true;
-      } catch (err) {
-        setError(err instanceof Error ? err.message || "保存失败" : "保存失败");
-        return false;
       } finally {
         inFlight.current = null;
         setSaving(false);

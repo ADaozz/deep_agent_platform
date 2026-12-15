@@ -116,7 +116,9 @@ class HybridQA:
         return any(m.model_id == self.model_id for m in self.factory.list_models(ctx))
 
     def backfill(self, ctx, space):
-        rows = self.index.missing(ctx, space, self.generation)
+        return self._project(ctx, self.index.missing(ctx, space, self.generation))
+
+    def _project(self, ctx, rows):
         if rows:
             passages = [f"{r.filename} {r.location}\n{r.body}" for r in rows]
             vectors = self.inference.embed(passages)
@@ -124,13 +126,14 @@ class HybridQA:
         return len(rows)
 
     def retrieve(self, ctx, space, question):
-        if len(self.index.missing(ctx, space, self.generation, limit=17)) > 16:
+        missing = self.index.missing(ctx, space, self.generation, limit=17)
+        if len(missing) > 16:
             # Immediate lookup while the versioned semantic projection is catching up.
             candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
             if not candidates:
                 return []
             return self._rerank(question, candidates)
-        self.backfill(ctx, space)
+        self._project(ctx, missing)
         vector = self.inference.embed([question], query=True)[0]
         channels = self.index.hybrid(ctx, space, self.generation, vector, frequencies(question))
         hits = fuse(*channels)[:16]

@@ -1,63 +1,21 @@
-"""Skill Center domain records and PostgreSQL RLS repository."""
+"""Skill Center PostgreSQL RLS repository."""
 
 from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import text
 
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.records import record
+from packages.platform_core.domain.skills import (
+    SkillRecord,
+    SkillScope,
+    SkillVersionRecord,
+)
 from packages.platform_core.domain.tenancy import TenantContext
-
-
-class SkillScope(StrEnum):
-    PERSONAL = "personal"
-    PROJECT = "project"
-    ORGANIZATION = "organization"
-
-
-@dataclass(frozen=True)
-class SkillRecord:
-    skill_id: str
-    tenant_id: str
-    owner_principal_id: str
-    scope: SkillScope
-    slug: str
-    name: str
-    description: str
-    active_version: str
-    project_id: str | None = None
-    license: str | None = None
-    compatibility: str | None = None
-    allowed_tools: tuple[str, ...] = ()
-    metadata: dict[str, Any] = field(default_factory=dict)
-    enabled: bool = True
-    deleted_at: datetime | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-
-
-@dataclass(frozen=True)
-class SkillVersionRecord:
-    skill_id: str
-    version_sha256: str
-    tenant_id: str
-    owner_principal_id: str
-    scope: SkillScope
-    source_type: str
-    source_ref: str | None
-    archive_object_key: str
-    size_bytes: int
-    project_id: str | None = None
-    file_list: tuple[str, ...] = ()
-    frontmatter: dict[str, Any] = field(default_factory=dict)
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-
 
 _SKILL_COLS = """
     skill_id, tenant_id, owner_principal_id, scope, project_id, slug, name, description,
@@ -72,49 +30,25 @@ _VER_COLS = """
 
 
 def _to_skill(row: Any) -> SkillRecord:
-    return SkillRecord(
-        skill_id=row["skill_id"],
-        tenant_id=row["tenant_id"],
-        owner_principal_id=row["owner_principal_id"],
+    return record(
+        SkillRecord, row,
         scope=SkillScope(row["scope"]),
-        project_id=row.get("project_id"),
-        slug=row["slug"],
-        name=row["name"],
-        description=row["description"],
-        license=row["license"],
-        compatibility=row["compatibility"],
         allowed_tools=tuple(row["allowed_tools"] or ()),
         metadata=dict(row["metadata"] or {}),
-        active_version=row["active_version"],
-        enabled=bool(row["enabled"]),
-        deleted_at=row["deleted_at"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
     )
 
 
 def _to_version(row: Any) -> SkillVersionRecord:
-    return SkillVersionRecord(
-        skill_id=row["skill_id"],
-        version_sha256=row["version_sha256"],
-        tenant_id=row["tenant_id"],
-        owner_principal_id=row["owner_principal_id"],
+    return record(
+        SkillVersionRecord, row,
         scope=SkillScope(row["scope"]),
-        project_id=row.get("project_id"),
-        source_type=row["source_type"],
-        source_ref=row["source_ref"],
-        archive_object_key=row["archive_object_key"],
         size_bytes=int(row["size_bytes"] or 0),
         file_list=tuple(row["file_list"] or ()),
         frontmatter=dict(row["frontmatter"] or {}),
-        created_at=row["created_at"],
     )
 
 
-class PostgresSkillRepository:
-    def __init__(self, db: PostgresDatabase) -> None:
-        self._db = db
-
+class PostgresSkillRepository(PostgresRepository):
     def upsert_skill_with_version(
         self,
         ctx: TenantContext,
@@ -243,52 +177,39 @@ class PostgresSkillRepository:
 
     def get_skill(self, ctx: TenantContext, skill_id: str, *, include_deleted: bool = False) -> SkillRecord | None:
         clause = "" if include_deleted else "AND deleted_at IS NULL"
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(f"SELECT {_SKILL_COLS} FROM capability.skills WHERE skill_id = :sid {clause}"),
-                {"sid": skill_id},
-            ).mappings().first()
+        row = self._db.row(
+            ctx, f"SELECT {_SKILL_COLS} FROM capability.skills WHERE skill_id = :sid {clause}",
+            sid=skill_id,
+        )
         return _to_skill(row) if row else None
 
     def list_skills(self, ctx: TenantContext, *, enabled_only: bool = False) -> list[SkillRecord]:
         clause = "AND enabled = true" if enabled_only else ""
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    f"SELECT {_SKILL_COLS} FROM capability.skills "
-                    f"WHERE deleted_at IS NULL {clause} "
-                    "ORDER BY scope ASC, updated_at DESC"
-                )
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_SKILL_COLS}
+            FROM capability.skills
+            WHERE deleted_at IS NULL {clause}
+            ORDER BY scope ASC, updated_at DESC
+        """)
         return [_to_skill(r) for r in rows]
 
     def get_version(self, ctx: TenantContext, skill_id: str, version_sha256: str) -> SkillVersionRecord | None:
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    f"SELECT {_VER_COLS} FROM capability.skill_versions "
-                    "WHERE skill_id = :sid AND version_sha256 = :ver"
-                ),
-                {"sid": skill_id, "ver": version_sha256},
-            ).mappings().first()
+        row = self._db.row(ctx, f"""
+            SELECT {_VER_COLS} FROM capability.skill_versions WHERE skill_id = :sid AND version_sha256 = :ver
+        """, sid=skill_id, ver=version_sha256)
         return _to_version(row) if row else None
 
     def find_version_by_slug(self, ctx: TenantContext, slug: str, version_sha256: str) -> tuple[SkillRecord, SkillVersionRecord] | None:
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name, "
-                    "       s.description, s.license, s.compatibility, s.allowed_tools, s.metadata, "
-                    "       s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at, "
-                    "       v.version_sha256, v.source_type, v.source_ref, v.archive_object_key, "
-                    "       v.size_bytes, v.file_list, v.frontmatter, v.created_at AS v_created_at "
-                    "FROM capability.skills s "
-                    "JOIN capability.skill_versions v ON v.skill_id = s.skill_id "
-                    "WHERE s.slug = :slug AND v.version_sha256 = :ver "
-                    "ORDER BY (s.scope = 'personal') DESC LIMIT 1"
-                ),
-                {"slug": slug, "ver": version_sha256},
-            ).mappings().first()
+        row = self._db.row(ctx, """
+            SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name,        s.description, s.license, s.compatibility, s.allowed_tools, s.metadata,        s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at,        v.version_sha256, v.source_type, v.source_ref, v.archive_object_key,        v.size_bytes, v.file_list, v.frontmatter, v.created_at AS v_created_at
+            FROM capability.skills s
+            JOIN capability.skill_versions v ON v.skill_id = s.skill_id
+            WHERE s.slug = :slug AND v.version_sha256 = :ver
+            ORDER BY (s.scope = 'personal') DESC LIMIT 1
+        """,
+            slug=slug,
+            ver=version_sha256,
+        )
         if row is None:
             return None
         skill = _to_skill(row)
@@ -309,14 +230,9 @@ class PostgresSkillRepository:
         return skill, ver
 
     def list_versions(self, ctx: TenantContext, skill_id: str) -> list[SkillVersionRecord]:
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    f"SELECT {_VER_COLS} FROM capability.skill_versions "
-                    "WHERE skill_id = :sid ORDER BY created_at DESC"
-                ),
-                {"sid": skill_id},
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_VER_COLS} FROM capability.skill_versions WHERE skill_id = :sid ORDER BY created_at DESC
+        """, sid=skill_id)
         return [_to_version(r) for r in rows]
 
     def update_skill(
@@ -335,14 +251,12 @@ class PostgresSkillRepository:
         if active_version is not None:
             sets.append("active_version = :ver")
             params["ver"] = active_version
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    f"UPDATE capability.skills SET {', '.join(sets)} "
-                    f"WHERE skill_id = :sid AND deleted_at IS NULL RETURNING {_SKILL_COLS}"
-                ),
-                params,
-            ).mappings().first()
+        row = self._db.row(ctx, f"""
+            UPDATE capability.skills
+            SET {', '.join(sets)}
+            WHERE skill_id = :sid AND deleted_at IS NULL
+            RETURNING {_SKILL_COLS}
+        """, **params)
         return _to_skill(row) if row else None
 
     def soft_delete(self, ctx: TenantContext, skill_id: str) -> bool:
@@ -364,18 +278,12 @@ class PostgresSkillRepository:
         *,
         pinned_version: str | None = None,
     ) -> dict[str, Any]:
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(
-                    """
-                    INSERT INTO capability.project_skills (project_id, skill_id, tenant_id, pinned_version)
-                    VALUES (:pid, :sid, :tid, :pver)
-                    ON CONFLICT (project_id, skill_id) DO UPDATE SET pinned_version = EXCLUDED.pinned_version
-                    RETURNING project_id, skill_id, pinned_version, created_at
-                    """
-                ),
-                {"pid": project_id, "sid": skill_id, "tid": ctx.tenant_id, "pver": pinned_version},
-            ).mappings().one()
+        row = self._db.required_row(ctx, """
+            INSERT INTO capability.project_skills (project_id, skill_id, tenant_id, pinned_version)
+            VALUES (:pid, :sid, :tid, :pver)
+            ON CONFLICT (project_id, skill_id) DO UPDATE SET pinned_version = EXCLUDED.pinned_version
+            RETURNING project_id, skill_id, pinned_version, created_at
+        """, pid=project_id, sid=skill_id, tid=ctx.tenant_id, pver=pinned_version)
         return dict(row)
 
     def unbind_project_skill(self, ctx: TenantContext, project_id: str, skill_id: str) -> bool:
@@ -387,18 +295,13 @@ class PostgresSkillRepository:
             return int(res.rowcount or 0) > 0
 
     def list_project_skills(self, ctx: TenantContext, project_id: str) -> list[tuple[SkillRecord, str | None]]:
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name, "
-                    "       s.description, s.license, s.compatibility, s.allowed_tools, s.metadata, "
-                    "       s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at, "
-                    "       ps.pinned_version "
-                    "FROM capability.project_skills ps "
-                    "JOIN capability.skills s ON s.skill_id = ps.skill_id "
-                    "WHERE ps.project_id = :pid AND s.deleted_at IS NULL "
-                    "ORDER BY ps.created_at ASC"
-                ),
-                {"pid": project_id},
-            ).mappings().all()
+        rows = self._db.rows(ctx, """
+            SELECT s.skill_id, s.tenant_id, s.owner_principal_id, s.scope, s.project_id, s.slug, s.name,        s.description, s.license, s.compatibility, s.allowed_tools, s.metadata,        s.active_version, s.enabled, s.deleted_at, s.created_at, s.updated_at,        ps.pinned_version
+            FROM capability.project_skills ps
+            JOIN capability.skills s ON s.skill_id = ps.skill_id
+            WHERE ps.project_id = :pid AND s.deleted_at IS NULL
+            ORDER BY ps.created_at ASC
+        """,
+            pid=project_id,
+        )
         return [(_to_skill(r), r["pinned_version"]) for r in rows]

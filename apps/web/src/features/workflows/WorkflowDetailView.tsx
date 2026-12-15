@@ -1,5 +1,6 @@
 "use client";
 
+import { workflowQueries } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -67,8 +68,6 @@ export function WorkflowDetailView({
   initialRunId = null,
   initialPrompt = null,
   onConsumeInitialPrompt,
-  isPinned,
-  onTogglePin,
   onBackToList,
   onSelectCitation,
   onFocusChange,
@@ -144,11 +143,7 @@ export function WorkflowDetailView({
 
     error: wfErrObj,
     refetch: refetchWorkflow,
-  } = useQuery({
-    queryKey: ["workflow", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).get(workflowId),
-    retry: false,
-  });
+  } = useQuery(workflowQueries(session, workflowId).detail);
 
   // Ensure a dedicated, group-isolated conversation for this workflow workspace
   useEffect(() => {
@@ -213,7 +208,7 @@ export function WorkflowDetailView({
   }, [onWorkflowChanged, queryClient, session.tenantId, workflowId]);
 
   const subscribeToRun = useCallback(
-    (runId: string, targetBranchId: string, targetConvId: string) => {
+    (runId: string, targetBranchId: string) => {
       if (streamRef.current?.runId === runId && !streamRef.current.ctrl.signal.aborted) return;
       streamRef.current?.ctrl.abort();
       const ctrl = new AbortController();
@@ -294,7 +289,7 @@ export function WorkflowDetailView({
             pendingInteraction: latest.pending_interaction,
           }));
           if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING"].includes(latest.status)) {
-            subscribeToRun(latest.run_id, branchId, conversationId);
+            subscribeToRun(latest.run_id, branchId);
           }
         }
       })
@@ -389,7 +384,7 @@ export function WorkflowDetailView({
         setWfAttachments([]);
         void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
         beginRun(branchId, run.run_id);
-        subscribeToRun(run.run_id, branchId, conversationId);
+        subscribeToRun(run.run_id, branchId);
       } catch (err) {
         setSendError(err instanceof Error ? err.message : "发送失败，请重试");
       } finally {
@@ -437,7 +432,7 @@ export function WorkflowDetailView({
       await submitHumanInput(session, activeRunId, values, secrets);
       patchRun(branchId, activeRunId, () => ({ activeRunStatus: "RUNNING", pendingInteraction: null }));
       setInteractionReceipt("已提交补充信息");
-      subscribeToRun(activeRunId, branchId, conversationId);
+      subscribeToRun(activeRunId, branchId);
     } catch {
       setInteractionError("提交失败，请重试");
     } finally {

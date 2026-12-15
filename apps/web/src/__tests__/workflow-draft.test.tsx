@@ -35,3 +35,21 @@ it("retains the failed draft for explicit retry", async () => {
   expect(result.current.error).toBeNull();
   expect(save).toHaveBeenCalledTimes(2);
 });
+
+it("saves a newer edit even if the superseded request fails", async () => {
+  let reject!: (error: Error) => void;
+  const save = vi.fn(async () => {}).mockImplementationOnce(
+    () => new Promise<void>((_, fail) => { reject = fail; }),
+  );
+  const { result, rerender } = renderHook(value => useWorkflowAutosave(value, save), { initialProps: draft });
+  let pending!: Promise<boolean>;
+  await act(async () => { pending = result.current.flush(); });
+  rerender({ ...draft, name: "B" });
+  await act(async () => {
+    reject(new Error("obsolete draft"));
+    await pending;
+  });
+  expect(save.mock.calls).toHaveLength(2);
+  expect(save).toHaveBeenLastCalledWith({ ...draft, name: "B" });
+  expect(result.current.error).toBeNull();
+});

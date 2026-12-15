@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import mimetypes
 import uuid
 from pathlib import Path
 
-from packages.platform_core.application.file_service import LibraryFileService, snapshot_workspace_files_hashes
+from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.domain.conversations import Artifact, ArtifactVersion
 from packages.platform_core.domain.identity import ResourceNotFoundError
 from packages.platform_core.domain.ports import (
@@ -48,20 +47,19 @@ class ArtifactService:
         run_id: str,
         sandbox_workspace_root: Path,
         baseline_hashes: dict[str, str],
+        current_hashes: dict[str, str],
     ) -> list[tuple[Artifact, ArtifactVersion]]:
         """Detect new or modified files in `<workspace>/files/` and persist versioned Artifacts."""
-        current_hashes = snapshot_workspace_files_hashes(sandbox_workspace_root)
         captured: list[tuple[Artifact, ArtifactVersion]] = []
         for rel_path, digest in current_hashes.items():
             if baseline_hashes.get(rel_path) == digest:
                 continue
-            full_path = sandbox_workspace_root / rel_path
-            if not full_path.is_file():
-                continue
-            raw_bytes = full_path.read_bytes()
+            raw_bytes = self._files.workspace.read(
+                sandbox_workspace_root, rel_path, digest, limit=self._files.max_upload_bytes,
+            )
             if not raw_bytes:
                 continue
-            filename = full_path.name
+            filename = Path(rel_path).name
             guessed_ct, _ = mimetypes.guess_type(filename)
             content_type = guessed_ct or "application/octet-stream"
 
@@ -106,7 +104,7 @@ class ArtifactService:
                 version_number=1,
                 file_id=stored_file.file_id,
                 size_bytes=len(raw_bytes),
-                sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                sha256=stored_file.sha256,
                 object_key=stored_file.object_key,
                 preview_object_key=preview_key,
                 preview_content_type=preview_ct,

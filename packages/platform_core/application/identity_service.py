@@ -8,13 +8,14 @@ from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
     Principal,
+    ResourceNotFoundError,
 )
 from packages.platform_core.domain.ports import (
     PrincipalRepository,
     TenantRepository,
     TokenVerifierPort,
 )
-from packages.platform_core.domain.tenancy import Membership, TenantContext
+from packages.platform_core.domain.tenancy import MembershipSpace, TenantContext
 
 
 class IdentityService:
@@ -54,8 +55,16 @@ class IdentityService:
         )
         return self._principals.upsert_principal(principal)
 
-    def list_memberships(self, principal: Principal) -> list[Membership]:
-        return self._tenants.list_memberships_for_principal(principal.principal_id)
+    def list_spaces(self, principal: Principal) -> list[MembershipSpace]:
+        return self._tenants.list_spaces(principal.principal_id)
+
+    def rename(self, principal: Principal, display_name: str) -> Principal:
+        if not display_name.strip():
+            raise ValueError("display_name cannot be blank")
+        updated = self._principals.rename(principal.principal_id, display_name.strip())
+        if updated is None:
+            raise ResourceNotFoundError("User not found")
+        return updated
 
     def resolve_tenant_context(self, principal: Principal, requested_tenant_id: str) -> TenantContext:
         """Verify membership server-side before returning TenantContext. Never trust client headers."""

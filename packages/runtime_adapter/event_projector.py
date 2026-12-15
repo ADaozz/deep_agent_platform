@@ -22,6 +22,13 @@ from packages.contracts.runtime import (
     RunEventSink,
     RuntimeScope,
 )
+from packages.platform_core.domain.run_trace import extract_run_telemetry, merge_search_sources, project_run_trace
+from packages.platform_core.domain.search_sources import file_source_refs
+
+__all__ = [
+    "SCHEMA_VERSION", "PresentationProjector", "approval_risk_level", "approval_summary",
+    "extract_run_telemetry", "map_run_result_status", "project_run_trace",
+]
 
 SCHEMA_VERSION = "1.0"
 
@@ -373,44 +380,13 @@ def _parse_json_candidate(candidate: Any) -> Any:
 
 def _extract_file_search_sources(*candidates: Any) -> list[dict[str, Any]]:
     """Extract sanitized file source references from knowledge search output (never raw scores/logs)."""
-    sources: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
     for candidate in candidates:
         parsed = _parse_json_candidate(candidate)
-        if not isinstance(parsed, Mapping):
-            continue
-        evidence = parsed.get("evidence")
-        if not isinstance(evidence, list):
-            continue
-        for idx, item in enumerate(evidence):
-            if not isinstance(item, Mapping):
-                continue
-            file_id = str(item.get("file_id") or "").strip()
-            filename = str(item.get("filename") or item.get("title") or "").strip()
-            if not filename and not file_id:
-                continue
-            location = str(item.get("location") or "").strip()
-            dedup_key = (file_id or filename, location)
-            if dedup_key in seen:
-                continue
-            seen.add(dedup_key)
-            snippet_raw = str(item.get("text") or item.get("snippet") or "").strip()
-            sources.append(
-                {
-                    "id": f"file:{file_id or filename}:{location or idx}",
-                    "kind": "file",
-                    "title": filename or file_id,
-                    "file_id": file_id or None,
-                    "version_id": str(item.get("version_id") or "").strip() or None,
-                    "location": location or None,
-                    "snippet": snippet_raw[:160] if snippet_raw else None,
-                }
-            )
-            if len(sources) >= 20:
-                break
-        if sources:
-            break
-    return sources
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("evidence"), list):
+            refs = file_source_refs(parsed["evidence"])
+            if refs:
+                return refs
+    return []
 
 
 def _extract_web_search_sources(*candidates: Any) -> list[dict[str, Any]]:
@@ -456,23 +432,6 @@ def _extract_web_search_sources(*candidates: Any) -> list[dict[str, Any]]:
         if sources:
             break
     return sources
-
-
-def _merge_search_sources(
-    existing: Sequence[Mapping[str, Any]],
-    incoming: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in (*existing, *incoming):
-        sid = str(item.get("id") or "")
-        if not sid or sid in seen:
-            continue
-        seen.add(sid)
-        merged.append(dict(item))
-        if len(merged) >= 20:
-            break
-    return merged
 
 
 def _knowledge_evidence_count(result: Any, content: Any = None) -> int | None:
@@ -1190,7 +1149,7 @@ class PresentationProjector:
                     if search_kind == "file"
                     else _extract_web_search_sources(artifact, result, getattr(event, "content", None))
                 )
-                merged = _merge_search_sources(existing, extracted)
+                merged = merge_search_sources(existing, extracted)
                 self._active_search_sources[search_kind] = merged
                 evidence_count = (
                     len(merged)
@@ -1412,257 +1371,3 @@ class PresentationProjector:
         if usage_payload is not None:
             completed_payload["usage"] = usage_payload
         return self._emit(PresentationEventType.RUN_COMPLETED, completed_payload)
-
-
-def extract_run_telemetry(events: Sequence[PresentationEvent]) -> tuple[dict[str, int] | None, int | None]:
-    """Extract persisted token usage and duration_ms from RunCompleted PresentationEvent."""
-    for evt in reversed(events):
-        if evt.event_type is PresentationEventType.RUN_COMPLETED:
-            raw_usage = evt.payload.get("usage")
-            usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else None
-            raw_dur = evt.payload.get("duration_ms")
-            duration_ms = int(raw_dur) if isinstance(raw_dur, (int, float)) else None
-            return usage, duration_ms
-    return None, None
-
-
-def project_run_trace(
-    events: Sequence[PresentationEvent],
-    *,
-    is_active: bool = False,
-) -> list[dict[str, Any]]:
-    """Build chronological Level-1 trace items (steps + collapsible thinking rounds) from PresentationEvents."""
-    items: list[dict[str, Any]] = []
-    thinking_by_round: dict[int, dict[str, Any]] = {}
-    first_ts_by_key: dict[tuple[str, str], Any] = {}
-
-    def _compute_fallback_ms(key: tuple[str, str], evt: PresentationEvent) -> int | None:
-        raw_dur = evt.payload.get("duration_ms")
-        if isinstance(raw_dur, (int, float)) and raw_dur >= 0:
-            return int(raw_dur)
-        start_ts = first_ts_by_key.get(key)
-        if start_ts is not None and evt.timestamp is not None:
-            delta_ms = int(max(0.0, (evt.timestamp - start_ts).total_seconds() * 1000))
-            if delta_ms > 0:
-                return delta_ms
-        return None
-
-    for evt in events:
-        if evt.event_type is PresentationEventType.THINKING_DELTA:
-            round_num = int(evt.payload.get("round") or 1)
-            text = str(evt.payload.get("text") or "")
-            did_reset = bool(evt.payload.get("reset", False))
-            done = bool(evt.payload.get("done", False))
-            tkey = ("thinking", str(round_num))
-            entry = thinking_by_round.get(round_num)
-            if entry is None:
-                if not text and not did_reset:
-                    continue
-                first_ts_by_key[tkey] = evt.timestamp
-                entry = {
-                    "kind": "thinking",
-                    "round": round_num,
-                    "sequence": evt.sequence,
-                    "text": "",
-                    "active": True,
-                }
-                thinking_by_round[round_num] = entry
-                items.append(entry)
-            if did_reset:
-                entry["text"] = ""
-            if text:
-                entry["text"] += text
-                entry["active"] = True
-            if done:
-                entry["active"] = False
-                dur = _compute_fallback_ms(tkey, evt)
-                if dur is not None:
-                    entry["duration_ms"] = dur
-            continue
-
-        if evt.event_type is PresentationEventType.ACTIVITY_SUMMARY_UPDATED:
-            summary = str(evt.payload.get("summary") or "").strip()
-            if not summary:
-                continue
-            phase = str(evt.payload.get("phase") or "")
-            step_active = bool(evt.payload.get("active", False))
-            search_id = str(evt.payload.get("search_id") or "").strip()
-            if search_id:
-                skey = ("search", search_id)
-                first_ts_by_key.setdefault(skey, evt.timestamp)
-                search_kind = str(evt.payload.get("search_kind") or "file")
-                status = str(evt.payload.get("status") or ("searching" if step_active else "done"))
-                raw_refs = evt.payload.get("source_refs")
-                incoming_refs = [dict(r) for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
-                source_count = int(evt.payload.get("source_count") or len(incoming_refs))
-                dur = _compute_fallback_ms(skey, evt) if not step_active else None
-                existing_idx = next(
-                    (i for i, prev in enumerate(items) if prev.get("kind") == "search" and prev.get("search_id") == search_id),
-                    -1,
-                )
-                if existing_idx != -1:
-                    prev = items[existing_idx]
-                    merged_refs = _merge_search_sources(prev.get("source_refs") or [], incoming_refs)
-                    prev["summary"] = summary
-                    prev["status"] = status
-                    prev["active"] = step_active
-                    prev["source_refs"] = merged_refs
-                    prev["source_count"] = max(source_count, len(merged_refs))
-                    if dur is not None:
-                        prev["duration_ms"] = dur
-                else:
-                    s_entry: dict[str, Any] = {
-                        "kind": "search",
-                        "sequence": evt.sequence,
-                        "search_id": search_id,
-                        "search_kind": search_kind,
-                        "status": status,
-                        "summary": summary,
-                        "phase": phase or "searching",
-                        "source_refs": incoming_refs,
-                        "source_count": max(source_count, len(incoming_refs)),
-                        "active": step_active,
-                    }
-                    if dur is not None:
-                        s_entry["duration_ms"] = dur
-                    items.append(s_entry)
-                continue
-            step_id = str(evt.payload.get("step_id") or "").strip()
-            # Upgrade legacy search summaries (persisted before search_id existed) into unified search capsules.
-            if not step_id and phase == "searching":
-                legacy_kind = "web" if "网页" in summary else "file"
-                legacy_status = (
-                    "searching"
-                    if step_active
-                    else ("error" if "未成功" in summary else ("cancelled" if "取消" in summary else "done"))
-                )
-                count_match = re.search(r"\d+", summary)
-                parsed_count = int(count_match.group(0)) if count_match else 0
-                if (
-                    items
-                    and items[-1].get("kind") == "search"
-                    and items[-1].get("search_kind") == legacy_kind
-                    and str(items[-1].get("search_id") or "").startswith("legacy_srch_")
-                ):
-                    prev = items[-1]
-                    prev_count = int(prev.get("source_count") or 0)
-                    prev["source_count"] = max(prev_count, parsed_count)
-                    prev["active"] = step_active
-                    prev["status"] = legacy_status
-                    # Preserve positive-hit summary when a parallel call in the same batch returned 0 hits.
-                    if step_active:
-                        if prev_count == 0:
-                            prev["summary"] = summary
-                    elif parsed_count > 0 or prev_count == 0:
-                        prev["summary"] = summary
-                    if not step_active:
-                        dur = _compute_fallback_ms(("search", str(prev["search_id"])), evt)
-                        if dur is not None:
-                            prev["duration_ms"] = dur
-                else:
-                    legacy_sid = f"legacy_srch_{legacy_kind}_{evt.sequence}"
-                    first_ts_by_key[("search", legacy_sid)] = evt.timestamp
-                    items.append(
-                        {
-                            "kind": "search",
-                            "sequence": evt.sequence,
-                            "search_id": legacy_sid,
-                            "search_kind": legacy_kind,
-                            "status": legacy_status,
-                            "summary": summary,
-                            "phase": "searching",
-                            "source_refs": [],
-                            "source_count": parsed_count,
-                            "active": step_active,
-                        }
-                    )
-                continue
-            raw_diffs = evt.payload.get("file_diffs")
-            file_diffs = [dict(d) for d in raw_diffs if isinstance(d, Mapping)] if isinstance(raw_diffs, list) else None
-            raw_cmds = evt.payload.get("commands")
-            commands = [dict(c) for c in raw_cmds if isinstance(c, Mapping)] if isinstance(raw_cmds, list) else None
-            tool_name = str(evt.payload.get("tool_name") or "").strip() or None
-
-            if step_id:
-                stkey = ("step", step_id)
-                first_ts_by_key.setdefault(stkey, evt.timestamp)
-                dur = _compute_fallback_ms(stkey, evt) if not step_active else None
-                existing_idx = next(
-                    (i for i, prev in enumerate(items) if prev.get("kind") == "step" and prev.get("step_id") == step_id),
-                    -1,
-                )
-                if existing_idx != -1:
-                    prev = items[existing_idx]
-                    prev["summary"] = summary
-                    prev["phase"] = phase or prev.get("phase", "")
-                    prev["active"] = step_active
-                    if file_diffs is not None:
-                        prev["file_diffs"] = file_diffs
-                    if commands is not None:
-                        prev["commands"] = commands
-                    if dur is not None:
-                        prev["duration_ms"] = dur
-                    continue
-                entry: dict[str, Any] = {
-                    "kind": "step",
-                    "step_id": step_id,
-                    "sequence": evt.sequence,
-                    "summary": summary,
-                    "phase": phase,
-                    "active": step_active,
-                }
-                if tool_name:
-                    entry["tool_name"] = tool_name
-                if file_diffs:
-                    entry["file_diffs"] = file_diffs
-                if commands:
-                    entry["commands"] = commands
-                if dur is not None:
-                    entry["duration_ms"] = dur
-                items.append(entry)
-                continue
-
-            if not step_active:
-                replaced = False
-                for prev in reversed(items):
-                    if prev["kind"] == "step" and not prev.get("step_id") and prev["phase"] == phase and prev["active"]:
-                        prev["summary"] = summary
-                        prev["active"] = False
-                        if file_diffs:
-                            prev["file_diffs"] = file_diffs
-                        if commands:
-                            prev["commands"] = commands
-                        dur = _compute_fallback_ms(("legacy_step", str(prev["sequence"])), evt)
-                        if dur is not None:
-                            prev["duration_ms"] = dur
-                        replaced = True
-                        break
-                if replaced:
-                    continue
-            if items and items[-1]["kind"] == "step" and not items[-1].get("step_id") and items[-1]["summary"] == summary:
-                items[-1]["active"] = step_active
-                continue
-            first_ts_by_key[("legacy_step", str(evt.sequence))] = evt.timestamp
-            legacy_entry: dict[str, Any] = {
-                "kind": "step",
-                "sequence": evt.sequence,
-                "summary": summary,
-                "phase": phase,
-                "active": step_active,
-            }
-            if file_diffs:
-                legacy_entry["file_diffs"] = file_diffs
-            if commands:
-                legacy_entry["commands"] = commands
-            items.append(legacy_entry)
-
-    filtered: list[dict[str, Any]] = []
-    for item in items:
-        if item["kind"] == "thinking" and not str(item["text"]).strip():
-            continue
-        if not is_active:
-            item["active"] = False
-            if item["kind"] == "search" and item.get("status") == "searching":
-                item["status"] = "done"
-        filtered.append(item)
-    return filtered

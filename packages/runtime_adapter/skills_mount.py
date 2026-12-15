@@ -8,7 +8,8 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import Iterable, Sequence
 from io import BufferedRandom
 from pathlib import Path
 
@@ -44,22 +45,28 @@ def _validate_skill_tree(source_dir: Path) -> Path:
     return resolved_root
 
 
-def skill_version(source_dir: Path) -> str:
-    """Fingerprint a trusted package independently of its host location and timestamps."""
-    root = _validate_skill_tree(source_dir)
+def skill_digest(entries: Iterable[tuple[Path, int, bytes | None]]) -> str:
+    """Stable version for the same relative paths, modes and content, on disk or in an archive."""
     digest = hashlib.sha256()
-    for entry in sorted(root.rglob("*")):
-        name = entry.relative_to(root).as_posix().encode()
+    for relative, mode, checksum in sorted(entries, key=lambda entry: entry[0]):
+        name = relative.as_posix().encode()
         digest.update(len(name).to_bytes(8, "big"))
         digest.update(name)
-        digest.update((entry.stat().st_mode & 0o777).to_bytes(2, "big"))
-        if entry.is_dir():
-            digest.update(b"D")
-        else:
-            digest.update(b"F")
-            with entry.open("rb") as stream:
-                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        digest.update((mode & 0o777).to_bytes(2, "big"))
+        digest.update(b"D" if checksum is None else b"F" + checksum)
     return "sha256:" + digest.hexdigest()
+
+
+def skill_version(source_dir: Path) -> str:
+    root = _validate_skill_tree(source_dir)
+    entries = []
+    for entry in root.rglob("*"):
+        checksum = None
+        if entry.is_file():
+            with entry.open("rb") as stream:
+                checksum = hashlib.file_digest(stream, "sha256").digest()
+        entries.append((entry.relative_to(root), entry.stat().st_mode, checksum))
+    return skill_digest(entries)
 
 
 def snapshot_lock_path(snapshot_dir: Path) -> Path:
@@ -127,3 +134,41 @@ class SkillSnapshotMaterializer:
         except BaseException:
             shutil.rmtree(run_dir)
             raise
+
+
+def cleanup_stale_snapshots(runtime_data_dir: Path, *, max_age_seconds: float = 3600.0) -> int:
+    """Remove orphaned per-run read-only skill snapshot temp directories older than max_age_seconds.
+
+    Never deletes a snapshot currently locked by an active ScopedAgentRunner (OS-level flock).
+    """
+    snap_dir = runtime_data_dir / "skill_snapshots"
+    if not snap_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for child in snap_dir.iterdir():
+        if not child.is_dir() or not child.name.startswith("run-"):
+            continue
+        lock_file = snapshot_lock_path(child)
+        try:
+            age = now - child.stat().st_mtime
+            if age < max_age_seconds:
+                continue
+            with lock_file.open("a+b") as handle:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # Active runner holds this snapshot lock; never delete.
+                    continue
+                try:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed += 1
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            try:
+                os.unlink(lock_file)
+            except OSError:
+                pass
+        except OSError:
+            continue
+    return removed

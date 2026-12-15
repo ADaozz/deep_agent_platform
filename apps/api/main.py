@@ -11,19 +11,33 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from apps.api.composition import PlatformContainer, build_container
-from apps.api.routers.capabilities import router as capabilities_router
-from apps.api.routers.groups import router as groups_router
-from apps.api.routers.knowledge import router as knowledge_router
-from apps.api.routers.memory import router as memory_router
-from apps.api.routers.v1 import router as v1_router
-from apps.api.routers.v1_agent import dev_router
-from apps.api.routers.v1_agent import router as v1_agent_router
-from apps.api.routers.workflows import router as workflows_router
+from apps.api.routers import (
+    accounts,
+    attention,
+    connectors,
+    conversations,
+    credentials,
+    development,
+    files,
+    governance,
+    groups,
+    knowledge,
+    memory,
+    model_configs,
+    projects,
+    resource_links,
+    run_events,
+    runs,
+    skills,
+    tenants,
+    workflows,
+)
 from packages.platform_core.application.quota_service import QuotaExceededError
-from packages.platform_core.domain.conversations import RunConflictError
+from packages.platform_core.application.resource_link_service import UnsupportedLinkType
 from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
+    ResourceConflictError,
     ResourceNotFoundError,
 )
 
@@ -57,39 +71,31 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
             allow_headers=["*"],
         )
 
-    @app.exception_handler(AuthenticationError)
-    async def _auth_error(_req: Request, exc: AuthenticationError) -> JSONResponse:
-        return JSONResponse(status_code=401, content={"detail": str(exc)})
+    def error_response(status: int):
+        async def respond(_req: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse(status_code=status, content={"detail": str(exc)})
+        return respond
 
-    @app.exception_handler(AuthorizationError)
-    async def _authz_error(_req: Request, exc: AuthorizationError) -> JSONResponse:
-        return JSONResponse(status_code=403, content={"detail": str(exc)})
+    for error, code in (
+        (UnsupportedLinkType, 400), (AuthenticationError, 401), (AuthorizationError, 403),
+        (ResourceNotFoundError, 404), (ResourceConflictError, 409), (ValueError, 422), (QuotaExceededError, 429),
+    ):
+        app.add_exception_handler(error, error_response(code))
 
-    @app.exception_handler(ResourceNotFoundError)
-    async def _not_found(_req: Request, exc: ResourceNotFoundError) -> JSONResponse:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
-
-    @app.exception_handler(RunConflictError)
-    async def _conflict(_req: Request, exc: RunConflictError) -> JSONResponse:
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(QuotaExceededError)
-    async def _quota_exceeded(_req: Request, exc: QuotaExceededError) -> JSONResponse:
-        return JSONResponse(status_code=429, content={"detail": str(exc)})
-
-    @app.exception_handler(ValueError)
-    async def _value_error(_req: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse(status_code=422, content={"detail": str(exc)})
-
-    app.include_router(v1_router)
-    app.include_router(capabilities_router)
-    app.include_router(knowledge_router)
-    app.include_router(memory_router)
-    app.include_router(v1_agent_router)
-    app.include_router(workflows_router)
-    app.include_router(groups_router)
+    for tag, modules in (
+        ("v1", (accounts, tenants, governance, projects, credentials, resource_links)),
+        ("capabilities", (model_configs, skills, connectors)),
+    ):
+        for module in modules:
+            app.include_router(module.router, prefix="/api/v1", tags=[tag])
+    app.include_router(knowledge.router)
+    app.include_router(memory.router)
+    for module in (run_events, attention, files, conversations, runs):
+        app.include_router(module.router, prefix="/api/v1", tags=["v1-agent"])
+    app.include_router(workflows.router)
+    app.include_router(groups.router)
     if resolved_container.settings.dev_token_enabled:
-        app.include_router(dev_router)
+        app.include_router(development.router, prefix="/api/v1", tags=["development"])
     return app
 
 

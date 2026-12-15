@@ -32,11 +32,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-export const ACTIVE_TASK_STATUSES: ReadonlySet<GroupTaskStatus> = new Set([
-  "RUNNING",
-  "WAITING_APPROVAL",
-  "WAITING_INPUT",
-]);
+import { ACTIVE_TASK_STATUSES, groupKeys } from "./groupFeed";
 
 const STATUS_META: Record<
   GroupTaskStatus,
@@ -278,7 +274,7 @@ export function GroupActivityPanel({
     : false;
 
   const { data: traceDetail, isLoading: traceLoading } = useQuery<GroupTaskTraceDetail>({
-    queryKey: ["group-task-trace", session.tenantId, groupId, selectedTaskId],
+    queryKey: [...groupKeys(session, groupId).trace, selectedTaskId],
     queryFn: () => groupsApi(session).taskTrace(groupId, selectedTaskId!),
     enabled: Boolean(selectedTaskId),
     refetchInterval: selectedIsActive ? 2000 : false,

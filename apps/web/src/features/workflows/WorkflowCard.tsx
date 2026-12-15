@@ -1,5 +1,6 @@
 "use client";
 
+import { workflowQueries } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -112,23 +113,19 @@ export function WorkflowCard({
   const [notice, setNotice] = useState<string | null>(null);
 
   const { data: workflow, isLoading, isError } = useQuery({
-    queryKey: ["workflow", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).get(workflowId),
+    ...workflowQueries(session, workflowId).detail,
     staleTime: 10_000,
-    retry: false,
   });
 
   const { data: runs = [] } = useQuery({
-    queryKey: ["workflow-runs", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).listRuns(workflowId, 3),
+    ...workflowQueries(session, workflowId).runs(3),
     enabled: Boolean(workflow),
     staleTime: 5_000,
   });
 
   const { data: schedules = [] } = useQuery({
-    queryKey: ["workflow-schedules", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).listSchedules(workflowId),
-    enabled: Boolean(workflow),
+    ...workflowQueries(session, workflowId).schedules,
+    enabled: Boolean(workflow && !workflow.schedules),
     staleTime: 15_000,
   });
 
@@ -178,7 +175,7 @@ export function WorkflowCard({
   const visibleNodes = nodes.slice(0, 5);
   const overflowCount = Math.max(0, nodes.length - visibleNodes.length);
   const latestRun = runs[0];
-  const activeSchedule = schedules.find((s) => s.status === "active");
+  const activeSchedule = (workflow.schedules ?? schedules).find((s) => s.status === "active");
   const statusInfo = latestRun ? workflowStatusMeta(latestRun.status) : null;
 
   const refresh = () => {

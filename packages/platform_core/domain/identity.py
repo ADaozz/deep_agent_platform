@@ -14,6 +14,10 @@ class AuthorizationError(PermissionError):
     """Raised when an authenticated principal lacks permission for a resource or action."""
 
 
+class ResourceConflictError(RuntimeError):
+    """A concurrent state change prevented a requested mutation."""
+
+
 class ResourceNotFoundError(LookupError):
     """Raised when a requested resource does not exist within the caller's authorized scope."""
 

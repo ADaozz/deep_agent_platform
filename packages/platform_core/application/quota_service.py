@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.tenancy import TenantContext
 
@@ -69,20 +68,10 @@ class QuotaService:
             else current.daily_connector_calls,
         )
         saved = self._repo.upsert_policy(ctx, updated)
-        if self._audits is not None:
-            self._audits.append(
-                ctx,
-                AuditEvent(
-                    audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                    tenant_id=ctx.tenant_id,
-                    principal_id=ctx.principal_id,
-                    action="quota.update",
-                    resource_type="quota",
-                    resource_id=principal_id or ctx.tenant_id,
-                    outcome=AuditOutcome.ALLOW,
-                    metadata={"max_active_runs": saved.max_active_runs, "max_workflow_concurrency": saved.max_workflow_concurrency},
-                ),
-            )
+        audit(
+            self._audits, ctx, "quota.update", "quota", principal_id or ctx.tenant_id,
+            metadata={"max_active_runs": saved.max_active_runs, "max_workflow_concurrency": saved.max_workflow_concurrency},
+        )
         return saved
 
     def enforce(self, ctx: TenantContext, resource: str, *, additional_bytes: int = 0) -> None:

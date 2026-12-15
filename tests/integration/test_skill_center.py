@@ -57,7 +57,8 @@ def test_agentskills_spec_validation() -> None:
 
 
 def test_skill_center_upload_zip_git_immutable_versions_sandbox_and_runtime(tmp_path: Path) -> None:
-    container = build_container(PlatformSettings(knowledge_model_id=None))
+    settings = PlatformSettings(knowledge_model_id=None)
+    container = build_container(settings)
     dispatched: list[dict[str, str]] = []
     container.agent_run_service._dispatch = lambda ref: dispatched.append(ref)
     app = create_app(container=container)
@@ -124,7 +125,7 @@ def test_skill_center_upload_zip_git_immutable_versions_sandbox_and_runtime(tmp_
 
             # Wipe local cache to prove historical v1 reloads cleanly from immutable S3 archive
             owner_ctx = container.identity_service.worker_context(owner_me["principal_id"], org_id)
-            cache_dir = container.skill_service._cache_root / org_id / skill_id
+            cache_dir = Path(settings.runtime_data_dir) / "skill_cache" / org_id / skill_id
             shutil.rmtree(cache_dir, ignore_errors=True)
             pins_v1 = container.skill_service.materialize_pinned_skills(owner_ctx, {slug_personal: v1_sha})
             assert len(pins_v1) == 1

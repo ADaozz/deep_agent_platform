@@ -3,6 +3,7 @@ lightweight message reactions (human + agent), real-time event sync, and quoted 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -96,9 +97,12 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         received_events: list[dict] = []
         sub_gen = container.event_bus.subscribe_run(tenant_id, f"group:{group_id}", poll_timeout=0.3)
 
-        def _listen() -> None:
+        ready = threading.Event()
+
+        async def _listen() -> None:
             deadline = time.monotonic() + 3.0
-            for raw in sub_gen:
+            async for raw in sub_gen:
+                ready.set()
                 if raw is not None:
                     received_events.append(json.loads(raw))
                     if len(received_events) >= 3:
@@ -106,9 +110,9 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
                 if time.monotonic() > deadline:
                     break
 
-        t = threading.Thread(target=_listen, daemon=True)
+        t = threading.Thread(target=lambda: asyncio.run(_listen()), daemon=True)
         t.start()
-        time.sleep(0.25)
+        assert ready.wait(timeout=2.0)
 
         # Human adds 👍
         rx1 = client.post(

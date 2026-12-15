@@ -8,19 +8,18 @@ Enforces strict separation between:
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Iterable
 
-from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
+from packages.platform_core.application.audit import audit
 from packages.platform_core.application.tenancy_service import TenancyService
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
-from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.scope import (
     ProjectPermission,
     ResourceAction,
     ResourceLink,
+    ResourceLinkRepository,
     ResourceScope,
     ResourceType,
     ScopeType,
@@ -28,7 +27,10 @@ from packages.platform_core.domain.scope import (
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 
 _DISALLOWED_LINK_ACTIONS = frozenset({ResourceAction.REVEAL, ResourceAction.MANAGE, ResourceAction.SHARE})
-_NON_LINKABLE_TYPES = frozenset({ResourceType.CONVERSATION})
+
+
+class UnsupportedLinkType(ValueError):
+    """The requested resource has no sharing contract."""
 
 
 class ResourceLinkService:
@@ -37,7 +39,7 @@ class ResourceLinkService:
     def __init__(
         self,
         *,
-        repo: PostgresResourceLinkRepository,
+        repo: ResourceLinkRepository,
         tenancy: TenancyService,
         audits: AuditRepository | None = None,
     ) -> None:
@@ -45,29 +47,6 @@ class ResourceLinkService:
         self._tenancy = tenancy
         self._audits = audits
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        *,
-        action: str,
-        link_id: str,
-        metadata: dict[str, object] | None = None,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="resource_link",
-                resource_id=link_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata=metadata or {},
-            ),
-        )
 
     @staticmethod
     def _validate_actions(actions: Iterable[ResourceAction]) -> frozenset[ResourceAction]:
@@ -77,6 +56,23 @@ class ResourceLinkService:
             names = ", ".join(sorted(a.value for a in forbidden))
             raise AuthorizationError(f"Resource link cannot delegate privileged actions: {names}")
         return action_set
+
+    def source_scope(self, ctx: TenantContext, kind: ResourceType, resource_id: str) -> ResourceScope:
+        if kind in (ResourceType.CONVERSATION, ResourceType.MODEL_CONFIG):
+            raise UnsupportedLinkType(f"Unsupported resource_type for linking: {kind.value}")
+        source = self._repo.get_source(ctx, kind, resource_id)
+        if source is None:
+            raise ResourceNotFoundError(f"{kind.value} '{resource_id}' not found")
+        if source.browser_session:
+            raise AuthorizationError(f"Personal browser session {kind.value}s cannot be shared or linked to projects")
+        return source.scope
+
+    def _require_target(self, ctx: TenantContext, project_id: str) -> None:
+        project = self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        AuthorizationResolver.require_project_permission(
+            ctx, project_tenant_id=project.tenant_id, membership=self._tenancy.get_project_member(ctx, project_id),
+            permission=ProjectPermission.MANAGE_RESOURCES,
+        )
 
     def _authorize_source_share_and_ceiling(
         self,
@@ -122,43 +118,15 @@ class ResourceLinkService:
         *,
         resource_type: ResourceType,
         resource_id: str,
-        source_scope: ResourceScope,
         target_project_id: str,
         granted_actions: Iterable[ResourceAction] = (),
         pinned_version: str | None = None,
     ) -> ResourceLink:
-        """Create or update a multi-project resource reference link.
-
-        Caller MUST:
-        1. Be allowed to share/reference the source resource (owner/project admin/org admin;
-           org public resources may also be referenced by target project admins for DISCOVER/READ/USE).
-        2. Hold ProjectPermission.MANAGE_RESOURCES on target_project_id.
-        3. Never link personal conversations or personal credentials into shared projects.
-        """
-        if resource_type in _NON_LINKABLE_TYPES:
-            raise AuthorizationError(f"Resource type '{resource_type.value}' cannot be linked across projects")
-        if source_scope.tenant_id != ctx.tenant_id:
-            raise AuthorizationError("Cross-tenant resource linking is prohibited")
-        if source_scope.scope_type is ScopeType.PERSONAL and resource_type is ResourceType.CREDENTIAL:
-            raise AuthorizationError("Personal credentials cannot be linked or auto-shared to projects")
+        clean_actions = self._validate_actions(granted_actions)
+        self._require_target(ctx, target_project_id)
+        source_scope = self.source_scope(ctx, resource_type, resource_id)
         if source_scope.scope_type is ScopeType.PROJECT and source_scope.project_id == target_project_id:
             raise ValueError("Resource already belongs directly to the target project")
-
-        clean_actions = self._validate_actions(granted_actions)
-
-        # Target project check: caller must be project_owner or project_admin on target_project_id
-        target_proj = self._tenancy.require_project_access(
-            ctx, target_project_id, minimum_role=ProjectRole.PROJECT_ADMIN
-        )
-        target_member = self._tenancy.get_project_member(ctx, target_proj.project_id, ctx.principal_id)
-        AuthorizationResolver.require_project_permission(
-            ctx,
-            project_tenant_id=target_proj.tenant_id,
-            membership=target_member,
-            permission=ProjectPermission.MANAGE_RESOURCES,
-        )
-
-        # Source resource check & grantable ceiling
         self._authorize_source_share_and_ceiling(
             ctx,
             resource_type=resource_type,
@@ -175,10 +143,8 @@ class ResourceLinkService:
             pinned_version=pinned_version.strip() if pinned_version and pinned_version.strip() else None,
             source_project_id=source_scope.project_id if source_scope.scope_type is ScopeType.PROJECT else None,
         )
-        self._audit(
-            ctx,
-            action="resource_link.upsert",
-            link_id=saved.link_id,
+        audit(
+            self._audits, ctx, "resource_link.upsert", "resource_link", saved.link_id,
             metadata={
                 "resource_type": resource_type.value,
                 "resource_id": resource_id,
@@ -218,53 +184,36 @@ class ResourceLinkService:
         ctx: TenantContext,
         link_id: str,
         *,
-        source_scope: ResourceScope | None = None,
         granted_actions: Iterable[ResourceAction] | None = None,
         pinned_version: str | None = None,
         update_pinned_version: bool = False,
     ) -> ResourceLink:
-        existing = self._repo.get_link(ctx, link_id)
-        if existing is None or not existing.is_active:
-            raise ResourceNotFoundError(f"Resource link '{link_id}' not found")
-        target_proj = self._tenancy.require_project_access(
-            ctx, existing.target_project_id, minimum_role=ProjectRole.PROJECT_ADMIN
-        )
-        target_member = self._tenancy.get_project_member(ctx, target_proj.project_id, ctx.principal_id)
-        AuthorizationResolver.require_project_permission(
-            ctx,
-            project_tenant_id=target_proj.tenant_id,
-            membership=target_member,
-            permission=ProjectPermission.MANAGE_RESOURCES,
-        )
+        existing = self.get_link(ctx, link_id)
+        self._require_target(ctx, existing.target_project_id)
         clean_actions = self._validate_actions(granted_actions) if granted_actions is not None else None
-        if clean_actions is not None:
-            added_actions = clean_actions - existing.granted_actions
-            if added_actions:
-                # CRITICAL INVARIANT: Target project admins can NEVER unilaterally widen granted actions.
-                # Any widening MUST re-verify server-resolved source_scope SHARE authority & grantable ceiling!
-                if source_scope is None:
-                    raise AuthorizationError(
-                        "Widening granted actions on a resource link requires verified source SHARE permission"
-                    )
-                self._authorize_source_share_and_ceiling(
-                    ctx,
-                    resource_type=existing.resource_type,
-                    source_scope=source_scope,
-                    desired_actions=clean_actions,
-                )
+        if clean_actions and clean_actions - existing.granted_actions:
+            try:
+                source_scope = self.source_scope(ctx, existing.resource_type, existing.resource_id)
+            except ResourceNotFoundError as exc:
+                raise AuthorizationError(
+                    "Cannot widen permissions on a source resource you are not authorized to share"
+                ) from exc
+            self._authorize_source_share_and_ceiling(
+                ctx, resource_type=existing.resource_type, source_scope=source_scope, desired_actions=clean_actions,
+            )
         updated = self._repo.update_link(
             ctx,
             link_id,
+            expected_update=existing.updated_at,
             granted_actions=clean_actions,
             pinned_version=pinned_version.strip() if pinned_version and pinned_version.strip() else None,
             update_pinned_version=update_pinned_version,
         )
         if updated is None:
-            raise ResourceNotFoundError(f"Resource link '{link_id}' not found")
-        self._audit(
-            ctx,
-            action="resource_link.update",
-            link_id=link_id,
+            self.get_link(ctx, link_id)  # Missing or revoked links still produce a not-found response.
+            raise ResourceConflictError("Resource link changed during update")
+        audit(
+            self._audits, ctx, "resource_link.update", "resource_link", link_id,
             metadata={
                 "previous_actions": sorted(a.value for a in existing.granted_actions),
                 "granted_actions": sorted(a.value for a in updated.granted_actions),
@@ -273,54 +222,32 @@ class ResourceLinkService:
         )
         return updated
 
-    def revoke_link(
-        self,
-        ctx: TenantContext,
-        link_id: str,
-        *,
-        source_scope: ResourceScope | None = None,
-    ) -> bool:
+    def revoke_link(self, ctx: TenantContext, link_id: str) -> bool:
         existing = self._repo.get_link(ctx, link_id)
         if existing is None or not existing.is_active:
             return False
-        authorized = False
         try:
-            self._tenancy.require_project_access(
-                ctx, existing.target_project_id, minimum_role=ProjectRole.PROJECT_ADMIN
-            )
-            authorized = True
+            self._tenancy.require_project_access(ctx, existing.target_project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         except (AuthorizationError, ResourceNotFoundError):
-            authorized = False
-        if not authorized and source_scope is not None:
-            source_pm = (
-                self._tenancy.get_project_member(ctx, source_scope.project_id, ctx.principal_id)
-                if source_scope.scope_type is ScopeType.PROJECT and source_scope.project_id
-                else None
-            )
-            try:
-                AuthorizationResolver.authorize_resource_action(
-                    ctx,
-                    resource_scope=source_scope,
-                    resource_type=existing.resource_type,
-                    action=ResourceAction.SHARE,
-                    project_membership=source_pm,
-                )
-                authorized = True
-            except AuthorizationError:
-                authorized = False
-        if not authorized and existing.source_project_id:
-            try:
-                self._tenancy.require_project_access(
-                    ctx, existing.source_project_id, minimum_role=ProjectRole.PROJECT_ADMIN
-                )
-                authorized = True
-            except (AuthorizationError, ResourceNotFoundError):
-                authorized = False
-        if not authorized:
-            raise AuthorizationError(
-                "Revoking a resource link requires target project admin or source resource SHARE permission"
-            )
+            self._require_source_revocation(ctx, existing)
         revoked = self._repo.revoke_link(ctx, link_id)
         if revoked:
-            self._audit(ctx, action="resource_link.revoke", link_id=link_id)
+            audit(self._audits, ctx, "resource_link.revoke", "resource_link", link_id)
         return revoked
+
+    def _require_source_revocation(self, ctx: TenantContext, link: ResourceLink) -> None:
+        try:
+            source = self.source_scope(ctx, link.resource_type, link.resource_id)
+            member = self._tenancy.get_project_member(ctx, source.project_id) if source.project_id else None
+            AuthorizationResolver.authorize_resource_action(
+                ctx, resource_scope=source, resource_type=link.resource_type,
+                action=ResourceAction.SHARE, project_membership=member,
+            )
+        except (AuthorizationError, ResourceNotFoundError, UnsupportedLinkType):
+            # The original source project can clean up a link after the resource has disappeared.
+            if link.source_project_id:
+                self._tenancy.require_project_access(ctx, link.source_project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+                return
+            raise AuthorizationError(
+                "Revoking a resource link requires target project admin or source resource SHARE permission"
+            ) from None

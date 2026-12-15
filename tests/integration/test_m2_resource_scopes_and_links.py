@@ -8,25 +8,16 @@ import pytest
 
 from apps.api.settings import PlatformSettings
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
-from packages.platform_core.adapters.postgres.connectors import (
-    ConnectorAuthMode,
-    ConnectorAuthType,
-    ConnectorScope,
-    ConnectorTransport,
-    PostgresConnectorRepository,
-)
+from packages.platform_core.adapters.postgres.audit import PostgresAuditRepository
+from packages.platform_core.adapters.postgres.connectors import PostgresConnectorRepository
+from packages.platform_core.adapters.postgres.credentials import PostgresCredentialRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.identity import PostgresPrincipalRepository
 from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
 from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
-from packages.platform_core.adapters.postgres.repositories import (
-    PostgresAuditRepository,
-    PostgresCredentialRepository,
-    PostgresPrincipalRepository,
-    PostgresProjectRepository,
-    PostgresTenantRepository,
-    PostgresWorkspaceRepository,
-)
+from packages.platform_core.adapters.postgres.projects import PostgresProjectRepository, PostgresWorkspaceRepository
 from packages.platform_core.adapters.postgres.resource_links import PostgresResourceLinkRepository
+from packages.platform_core.adapters.postgres.tenants import PostgresTenantRepository
 from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowRepository
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.knowledge_service import KnowledgeService
@@ -35,9 +26,15 @@ from packages.platform_core.application.resource_link_service import ResourceLin
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
 from packages.platform_core.application.workflow_service import WorkflowService
+from packages.platform_core.domain.connectors import (
+    ConnectorAuthMode,
+    ConnectorAuthType,
+    ConnectorScope,
+    ConnectorTransport,
+)
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, Principal
-from packages.platform_core.domain.scope import ResourceAction, ResourceScope, ResourceType
+from packages.platform_core.domain.scope import ResourceAction, ResourceType
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, TenantRole
 
 
@@ -190,7 +187,6 @@ def test_m2_project_credentials_connectors_knowledge_workflows_and_multi_project
                 ctx_lisi,
                 resource_type=ResourceType.CREDENTIAL,
                 resource_id=pcred.credential_id,
-                source_scope=ResourceScope.personal(tenant.tenant_id, lisi.principal_id),
                 target_project_id=proj_b.project_id,
                 granted_actions=[ResourceAction.USE],
             )
@@ -225,14 +221,17 @@ def test_m2_project_credentials_connectors_knowledge_workflows_and_multi_project
             ctx_lisi,
             resource_type=ResourceType.CONNECTOR,
             resource_id=cinst_dev.installation_id,
-            source_scope=ResourceScope.project(tenant.tenant_id, proj_a.project_id),
             target_project_id=proj_b.project_id,
             granted_actions=[ResourceAction.DISCOVER],
         )
         assert connectors.authorize_runtime(ctx_wang, cinst_dev.installation_id, project_id=proj_b.project_id) is None
 
-        # Upgrade link to grant USE -> NOW Wang (owner of Project B) CAN use Project A's dev connector inside Project B!
-        links.update_link(ctx_wang, lk_conn.link_id, granted_actions=[ResourceAction.DISCOVER, ResourceAction.USE])
+        # Only someone with SHARE at the source and management rights at the target may widen the grant.
+        actions = [ResourceAction.DISCOVER, ResourceAction.USE]
+        with pytest.raises(AuthorizationError):
+            links.update_link(ctx_wang, lk_conn.link_id, granted_actions=actions)
+        assert links.get_link(ctx_wang, lk_conn.link_id).granted_actions == {ResourceAction.DISCOVER}
+        links.update_link(ctx_lisi, lk_conn.link_id, granted_actions=actions)
         assert connectors.authorize_runtime(ctx_wang, cinst_dev.installation_id, project_id=proj_b.project_id) is not None
 
         # Prod connector is blocked by org policy blocked_connector_targets
@@ -280,7 +279,6 @@ def test_m2_project_credentials_connectors_knowledge_workflows_and_multi_project
             ctx_lisi,
             resource_type=ResourceType.KNOWLEDGE_SPACE,
             resource_id=spc_a["space_id"],
-            source_scope=ResourceScope.project(tenant.tenant_id, proj_a.project_id),
             target_project_id=proj_b.project_id,
             granted_actions=[ResourceAction.READ, ResourceAction.USE],
         )
@@ -307,7 +305,6 @@ def test_m2_project_credentials_connectors_knowledge_workflows_and_multi_project
             ctx_lisi,
             resource_type=ResourceType.WORKFLOW,
             resource_id=wf_a.workflow_id,
-            source_scope=ResourceScope.project(tenant.tenant_id, proj_a.project_id),
             target_project_id=proj_b.project_id,
             granted_actions=[ResourceAction.READ, ResourceAction.USE],
         )

@@ -12,17 +12,17 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from typing import BinaryIO
 
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
+from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.conversations import FileAttachmentRef, StoredFile
-from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.ports import (
     AuditRepository,
     FileRepository,
     ObjectStoragePort,
-    WorkspaceRepository,
+    WorkspaceFilesPort,
 )
-from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext, Workspace, WorkspaceKind
+from packages.platform_core.domain.tenancy import ProjectRole, TenantContext, WorkspaceKind
 
 DEFAULT_UPLOAD_MIB = 512
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-\u4e00-\u9fff ]+", re.UNICODE)
@@ -46,22 +46,17 @@ class LibraryFileService:
         *,
         files: FileRepository,
         storage: ObjectStoragePort,
-        workspaces: WorkspaceRepository,
+        tenancy: TenancyService,
+        workspace: WorkspaceFilesPort,
         audits: AuditRepository,
         upload_limit_mib: int = DEFAULT_UPLOAD_MIB,
     ) -> None:
         self.max_upload_bytes = upload_limit_mib * 1024**2
+        self.workspace = workspace
         self._files = files
         self._storage = storage
-        self._workspaces = workspaces
+        self._tenancy = tenancy
         self._audits = audits
-
-    def _check_workspace(self, ctx: TenantContext, workspace_id: str, *, write: bool) -> Workspace:
-        ws = self._workspaces.get_workspace(ctx, workspace_id)
-        if ws is None:
-            raise ResourceNotFoundError(f"Workspace '{workspace_id}' not found")
-        authorize_workspace_access(ctx, ws, write=write)
-        return ws
 
     def upload_file(
         self,
@@ -75,11 +70,11 @@ class LibraryFileService:
         authorized_project_write: bool = False,
     ) -> StoredFile:
         if authorized_project_write and source in {"artifact", "knowledge"}:
-            workspace = self._check_workspace(ctx, workspace_id, write=False)
+            workspace = self._tenancy.get_workspace(ctx, workspace_id, write=False)
             if workspace.kind is WorkspaceKind.PERSONAL and workspace.owner_principal_id != ctx.principal_id:
                 raise AuthorizationError("Cannot write into another user's personal workspace")
         else:
-            workspace = self._check_workspace(ctx, workspace_id, write=True)
+            workspace = self._tenancy.get_workspace(ctx, workspace_id, write=True)
             if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and not ctx.is_org_admin_or_owner:
                 raise AuthorizationError("Private knowledge requires a personal workspace")
         if isinstance(data, bytes):
@@ -119,18 +114,9 @@ class LibraryFileService:
             source=source,
         )
         created = self._files.create_file(ctx, record)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="library.upload",
-                resource_type="file",
-                resource_id=created.file_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata={"filename": safe_name, "size_bytes": size, "source": source},
-            ),
+        audit(
+            self._audits, ctx, "library.upload", "file", created.file_id,
+            metadata={"filename": safe_name, "size_bytes": size, "source": source},
         )
         return created
 
@@ -143,19 +129,35 @@ class LibraryFileService:
         limit: int = 100,
     ) -> list[StoredFile]:
         if workspace_id is not None:
-            self._check_workspace(ctx, workspace_id, write=False)
+            self._tenancy.get_workspace(ctx, workspace_id, write=False)
         return self._files.list_files(ctx, workspace_id=workspace_id, query=query, limit=limit)
 
     def list_project_file_ids(self, ctx: TenantContext, project_id: str, *, limit: int = 30) -> list[str]:
-        if hasattr(self._files, "list_project_file_ids"):
-            return self._files.list_project_file_ids(ctx, project_id, limit=limit)
-        return []
+        return self._files.list_project_file_ids(ctx, project_id, limit=limit)
+
+    def list_project_files(self, ctx: TenantContext, project_id: str) -> list[StoredFile]:
+        self._tenancy.require_project_access(ctx, project_id)
+        return self._files.list_project_files(ctx, project_id)
+
+    def set_project_file(self, ctx: TenantContext, project_id: str, file_id: str, *, attach: bool) -> bool:
+        """Return whether an old project lost access and its derived memories need revocation."""
+        self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+        if not attach:
+            return self._files.change_project(ctx, file_id, project_id, None)
+        previous = self.get_file(ctx, file_id).project_id
+        if previous == project_id:
+            return False
+        if previous:
+            self._tenancy.require_project_access(ctx, previous, minimum_role=ProjectRole.EDITOR)
+        if not self._files.change_project(ctx, file_id, previous, project_id):
+            raise ResourceConflictError("File changed during project assignment")
+        return previous is not None
 
     def get_file(self, ctx: TenantContext, file_id: str) -> StoredFile:
         item = self._files.get_file(ctx, file_id)
         if item is None or item.status != "ready":
             raise ResourceNotFoundError(f"File '{file_id}' not found")
-        self._check_workspace(ctx, item.workspace_id, write=False)
+        self._tenancy.get_workspace(ctx, item.workspace_id, write=False)
         return item
 
     @contextmanager
@@ -176,100 +178,43 @@ class LibraryFileService:
 
     def delete_file(self, ctx: TenantContext, file_id: str) -> None:
         item = self.get_file(ctx, file_id)
-        self._check_workspace(ctx, item.workspace_id, write=True)
-        if item.owner_principal_id != ctx.principal_id:
-            self._check_workspace(ctx, item.workspace_id, write=True)
+        self._tenancy.get_workspace(ctx, item.workspace_id, write=True)
         self._storage.delete_object(item.object_key)
         self._files.mark_deleted(ctx, item.file_id)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="library.delete",
-                resource_type="file",
-                resource_id=item.file_id,
-                outcome=AuditOutcome.ALLOW,
-            ),
-        )
+        audit(self._audits, ctx, "library.delete", "file", item.file_id)
 
-    def restore_snapshot(self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str]) -> None:
-        """Restore into a new, unpublished branch only. Never read another branch's live workspace."""
-        for relative, file_id in snapshot.items():
-            path = Path(relative)
-            if not path.is_relative_to("files") or ".." in path.parts or len(path.parts) < 2:
-                raise ValueError("Invalid file snapshot")
-            item, data = self.download_file(ctx, file_id)
-            if hashlib.sha256(data).hexdigest() != item.sha256:
-                raise ValueError("File version mismatch")
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as output:
-                output.write(data)
+    def _verified(self, ctx: TenantContext, file_id: str) -> tuple[StoredFile, bytes]:
+        item, data = self.download_file(ctx, file_id)
+        if hashlib.sha256(data).hexdigest() != item.sha256:
+            raise ValueError("File version mismatch")
+        return item, data
 
-    def apply_snapshot(self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str]) -> None:
-        """Apply a converged file snapshot to an existing branch workspace (overwriting changed files safely)."""
-        validated: list[tuple[Path, bytes]] = []
-        for relative, file_id in snapshot.items():
-            path = Path(relative)
-            if not path.is_relative_to("files") or ".." in path.parts or len(path.parts) < 2:
-                raise ValueError("Invalid file snapshot")
-            item, data = self.download_file(ctx, file_id)
-            if hashlib.sha256(data).hexdigest() != item.sha256:
-                raise ValueError("File version mismatch")
-            validated.append((path, data))
-        for path, data in validated:
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+    def apply_snapshot(
+        self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str], *, exclusive: bool = False,
+    ) -> None:
+        entries = ((path, self._verified(ctx, fid)[1]) for path, fid in snapshot.items())
+        self.workspace.write(root, entries, exclusive=exclusive)
 
     def materialize_attachments_to_workspace(
-        self,
-        ctx: TenantContext,
-        *,
-        workspace_id: str,
-        attachment_ids: Sequence[str],
-        sandbox_workspace_root: Path,
-    ) -> tuple[tuple[FileAttachmentRef, ...], dict[str, str]]:
-        """Copy attached files into `<sandbox_workspace_root>/files/` for immediate Agent access."""
-        files_dir = sandbox_workspace_root / "files"
-        if files_dir.is_symlink():
-            raise ValueError("Invalid workspace files directory")
-        files_dir.mkdir(parents=True, exist_ok=True)
+        self, ctx: TenantContext, *, workspace_id: str, attachment_ids: Sequence[str], sandbox_workspace_root: Path,
+    ) -> tuple[tuple[FileAttachmentRef, ...], set[str]]:
+        """Keep each attachment distinct. download_file checks access to the source workspace."""
         refs: list[FileAttachmentRef] = []
-        for fid in attachment_ids:
-            item, data = self.download_file(ctx, fid)
-            if item.workspace_id != workspace_id:
-                # Ensure cross-workspace personal files cannot be pulled into another workspace silently.
-                ws = self._workspaces.get_workspace(ctx, item.workspace_id)
-                if ws is None:
-                    raise AuthorizationError("Unauthorized attachment workspace")
-                authorize_workspace_access(ctx, ws, write=False)
-            dest = files_dir / item.filename
-            if dest.is_symlink():
-                raise ValueError("Invalid attachment destination")
-            dest.write_bytes(data)
-            refs.append(
-                FileAttachmentRef(
-                    file_id=item.file_id,
-                    filename=item.filename,
-                    content_type=item.content_type,
-                    size_bytes=item.size_bytes,
-                )
-            )
-        baseline_hashes = snapshot_workspace_files_hashes(sandbox_workspace_root)
-        return tuple(refs), baseline_hashes
+        names: set[str] = set()
 
+        def entries():
+            for fid in dict.fromkeys(attachment_ids):
+                item, data = self._verified(ctx, fid)
+                filename = item.filename
+                index = 1
+                while filename in names:
+                    index += 1
+                    path = Path(item.filename)
+                    filename = f"{path.stem} ({index}){path.suffix}"
+                names.add(filename)
+                refs.append(FileAttachmentRef(item.file_id, filename, item.content_type, item.size_bytes))
+                yield f"files/{filename}", data
 
-def snapshot_workspace_files_hashes(sandbox_workspace_root: Path) -> dict[str, str]:
-    """Compute relative-path -> sha256 snapshot of all regular files under `<workspace>/files/`."""
-    files_dir = sandbox_workspace_root / "files"
-    if files_dir.is_symlink() or not files_dir.is_dir():
-        return {}
-    result: dict[str, str] = {}
-    for p in sorted(files_dir.rglob("*")):
-        if p.is_file() and not p.is_symlink():
-            rel = p.relative_to(sandbox_workspace_root).as_posix()
-            result[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return result
+        if attachment_ids:
+            self.workspace.write(sandbox_workspace_root, entries())
+        return tuple(refs), self.workspace.paths(sandbox_workspace_root)

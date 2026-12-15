@@ -16,6 +16,14 @@ def parse_document(filename, stream):
     suffix = Path(filename).suffix.lower()
     if suffix not in FORMATS:
         raise ValueError("Unsupported document")
+    yield from _parse_child(suffix, stream)
+
+
+def spreadsheet_preview(stream):
+    return list(_parse_child("spreadsheet", stream))
+
+
+def _parse_child(suffix, stream):
     with subprocess.Popen(
         [sys.executable, "-I", __file__, suffix],
         stdin=stream,
@@ -33,13 +41,35 @@ def parse_document(filename, stream):
                 child.kill()
 
 
+def _sheets(stream):
+    from openpyxl import load_workbook
+
+    book = load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+    try:
+        for sheet in book.worksheets[:20]:
+            rows = sheet.iter_rows(max_row=min(sheet.max_row or 500, 500),
+                                   max_col=min(sheet.max_column or 40, 40), values_only=True)
+            yield {"name": sheet.title, "rows": [["" if v is None else str(v) for v in row] for row in rows]}
+    finally:
+        book.close()
+
+
 def _blocks(suffix, stream):
     size = os.fstat(stream.fileno()).st_size
-    if suffix in {".docx", ".pptx", ".xlsx"}:
+    if suffix in {".docx", ".pptx", ".xlsx", "spreadsheet"}:
         with ZipFile(stream) as archive:
             if sum(entry.file_size for entry in archive.infolist()) > min(2 * 1024**3, max(128 * 1024**2, size * 100)):
                 raise ValueError("Expanded document too large")
         stream.seek(0)
+    if suffix == "spreadsheet":
+        total = 0
+        for sheet in _sheets(stream):
+            data = json.dumps(sheet, ensure_ascii=False)
+            total += len(data.encode())
+            if total > 32 * 1024**2:
+                raise ValueError("Spreadsheet preview exceeds the limit")
+            print(data)
+        return
     if suffix == ".docx":
         from docx import Document
 

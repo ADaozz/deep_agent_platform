@@ -11,8 +11,7 @@ import pytest
 from websockets.sync.server import serve as ws_serve
 
 from apps.api.composition import build_container
-from apps.api.routers.v1 import _resolve_trusted_resource_scope
-from packages.platform_core.adapters.postgres.connectors import (
+from packages.platform_core.domain.connectors import (
     ConnectorAuthType,
     ConnectorScope,
     ConnectorTransport,
@@ -248,8 +247,8 @@ def test_m5_chrome_cdp_and_import_personal_only_redacted_closed_loop() -> None:
                 permissions=frozenset({CredentialPermission.USE}),
             )
         with pytest.raises(AuthorizationError):
-            _resolve_trusted_resource_scope(
-                ctx_member, container, ResourceType.CONNECTOR, summary.installation_id
+            container.resource_link_service.source_scope(
+                ctx_member, ResourceType.CONNECTOR, summary.installation_id
             )
 
         # 5. Org Owner CANNOT access or execute Member's personal browser session or connector

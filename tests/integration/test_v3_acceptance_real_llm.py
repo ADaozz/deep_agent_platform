@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
-from packages.platform_core.adapters.postgres.phase2_repositories import PostgresRunRepository
+from packages.platform_core.adapters.postgres.runs import PostgresRunRepository
 from tests.integration.test_connector_center_and_dynamic_mcp import _RealFastMCPServer
 from tests.integration.test_knowledge import login
 

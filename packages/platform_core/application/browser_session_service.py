@@ -47,15 +47,16 @@ import httpx
 from agent.redaction import SecretRef, redact_diagnostic_text, replace_known_secrets
 from websockets.sync.client import connect as ws_connect
 
-from packages.platform_core.adapters.postgres.connectors import (
+from packages.platform_core.application.audit import audit
+from packages.platform_core.application.vault_service import CredentialVaultService
+from packages.platform_core.domain.audit import AuditOutcome
+from packages.platform_core.domain.connectors import (
     ConnectionStatus,
     ConnectorAuthMode,
     ConnectorAuthType,
     ConnectorScope,
     ConnectorTransport,
 )
-from packages.platform_core.application.vault_service import CredentialVaultService
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url
@@ -386,29 +387,6 @@ class BrowserSessionService:
     def set_connector_service(self, connector_service: Any) -> None:
         self._connector_service = connector_service
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        action: str,
-        resource_id: str,
-        outcome: AuditOutcome = AuditOutcome.ALLOW,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="browser_session",
-                resource_id=resource_id,
-                outcome=outcome,
-                metadata=dict(metadata or {}),
-            ),
-        )
 
     @staticmethod
     def _compute_earliest_expiry(cookies: Sequence[Mapping[str, Any]]) -> str | None:
@@ -495,10 +473,8 @@ class BrowserSessionService:
             installation_id = inst.installation_id
 
         cookie_names = tuple(dict.fromkeys(str(c["name"]) for c in cookies))
-        self._audit(
-            ctx,
-            action=f"browser_session.{source}",
-            resource_id=cred.credential_id,
+        audit(
+            self._audits, ctx, f"browser_session.{source}", "browser_session", cred.credential_id,
             metadata={
                 "allowed_domains": list(allowed_domains),
                 "cookie_count": len(cookies),
@@ -664,12 +640,10 @@ class BrowserSessionService:
         is_https = parsed.scheme == "https"
 
         if not host_matches_allowed_domains(target_host, allowed_domains):
-            self._audit(
-                ctx,
-                action="browser_session.request.denied_domain",
-                resource_id=credential_id,
-                outcome=AuditOutcome.DENY,
+            audit(
+                self._audits, ctx, "browser_session.request.denied_domain", "browser_session", credential_id,
                 metadata={"target_host": target_host, "allowed_domains": list(allowed_domains)},
+                outcome=AuditOutcome.DENY,
             )
             raise AuthorizationError(
                 f"Target host '{target_host}' is outside browser session allowed_domains {list(allowed_domains)}"
@@ -738,12 +712,10 @@ class BrowserSessionService:
                 self._connector_service.mark_connection_status(
                     ctx, connection_id, status=ConnectionStatus.EXPIRED
                 )
-            self._audit(
-                ctx,
-                action="browser_session.request.expired",
-                resource_id=credential_id,
-                outcome=AuditOutcome.DENY,
+            audit(
+                self._audits, ctx, "browser_session.request.expired", "browser_session", credential_id,
                 metadata={"target_host": target_host, "status_code": resp.status_code},
+                outcome=AuditOutcome.DENY,
             )
             return {
                 "ok": False,
@@ -761,10 +733,8 @@ class BrowserSessionService:
             for k, v in resp.headers.items()
             if k.lower() not in {"set-cookie"}
         }
-        self._audit(
-            ctx,
-            action="browser_session.request",
-            resource_id=credential_id,
+        audit(
+            self._audits, ctx, "browser_session.request", "browser_session", credential_id,
             metadata={"method": clean_method, "target_host": target_host, "status_code": resp.status_code},
         )
         return {

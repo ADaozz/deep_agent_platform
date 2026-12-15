@@ -1,0 +1,75 @@
+"""The attention endpoint must only show actionable, currently accessible items."""
+
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+
+from tests.integration.test_event_replay import seed_run
+from tests.integration.test_workspace_lists import workspace
+
+pytestmark = pytest.mark.integration
+
+
+def conversation_run(client, db, ctx, ws):
+    conv = client.post("/api/v1/conversations", json={"workspace_id": ws}).raise_for_status().json()
+    return conv["conversation_id"], seed_run(db, ctx, conv["conversation_id"], 5)
+
+
+def test_dismiss_validates_actual_run_and_does_not_hide_future_failures():
+    with workspace() as (client, db, ctx, ws):
+        cid, rid = conversation_run(client, db, ctx, ws)
+        path = f"/api/v1/attention/run:{rid}/dismiss"
+        db.execute(ctx, "UPDATE runtime.runs SET status = 'WAITING_INPUT' WHERE run_id = :rid", rid=rid)
+        assert client.post(path).status_code == 404
+        assert client.post("/api/v1/attention/run:absent/dismiss").status_code == 404
+        assert client.get("/api/v1/attention").json()[0]["kind"] == "human_input"
+        db.execute(ctx, "UPDATE runtime.runs SET status = 'FAILED', error_message = 'hidden' WHERE run_id = :rid", rid=rid)
+        item, = client.get("/api/v1/attention").json()
+        assert item["conversation_id"] == cid and "hidden" not in str(item)
+        for _ in range(2):
+            assert client.post(path).status_code == 204
+            assert client.get("/api/v1/attention").json() == []
+
+
+def test_deleted_conversation_has_no_attention_entry_even_if_a_failed_run_remains():
+    with workspace() as (client, db, ctx, ws):
+        cid, rid = conversation_run(client, db, ctx, ws)
+        db.execute(ctx, "UPDATE runtime.runs SET status = 'FAILED' WHERE run_id = :rid", rid=rid)
+        assert client.get("/api/v1/attention").json()[0]["run_id"] == rid
+        db.execute(ctx, "UPDATE conversation.conversations SET status='deleted' WHERE conversation_id=:cid", cid=cid)
+        assert client.get("/api/v1/attention").json() == []
+
+
+def test_expired_connection_uses_the_persisted_connector_capability_key():
+    with workspace() as (client, db, ctx, ws):
+        _, rid = conversation_run(client, db, ctx, ws)
+        params = {"tid": ctx.tenant_id, "pid": ctx.principal_id, "rid": rid, "key": uuid4().hex}
+        with db.tenant_transaction(ctx) as conn:
+            conn.execute(text("""
+                INSERT INTO capability.connector_definitions
+                    (definition_id, tenant_id, owner_principal_id, scope, slug, display_name, transport)
+                VALUES (:key, :tid, :pid, 'personal', 'orders_api', '订单', 'streamable_http')
+            """), params)
+            conn.execute(text("""
+                INSERT INTO capability.connector_installations
+                    (installation_id, tenant_id, definition_id, owner_principal_id, scope)
+                VALUES (:key, :tid, :key, :pid, 'personal')
+            """), params)
+            conn.execute(text("""
+                INSERT INTO capability.connector_connections
+                    (connection_id, tenant_id, installation_id, principal_id, status)
+                VALUES (:key, :tid, :key, :pid, 'expired')
+            """), params)
+            conn.execute(text("""
+                UPDATE runtime.runs SET status = 'FAILED',
+                    connector_calls = jsonb_build_object('connector.' || :key, 1)
+                WHERE run_id = :rid
+            """), params)
+        items = client.get("/api/v1/attention").raise_for_status().json()
+        assert [item["installation_id"] for item in items if item["kind"] == "connector_auth"] == [params["key"]]
+        db.execute(ctx, """
+            UPDATE runtime.runs SET connector_calls = '{}', error_message = 'ordersXapi failed'
+            WHERE run_id = :rid
+        """, rid=rid)
+        assert all(item["kind"] != "connector_auth" for item in client.get("/api/v1/attention").json())

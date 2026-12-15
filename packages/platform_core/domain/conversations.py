@@ -9,9 +9,10 @@ from enum import StrEnum
 from typing import Any
 
 from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
+from packages.platform_core.domain.identity import ResourceConflictError
 
 
-class RunConflictError(RuntimeError):
+class RunConflictError(ResourceConflictError):
     """A competing run or command owns the requested branch state."""
 
 
@@ -55,6 +56,11 @@ class Conversation:
     status: str = "active"
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConversationSummary(Conversation):
+    has_messages: bool
 
 
 @dataclass(frozen=True)
@@ -151,6 +157,7 @@ class StoredFile:
     source: str = "upload"
     status: str = "ready"
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)

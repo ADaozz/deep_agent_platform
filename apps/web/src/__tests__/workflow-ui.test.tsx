@@ -482,3 +482,22 @@ describe("Workflow detail workspace", () => {
     expect(ultrawide.zoom).toBe(ADAPTIVE_FOCUS_MAX_ZOOM);
   });
 });
+
+it("does not reuse the previous principal's card, history, or schedules in the same tenant", async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const renderCard = (session: AuthSession) => (
+    <QueryClientProvider client={queryClient}>
+      <WorkflowCard session={session} workflowId={SAMPLE_WORKFLOW.workflow_id} onOpenCanvas={vi.fn()} />
+    </QueryClientProvider>
+  );
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+    Response.json(String(input).endsWith("/workflows/" + SAMPLE_WORKFLOW.workflow_id) ? SAMPLE_WORKFLOW : []));
+  const { rerender } = render(renderCard(SESSION));
+  await screen.findByText(SAMPLE_WORKFLOW.name);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  fetch.mockImplementation(async () => new Response("{}", { status: 404 }));
+  rerender(renderCard({ ...SESSION, principalId: "someone-else", token: "other" }));
+  expect(screen.queryByText(SAMPLE_WORKFLOW.name)).toBeNull();
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
+  expect(screen.queryByText(SAMPLE_WORKFLOW.name)).toBeNull();
+});

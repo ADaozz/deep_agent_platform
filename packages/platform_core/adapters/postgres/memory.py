@@ -9,7 +9,8 @@ from typing import Any
 
 from sqlalchemy import text
 
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.records import record
 from packages.platform_core.domain.identity import ResourceNotFoundError
 from packages.platform_core.domain.memory import MemoryItem, MemoryKind, MemoryScope, MemoryStatus
 from packages.platform_core.domain.tenancy import TenantContext
@@ -20,27 +21,13 @@ def _normalize_content(value: str) -> str:
 
 
 def _to_memory_item(row: Any) -> MemoryItem:
-    return MemoryItem(
-        memory_id=row["memory_id"],
-        tenant_id=row["tenant_id"],
-        principal_id=row["principal_id"],
+    return record(
+        MemoryItem, row,
         scope=MemoryScope(row["scope"]),
-        project_id=row["project_id"],
         kind=MemoryKind(row["kind"]),
-        memory_key=row["memory_key"],
-        content=row["content"],
-        version=int(row["version"]),
         status=MemoryStatus(row["status"]),
         confidence=float(row["confidence"]),
-        source_conversation_id=row["source_conversation_id"],
-        source_branch_id=row["source_branch_id"],
-        source_run_id=row["source_run_id"],
-        source_archive_id=row["source_archive_id"],
         source_file_ids=tuple(row["source_file_ids"] or ()),
-        supersedes_memory_id=row["supersedes_memory_id"],
-        expires_at=row["expires_at"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
     )
 
 
@@ -52,10 +39,7 @@ _SELECT_COLS = """
 """
 
 
-class PostgresMemoryRepository:
-    def __init__(self, db: PostgresDatabase) -> None:
-        self._db = db
-
+class PostgresMemoryRepository(PostgresRepository):
     @staticmethod
     def _insert_lineage(
         conn: Any,
@@ -212,11 +196,7 @@ class PostgresMemoryRepository:
         return _to_memory_item(row), outcome
 
     def get_memory(self, ctx: TenantContext, memory_id: str) -> MemoryItem | None:
-        with self._db.tenant_transaction(ctx) as conn:
-            row = conn.execute(
-                text(f"SELECT {_SELECT_COLS} FROM memory.items WHERE memory_id = :mid"),
-                {"mid": memory_id},
-            ).mappings().first()
+        row = self._db.row(ctx, f"SELECT {_SELECT_COLS} FROM memory.items WHERE memory_id = :mid", mid=memory_id)
         return _to_memory_item(row) if row else None
 
     def list_memories(
@@ -240,11 +220,9 @@ class PostgresMemoryRepository:
             clauses.append("project_id = :proj")
             params["proj"] = project_id
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(f"SELECT {_SELECT_COLS} FROM memory.items {where_sql} ORDER BY updated_at DESC LIMIT :lim"),
-                params,
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_SELECT_COLS} FROM memory.items {where_sql} ORDER BY updated_at DESC LIMIT :lim
+        """, **params)
         return [_to_memory_item(r) for r in rows]
 
     def list_active_candidates(
@@ -267,16 +245,12 @@ class PostgresMemoryRepository:
         if not scope_clauses:
             return []
         where_scope = " OR ".join(scope_clauses)
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    f"SELECT {_SELECT_COLS} FROM memory.items "
-                    "WHERE status = 'active' AND (expires_at IS NULL OR expires_at > NOW()) "
-                    f"  AND ({where_scope}) "
-                    "ORDER BY updated_at DESC LIMIT :lim"
-                ),
-                params,
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT {_SELECT_COLS}
+            FROM memory.items
+            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > NOW())   AND ({where_scope})
+            ORDER BY updated_at DESC LIMIT :lim
+        """, **params)
         return [_to_memory_item(r) for r in rows]
 
     def search_active_hybrid(
@@ -567,25 +541,15 @@ class PostgresMemoryRepository:
             return []
 
         where_scope = " OR ".join(scope_clauses)
-        with self._db.tenant_transaction(ctx) as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT m.node_id, m.conversation_id, m.branch_id, m.role, m.content, m.created_at, "
-                    "       c.title AS conversation_title, c.project_id "
-                    "FROM conversation.message_nodes m "
-                    "JOIN conversation.conversations c ON c.conversation_id = m.conversation_id "
-                    "WHERE c.owner_principal_id = :owner "
-                    "  AND c.status = 'active' "
-                    "  AND c.memory_global_read = true "
-                    "  AND m.role IN ('user', 'assistant') "
-                    "  AND m.conversation_id <> :excl_cid "
-                    f"  AND ({where_scope}) "
-                    "  AND m.content ILIKE ANY(CAST(:pats AS text[])) "
-                    "ORDER BY m.created_at DESC "
-                    "LIMIT :lim"
-                ),
-                params,
-            ).mappings().all()
+        rows = self._db.rows(ctx, f"""
+            SELECT m.node_id, m.conversation_id, m.branch_id, m.role, m.content, m.created_at,        c.title AS conversation_title, c.project_id
+            FROM conversation.message_nodes m
+            JOIN conversation.conversations c ON c.conversation_id = m.conversation_id
+            WHERE c.owner_principal_id = :owner   AND c.status = 'active'   AND c.memory_global_read = true   AND m.role IN ('user', 'assistant')   AND m.conversation_id <> :excl_cid   AND ({where_scope})   AND m.content ILIKE ANY(CAST(:pats AS text[]))
+            ORDER BY m.created_at DESC LIMIT :lim
+        """,
+            **params,
+        )
         return [dict(r) for r in rows]
 
     def propagate_revocation(

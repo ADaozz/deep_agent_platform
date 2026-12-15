@@ -19,20 +19,19 @@ import type {
   WorkflowDSL,
   WorkflowNodeRunItem,
   WorkflowNodeSpec,
-  WorkflowNodeType,
   WorkflowRunItem,
 } from "@/lib/api";
 import { nodeTypeIcon } from "./WorkflowCard";
 import {
   conditionBranchesOf,
+  incomingNodes,
   formatConditionPreview,
   formatDurationMs,
   formatNodeMetricSummary,
   formatTokenCount,
-  nodeInputBindings,
   nodeLabels,
-  nodeOutputConsumers,
-  nodeOutputFields,
+  NODE_ICON_TONES,
+  type WorkflowGraph,
   type StepLocation,
   type VariableBinding,
   type WorkflowHighlightSet,
@@ -43,23 +42,10 @@ import type { LocalizedNodeIssue } from "./workflowValidation";
 /** Decoupled hover-highlight context so hovering variables/branches never calls setRfNodes/setRfEdges. */
 export const WorkflowHighlightContext = createContext<WorkflowHighlightSet | null>(null);
 
-export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
-  input: "bg-sky-500 text-white",
-  file_parse: "bg-orange-500 text-white",
-  llm: "bg-indigo-500 text-white",
-  code: "bg-cyan-600 text-white",
-  knowledge: "bg-emerald-500 text-white",
-  tool: "bg-blue-500 text-white",
-  condition: "bg-violet-500 text-white",
-  parallel: "bg-cyan-500 text-white",
-  merge: "bg-purple-500 text-white",
-  human_review: "bg-amber-500 text-white",
-  output: "bg-teal-500 text-white",
-};
-
 export interface FlowNodeData extends Record<string, unknown> {
   spec: WorkflowNodeSpec;
   dsl: WorkflowDSL;
+  graph: WorkflowGraph;
   nodeRun?: WorkflowNodeRunItem;
   runStatus?: WorkflowRunItem["status"];
   runLabel?: string;
@@ -185,6 +171,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
   const {
     spec,
     dsl,
+    graph,
     nodeRun,
     runStatus,
     runLabel,
@@ -211,18 +198,9 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     .map((i) => `${i.fieldLabel ? `${i.fieldLabel}：` : ""}${i.message}`)
     .join("\n");
 
-  const bindings = nodeInputBindings(dsl, spec);
-  const outputFields = nodeOutputFields(dsl, spec);
-  const consumers = nodeOutputConsumers(dsl, spec.id);
-  const consumerMap = new Map<string, Array<{ targetNodeId: string; targetNodeTitle: string }>>();
-  for (const c of consumers) {
-    const key = c.fieldName.split(".")[0];
-    const list = consumerMap.get(key) ?? [];
-    if (!list.some((x) => x.targetNodeId === c.targetNodeId)) {
-      list.push({ targetNodeId: c.targetNodeId, targetNodeTitle: c.targetNodeTitle });
-    }
-    consumerMap.set(key, list);
-  }
+  const bindings = graph.bindings.get(spec.id) ?? [];
+  const outputFields = graph.outputs.get(spec.id) ?? [];
+  const consumerMap = graph.byField.get(spec.id)!;
 
   const metricSummary = formatNodeMetricSummary(nodeRun);
   const metrics = nodeRun?.metrics;
@@ -299,10 +277,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
 
   const incomingSources =
     spec.type === "merge" || spec.type === "parallel"
-      ? dsl.edges
-          .filter((e) => e.target === spec.id && e.edge_kind !== "loop_back")
-          .map((e) => dsl.nodes.find((n) => n.id === e.source))
-          .filter((n): n is WorkflowNodeSpec => Boolean(n))
+      ? incomingNodes(graph, spec.id)
       : [];
 
   return (
@@ -537,7 +512,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                 port.label !== "满足" &&
                 port.label !== "IF" &&
                 !port.label.startsWith("ELIF");
-              const exprPreview = port.isElse ? null : formatConditionPreview(dsl, caseSpec?.expression);
+              const exprPreview = port.isElse ? null : formatConditionPreview(dsl, caseSpec?.expression, graph);
               const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
 
               return (

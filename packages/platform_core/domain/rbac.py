@@ -227,7 +227,7 @@ def authorize_project_action(
         raise AuthorizationError("Cross-tenant project access denied")
     if allow_org_governance and ctx.is_org_admin_or_owner:
         return
-    if membership is None or membership.tenant_id != ctx.tenant_id:
+    if membership is None or membership.tenant_id != ctx.tenant_id or membership.principal_id != ctx.principal_id:
         raise AuthorizationError("Principal is not an explicit member of this project")
     if PROJECT_ROLE_RANK[membership.role] < PROJECT_ROLE_RANK[minimum_role]:
         raise AuthorizationError(f"Project role '{membership.role}' insufficient; requires '{minimum_role}'")
@@ -364,6 +364,27 @@ class AuthorizationResolver:
             return target_current_role not in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN}
         return False
 
+    @classmethod
+    def require_membership_change(
+        cls, ctx: TenantContext, roles: Mapping[str, TenantRole], target_id: str, desired: TenantRole | None,
+    ) -> None:
+        """Validate against the live roster inside the transaction that commits the change."""
+        current = roles.get(target_id)
+        if roles.get(ctx.principal_id) is not ctx.role:
+            raise AuthorizationError("Organization permissions changed")
+        if desired is not None:
+            if not cls.can_assign_org_role(ctx, target_current_role=current, desired_role=desired):
+                raise AuthorizationError("Not authorized to assign this organization role")
+        elif target_id != ctx.principal_id:
+            cls.require_org_permission(ctx, OrgPermission.MANAGE_MEMBERS)
+            if current in {TenantRole.ORG_OWNER, TenantRole.ORG_ADMIN} and not ctx.is_org_owner:
+                raise AuthorizationError("Only an organization owner can remove an organization admin or owner")
+        if (
+            current is TenantRole.ORG_OWNER and desired is not TenantRole.ORG_OWNER
+            and not any(pid != target_id and role is TenantRole.ORG_OWNER for pid, role in roles.items())
+        ):
+            raise ValueError("Cannot remove or demote the last organization owner; transfer ownership first")
+
     @staticmethod
     def has_project_permission(
         ctx: TenantContext,
@@ -377,7 +398,7 @@ class AuthorizationResolver:
             return False
         if allow_org_governance and ctx.is_org_admin_or_owner:
             return True
-        if membership is None or membership.tenant_id != ctx.tenant_id:
+        if membership is None or membership.tenant_id != ctx.tenant_id or membership.principal_id != ctx.principal_id:
             return False
         return permission in PROJECT_ROLE_PERMISSIONS.get(membership.role, frozenset())
 
@@ -419,6 +440,30 @@ class AuthorizationResolver:
                 return False
             return target_current_role is not ProjectRole.PROJECT_OWNER
         return False
+
+    @classmethod
+    def require_project_member_change(
+        cls, ctx: TenantContext, project_id: str, members: Mapping[str, ProjectMember],
+        target_id: str, desired: ProjectRole | None,
+    ) -> None:
+        """Enforce the same member hierarchy and last-owner rule for add, update and remove."""
+        caller = members.get(ctx.principal_id)
+        target = members.get(target_id)
+        if any(m.project_id != project_id or m.tenant_id != ctx.tenant_id for m in members.values()):
+            raise AuthorizationError("Project membership scope changed")
+        if desired is not None or target_id != ctx.principal_id:
+            cls.require_project_permission(
+                ctx, project_tenant_id=ctx.tenant_id, membership=caller, permission=ProjectPermission.MANAGE_MEMBERS,
+            )
+            if not cls.can_assign_project_role(
+                caller, target_current_role=target.role if target else None, desired_role=desired or ProjectRole.VIEWER,
+            ):
+                raise AuthorizationError("Not authorized to change this project role")
+        if (
+            target and target.role is ProjectRole.PROJECT_OWNER and desired is not ProjectRole.PROJECT_OWNER
+            and not any(m.role is ProjectRole.PROJECT_OWNER and m.principal_id != target_id for m in members.values())
+        ):
+            raise ValueError("Cannot remove or demote the last project owner; transfer ownership first")
 
     @staticmethod
     def project_role_actions(role: ProjectRole, resource_type: ResourceType) -> frozenset[ResourceAction]:

@@ -20,6 +20,7 @@ class RuntimeModel:
 
     client: BaseChatModel
     settings: Settings | None = None
+    model_id: str | None = None
 
 
 RUN_FAILURE_MESSAGE = "任务未完成。请核对已执行的操作后再试。"

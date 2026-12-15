@@ -9,31 +9,16 @@ Strictly follows https://agentskills.io/specification and V4.0 safety guarantees
 
 from __future__ import annotations
 
+import json
 import re
-import shutil
-import tempfile
-import uuid
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
-from agent.execution.policy import SandboxConfig
-
-from packages.contracts.runtime import SkillPin
-from packages.platform_core.application.skill_service import (
-    SkillService,
-    _safe_rel_path,
-    parse_agentskills_markdown,
-)
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
+from packages.platform_core.application.skill_service import SkillService, parse_agentskills_markdown
 from packages.platform_core.domain.identity import AuthorizationError
+from packages.platform_core.domain.skills import SkillPackage, SkillScope
 from packages.platform_core.domain.tenancy import TenantContext
-from packages.runtime_adapter.runner_factory import _tenant_backend
-from packages.runtime_adapter.skills_mount import (
-    PLATFORM_SKILLS_MOUNT_POINT,
-    SkillSnapshotMaterializer,
-    skill_version,
-)
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api_key_sk", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
@@ -67,32 +52,20 @@ def build_skill_markdown(
     instructions: str,
     license_text: str = "MIT",
 ) -> str:
-    clean_slug = slug.strip().lower()
-    clean_desc = " ".join(description.strip().splitlines())
-    body = instructions.strip()
-    return (
-        "---\n"
-        f"name: {clean_slug}\n"
-        f'description: "{clean_desc.replace(chr(34), chr(39))}"\n'
-        f"license: {license_text.strip() or 'MIT'}\n"
-        "---\n\n"
-        f"{body}\n"
-    )
+    fields = {
+        "name": slug.strip().lower(),
+        "description": " ".join(description.strip().splitlines()),
+        "license": license_text.strip() or "MIT",
+    }
+    header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
+    return f"---\n{header}\n---\n\n{instructions.strip()}\n"
 
 
 def scan_skill_security(files: Mapping[str, bytes]) -> list[str]:
     """Static security & hygiene audit rejecting secrets, credential leakage, path escapes, or escalation."""
     issues: list[str] = []
     for raw_rel, data in files.items():
-        try:
-            _safe_rel_path(raw_rel)
-        except ValueError as exc:
-            issues.append(f"非法路径 {raw_rel!r}: {exc}")
-            continue
-        try:
-            text = data.decode("utf-8", errors="ignore")
-        except Exception:  # noqa: BLE001
-            text = ""
+        text = data.decode("utf-8", errors="ignore")
         for label, pat in _SECRET_PATTERNS:
             if pat.search(text):
                 issues.append(f"检测到疑似敏感凭证 ({label}) 位于 {raw_rel}，禁止写入 Skill 包")
@@ -108,30 +81,12 @@ class SkillBuilderService:
         *,
         skill_service: SkillService,
         agent_runs: Any,
-        runtime_data_dir: Path,
         audits: Any = None,
     ) -> None:
         self._skills = skill_service
         self._agent_runs = agent_runs
-        self._runtime_data_dir = runtime_data_dir
         self._audits = audits
 
-    def _audit(self, ctx: TenantContext, action: str, resource_id: str, metadata: dict[str, Any]) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="skill_builder",
-                resource_id=resource_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata=metadata,
-            ),
-        )
 
     def _assemble_files(
         self,
@@ -150,16 +105,13 @@ class SkillBuilderService:
             license_text=license_text,
         )
         files: dict[str, bytes] = {"SKILL.md": md.encode("utf-8")}
-        for name, content in (scripts or {}).items():
-            clean = str(name).strip().lstrip("/")
-            if not clean.startswith("scripts/"):
-                clean = f"scripts/{clean}"
-            files[clean] = content.encode("utf-8")
-        for name, content in (references or {}).items():
-            clean = str(name).strip().lstrip("/")
-            if not clean.startswith("references/"):
-                clean = f"references/{clean}"
-            files[clean] = content.encode("utf-8")
+        for directory, entries in (("scripts", scripts), ("references", references)):
+            for name, content in (entries or {}).items():
+                relative = name.strip().replace("\\", "/").removeprefix(f"{directory}/")
+                path = f"{directory}/{relative}"
+                if path in files:
+                    raise ValueError("Duplicate file in Skill draft")
+                files[path] = content.encode("utf-8")
         return files
 
     def extract_from_conversation(
@@ -202,85 +154,44 @@ class SkillBuilderService:
         test_command: str | None = None,
     ) -> dict[str, Any]:
         """Validate agentskills.io format, scan for secrets/unsafe ops, and verify inside read-only Bubblewrap."""
-        files = self._assemble_files(
-            slug=slug,
-            description=description,
-            instructions=instructions,
-            scripts=scripts,
-            references=references,
-            license_text=license_text,
+        _, report = self._check(
+            ctx, slug, description, instructions, scripts, references, license_text, test_command,
         )
-        errors: list[str] = []
+        return report
+
+    def _check(
+        self, ctx: TenantContext, slug: str, description: str, instructions: str,
+        scripts: Mapping[str, str] | None, references: Mapping[str, str] | None,
+        license_text: str, test_command: str | None,
+    ) -> tuple[SkillPackage | None, dict[str, Any]]:
         try:
-            parsed = parse_agentskills_markdown(files["SKILL.md"].decode("utf-8"))
+            files = self._assemble_files(
+                slug=slug, description=description, instructions=instructions, scripts=scripts,
+                references=references, license_text=license_text,
+            )
+            name = parse_agentskills_markdown(files["SKILL.md"].decode())["name"]
+            errors = scan_skill_security(files)
+            if errors:
+                return None, {"ok": False, "errors": errors, "sandbox_tested": False}
+            package, result = self._skills.verify_draft(name, files, test_command)
         except ValueError as exc:
-            return {"ok": False, "errors": [f"agentskills.io 格式校验失败: {exc}"], "sandbox_tested": False}
+            return None, {"ok": False, "errors": [f"agentskills.io 格式校验失败: {exc}"], "sandbox_tested": False}
 
-        sec_issues = scan_skill_security(files)
-        if sec_issues:
-            errors.extend(sec_issues)
-            return {"ok": False, "errors": errors, "sandbox_tested": False}
-
-        # Real Bubblewrap read-only sandbox verification
-        with tempfile.TemporaryDirectory(prefix="dap-skill-build-") as stage_tmp:
-            stage_dir = Path(stage_tmp) / parsed["name"]
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            for rel, content in files.items():
-                target = stage_dir / _safe_rel_path(rel)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
-                if rel.startswith("scripts/"):
-                    target.chmod(0o755)
-
-            ver_sha = skill_version(stage_dir)
-            pin = SkillPin(skill_id=parsed["name"], version=ver_sha, source_dir=stage_dir)
-            materializer = SkillSnapshotMaterializer(self._runtime_data_dir / "skill_snapshots")
-            snap_dir, ro_mounts = materializer.materialize(run_id=f"bld-{uuid.uuid4().hex[:10]}", pins=(pin,))
-            with tempfile.TemporaryDirectory(prefix="dap-skill-bwrap-") as ws_tmp:
-                try:
-                    cfg = SandboxConfig(
-                        workspace=Path(ws_tmp),
-                        mode="restricted",
-                        extra_read_only_mounts=ro_mounts,
-                        fixed_mode=True,
-                    )
-                    selected = _tenant_backend(cfg)
-                    executor = selected.backend.executor
-                    try:
-                        mount_dir = f"{PLATFORM_SKILLS_MOUNT_POINT}/{parsed['name']}"
-                        read_res = executor.execute(f"test -r {mount_dir}/SKILL.md && head -n 5 {mount_dir}/SKILL.md", timeout=10)
-                        write_res = executor.execute(f"touch {mount_dir}/.ro_test 2>/dev/null", timeout=10)
-                        cmd_ok = True
-                        cmd_output = ""
-                        if test_command and test_command.strip():
-                            # Validate test_command does not contain shell escape into unsafe host paths
-                            test_res = executor.execute(test_command.strip(), timeout=15)
-                            cmd_ok = test_res.exit_code == 0
-                            cmd_output = (test_res.output or "")[:400]
-                            if not cmd_ok:
-                                errors.append(f"沙箱测试命令退出码 {test_res.exit_code}: {cmd_output}")
-                        ok = read_res.exit_code == 0 and write_res.exit_code != 0 and cmd_ok and not errors
-                        if read_res.exit_code != 0:
-                            errors.append("沙箱内无法读取 SKILL.md")
-                        if write_res.exit_code == 0:
-                            errors.append("只读挂载校验失败：技能目录不可写约束未生效")
-                        self._audit(ctx, "skill_builder.validate", parsed["name"], {"ok": ok, "version": ver_sha})
-                        return {
-                            "ok": ok,
-                            "slug": parsed["name"],
-                            "version_sha256": ver_sha,
-                            "files": sorted(files.keys()),
-                            "readable": read_res.exit_code == 0,
-                            "read_only_enforced": write_res.exit_code != 0,
-                            "sandbox_tested": True,
-                            "test_output": cmd_output,
-                            "errors": errors,
-                        }
-                    finally:
-                        executor.pool.shutdown("skill builder sandbox test complete")
-                finally:
-                    if snap_dir is not None:
-                        shutil.rmtree(snap_dir, ignore_errors=True)
+        if not result.readable:
+            errors.append("沙箱内无法读取 SKILL.md")
+        if not result.read_only_enforced:
+            errors.append("只读挂载校验失败：技能目录不可写约束未生效")
+        if result.exit_code not in (None, 0):
+            errors.append(f"沙箱测试命令退出码 {result.exit_code}: {result.output}")
+        audit(
+            self._audits, ctx, "skill_builder.validate", "skill_builder", name,
+            metadata={"ok": result.ok, "version": package.version},
+        )
+        return package, {
+            "ok": result.ok, "slug": name, "version_sha256": package.version, "files": list(package.files),
+            "readable": result.readable, "read_only_enforced": result.read_only_enforced, "sandbox_tested": True,
+            "test_output": result.output, "errors": errors,
+        }
 
     def publish_draft(
         self,
@@ -290,6 +201,7 @@ class SkillBuilderService:
         description: str,
         instructions: str,
         scope: str = "personal",
+        project_id: str | None = None,
         scripts: Mapping[str, str] | None = None,
         references: Mapping[str, str] | None = None,
         license_text: str = "MIT",
@@ -299,20 +211,13 @@ class SkillBuilderService:
         """Publish a verified Skill draft as an immutable S3 archive version ONLY after explicit user confirmation."""
         if scope == "organization" and not ctx.is_org_admin_or_owner:
             raise AuthorizationError("Publishing organization-shared skills requires org_owner or org_admin; never auto-escalate privileges")
-        if scope not in {"personal", "project", "organization"}:
-            raise ValueError("scope must be 'personal', 'project', or 'organization'")
-
-        check = self.validate_and_test_draft(
-            ctx,
-            slug=slug,
-            description=description,
-            instructions=instructions,
-            scripts=scripts,
-            references=references,
-            license_text=license_text,
-            test_command=test_command,
+        skill_scope = SkillScope(scope)
+        if skill_scope is SkillScope.PROJECT and not (project_id or "").strip():
+            raise ValueError("Project-scoped skill requires project_id")
+        package, check = self._check(
+            ctx, slug, description, instructions, scripts, references, license_text, test_command,
         )
-        if not check["ok"]:
+        if package is None or not check["ok"]:
             return {"status": "validation_failed", **check}
 
         if not confirmed_by_user:
@@ -325,29 +230,13 @@ class SkillBuilderService:
                 "message": "Skill 草稿已通过格式、安全与 Bubblewrap 只读沙箱测试；请向用户确认后以 confirmed_by_user=true 发布。",
             }
 
-        files = self._assemble_files(
-            slug=slug,
-            description=description,
-            instructions=instructions,
-            scripts=scripts,
-            references=references,
-            license_text=license_text,
+        skill, ver = self._skills.publish(
+            ctx, package, scope=skill_scope, source_type="upload", source_ref=f"builder:{ctx.principal_id}",
+            project_id=project_id,
         )
-        from packages.platform_core.adapters.postgres.skills import SkillScope
-
-        skill_scope = SkillScope.ORGANIZATION if scope == "organization" else SkillScope.PERSONAL
-        skill, ver = self._skills.upload_files(
-            ctx,
-            scope=skill_scope,
-            files=files,
-            source_type="upload",
-            source_ref=f"builder:{ctx.principal_id}",
-        )
-        self._audit(
-            ctx,
-            "skill_builder.publish",
-            skill.skill_id,
-            {"slug": skill.slug, "scope": scope, "version": ver.version_sha256},
+        audit(
+            self._audits, ctx, "skill_builder.publish", "skill_builder", skill.skill_id,
+            metadata={"slug": skill.slug, "scope": scope, "version": ver.version_sha256},
         )
         return {
             "status": "published",

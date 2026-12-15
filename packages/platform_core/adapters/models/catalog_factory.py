@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Literal
 from urllib.parse import urlparse
@@ -9,10 +10,12 @@ from urllib.parse import urlparse
 from agent.bootstrap.runtime_settings import Settings
 from agent.models.client import build_chat_model
 from agent.models.profile import ModelProfile
+from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from packages.contracts.runtime import RuntimeModel
 from packages.platform_core.domain.conversations import ModelOption
+from packages.platform_core.domain.model_configs import ModelConfig
 from packages.platform_core.domain.ports import CredentialVaultPort
 from packages.platform_core.domain.tenancy import TenantContext
 
@@ -65,6 +68,64 @@ def _model_description(profile: ModelProfile) -> str:
     if profile.reasoning_efforts:
         details.append("推理")
     return " · ".join(details)
+
+
+def _to_profile(cfg: ModelConfig, *, api_key: str, headers: dict[str, str] | None = None) -> ModelProfile:
+    modalities = tuple(m for m in cfg.input_modalities if m in {"text", "image"}) or ("text",)
+    source = cfg.provider
+    if source == "openai_compatible" and "opencode.ai/inference/go" in cfg.base_url:
+        source = "opencode-go"
+    effective_headers = dict(headers or {})
+    if source == "opencode-go":
+        lower_keys = {k.lower() for k in effective_headers}
+        if "x-opencode-session" not in lower_keys:
+            effective_headers["x-opencode-session"] = "{session_id}"
+        if "user-agent" not in lower_keys:
+            effective_headers["User-Agent"] = "deep-agent/0.4.0"
+    return ModelProfile(
+        id=cfg.model_id,
+        model=cfg.model_name,
+        source=source,
+        base_url=cfg.base_url,
+        api=cfg.api_format,  # type: ignore[arg-type]
+        api_key=api_key,
+        input=modalities,  # type: ignore[arg-type]
+        context_window=cfg.context_window,
+        reasoning_efforts=tuple(cfg.reasoning_efforts),
+        headers=tuple(effective_headers.items()),
+    )
+
+
+def _option(profile: ModelProfile, label: str = "") -> ModelOption:
+    return ModelOption(
+        model_id=profile.id, label=label or profile.model, provider=_provider_label(profile),
+        description=_model_description(profile), supports_vision="image" in profile.input,
+    )
+
+
+def _runtime(
+    profile: ModelProfile, *, session_id: str | None, reasoning_effort: str | None,
+    trust_env: bool, streaming: bool = True,
+) -> RuntimeModel:
+    settings = Settings(llm_default=profile.id, llm_profiles=(profile,))
+    client = build_chat_model(
+        profile, streaming=streaming, reasoning_effort=_resolve_reasoning_effort(profile, reasoning_effort),
+        trust_env=trust_env, session_id=session_id,
+    )
+    return RuntimeModel(client=client, settings=settings, model_id=profile.id)
+
+
+def _credentials(secret: dict) -> tuple[str, dict[str, str]]:
+    key = secret.get("api_key") or secret.get("token") or secret.get("bearer_token")
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("Model credential is unavailable")
+    headers = secret.get("headers")
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers)
+        except ValueError:
+            headers = None
+    return key.strip(), {str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}
 
 
 class PlatformModel(BaseModel):
@@ -121,17 +182,34 @@ class DeepAgentModelFactory:
         return sorted(visible, key=lambda m: (not m.project_id, not m.principal_id, not m.tenant_id))
 
     def list_models(self, ctx: TenantContext, project_id: str | None = None) -> list[ModelOption]:
-        profiles = (model.profile() for model in self._visible(ctx, project_id))
-        return [
-            ModelOption(
-                model_id=profile.id,
-                label=profile.model,
-                provider=_provider_label(profile),
-                description=_model_description(profile),
-                supports_vision="image" in profile.input,
-            )
-            for profile in profiles
-        ]
+        return [_option(model.profile()) for model in self._visible(ctx, project_id)]
+
+    @staticmethod
+    def option(config: ModelConfig) -> ModelOption:
+        return _option(_to_profile(config, api_key=""), config.display_name)
+
+    @staticmethod
+    def probe(model: RuntimeModel) -> None:
+        model.client.bind(max_tokens=12).invoke([HumanMessage(content="Reply with OK.")])
+
+    def _static_secret(self, name: str) -> tuple[str, dict[str, str]]:
+        return _credentials(self._vault.get_secret(f"platform/models/{name}") or {})
+
+    def configure(
+        self, config: ModelConfig, secret: dict[str, str] | None, *,
+        session_id: str | None, reasoning_effort: str | None, streaming: bool,
+    ) -> RuntimeModel:
+        if config.credential_id:
+            key, headers = _credentials(secret or {})
+        elif config.static_credential_key:
+            key, headers = self._static_secret(config.static_credential_key)
+        else:
+            key, headers = "not-required", {}
+        profile = _to_profile(config, api_key=key, headers=headers)
+        return _runtime(
+            profile, session_id=session_id, reasoning_effort=reasoning_effort, streaming=streaming,
+            trust_env=urlparse(config.base_url).hostname not in {"localhost", "127.0.0.1", "::1"},
+        )
 
     def build_model(
         self,
@@ -147,18 +225,6 @@ class DeepAgentModelFactory:
         if target_id is None or target_id not in available:
             raise ValueError("Model is not configured")
         model = available[target_id]
-        secret = self._vault.get_secret(f"platform/models/{model.credential}")
-        key = (secret or {}).get("api_key")
-        if not isinstance(key, str) or not key.strip():
-            raise ValueError("Model credential is unavailable")
-        headers = (secret or {}).get("headers", {})
+        key, headers = self._static_secret(model.credential)
         profile = replace(model.profile(), api_key=key, headers=tuple(headers.items()))
-        settings = Settings(llm_default=profile.id, llm_profiles=(profile,))
-        client = build_chat_model(
-            profile,
-            streaming=True,
-            reasoning_effort=_resolve_reasoning_effort(profile, reasoning_effort),
-            trust_env=model.trust_env,
-            session_id=session_id,
-        )
-        return RuntimeModel(client=client, settings=settings)
+        return _runtime(profile, session_id=session_id, reasoning_effort=reasoning_effort, trust_env=model.trust_env)

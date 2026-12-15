@@ -8,20 +8,22 @@ from __future__ import annotations
 
 import io
 import json
-import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import structlog
 
+from packages.platform_core.application.audit import audit
+from packages.platform_core.application.project_references import ProjectReferences, visible_links
+from packages.platform_core.application.workflow_attempt import CONTROLS, NodeAttempt, control_result
 from packages.platform_core.application.workflow_code_runner import execute_safe_python_code
 from packages.platform_core.application.workflow_file_parser import parse_workflow_files
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.workflow_model import WorkflowModelPort
+from packages.platform_core.domain.audit import AuditOutcome
 from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
     AuthenticationError,
@@ -30,12 +32,18 @@ from packages.platform_core.domain.identity import (
 )
 from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.tenancy import TenantContext, TenantRole
+from packages.platform_core.domain.scope import ResourceType
+from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
+from packages.platform_core.domain.workflow_execution import WavePlanner, upstream_content
+from packages.platform_core.domain.workflow_execution import node_log as _node_log
+from packages.platform_core.domain.workflow_review import decide, review_action
+from packages.platform_core.domain.workflow_schedule import compute_next_cron_run, next_schedule_time
 from packages.platform_core.domain.workflows import (
     TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
+    ScheduleOccurrence,
+    StaleScheduleError,
     WorkflowDSL,
-    WorkflowEdgeSpec,
     WorkflowNodeSpec,
     WorkflowRecord,
     WorkflowRepositoryPort,
@@ -48,105 +56,14 @@ from packages.platform_core.domain.workflows import (
     WorkflowValidationReport,
     WorkflowVersionRecord,
     WorkflowVisibility,
-    apply_state_reducer,
     apply_workflow_patch,
-    evaluate_safe_condition,
-    resolve_context_path,
     resolve_templates,
     validate_workflow_dsl,
 )
 
+__all__ = ["WorkflowService", "compute_next_cron_run"]
+
 logger = structlog.get_logger(__name__)
-
-
-def _node_log(
-    level: str,
-    message: str,
-    *,
-    detail: str | None = None,
-    ts: datetime | None = None,
-) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "ts": (ts or datetime.now(UTC)).isoformat(),
-        "level": level if level in {"info", "success", "warn", "error"} else "info",
-        "message": str(message)[:240],
-    }
-    if detail:
-        entry["detail"] = str(detail).strip()[:500]
-    return entry
-
-
-# ---------------------------------------------------------------------------
-# Pure stdlib 5-field Cron Next-Run Calculator (with ZoneInfo timezone)
-# ---------------------------------------------------------------------------
-
-
-def _parse_cron_field(field: str, min_val: int, max_val: int) -> set[int]:
-    values: set[int] = set()
-    for part in field.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        step = 1
-        if "/" in part:
-            base, step_str = part.split("/", 1)
-            step = max(1, int(step_str))
-        else:
-            base = part
-        if base == "*":
-            start, end = min_val, max_val
-        elif "-" in base:
-            s_str, e_str = base.split("-", 1)
-            start, end = int(s_str), int(e_str)
-        else:
-            start = end = int(base)
-        for v in range(max(min_val, start), min(max_val, end) + 1, step):
-            values.add(v)
-    if not values:
-        raise ValueError(f"Invalid cron field: {field!r}")
-    return values
-
-
-def compute_next_cron_run(cron_expr: str, tz_name: str = "Asia/Shanghai", *, after: datetime | None = None) -> datetime:
-    fields = cron_expr.strip().split()
-    if len(fields) != 5:
-        raise ValueError(f"Expected 5-field cron expression, got {cron_expr!r}")
-    mins = _parse_cron_field(fields[0], 0, 59)
-    hours = _parse_cron_field(fields[1], 0, 23)
-    doms = _parse_cron_field(fields[2], 1, 31)
-    months = _parse_cron_field(fields[3], 1, 12)
-    dows = _parse_cron_field(fields[4], 0, 7)
-    if 7 in dows:
-        dows.add(0)
-
-    try:
-        tz = ZoneInfo(tz_name or "Asia/Shanghai")
-    except Exception:  # noqa: BLE001
-        tz = ZoneInfo("UTC")
-
-    base = (after or datetime.now(UTC)).astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    limit = base + timedelta(days=366)
-    cur = base
-    while cur <= limit:
-        if cur.month not in months:
-            nxt_month = cur.month + 1
-            nxt_year = cur.year + (1 if nxt_month > 12 else 0)
-            nxt_month = 1 if nxt_month > 12 else nxt_month
-            cur = cur.replace(year=nxt_year, month=nxt_month, day=1, hour=0, minute=0)
-            continue
-        # Cron dow: 0=Sunday, 1=Monday..6=Saturday; Python weekday(): 0=Monday..6=Sunday
-        cron_dow = (cur.weekday() + 1) % 7
-        if cur.day not in doms or cron_dow not in dows:
-            cur = (cur + timedelta(days=1)).replace(hour=0, minute=0)
-            continue
-        if cur.hour not in hours:
-            cur = (cur + timedelta(hours=1)).replace(minute=0)
-            continue
-        if cur.minute not in mins:
-            cur = cur + timedelta(minutes=1)
-            continue
-        return cur.astimezone(UTC)
-    raise ValueError(f"Could not find next execution time for cron {cron_expr!r}")
 
 
 def _build_output_artifact_bytes(artifact_type: str, title: str, content: str, data: dict[str, Any]) -> tuple[bytes, str, str]:
@@ -266,6 +183,7 @@ class WorkflowService:
         audits: AuditRepository,
         agent_run_service: Any,
         file_service: Any,
+        workflow_model: WorkflowModelPort | None = None,
         knowledge_service: Any = None,
         skill_service: Any = None,
         connector_service: Any = None,
@@ -279,6 +197,7 @@ class WorkflowService:
         self._tenancy = tenancy
         self._audits = audits
         self._agent_runs = agent_run_service
+        self._workflow_model = workflow_model
         self._files = file_service
         self._knowledge = knowledge_service
         self._skills = skill_service
@@ -289,35 +208,8 @@ class WorkflowService:
         self._policy_service = policy_service
         self._resource_links = resource_links
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        action: str,
-        resource_type: str,
-        resource_id: str,
-        metadata: dict[str, Any] | None = None,
-        *,
-        outcome: AuditOutcome = AuditOutcome.ALLOW,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                outcome=outcome,
-                metadata=metadata or {},
-            ),
-        )
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
-        from packages.platform_core.domain.tenancy import ProjectRole
-
         if wf.visibility == "personal":
             if wf.owner_principal_id == ctx.principal_id:
                 return
@@ -335,8 +227,6 @@ class WorkflowService:
 
     def _authorize_workflow_execute(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
         from packages.platform_core.domain.scope import ResourceAction, ResourceType
-        from packages.platform_core.domain.tenancy import ProjectRole
-
         if wf.visibility == "personal":
             if wf.owner_principal_id == ctx.principal_id:
                 return
@@ -586,8 +476,6 @@ class WorkflowService:
         source_conversation_id: str | None = None,
         source_branch_id: str | None = None,
     ) -> tuple[WorkflowRecord, WorkflowValidationReport]:
-        from packages.platform_core.domain.tenancy import ProjectRole
-
         clean_pid = project_id.strip() if project_id and project_id.strip() else None
         if visibility == "project":
             if not clean_pid:
@@ -624,12 +512,9 @@ class WorkflowService:
             updated_at=now,
         )
         created = self._repo.create_workflow(ctx, rec)
-        self._audit(
-            ctx,
-            "workflow.create",
-            "workflow",
-            created.workflow_id,
-            {"name": created.name, "valid": report.valid, "visibility": visibility, "project_id": clean_pid},
+        audit(
+            self._audits, ctx, "workflow.create", "workflow", created.workflow_id,
+            metadata={"name": created.name, "valid": report.valid, "visibility": visibility, "project_id": clean_pid},
         )
         return created, report
 
@@ -638,6 +523,12 @@ class WorkflowService:
         if wf is None:
             raise ResourceNotFoundError(f"Workflow '{workflow_id}' not found")
         return wf
+
+    def get_workflow_detail(
+        self, ctx: TenantContext, workflow_id: str
+    ) -> tuple[WorkflowRecord, list[WorkflowVersionRecord], list[WorkflowScheduleRecord]]:
+        wf = self.get_workflow(ctx, workflow_id)
+        return wf, self._repo.list_versions(ctx, workflow_id), self._repo.list_schedules(ctx, workflow_id=workflow_id)
 
     def list_workflows(
         self,
@@ -652,18 +543,7 @@ class WorkflowService:
         if visibility:
             workflows = [w for w in workflows if w.visibility == visibility]
         if project_id:
-            linked_ids: set[str] = set()
-            if self._resource_links is not None:
-                from packages.platform_core.domain.scope import ResourceAction, ResourceType
-
-                visible_actions = frozenset(
-                    {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
-                )
-                for lk in self._resource_links.list_links(
-                    ctx, resource_type=ResourceType.WORKFLOW, target_project_id=project_id
-                ):
-                    if lk.granted_actions & visible_actions:
-                        linked_ids.add(lk.resource_id)
+            linked_ids = visible_links(ctx, self._resource_links, ResourceType.WORKFLOW, project_id)
             workflows = [w for w in workflows if w.project_id == project_id or w.workflow_id in linked_ids]
         return workflows
 
@@ -683,77 +563,32 @@ class WorkflowService:
             visibility=visibility,
             include_archived=include_archived,
         )
-        proj_names: dict[str, str] = {}
-        try:
-            for p in self._tenancy.list_projects(ctx, include_archived=True):
-                proj_names[p.project_id] = p.name
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("workflow.project_names_lookup_failed", error=str(exc))
-        links_by_wf: dict[str, list[str]] = {}
-        if self._resource_links is not None:
-            from packages.platform_core.domain.scope import ResourceAction, ResourceType
-
-            visible_actions = frozenset(
-                {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
-            )
-            try:
-                for lk in self._resource_links.list_links(ctx, resource_type=ResourceType.WORKFLOW):
-                    if lk.granted_actions & visible_actions:
-                        links_by_wf.setdefault(lk.resource_id, []).append(lk.target_project_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.resource_links_lookup_failed", error=str(exc))
-        all_schedules = self.list_schedules(ctx)
-        schedules_by_wf: dict[str, list[WorkflowScheduleRecord]] = {}
-        for sc in all_schedules:
-            schedules_by_wf.setdefault(sc.workflow_id, []).append(sc)
-
-        active_statuses = {"PENDING", "READY", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
-        waiting_statuses = {"WAITING_APPROVAL", "WAITING_INPUT"}
-        summaries: list[dict[str, Any]] = []
+        if not workflows:
+            return []
+        projects = ProjectReferences.load(ctx, self._tenancy, self._resource_links, ResourceType.WORKFLOW)
+        activity = self._repo.list_activity(ctx, [wf.workflow_id for wf in workflows])
+        summaries = []
         for wf in workflows:
-            definition_status = (
-                "archived" if wf.archived else ("published" if wf.published_version_id else "draft")
-            )
-            nodes = (wf.draft_dsl or {}).get("nodes") or []
-            node_count = len(nodes) if isinstance(nodes, list) else 0
-
-            wf_schedules = [s for s in schedules_by_wf.get(wf.workflow_id, []) if s.status != "revoked"]
-            active_sc = next((s for s in wf_schedules if s.status == "active"), None)
-            paused_sc = next((s for s in wf_schedules if s.status == "paused"), None)
-            primary_sc = active_sc or paused_sc
-            schedule_status = "active" if active_sc else ("paused" if paused_sc else "none")
-            trigger_type = "schedule" if primary_sc else "manual"
-
-            runs = self._repo.list_runs(ctx, wf.workflow_id, limit=12)
-            latest_run = runs[0] if runs else None
-            active_run_count = sum(1 for r in runs if r.status.value in active_statuses)
-            waiting_human_count = sum(1 for r in runs if r.status.value in waiting_statuses)
-
-            latest_run_at_dt = (
-                (latest_run.started_at or latest_run.created_at) if latest_run is not None else None
-            )
-            linked_pids = sorted(set(links_by_wf.get(wf.workflow_id, [])))
-            summaries.append(
-                {
-                    "workflow": wf,
-                    "project_id": wf.project_id,
-                    "project_name": proj_names.get(wf.project_id, None) if wf.project_id else None,
-                    "linked_project_ids": linked_pids,
-                    "linked_project_names": [proj_names.get(pid, pid) for pid in linked_pids],
-                    "definition_status": definition_status,
-                    "node_count": node_count,
-                    "schedule_status": schedule_status,
-                    "trigger_type": trigger_type,
-                    "latest_trigger_type": latest_run.trigger_type if latest_run else None,
-                    "cron_expr": primary_sc.cron_expr if primary_sc else None,
-                    "next_run_at": active_sc.next_run_at.isoformat() if (active_sc and active_sc.next_run_at) else None,
-                    "latest_run_id": latest_run.workflow_run_id if latest_run else None,
-                    "latest_run_status": latest_run.status.value if latest_run else None,
-                    "latest_run_at": latest_run_at_dt.isoformat() if latest_run_at_dt else None,
-                    "active_run_count": active_run_count,
-                    "waiting_human_count": waiting_human_count,
-                }
-            )
+            item = activity.get(wf.workflow_id)
+            if not item:
+                continue
+            nodes = (wf.draft_dsl or {}).get("nodes")
+            summaries.append({
+                "workflow": wf,
+                **projects.describe(wf.workflow_id, wf.project_id),
+                "definition_status": "archived" if wf.archived else "published" if wf.published_version_id else "draft",
+                "node_count": len(nodes) if isinstance(nodes, list) else 0,
+                "schedule_status": item.schedule_status,
+                "trigger_type": "schedule" if item.schedule_status != "none" else "manual",
+                "latest_trigger_type": item.latest_trigger_type,
+                "cron_expr": item.cron_expr,
+                "next_run_at": item.next_run_at.isoformat() if item.next_run_at else None,
+                "latest_run_id": item.latest_run_id,
+                "latest_run_status": item.latest_run_status,
+                "latest_run_at": item.latest_run_at.isoformat() if item.latest_run_at else None,
+                "active_run_count": item.active_run_count,
+                "waiting_human_count": item.waiting_human_count,
+            })
         return summaries
 
     def ensure_workspace_conversation(
@@ -809,7 +644,7 @@ class WorkflowService:
             description=parsed.description,
             draft_dsl=parsed.model_dump(mode="json"),
         )
-        self._audit(ctx, "workflow.update_draft", "workflow", workflow_id, {"valid": report.valid})
+        audit(self._audits, ctx, "workflow.update_draft", "workflow", workflow_id, metadata={"valid": report.valid})
         return updated, report
 
     def patch_workflow(
@@ -830,7 +665,10 @@ class WorkflowService:
             description=patched_dsl.description,
             draft_dsl=patched_dsl.model_dump(mode="json"),
         )
-        self._audit(ctx, "workflow.patch", "workflow", workflow_id, {"changes": changes, "valid": report.valid})
+        audit(
+            self._audits, ctx, "workflow.patch", "workflow", workflow_id,
+            metadata={"changes": changes, "valid": report.valid},
+        )
         return updated, report, changes
 
     def archive_workflow(self, ctx: TenantContext, workflow_id: str, *, archived: bool = True) -> WorkflowRecord:
@@ -878,12 +716,9 @@ class WorkflowService:
             created_at=datetime.now(UTC),
         )
         published = self._repo.publish_version(ctx, workflow_id, version)
-        self._audit(
-            ctx,
-            "workflow.publish",
-            "workflow_version",
-            published.version_id,
-            {"version_num": published.version_num, "pinned_skill_count": len(pinned_skills)},
+        audit(
+            self._audits, ctx, "workflow.publish", "workflow_version", published.version_id,
+            metadata={"version_num": published.version_num, "pinned_skill_count": len(pinned_skills)},
         )
         return published
 
@@ -1021,7 +856,7 @@ class WorkflowService:
         inputs: Mapping[str, Any] | None = None,
         version_id: str | None = None,
         trigger_type: WorkflowTriggerType = "manual",
-        schedule_id: str | None = None,
+        occurrence: ScheduleOccurrence | None = None,
         execute_inline: bool = False,
         parent_scope: Any | None = None,
         execution_auth: Mapping[str, Any] | None = None,
@@ -1099,7 +934,7 @@ class WorkflowService:
             workspace_id=wf.workspace_id,
             principal_id=ctx.principal_id,
             trigger_type=trigger_type,
-            schedule_id=schedule_id,
+            schedule_id=occurrence.plan.schedule_id if occurrence else None,
             status=WorkflowRunStatus.PENDING,
             inputs=merged_inputs,
             outputs={},
@@ -1112,40 +947,10 @@ class WorkflowService:
             created_at=now,
             updated_at=now,
         )
-        created = self._repo.create_run(ctx, run)
-        # Pre-seed PENDING node runs for immediate canvas visibility.
-        for node in parsed.nodes:
-            self._repo.upsert_node_run(
-                ctx,
-                NodeRunRecord(
-                    node_run_id=f"wfn_{uuid.uuid4().hex[:20]}",
-                    tenant_id=ctx.tenant_id,
-                    workflow_run_id=run_id,
-                    node_id=node.id,
-                    node_type=node.type,
-                    attempt=0,
-                    status=WorkflowRunStatus.PENDING,
-                    inputs={},
-                    output_text="",
-                    output_data={},
-                    artifact_ids=[],
-                    agent_run_id=None,
-                    runtime_thread_id=None,
-                    pending_interaction=None,
-                    error_message=None,
-                    side_effect_committed=False,
-                    started_at=None,
-                    completed_at=None,
-                    created_at=now,
-                    updated_at=now,
-                ),
-            )
-        self._audit(
-            ctx,
-            "workflow.run.start",
-            "workflow_run",
-            run_id,
-            {
+        created = self._repo.create_run(ctx, run, occurrence=occurrence)
+        audit(
+            self._audits, ctx, "workflow.run.start", "workflow_run", run_id,
+            metadata={
                 "workflow_id": workflow_id,
                 "trigger_type": trigger_type,
                 "execution_source": exec_auth_meta.get("execution_source"),
@@ -1154,21 +959,22 @@ class WorkflowService:
             },
         )
 
-        if execute_inline or self._dispatch_workflow is None:
-            return self.execute_workflow_run(ctx, run_id)
+        return self._dispatch_run(ctx, created, execute_inline)
 
-        ref = {
-            "tenant": ctx.tenant_id,
-            "principal": ctx.principal_id,
-            "workflow_run_id": run_id,
-            "revision": created.updated_at.isoformat(),
-        }
-        try:
-            self._dispatch_workflow(ref)
-        except Exception as exc:  # noqa: BLE001 - fallback cleanly only if Temporal unavailable during local test
-            logger.warning("workflow.temporal_dispatch_failed", run_id=run_id, error=str(exc))
-            return self.execute_workflow_run(ctx, run_id)
-        return self.get_run(ctx, run_id)
+    def _dispatch_run(self, ctx: TenantContext, run: WorkflowRunRecord, inline: bool) -> WorkflowRunRecord:
+        rid = run.workflow_run_id
+        if not inline and self._dispatch_workflow is not None:
+            ref = {
+                "tenant": run.tenant_id, "principal": run.principal_id, "workflow_run_id": rid,
+                "revision": run.updated_at.isoformat(), "fencing_token": str(run.fencing_token),
+            }
+            try:
+                self._dispatch_workflow(ref)
+            except Exception as exc:  # noqa: BLE001 - resume this generation locally if dispatch is unavailable
+                logger.warning("workflow.temporal_dispatch_failed", run_id=rid, error=type(exc).__name__)
+            else:
+                return self.get_run(ctx, rid)
+        return self.execute_workflow_run(ctx, rid, fencing_token=run.fencing_token)
 
     def get_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord:
         rec = self._repo.get_run(ctx, workflow_run_id)
@@ -1181,67 +987,55 @@ class WorkflowService:
         return self._repo.list_runs(ctx, workflow_id, limit=limit)
 
     def get_run_detail(self, ctx: TenantContext, workflow_run_id: str) -> tuple[WorkflowRunRecord, list[NodeRunRecord]]:
-        run = self.get_run(ctx, workflow_run_id)
-        nodes = self._repo.list_node_runs(ctx, workflow_run_id)
-        return run, nodes
+        progress = self._repo.progress(ctx, workflow_run_id)
+        return progress.run, list(progress.nodes.values())
 
-    def list_pending_review_runs(self, ctx: TenantContext) -> list[WorkflowRunRecord]:
-        return self._repo.list_pending_review_runs(ctx)
+    def _authorize_run_control(self, ctx: TenantContext, run: WorkflowRunRecord) -> None:
+        wf = self.get_workflow(ctx, run.workflow_id)
+        if run.principal_id == ctx.principal_id:
+            self._authorize_workflow_execute(ctx, wf)
+        else:
+            self._authorize_workflow_write(ctx, wf)
+
+    def _execution_context(self, ctx: TenantContext, run: WorkflowRunRecord, wf: WorkflowRecord) -> TenantContext:
+        if run.principal_id != ctx.principal_id:
+            if not self._resolve_context:
+                raise AuthorizationError("Cannot restore the execution principal")
+            ctx = self._resolve_context(run.principal_id, run.tenant_id)
+        self._authorize_workflow_execute(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow has been archived")
+        return ctx
 
     def cancel_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord:
-        run = self.get_run(ctx, workflow_run_id)
-        if run.status in TERMINAL_WORKFLOW_STATUSES:
-            return run
-        now = datetime.now(UTC)
-        nodes = self._repo.list_node_runs(ctx, workflow_run_id)
-        for nr in nodes:
-            if nr.status not in TERMINAL_WORKFLOW_STATUSES:
-                self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(
-                        **{**nr.__dict__, "status": WorkflowRunStatus.CANCELLED, "completed_at": now, "updated_at": now}
-                    ),
-                )
-        updated = self._repo.update_run(ctx, workflow_run_id, status=WorkflowRunStatus.CANCELLED, completed_at=now)
-        self._audit(ctx, "workflow.run.cancel", "workflow_run", workflow_run_id, {})
-        return updated
+        self._authorize_run_control(ctx, self.get_run(ctx, workflow_run_id))
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            if progress.run.status in TERMINAL_WORKFLOW_STATUSES:
+                return progress.run
+            progress.cancel(datetime.now(UTC))
+        audit(self._audits, ctx, "workflow.run.cancel", "workflow_run", workflow_run_id)
+        return progress.run
 
-    def fail_run(self, ctx: TenantContext, workflow_run_id: str, error_message: str) -> WorkflowRunRecord:
-        """Fail-closed helper invoked if background orchestration or an activity fails unexpectedly."""
-        run = self.get_run(ctx, workflow_run_id)
-        if run.status in TERMINAL_WORKFLOW_STATUSES:
-            return run
-        now = datetime.now(UTC)
-        msg = (error_message or "Workflow execution failed").strip()[:1000]
-        nodes = self._repo.list_node_runs(ctx, workflow_run_id)
-        for nr in nodes:
-            if nr.status == WorkflowRunStatus.RUNNING:
-                out_data = dict(nr.output_data or {})
-                logs = list(out_data.get("_logs") or [])
-                logs.append(_node_log("error", "工作流后台执行器异常终止", detail=msg, ts=now))
-                out_data["_logs"] = logs[-40:]
-                self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(
-                        **{
-                            **nr.__dict__,
-                            "status": WorkflowRunStatus.FAILED,
-                            "error_message": msg,
-                            "output_data": out_data,
-                            "completed_at": now,
-                            "updated_at": now,
-                        }
-                    ),
-                )
-        updated = self._repo.update_run(
-            ctx,
-            workflow_run_id,
-            status=WorkflowRunStatus.FAILED,
-            error_message=msg,
-            completed_at=now,
-        )
-        self._audit(ctx, "workflow.run.fail", "workflow_run", workflow_run_id, {"error": msg[:300]})
-        return updated
+    def fail_run(
+        self, ctx: TenantContext, workflow_run_id: str, error_message: str, *, fencing_token: int | None = None,
+    ) -> WorkflowRunRecord:
+        """Ignore errors from an older dispatch, including failures arriving after cancellation."""
+        msg = (error_message.strip() or "Workflow execution failed")[:1000]
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            if progress.expired(fencing_token) or progress.run.status in TERMINAL_WORKFLOW_STATUSES:
+                return progress.run
+            now = datetime.now(UTC)
+            for key, node in progress.nodes.items():
+                if node.status == WorkflowRunStatus.RUNNING:
+                    logs = list(node.output_data.get("_logs") or [])
+                    logs.append(_node_log("error", "工作流后台执行器异常终止", detail=msg, ts=now))
+                    progress.change_node(
+                        key, status=WorkflowRunStatus.FAILED, error_message=msg, completed_at=now,
+                        output_data={**node.output_data, "_logs": logs[-40:]},
+                    )
+            progress.update(status=WorkflowRunStatus.FAILED, error_message=msg, completed_at=now)
+        audit(self._audits, ctx, "workflow.run.fail", "workflow_run", workflow_run_id, metadata={"error": msg[:300]})
+        return progress.run
 
     def _authorize_human_review_decision_maker(
         self,
@@ -1290,840 +1084,119 @@ class WorkflowService:
         execute_inline: bool = False,
         invoked_by_agent: bool = False,
     ) -> WorkflowRunRecord:
-        run, nodes = self.get_run_detail(ctx, workflow_run_id)
-        target = next((n for n in nodes if n.node_id == node_id), None)
-        if target is None:
-            raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow run '{workflow_run_id}'")
-        if target.status not in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
-            raise RunConflictError(f"Node '{node_id}' is not awaiting human review (status={target.status.value})")
-        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
-        spec = next((n for n in dsl.nodes if n.id == node_id), None)
-        wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
-        self._authorize_human_review_decision_maker(
-            ctx,
-            wf_record,
-            spec,
-            invoked_by_agent=invoked_by_agent,
-        )
-        now = datetime.now(UTC)
-        t_resp = time.perf_counter()
-        prior_metrics = dict((target.output_data or {}).get("_metrics") or {}) if isinstance(target.output_data, dict) else {}
-        prior_history = list((target.output_data or {}).get("_history") or []) if isinstance(target.output_data, dict) else []
-        prior_logs = list((target.output_data or {}).get("_logs") or []) if isinstance(target.output_data, dict) else []
-        wait_since_raw = prior_metrics.get("waiting_since")
-        wait_since: datetime | None = None
-        if isinstance(wait_since_raw, str):
-            try:
-                wait_since = datetime.fromisoformat(wait_since_raw)
-            except ValueError:
-                wait_since = None
-        if wait_since is None:
-            wait_since = target.updated_at or target.started_at
-        wait_duration_ms = max(0, round((now - wait_since).total_seconds() * 1000)) if wait_since else 0
-        prior_exec_ms = int(prior_metrics.get("exec_duration_ms") or 0)
-
-        resolved_action = (action or ("approve" if approved else "reject")).strip().lower()
-        if resolved_action == "reject" or (not approved and resolved_action != "skip"):
-            exec_duration_ms = prior_exec_ms + max(0, round((time.perf_counter() - t_resp) * 1000))
-            prior_logs.append(
-                _node_log(
-                    "warn",
-                    f"人工审核已拒绝（等待 {wait_duration_ms}ms）",
-                    detail=comment or None,
-                    ts=now,
-                )
-            )
-            reject_data: dict[str, Any] = {
-                "approved": False,
-                "action": "reject",
-                "comment": comment,
-                "values": dict(values or {}),
-                "_metrics": {"duration_ms": exec_duration_ms, "wait_duration_ms": wait_duration_ms},
-                "_logs": prior_logs[-40:],
-            }
-            if prior_history:
-                reject_data["_history"] = prior_history
-            self._repo.upsert_node_run(
-                ctx,
-                NodeRunRecord(
-                    **{
-                        **target.__dict__,
-                        "status": WorkflowRunStatus.CANCELLED,
-                        "output_text": comment or "用户已拒绝",
-                        "output_data": reject_data,
-                        "pending_interaction": None,
-                        "completed_at": now,
-                        "updated_at": now,
-                    }
-                ),
-            )
-            self._audit(
-                ctx,
-                "workflow.human_review.reject",
-                "workflow_run",
-                workflow_run_id,
-                {"node_id": node_id, "invoked_by_agent": invoked_by_agent},
-            )
-            return self._repo.update_run(
-                ctx,
-                workflow_run_id,
-                status=WorkflowRunStatus.CANCELLED,
-                error_message=comment or "人工审核未通过",
-                completed_at=now,
-            )
-
-        upstream_text, upstream_arts = self._collect_upstream_content(dsl, node_id, nodes)
-        edited = str((values or {}).get("content") or "").strip()
-        if resolved_action == "skip":
-            approved_text = upstream_text or comment or "用户已跳过"
-        else:
-            approved_text = edited or upstream_text or comment or "已确认通过"
-        exec_duration_ms = prior_exec_ms + max(0, round((time.perf_counter() - t_resp) * 1000))
-        prior_logs.append(
-            _node_log(
-                "success",
-                f"人工审核已{'跳过' if resolved_action == 'skip' else '通过'}（等待 {wait_duration_ms}ms）",
-                detail=comment or (f"已提交表单字段: {', '.join(values.keys())}" if values else None),
-                ts=now,
-            )
-        )
-        out_data: dict[str, Any] = {
-            "approved": True,
-            "action": "skip" if resolved_action == "skip" else "submit",
-            "comment": comment,
-            "values": dict(values or {}),
-            "_metrics": {"duration_ms": exec_duration_ms, "wait_duration_ms": wait_duration_ms},
-            "_logs": prior_logs[-40:],
-        }
-        if prior_history:
-            out_data["_history"] = prior_history
-        self._repo.upsert_node_run(
-            ctx,
-            NodeRunRecord(
-                **{
-                    **target.__dict__,
-                    "status": WorkflowRunStatus.COMPLETED,
-                    "output_text": approved_text,
-                    "output_data": out_data,
-                    "artifact_ids": list(dict.fromkeys([*target.artifact_ids, *upstream_arts])),
-                    "pending_interaction": None,
-                    "completed_at": now,
-                    "updated_at": now,
-                }
-            ),
-        )
-        if spec and spec.state_updates:
-            ctx_map = self._build_node_context(run, nodes, dsl=dsl, attempt=max(1, target.attempt))
-            self._apply_node_state_updates(ctx, run, dsl, spec, ctx_map, approved_text, out_data)
-        resumed = self._repo.update_run(ctx, workflow_run_id, status=WorkflowRunStatus.RUNNING)
-        self._audit(
-            ctx,
-            f"workflow.human_review.{resolved_action}",
-            "workflow_run",
-            workflow_run_id,
-            {"node_id": node_id, "invoked_by_agent": invoked_by_agent},
-        )
-        if execute_inline or self._dispatch_workflow is None:
-            return self.execute_workflow_run(ctx, workflow_run_id)
-        ref = {
-            "tenant": ctx.tenant_id,
-            "principal": ctx.principal_id,
-            "workflow_run_id": workflow_run_id,
-            "revision": resumed.updated_at.isoformat(),
-        }
-        try:
-            self._dispatch_workflow(ref)
-        except Exception:  # noqa: BLE001
-            return self.execute_workflow_run(ctx, workflow_run_id)
-        return self.get_run(ctx, workflow_run_id)
-
-    def resume_run(
-        self,
-        ctx: TenantContext,
-        workflow_run_id: str,
-        *,
-        retry_failed: bool = True,
-        execute_inline: bool = False,
-    ) -> WorkflowRunRecord:
-        """Resume a failed/paused run without re-executing COMPLETED nodes or committed side-effect nodes."""
-        run, nodes = self.get_run_detail(ctx, workflow_run_id)
-        if run.status == WorkflowRunStatus.COMPLETED:
-            return run
-        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
-        node_specs = {n.id: n for n in dsl.nodes}
-        now = datetime.now(UTC)
-
-        # Reset failed (or interrupted RUNNING) nodes to PENDING unless side-effect already committed.
-        if retry_failed:
-            for nr in nodes:
-                if nr.status in {WorkflowRunStatus.FAILED, WorkflowRunStatus.RUNNING}:
-                    spec = node_specs.get(nr.node_id)
-                    if spec and spec.has_side_effect and nr.side_effect_committed:
-                        raise RunConflictError(
-                            f"Node '{nr.node_id}' already committed an external side effect and cannot be blindly retried"
-                        )
-                    self._repo.upsert_node_run(
-                        ctx,
-                        NodeRunRecord(
-                            **{
-                                **nr.__dict__,
-                                "status": WorkflowRunStatus.PENDING,
-                                "error_message": None,
-                                "completed_at": None,
-                                "updated_at": now,
-                            }
-                        ),
-                    )
-        resumed = self._repo.update_run(
-            ctx,
-            workflow_run_id,
-            status=WorkflowRunStatus.RUNNING,
-            error_message=None,
-            completed_at=None,
-            fencing_token=run.fencing_token + 1,
-        )
-        if execute_inline or self._dispatch_workflow is None:
-            return self.execute_workflow_run(ctx, workflow_run_id)
-        ref = {
-            "tenant": ctx.tenant_id,
-            "principal": ctx.principal_id,
-            "workflow_run_id": workflow_run_id,
-            "revision": resumed.updated_at.isoformat(),
-        }
-        try:
-            self._dispatch_workflow(ref)
-        except Exception:  # noqa: BLE001
-            return self.execute_workflow_run(ctx, workflow_run_id)
-        return self.get_run(ctx, workflow_run_id)
-
-    # ------------------------------------------------------------------
-    # Wave Planning & Node Execution (Shared by Temporal & Inline Runner)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _initial_state(dsl: WorkflowDSL) -> dict[str, Any]:
-        return {k: spec.default for k, spec in dsl.state_schema.items()}
-
-    def _get_run_state(self, run: WorkflowRunRecord, dsl: WorkflowDSL) -> dict[str, Any]:
-        base = self._initial_state(dsl)
-        saved = (run.outputs or {}).get("_state")
-        if isinstance(saved, Mapping):
-            base.update(saved)
-        return base
-
-    def _apply_node_state_updates(
-        self,
-        ctx: TenantContext,
-        run: WorkflowRunRecord,
-        dsl: WorkflowDSL,
-        spec: WorkflowNodeSpec,
-        context: Mapping[str, Any],
-        out_text: str,
-        out_data: Mapping[str, Any],
-    ) -> None:
-        if not spec.state_updates:
-            return
-        latest_run = self.get_run(ctx, run.workflow_run_id)
-        cur_outputs = dict(latest_run.outputs or {})
-        state = self._get_run_state(latest_run, dsl)
-        clean_out_data = {k: v for k, v in out_data.items() if not str(k).startswith("_")}
-        self_entry = {"output": out_text, "data": clean_out_data, **clean_out_data}
-        nodes_ctx = dict(context.get("nodes") or {})
-        nodes_ctx[spec.id] = self_entry
-        eval_ctx = {
-            **context,
-            "nodes": nodes_ctx,
-            "state": state,
-            "self": self_entry,
-            "output": out_text,
-            "data": clean_out_data,
-            **clean_out_data,
-        }
-        for state_key, tpl in spec.state_updates.items():
-            resolved = resolve_templates(tpl, eval_ctx)
-            state[state_key] = apply_state_reducer(dsl.state_schema.get(state_key), state.get(state_key), resolved)
-        cur_outputs["_state"] = state
-        self._repo.update_run(ctx, run.workflow_run_id, outputs=cur_outputs)
-
-    @staticmethod
-    def _edge_matches(edge: WorkflowEdgeSpec, source_nr: NodeRunRecord) -> bool:
-        if source_nr.status != WorkflowRunStatus.COMPLETED:
-            return False
-        if edge.condition_label is None:
-            return True
-        label = edge.condition_label.strip().lower()
-        odata = source_nr.output_data or {}
-        branch = str(odata.get("branch") or "").strip().lower()
-        if branch and branch == label:
-            return True
-        if label in {"true", "yes", "1", "match"}:
-            return bool(odata.get("matched", False))
-        if label in {"false", "no", "0", "else"}:
-            return not bool(odata.get("matched", False))
-        return False
-
-    def plan_next_wave(self, ctx: TenantContext, workflow_run_id: str) -> dict[str, Any]:
-        """Determine the next executable wave, handling multi-way conditions, bounded loop_back cycles, and terminal states."""
-        run, node_runs = self.get_run_detail(ctx, workflow_run_id)
-        if run.status in {WorkflowRunStatus.CANCELLED, WorkflowRunStatus.CANCELLING}:
-            return {"action": "stop", "status": WorkflowRunStatus.CANCELLED.value, "ready_nodes": []}
-
-        # Re-verify live workflow execution authorization on EVERY wave (member revocation/role downgrade stops mid-run!).
-        now_auth = datetime.now(UTC)
-        wf_live: WorkflowRecord | None = None
-        if self._repo is not None:
-            try:
-                wf_live = self.get_workflow(ctx, run.workflow_id)
-                self._authorize_workflow_execute(ctx, wf_live)
-                if wf_live.archived:
-                    raise AuthorizationError("Workflow has been archived")
-            except (AuthorizationError, ResourceNotFoundError) as exc:
-                self._repo.update_run(
-                    ctx,
-                    workflow_run_id,
-                    status=WorkflowRunStatus.FAILED,
-                    error_message=f"执行权限已失效：{exc}",
-                    completed_at=now_auth,
-                )
-                return {"action": "stop", "status": WorkflowRunStatus.FAILED.value, "ready_nodes": []}
-
-        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
-        by_id = {nr.node_id: nr for nr in node_runs}
-        incoming: dict[str, list[WorkflowEdgeSpec]] = {n.id: [] for n in dsl.nodes}
-        outgoing_normal: dict[str, list[str]] = {n.id: [] for n in dsl.nodes}
-        loop_edges: list[WorkflowEdgeSpec] = []
-        for e in dsl.edges:
-            if e.edge_kind == "loop_back":
-                loop_edges.append(e)
-            else:
-                incoming[e.target].append(e)
-                outgoing_normal[e.source].append(e.target)
-
-        now = datetime.now(UTC)
-        input_node_ids = [n.id for n in dsl.nodes if n.type == "input"]
-        reachable_from_inputs: set[str] = set()
-        if input_node_ids:
-            reach_stack = list(input_node_ids)
-            while reach_stack:
-                cur_id = reach_stack.pop()
-                if cur_id in reachable_from_inputs:
-                    continue
-                reachable_from_inputs.add(cur_id)
-                reach_stack.extend(outgoing_normal.get(cur_id, []))
-            for node in dsl.nodes:
-                nr = by_id.get(node.id)
-                if nr is not None and nr.status == WorkflowRunStatus.PENDING and node.id not in reachable_from_inputs:
-                    out_data = dict(nr.output_data or {})
-                    out_data["_logs"] = [_node_log("info", "该节点未连接到上游输入链路，已跳过执行", ts=now)]
-                    skipped = self._repo.upsert_node_run(
-                        ctx,
-                        NodeRunRecord(
-                            **{
-                                **nr.__dict__,
-                                "status": WorkflowRunStatus.SKIPPED,
-                                "output_data": out_data,
-                                "completed_at": now,
-                                "updated_at": now,
-                            }
-                        ),
-                    )
-                    by_id[node.id] = skipped
-
-        changed = True
-        while changed:
-            changed = False
-            for node in dsl.nodes:
-                nr = by_id.get(node.id)
-                if nr is None or nr.status != WorkflowRunStatus.PENDING:
-                    continue
-                inc = incoming[node.id]
-                if not inc:
-                    continue
-                all_settled = True
-                any_active_edge = False
-                for edge in inc:
-                    p_nr = by_id.get(edge.source)
-                    if p_nr is None or p_nr.status not in TERMINAL_WORKFLOW_STATUSES:
-                        all_settled = False
-                        continue
-                    if self._edge_matches(edge, p_nr):
-                        any_active_edge = True
-                if all_settled and not any_active_edge:
-                    skipped = self._repo.upsert_node_run(
-                        ctx,
-                        NodeRunRecord(
-                            **{**nr.__dict__, "status": WorkflowRunStatus.SKIPPED, "completed_at": now, "updated_at": now}
-                        ),
-                    )
-                    by_id[node.id] = skipped
-                    changed = True
-
-        # Check waiting review/input
-        waiting = [nr for nr in by_id.values() if nr.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}]
-        if waiting:
-            st = waiting[0].status
-            if run.status != st:
-                self._repo.update_run(ctx, workflow_run_id, status=st)
-            return {"action": "wait", "status": st.value, "ready_nodes": []}
-
-        # Check fatal failure
-        failed = [nr for nr in by_id.values() if nr.status == WorkflowRunStatus.FAILED]
-        if failed:
-            err = failed[0].error_message or f"Node '{failed[0].node_id}' failed"
-            self._repo.update_run(ctx, workflow_run_id, status=WorkflowRunStatus.FAILED, error_message=err, completed_at=now)
-            return {"action": "stop", "status": WorkflowRunStatus.FAILED.value, "ready_nodes": []}
-
-        # Check bounded loop_back edges for re-entry (with max_iterations & stagnation circuit-breaker)
-        if loop_edges:
-            cur_outputs = dict(run.outputs or {})
-            loop_counts: dict[str, int] = dict(cur_outputs.get("_loop_counts") or {})
-            loop_handled: dict[str, int] = dict(cur_outputs.get("_loop_handled") or {})
-            loop_sigs: dict[str, str] = dict(cur_outputs.get("_loop_signatures") or {})
-            for idx, edge in enumerate(loop_edges):
-                src_nr = by_id.get(edge.source)
-                if src_nr is None or not self._edge_matches(edge, src_nr):
-                    continue
-                edge_key = edge.id or f"{edge.source}->{edge.target}#{idx}"
-                if loop_handled.get(edge_key) == src_nr.attempt:
-                    continue
-
-                count = int(loop_counts.get(edge_key, 0))
-                sig = ""
-                if edge.stagnation_key:
-                    eval_ctx = self._build_node_context(run, list(by_id.values()), dsl=dsl, attempt=src_nr.attempt)
-                    raw_sig = resolve_context_path(edge.stagnation_key, eval_ctx)
-                    if raw_sig is not None and raw_sig != "":
-                        sig = json.dumps(raw_sig, sort_keys=True, ensure_ascii=False) if isinstance(raw_sig, (dict, list)) else str(raw_sig)
-                prev_sig = loop_sigs.get(edge_key, "")
-                stagnated = bool(sig and prev_sig and sig == prev_sig)
-
-                loop_handled[edge_key] = src_nr.attempt
-                effective_max_iter = edge.max_iterations
-                if self._policy_service is not None:
-                    try:
-                        eff_pol_loop = self._policy_service.get_effective_policy(
-                            ctx, project_id=wf_live.project_id if wf_live is not None else None
-                        )
-                        effective_max_iter = min(effective_max_iter, int(eff_pol_loop.max_workflow_loop_iterations))
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("workflow.loop_policy_lookup_failed", error=str(exc))
-                if count < effective_max_iter and not stagnated:
-                    loop_counts[edge_key] = count + 1
-                    if sig:
-                        loop_sigs[edge_key] = sig
-                    cur_outputs["_loop_counts"] = loop_counts
-                    cur_outputs["_loop_handled"] = loop_handled
-                    cur_outputs["_loop_signatures"] = loop_sigs
-                    self._repo.update_run(ctx, workflow_run_id, outputs=cur_outputs, status=WorkflowRunStatus.RUNNING)
-
-                    # Reset target and all forward-reachable nodes so the loop body re-evaluates cleanly.
-                    to_reset: set[str] = set()
-                    stack = [edge.target]
-                    while stack:
-                        cur_nid = stack.pop()
-                        if cur_nid in to_reset:
-                            continue
-                        to_reset.add(cur_nid)
-                        stack.extend(outgoing_normal.get(cur_nid, []))
-                    for nid in to_reset:
-                        nr = by_id.get(nid)
-                        if nr is None:
-                            continue
-                        archived_data = dict(nr.output_data or {})
-                        history = list(archived_data.get("_history") or [])
-                        if nr.status == WorkflowRunStatus.COMPLETED:
-                            history.append(
-                                {
-                                    "attempt": nr.attempt,
-                                    "output_text": nr.output_text[:500],
-                                    "output_data": {k: v for k, v in archived_data.items() if not str(k).startswith("_")},
-                                    **({"metrics": archived_data["_metrics"]} if isinstance(archived_data.get("_metrics"), dict) else {}),
-                                    **({"logs": archived_data["_logs"]} if isinstance(archived_data.get("_logs"), list) else {}),
-                                }
-                            )
-                        reset_data = {"_history": history[-10:]} if history else {}
-                        updated_nr = self._repo.upsert_node_run(
-                            ctx,
-                            NodeRunRecord(
-                                **{
-                                    **nr.__dict__,
-                                    "status": WorkflowRunStatus.PENDING,
-                                    "output_data": reset_data,
-                                    "pending_interaction": None,
-                                    "error_message": None,
-                                    "completed_at": None,
-                                    "updated_at": now,
-                                }
-                            ),
-                        )
-                        by_id[nid] = updated_nr
-                    return {"action": "run_wave", "status": WorkflowRunStatus.RUNNING.value, "ready_nodes": [edge.target]}
-
-                # Stopped by circuit-breaker or max_iterations
-                reason = "stagnation" if stagnated else "max_iterations"
-                state = self._get_run_state(run, dsl)
-                state["loop_stopped_reason"] = reason
-                cur_outputs["_state"] = state
-                cur_outputs["_loop_handled"] = loop_handled
-                run = self._repo.update_run(ctx, workflow_run_id, outputs=cur_outputs)
-                src_out = dict(src_nr.output_data or {})
-                src_logs = list(src_out.get("_logs") or [])
-                src_logs.append(
-                    _node_log(
-                        "warn",
-                        "回环保护触发：错误签名未收敛（stagnation），已终止继续重试"
-                        if stagnated
-                        else f"回环保护触发：已达最大回环次数（{edge.max_iterations}），停止继续重试",
-                        detail=f"error_signature={sig}" if sig else None,
-                        ts=now,
-                    )
-                )
-                src_out["_logs"] = src_logs[-40:]
-                by_id[src_nr.node_id] = self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(**{**src_nr.__dict__, "output_data": src_out, "updated_at": now}),
-                )
-
-        # Collect ready nodes whose normal incoming edges are all terminal and at least one active (or entry node).
-        ready: list[str] = []
-        for node in dsl.nodes:
-            nr = by_id.get(node.id)
-            if nr is None or nr.status not in {WorkflowRunStatus.PENDING, WorkflowRunStatus.READY}:
-                continue
-            if input_node_ids and node.id not in reachable_from_inputs:
-                continue
-            inc = incoming[node.id]
-            if not inc:
-                if not input_node_ids or node.type == "input":
-                    ready.append(node.id)
-                continue
-            if all(by_id[e.source].status in TERMINAL_WORKFLOW_STATUSES for e in inc):
-                ready.append(node.id)
-
-        if ready:
-            if run.started_at is None or run.status != WorkflowRunStatus.RUNNING:
-                self._repo.update_run(
-                    ctx,
-                    workflow_run_id,
-                    status=WorkflowRunStatus.RUNNING,
-                    started_at=run.started_at or now,
-                )
-            cap = max(1, min(dsl.budget.max_parallel_nodes, len(ready)))
-            return {"action": "run_wave", "status": WorkflowRunStatus.RUNNING.value, "ready_nodes": ready[:cap]}
-
-        # All nodes terminal -> finalize outputs (including shared state)
-        outputs: dict[str, Any] = {}
-        artifacts: list[str] = []
-        for node in dsl.nodes:
-            nr = by_id.get(node.id)
-            if nr and nr.status == WorkflowRunStatus.COMPLETED:
-                outputs[node.id] = {
-                    "output": nr.output_text,
-                    "data": {k: v for k, v in (nr.output_data or {}).items() if not str(k).startswith("_")},
-                    "artifact_ids": nr.artifact_ids,
-                }
-                artifacts.extend(nr.artifact_ids)
-        final_state = self._get_run_state(run, dsl)
-        final_outputs: dict[str, Any] = {
-            "nodes": outputs,
-            "state": final_state,
-            "artifact_ids": list(dict.fromkeys(artifacts)),
-        }
-        if (run.outputs or {}).get("_loop_counts"):
-            final_outputs["loop_counts"] = dict(run.outputs["_loop_counts"])
-        self._repo.update_run(
-            ctx,
-            workflow_run_id,
-            status=WorkflowRunStatus.COMPLETED,
-            outputs=final_outputs,
-            completed_at=now,
-        )
-        return {"action": "complete", "status": WorkflowRunStatus.COMPLETED.value, "ready_nodes": []}
-
-    def _collect_upstream_content(
-        self,
-        dsl: WorkflowDSL,
-        node_id: str,
-        node_runs: Sequence[NodeRunRecord],
-    ) -> tuple[str, list[str]]:
-        """Walk upstream past control nodes (`condition`, `parallel`) to collect substantive content & artifacts."""
-        by_id = {nr.node_id: nr for nr in node_runs}
-        visited: set[str] = set()
-        texts: list[str] = []
-        arts: list[str] = []
-
-        def _walk(curr_id: str) -> None:
-            for e in dsl.edges:
-                if e.target != curr_id or e.source in visited:
-                    continue
-                visited.add(e.source)
-                snr = by_id.get(e.source)
-                if snr is None or snr.status != WorkflowRunStatus.COMPLETED:
-                    continue
-                if snr.node_type in {"condition", "parallel"}:
-                    _walk(e.source)
-                else:
-                    if snr.output_text:
-                        texts.append(snr.output_text)
-                    arts.extend(snr.artifact_ids)
-
-        _walk(node_id)
-        return "\n\n".join(texts), list(dict.fromkeys(arts))
-
-    def _build_node_context(
-        self,
-        run: WorkflowRunRecord,
-        node_runs: Sequence[NodeRunRecord],
-        *,
-        dsl: WorkflowDSL | None = None,
-        attempt: int = 1,
-    ) -> dict[str, Any]:
-        nodes_map: dict[str, Any] = {}
-        for nr in node_runs:
-            if nr.status == WorkflowRunStatus.COMPLETED:
-                clean_data = {k: v for k, v in (nr.output_data or {}).items() if not str(k).startswith("_")}
-                nodes_map[nr.node_id] = {
-                    "output": nr.output_text,
-                    "data": clean_data,
-                    "artifact_ids": nr.artifact_ids,
-                    **clean_data,
-                }
-        state = self._get_run_state(run, dsl) if dsl is not None else dict((run.outputs or {}).get("_state") or {})
-        return {
-            "inputs": dict(run.inputs or {}),
-            "nodes": nodes_map,
-            "state": state,
-            "loop": {"iteration": max(1, attempt)},
-        }
-
-    def execute_single_node(self, ctx: TenantContext, workflow_run_id: str, node_id: str) -> dict[str, Any]:
-        """Execute a single workflow node durably, reusing Core LLM catalog, safe Python runner, Knowledge, Connectors, and Files."""
-        run, node_runs = self.get_run_detail(ctx, workflow_run_id)
-        if run.status in {WorkflowRunStatus.CANCELLED, WorkflowRunStatus.CANCELLING}:
-            return {"node_id": node_id, "status": WorkflowRunStatus.CANCELLED.value}
-        if self._repo is not None:
-            wf_live = self.get_workflow(ctx, run.workflow_id)
-            self._authorize_workflow_execute(ctx, wf_live)
-            if wf_live.archived:
-                raise AuthorizationError("Workflow has been archived")
+        run = self.get_run(ctx, workflow_run_id)
         dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
         spec = next((n for n in dsl.nodes if n.id == node_id), None)
         if spec is None:
-            raise ResourceNotFoundError(f"Node '{node_id}' missing from DSL snapshot")
-        existing = next((nr for nr in node_runs if nr.node_id == node_id), None)
-        # Idempotency: NEVER re-execute an already COMPLETED node (unless reset to PENDING by a bounded loop_back).
-        if existing is not None and existing.status == WorkflowRunStatus.COMPLETED:
-            return {"node_id": node_id, "status": WorkflowRunStatus.COMPLETED.value, "reused": True}
-        if existing is not None and spec.has_side_effect and existing.side_effect_committed:
-            return {"node_id": node_id, "status": WorkflowRunStatus.COMPLETED.value, "reused": True}
-
-        now = datetime.now(UTC)
-        attempt = (existing.attempt if existing else 0) + 1
-        prior_history = list((existing.output_data or {}).get("_history") or []) if existing else []
-        context = self._build_node_context(run, node_runs, dsl=dsl, attempt=attempt)
-        resolved_inputs = resolve_templates(spec.input_mapping, context) if spec.input_mapping else {}
-        node_run_id = existing.node_run_id if existing else f"wfn_{uuid.uuid4().hex[:20]}"
-        runtime_thread_id = (existing.runtime_thread_id if existing else None) or f"wfth_{uuid.uuid4().hex[:16]}"
-
-        node_logs: list[dict[str, Any]] = [
-            _node_log(
-                "info",
-                f"开始执行节点（第 {attempt} 轮 · {spec.type}）",
-                detail=(
-                    f"解析输入变量: {', '.join(str(k) for k in resolved_inputs)}"
-                    if isinstance(resolved_inputs, dict) and resolved_inputs
-                    else None
-                ),
-                ts=now,
-            )
-        ]
-        running_output_data: dict[str, Any] = {"_logs": list(node_logs)}
-        if prior_history:
-            running_output_data["_history"] = prior_history
-
-        running_nr = self._repo.upsert_node_run(
-            ctx,
-            NodeRunRecord(
-                node_run_id=node_run_id,
-                tenant_id=ctx.tenant_id,
-                workflow_run_id=workflow_run_id,
-                node_id=node_id,
-                node_type=spec.type,
-                attempt=attempt,
-                status=WorkflowRunStatus.RUNNING,
-                inputs=resolved_inputs if isinstance(resolved_inputs, dict) else {"value": resolved_inputs},
-                output_text="",
-                output_data=running_output_data,
-                artifact_ids=[],
-                agent_run_id=existing.agent_run_id if existing else None,
-                runtime_thread_id=runtime_thread_id,
-                pending_interaction=None,
-                error_message=None,
-                side_effect_committed=existing.side_effect_committed if existing else False,
-                started_at=now,
-                completed_at=None,
-                created_at=existing.created_at if existing else now,
-                updated_at=now,
-            ),
+            raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow run '{workflow_run_id}'")
+        wf = self.get_workflow(ctx, run.workflow_id)
+        self._authorize_human_review_decision_maker(ctx, wf, spec, invoked_by_agent=invoked_by_agent)
+        decision = review_action(spec, approved, action)
+        actor = self._execution_context(ctx, run, wf) if decision != "reject" else ctx
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            if progress.expired(run.fencing_token):
+                raise RunConflictError("Review is no longer active")
+            decide(progress, dsl, spec, decision, values or {}, comment)
+        audit(
+            self._audits, ctx, f"workflow.human_review.{decision}", "workflow_run", workflow_run_id,
+            metadata={"node_id": node_id, "invoked_by_agent": invoked_by_agent},
         )
+        if progress.run.status != WorkflowRunStatus.RUNNING:
+            return progress.run
+        return self._dispatch_run(actor, progress.run, execute_inline)
 
-        t0 = time.perf_counter()
+    def resume_run(
+        self, ctx: TenantContext, workflow_run_id: str, *, retry_failed: bool = True, execute_inline: bool = False,
+    ) -> WorkflowRunRecord:
+        run = self.get_run(ctx, workflow_run_id)
+        self._authorize_run_control(ctx, run)
+        if run.status == WorkflowRunStatus.COMPLETED:
+            return run
+        actor = self._execution_context(ctx, run, self.get_workflow(ctx, run.workflow_id))
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            if progress.expired(run.fencing_token) or progress.run.status != WorkflowRunStatus.FAILED:
+                raise RunConflictError("Only failed workflow runs can be retried")
+            if retry_failed:
+                for key, node in progress.nodes.items():
+                    if node.status not in {WorkflowRunStatus.FAILED, WorkflowRunStatus.RUNNING}:
+                        continue
+                    if node.side_effect_committed:
+                        raise RunConflictError(f"Node '{key}' already committed an external side effect")
+                    progress.change_node(key, status=WorkflowRunStatus.PENDING, error_message=None, completed_at=None)
+            progress.update(
+                status=WorkflowRunStatus.RUNNING, error_message=None, completed_at=None,
+                fencing_token=progress.run.fencing_token + 1,
+            )
+        return self._dispatch_run(actor, progress.run, execute_inline)
+
+    def _active_workflow(self, ctx: TenantContext, rid: str) -> tuple[WorkflowRecord, bool]:
+        wf, has_loops = self._repo.execution_scope(ctx, rid)
+        self._authorize_workflow_execute(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow has been archived")
+        return wf, has_loops
+
+    def plan_next_wave(
+        self, ctx: TenantContext, workflow_run_id: str, *, fencing_token: int | None = None,
+        advance_controls: bool = False,
+    ) -> dict[str, Any]:
+        """Settle local control flow, yielding to workers before any external call."""
         try:
-            out_text, out_data, art_ids, llm_rid, wait_payload, side_effect_done = self._run_node_body(
-                ctx,
-                run=run,
-                dsl=dsl,
-                spec=spec,
-                context=context,
-                resolved_inputs=resolved_inputs if isinstance(resolved_inputs, dict) else {},
-                runtime_thread_id=runtime_thread_id,
-                node_runs=node_runs,
-                node_logs=node_logs,
-                existing_node_run=existing,
-            )
-            exec_duration_ms = max(0, round((time.perf_counter() - t0) * 1000))
-            done_at = datetime.now(UTC)
-            stored_data = dict(out_data)
-            node_metrics = dict(stored_data.pop("_metrics", None) or {})
-            if prior_history:
-                stored_data["_history"] = prior_history
+            wf, has_loops = self._active_workflow(ctx, workflow_run_id)
+        except (AuthorizationError, ResourceNotFoundError) as exc:
+            failed = self.fail_run(ctx, workflow_run_id, f"执行权限已失效：{exc}", fencing_token=fencing_token)
+            return {"action": "stop", "status": failed.status.value, "ready_nodes": []}
+        limit = None
+        if self._policy_service is not None and has_loops:
+            limit = self._policy_service.get_effective_policy(ctx, project_id=wf.project_id).max_workflow_loop_iterations
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            run = progress.run
+            if progress.expired(fencing_token) or run.principal_id != ctx.principal_id:
+                return {"action": "stop", "status": run.status.value, "ready_nodes": []}
+            dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
+            planner = WavePlanner(progress, dsl, loop_limit=limit)
+            # Bound the length of a short transaction even when back-edges are present.
+            for wave in range(len(dsl.nodes) + 1):
+                action, ready = planner.next()
+                if not ready:
+                    break
+                specs = [planner.graph.nodes[key] for key in ready]
+                if not advance_controls or wave == len(dsl.nodes) or any(s.type not in CONTROLS for s in specs):
+                    for key in ready:
+                        if progress.nodes[key].status == WorkflowRunStatus.PENDING:
+                            progress.change_node(key, status=WorkflowRunStatus.READY)
+                    break
+                # Capture all inputs before reducing the results of this wave.
+                attempts = [NodeAttempt(progress, dsl, spec) for spec in specs]
+                for attempt in attempts:
+                    attempt.commit(progress, attempt.perform(ctx))
+            return {"action": action, "status": progress.run.status.value, "ready_nodes": ready}
 
-            if wait_payload is not None:
-                wait_status = WorkflowRunStatus.WAITING_INPUT if spec.review_fields else WorkflowRunStatus.WAITING_APPROVAL
-                node_logs.append(
-                    _node_log(
-                        "warn",
-                        "节点已挂起，等待人工确认" if wait_status == WorkflowRunStatus.WAITING_APPROVAL else "节点已挂起，等待人工补充信息",
-                        ts=done_at,
-                    )
-                )
-                stored_data["_metrics"] = {
-                    **node_metrics,
-                    "exec_duration_ms": exec_duration_ms,
-                    "waiting_since": done_at.isoformat(),
-                }
-                stored_data["_logs"] = node_logs[-40:]
-                self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(
-                        **{
-                            **running_nr.__dict__,
-                            "status": wait_status,
-                            "output_text": out_text,
-                            "output_data": stored_data,
-                            "pending_interaction": wait_payload,
-                            "updated_at": done_at,
-                        }
-                    ),
-                )
-                return {"node_id": node_id, "status": wait_status.value}
-
-            if spec.state_updates:
-                self._apply_node_state_updates(ctx, run, dsl, spec, context, out_text, out_data)
-                node_logs.append(
-                    _node_log(
-                        "info",
-                        f"已写入共享状态字段：{', '.join(spec.state_updates.keys())}",
-                        ts=done_at,
-                    )
-                )
-            node_logs.append(
-                _node_log(
-                    "success",
-                    f"节点执行完成（耗时 {exec_duration_ms}ms）",
-                    detail=(f"输出 {len(out_text)} 字符" if out_text else None),
-                    ts=done_at,
-                )
-            )
-            stored_data["_metrics"] = {"duration_ms": exec_duration_ms, **node_metrics}
-            stored_data["_logs"] = node_logs[-40:]
-            self._repo.upsert_node_run(
-                ctx,
-                NodeRunRecord(
-                    **{
-                        **running_nr.__dict__,
-                        "status": WorkflowRunStatus.COMPLETED,
-                        "output_text": out_text,
-                        "output_data": stored_data,
-                        "artifact_ids": art_ids,
-                        "agent_run_id": llm_rid,
-                        "side_effect_committed": side_effect_done,
-                        "completed_at": done_at,
-                        "updated_at": done_at,
-                    }
-                ),
-            )
-            return {"node_id": node_id, "status": WorkflowRunStatus.COMPLETED.value}
-        except Exception as exc:  # noqa: BLE001
-            err_msg = str(exc)[:400] or type(exc).__name__
-            exec_duration_ms = max(0, round((time.perf_counter() - t0) * 1000))
-            fail_at = datetime.now(UTC)
-            node_logs.append(
-                _node_log(
-                    "error",
-                    f"执行异常（耗时 {exec_duration_ms}ms）：{type(exc).__name__}",
-                    detail=err_msg,
-                    ts=fail_at,
-                )
-            )
-            is_auth_error = isinstance(exc, AuthorizationError)
-            if not is_auth_error and spec.failure_policy.on_error == "skip":
-                node_logs.append(_node_log("warn", "按失败策略跳过此节点（on_error=skip）", ts=fail_at))
-            elif not is_auth_error and spec.failure_policy.on_error == "fallback":
-                node_logs.append(_node_log("warn", "按失败策略返回兜底输出（on_error=fallback）", ts=fail_at))
-            fail_meta: dict[str, Any] = {
-                "_metrics": {"duration_ms": exec_duration_ms},
-                "_logs": node_logs[-40:],
-            }
-            if prior_history:
-                fail_meta["_history"] = prior_history
-            if not is_auth_error and spec.failure_policy.on_error == "skip":
-                self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(
-                        **{
-                            **running_nr.__dict__,
-                            "status": WorkflowRunStatus.SKIPPED,
-                            "output_data": fail_meta,
-                            "error_message": err_msg,
-                            "completed_at": fail_at,
-                            "updated_at": fail_at,
-                        }
-                    ),
-                )
-                return {"node_id": node_id, "status": WorkflowRunStatus.SKIPPED.value}
-            if not is_auth_error and spec.failure_policy.on_error == "fallback":
-                fb = spec.failure_policy.fallback_value
-                self._repo.upsert_node_run(
-                    ctx,
-                    NodeRunRecord(
-                        **{
-                            **running_nr.__dict__,
-                            "status": WorkflowRunStatus.COMPLETED,
-                            "output_text": str(fb if fb is not None else ""),
-                            "output_data": {"fallback": True, "value": fb, "error": err_msg, **fail_meta},
-                            "error_message": err_msg,
-                            "completed_at": fail_at,
-                            "updated_at": fail_at,
-                        }
-                    ),
-                )
-                return {"node_id": node_id, "status": WorkflowRunStatus.COMPLETED.value}
-
-            self._repo.upsert_node_run(
-                ctx,
-                NodeRunRecord(
-                    **{
-                        **running_nr.__dict__,
-                        "status": WorkflowRunStatus.FAILED,
-                        "output_data": fail_meta,
-                        "error_message": err_msg,
-                        "completed_at": fail_at,
-                        "updated_at": fail_at,
-                    }
-                ),
-            )
-            return {"node_id": node_id, "status": WorkflowRunStatus.FAILED.value, "error": err_msg}
+    def execute_single_node(
+        self, ctx: TenantContext, workflow_run_id: str, node_id: str, *, fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        self._active_workflow(ctx, workflow_run_id)
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            run = progress.run
+            if progress.expired(fencing_token) or run.status in TERMINAL_WORKFLOW_STATUSES:
+                return {"node_id": node_id, "status": run.status.value, "reused": True}
+            if run.principal_id != ctx.principal_id:
+                raise AuthorizationError("Workflow execution principal changed")
+            node = progress.nodes.get(node_id)
+            if node is None:
+                raise ResourceNotFoundError(f"Node '{node_id}' missing from DSL snapshot")
+            if node.status != WorkflowRunStatus.READY or run.status != WorkflowRunStatus.RUNNING:
+                return {"node_id": node_id, "status": node.status.value, "reused": True}
+            dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
+            spec = next(n for n in dsl.nodes if n.id == node_id)
+            attempt = NodeAttempt(progress, dsl, spec)
+        result = attempt.perform(ctx, self._run_node_body)
+        with self._repo.edit_run(ctx, workflow_run_id, node_id=node_id) as progress:
+            committed = attempt.commit(progress, result)
+        response = {"node_id": node_id, "status": committed.status.value}
+        if committed.status == WorkflowRunStatus.FAILED:
+            response["error"] = committed.error_message
+        return response
 
     def _run_node_body(
         self,
@@ -2139,76 +1212,8 @@ class WorkflowService:
         node_logs: list[dict[str, Any]],
         existing_node_run: NodeRunRecord | None = None,
     ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
-        if spec.type == "input":
-            keys = list((run.inputs or {}).keys())
-            node_logs.append(
-                _node_log(
-                    "info",
-                    f"已加载工作流输入参数（{len(keys)} 个字段）",
-                    detail=(", ".join(str(k) for k in keys) if keys else "无显式入参"),
-                )
-            )
-            return (
-                json.dumps(run.inputs, ensure_ascii=False),
-                dict(run.inputs or {}),
-                [],
-                None,
-                None,
-                False,
-            )
-
-        if spec.type == "condition":
-            if spec.cases:
-                for idx, case in enumerate(spec.cases, 1):
-                    hit = evaluate_safe_condition(case.expression, context)
-                    node_logs.append(
-                        _node_log(
-                            "info",
-                            f"评估分支 {case.label or case.id}（CASE {idx}）：{'命中' if hit else '未命中'}",
-                            detail=case.expression,
-                        )
-                    )
-                    if hit:
-                        node_logs.append(_node_log("success", f"条件路由流向：{case.label or case.id}"))
-                        return (
-                            case.id,
-                            {
-                                "matched": True,
-                                "branch": case.id,
-                                "matched_case": case.id,
-                                "matched_label": case.label or case.id,
-                            },
-                            [],
-                            None,
-                            None,
-                            False,
-                        )
-                node_logs.append(_node_log("info", "全部条件分支未命中，走默认 ELSE 分支"))
-                return (
-                    "else",
-                    {"matched": False, "branch": "else", "matched_case": None},
-                    [],
-                    None,
-                    None,
-                    False,
-                )
-            matched = evaluate_safe_condition(spec.expression, context)
-            branch_val = "true" if matched else "false"
-            node_logs.append(
-                _node_log(
-                    "info",
-                    f"条件表达式求值结果：{branch_val}",
-                    detail=spec.expression,
-                )
-            )
-            return (
-                branch_val,
-                {"matched": matched, "branch": branch_val, "expression": spec.expression},
-                [],
-                None,
-                None,
-                False,
-            )
+        if spec.type in CONTROLS:
+            return control_result(run, dsl, spec, context, resolved_inputs, node_runs, node_logs)
 
         if spec.type == "code":
             code_inputs = {**dict(run.inputs or {}), **resolved_inputs}
@@ -2240,35 +1245,9 @@ class WorkflowService:
             )
             return (out_text, out_data, [], None, None, False)
 
-        if spec.type == "parallel":
-            node_logs.append(_node_log("info", "分发并行分支任务"))
-            return ("并行分支已启动", {"inputs": resolved_inputs}, [], None, None, False)
-
-        if spec.type == "merge":
-            incoming_ids = [e.source for e in dsl.edges if e.target == spec.id]
-            merged_parts: list[str] = []
-            merged_data: dict[str, Any] = {}
-            merged_arts: list[str] = []
-            for src_id in incoming_ids:
-                src_nr = next((n for n in node_runs if n.node_id == src_id and n.status == WorkflowRunStatus.COMPLETED), None)
-                if src_nr is None:
-                    continue
-                merged_data[src_id] = {"output": src_nr.output_text, "data": src_nr.output_data}
-                merged_arts.extend(src_nr.artifact_ids)
-                if src_nr.output_text:
-                    merged_parts.append(f"## {src_id}\n{src_nr.output_text}")
-            node_logs.append(
-                _node_log(
-                    "info",
-                    f"已汇合 {len(merged_data)}/{len(incoming_ids)} 个上游分支结果",
-                    detail=(", ".join(merged_data.keys()) if merged_data else None),
-                )
-            )
-            return ("\n\n".join(merged_parts), merged_data, list(dict.fromkeys(merged_arts)), None, None, False)
-
         if spec.type == "human_review":
             prompt_text = resolve_templates(spec.review_prompt or spec.title or "请确认工作流下一步执行", context)
-            upstream_text, upstream_arts = self._collect_upstream_content(dsl, spec.id, node_runs)
+            upstream_text, upstream_arts = upstream_content(dsl, spec.id, node_runs)
             if run.trigger_type == "test":
                 node_logs.append(_node_log("info", "试运行模式自动通过人工确认节点", detail=str(prompt_text)[:200]))
                 return (
@@ -2685,101 +1664,47 @@ class WorkflowService:
                     pol_models if effective_allowed_models is None else (effective_allowed_models & pol_models)
                 )
 
-        llm_kwargs: dict[str, Any] = {
-            "runtime_thread_id": runtime_thread_id,
-            "workflow_run_id": run.workflow_run_id,
-            "node_id": spec.id,
-            "user_prompt": full_user_prompt,
-            "system_prompt": rendered_system,
-            "model_id": spec.model_id or "default",
-            "reasoning_effort": spec.reasoning_effort,
-            "temperature": spec.temperature,
-            "response_format": spec.response_format,
-            "output_schema": spec.output_schema or None,
-        }
-        import inspect
-
-        llm_sig = inspect.signature(self._agent_runs.execute_workflow_llm_node)
-        if "project_id" in llm_sig.parameters:
-            llm_kwargs["project_id"] = wf_project_id
-        if "allowed_model_ids" in llm_sig.parameters:
-            llm_kwargs["allowed_model_ids"] = (
-                tuple(sorted(effective_allowed_models)) if effective_allowed_models is not None else None
-            )
-        elif effective_allowed_models is not None:
-            req_mid = (spec.model_id or "default").strip().lower()
-            if req_mid != "default" and req_mid not in {m.lower() for m in effective_allowed_models}:
-                raise AuthorizationError(f"模型 '{spec.model_id}' 不在组织或项目安全策略允许的模型白名单内")
-
-        out_text, structured_data, llm_run_id = self._agent_runs.execute_workflow_llm_node(ctx, **llm_kwargs)
-        raw_structured = dict(structured_data or {})
-        llm_usage = raw_structured.pop("_usage", None)
-        llm_model = raw_structured.pop("_model", None)
-        llm_metrics: dict[str, Any] = {}
-        if isinstance(llm_model, str) and llm_model:
-            llm_metrics["model"] = llm_model
-        if isinstance(llm_usage, dict) and llm_usage:
-            llm_metrics["usage"] = llm_usage
-        usage_detail = None
-        if isinstance(llm_usage, dict) and llm_usage:
-            usage_parts = []
-            if llm_usage.get("input_tokens") is not None:
-                usage_parts.append(f"输入 {llm_usage['input_tokens']}")
-            if llm_usage.get("output_tokens") is not None:
-                usage_parts.append(f"输出 {llm_usage['output_tokens']}")
-            if llm_usage.get("total_tokens") is not None:
-                usage_parts.append(f"总计 {llm_usage['total_tokens']} tokens")
-            usage_detail = " · ".join(usage_parts) if usage_parts else None
-        node_logs.append(
-            _node_log(
-                "info",
-                f"模型 {llm_model or spec.model_id or 'default'} 响应完成（{len(out_text)} 字符）",
-                detail=usage_detail,
-            )
+        if self._workflow_model is None:
+            raise RuntimeError("Workflow model is not configured")
+        result = self._workflow_model(
+            ctx, spec, project_id=wf_project_id, allowed=effective_allowed_models, session_id=runtime_thread_id,
+            user_prompt=full_user_prompt, system_prompt=rendered_system,
         )
-        out_data = {
-            **raw_structured,
-            "llm_run_id": llm_run_id,
-            "runtime_thread_id": runtime_thread_id,
-            **({"_metrics": llm_metrics} if llm_metrics else {}),
-        }
-        return (
-            out_text,
-            out_data,
-            [],
-            llm_run_id,
-            None,
-            False,
+        metrics: dict[str, Any] = {"model": result.model}
+        if result.usage:
+            metrics["usage"] = result.usage
+        detail = " · ".join(
+            f"{label} {result.usage[key]}{suffix}" for key, label, suffix in (
+                ("input_tokens", "输入", ""), ("output_tokens", "输出", ""), ("total_tokens", "总计", " tokens"),
+            ) if key in result.usage
         )
+        node_logs.append(_node_log(
+            "info", f"模型 {result.model} 响应完成（{len(result.text)} 字符）", detail=detail or None,
+        ))
+        data = {**result.data, "llm_run_id": result.run_id, "runtime_thread_id": runtime_thread_id, "_metrics": metrics}
+        return result.text, data, [], result.run_id, None, False
 
-    def execute_workflow_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord:
-        """Execute workflow waves to completion or pause point (inline/fallback executor matching Temporal semantics)."""
-        run = self.get_run(ctx, workflow_run_id)
-        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
-        loop_bonus = sum(e.max_iterations for e in dsl.edges if e.edge_kind == "loop_back") * max(2, len(dsl.nodes))
-        max_waves = min(200, max(2, dsl.budget.max_steps + 2 + loop_bonus))
+    def execute_workflow_run(
+        self, ctx: TenantContext, workflow_run_id: str, *, fencing_token: int | None = None,
+    ) -> WorkflowRunRecord:
+        """The local executor uses the same generation checks and wave planner as the queue."""
+        if fencing_token is None:
+            fencing_token = self.get_run(ctx, workflow_run_id).fencing_token
 
-        for _ in range(max_waves):
-            plan = self.plan_next_wave(ctx, workflow_run_id)
-            action = plan["action"]
-            if action in {"complete", "wait", "stop"}:
+        def execute(key: str) -> None:
+            self.execute_single_node(ctx, workflow_run_id, key, fencing_token=fencing_token)
+
+        for _ in range(200):
+            wave = self.plan_next_wave(ctx, workflow_run_id, fencing_token=fencing_token, advance_controls=True)
+            ready = wave["ready_nodes"]
+            if not ready:
                 return self.get_run(ctx, workflow_run_id)
-            ready_nodes: list[str] = list(plan["ready_nodes"])
-            if len(ready_nodes) == 1:
-                self.execute_single_node(ctx, workflow_run_id, ready_nodes[0])
+            if len(ready) == 1:
+                execute(ready[0])
             else:
-                with ThreadPoolExecutor(max_workers=min(len(ready_nodes), dsl.budget.max_parallel_nodes)) as pool:
-                    futs = [pool.submit(self.execute_single_node, ctx, workflow_run_id, nid) for nid in ready_nodes]
-                    for fut in futs:
-                        fut.result()
-
-        return self._repo.update_run(
-            ctx,
-            workflow_run_id,
-            status=WorkflowRunStatus.FAILED,
-            error_message="Workflow exceeded max_steps budget",
-            completed_at=datetime.now(UTC),
-        )
+                with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+                    list(pool.map(execute, ready))
+        return self.fail_run(ctx, workflow_run_id, "Workflow exceeded max_steps budget", fencing_token=fencing_token)
 
     # ------------------------------------------------------------------
     # Schedules (Durable Persistence + Live Re-Authorization)
@@ -2800,6 +1725,10 @@ class WorkflowService:
     ) -> WorkflowScheduleRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
+        now = datetime.now(UTC)
+        next_run = next_schedule_time(schedule_type, cron_expr, timezone, run_at, after=now)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
         target_vid = version_id or wf.published_version_id
         if not target_vid:
             ver = self.publish_workflow(ctx, workflow_id)
@@ -2817,20 +1746,6 @@ class WorkflowService:
             if parsed_ver is None or not ver_report.valid:
                 errs = "; ".join(i.message for i in ver_report.issues if i.severity == "error")
                 raise ValueError(f"Workflow cannot be scheduled due to validation errors: {errs}")
-
-        now = datetime.now(UTC)
-        if schedule_type == "once":
-            if run_at is None:
-                raise ValueError("One-shot schedule requires run_at")
-            next_run = run_at.astimezone(UTC) if run_at.tzinfo else run_at.replace(tzinfo=UTC)
-        elif schedule_type == "cron":
-            if not cron_expr:
-                raise ValueError("Cron schedule requires cron_expr")
-            next_run = compute_next_cron_run(cron_expr, timezone, after=now)
-        else:
-            # interval stored in cron_expr as seconds (e.g. "60")
-            secs = max(30, int(cron_expr or "3600"))
-            next_run = now + timedelta(seconds=secs)
 
         sched = WorkflowScheduleRecord(
             schedule_id=f"wfs_{uuid.uuid4().hex[:20]}",
@@ -2856,10 +1771,15 @@ class WorkflowService:
             updated_at=now,
         )
         created = self._repo.create_schedule(ctx, sched)
-        self._audit(ctx, "workflow.schedule.create", "workflow_schedule", created.schedule_id, {"workflow_id": workflow_id, "next_run_at": next_run.isoformat()})
+        audit(
+            self._audits, ctx, "workflow.schedule.create", "workflow_schedule", created.schedule_id,
+            metadata={"workflow_id": workflow_id, "next_run_at": next_run.isoformat()},
+        )
         return created
 
     def list_schedules(self, ctx: TenantContext, *, workflow_id: str | None = None) -> list[WorkflowScheduleRecord]:
+        if workflow_id is not None:
+            self.get_workflow(ctx, workflow_id)
         return self._repo.list_schedules(ctx, workflow_id=workflow_id)
 
     def update_schedule_status(
@@ -2872,117 +1792,82 @@ class WorkflowService:
         sched = self._repo.get_schedule(ctx, schedule_id)
         if sched is None:
             raise ResourceNotFoundError(f"Schedule '{schedule_id}' not found")
+        wf = self.get_workflow(ctx, sched.workflow_id)
         if sched.owner_principal_id != ctx.principal_id and not ctx.is_org_admin_or_owner:
-            # Also allow project_owner/project_admin to manage schedules belonging to their project workflow
-            wf = self._repo.get_workflow(ctx, sched.workflow_id)
-            if wf is not None and wf.visibility == "project" and wf.project_id:
-                from packages.platform_core.domain.tenancy import ProjectRole
-
-                self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
-            else:
+            if wf.visibility != "project" or not wf.project_id:
                 raise AuthorizationError("Cannot modify another user's workflow schedule")
+            self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         if status not in {"active", "paused", "cancelled"}:
             raise ValueError(f"Unsupported schedule status: {status!r}")
-        extra: dict[str, Any] = {}
+        if status == sched.status:
+            return sched
+        if sched.status in {"revoked", "cancelled"}:
+            raise RunConflictError("A cancelled or revoked schedule cannot be reactivated")
+        next_run = None
         if status == "active":
-            now = datetime.now(UTC)
-            if sched.schedule_type == "cron" and sched.cron_expr:
-                extra["next_run_at"] = compute_next_cron_run(sched.cron_expr, sched.timezone, after=now)
-            elif sched.schedule_type == "once" and sched.run_at:
-                extra["next_run_at"] = sched.run_at
-        updated = self._repo.update_schedule(ctx, schedule_id, status=status, **extra)
-        self._audit(ctx, f"workflow.schedule.{status}", "workflow_schedule", schedule_id, {})
+            if wf.archived:
+                raise AuthorizationError("Workflow is archived")
+            next_run = next_schedule_time(
+                sched.schedule_type, sched.cron_expr, sched.timezone, sched.run_at, after=datetime.now(UTC)
+            )
+        updated = self._repo.update_schedule(ctx, schedule_id, status=status, next_run_at=next_run, paused_reason=None)
+        audit(self._audits, ctx, f"workflow.schedule.{status}", "workflow_schedule", schedule_id)
         return updated
 
-    def tick_due_schedules(self, *, now: datetime | None = None, execute_inline: bool = False) -> list[str]:
-        """Fire due persisted schedules with live creator/execution identity re-authorization."""
-        current_time = now or datetime.now(UTC)
-        due = self._repo.claim_due_schedules(current_time, limit=10)
-        triggered_run_ids: list[str] = []
-        for sched in due:
-            if self._resolve_context is None:
-                continue
-            try:
-                exec_ctx = self._resolve_context(sched.execution_principal_id, sched.tenant_id)
-                ws = self._tenancy.get_workspace(exec_ctx, sched.workspace_id)
-                authorize_workspace_access(exec_ctx, ws, write=False)
-                wf = self.get_workflow(exec_ctx, sched.workflow_id)
-                self._authorize_workflow_execute(exec_ctx, wf)
-                if sched.owner_principal_id != sched.execution_principal_id:
-                    owner_ctx = self._resolve_context(sched.owner_principal_id, sched.tenant_id)
-                    owner_ws = self._tenancy.get_workspace(owner_ctx, sched.workspace_id)
-                    authorize_workspace_access(owner_ctx, owner_ws, write=False)
-                    self._authorize_workflow_execute(owner_ctx, wf)
-                if wf.archived:
-                    raise AuthorizationError("Workflow archived")
-            except (AuthenticationError, AuthorizationError, ResourceNotFoundError) as exc:
-                logger.warning("workflow.schedule_revoked", schedule_id=sched.schedule_id, reason=str(exc))
-                # Fail closed: revoke schedule permanently under system-scheduler RLS so former/demoted member never runs again.
-                try:
-                    if hasattr(self._repo, "revoke_schedule_as_system"):
-                        self._repo.revoke_schedule_as_system(sched.schedule_id, reason="principal_revoked")
-                    else:
-                        rev_ctx = TenantContext(sched.tenant_id, sched.owner_principal_id, TenantRole.MEMBER)
-                        self._repo.update_schedule(rev_ctx, sched.schedule_id, status="revoked", next_run_at=None)
-                except Exception as rev_exc:  # noqa: BLE001
-                    logger.warning("workflow.schedule_revoke_persist_failed", schedule_id=sched.schedule_id, error=str(rev_exc))
-                continue
+    def _schedule_context(self, plan: WorkflowScheduleRecord) -> TenantContext:
+        if not self._resolve_context:
+            raise AuthenticationError("No execution context resolver")
+        for principal in dict.fromkeys((plan.owner_principal_id, plan.execution_principal_id)):
+            ctx = self._resolve_context(principal, plan.tenant_id)
+            ws = self._tenancy.get_workspace(ctx, plan.workspace_id)
+            authorize_workspace_access(ctx, ws, write=False)
+            wf = self.get_workflow(ctx, plan.workflow_id)
+            self._authorize_workflow_execute(ctx, wf)
+            if wf.archived:
+                raise AuthorizationError("Workflow archived")
+        return ctx
 
-            next_run: datetime | None = None
-            next_status = "active"
-            if sched.schedule_type == "once":
-                next_status = "paused"
-            elif sched.schedule_type == "cron" and sched.cron_expr:
-                next_run = compute_next_cron_run(sched.cron_expr, sched.timezone, after=current_time)
-            elif sched.schedule_type == "interval":
-                secs = max(30, int(sched.cron_expr or "3600"))
-                next_run = current_time + timedelta(seconds=secs)
+    def _fire_due_schedule(self, plan: WorkflowScheduleRecord, now: datetime, inline: bool) -> str | None:
+        try:
+            ctx = self._schedule_context(plan)
+        except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
+            self._repo.deactivate_due_schedule(plan, reason="principal_revoked")
+            return None
 
-            try:
-                run = self.start_run(
-                    exec_ctx,
-                    sched.workflow_id,
-                    inputs=sched.inputs,
-                    version_id=sched.version_id,
-                    trigger_type="schedule",
-                    schedule_id=sched.schedule_id,
-                    execute_inline=execute_inline,
-                )
-            except (AuthenticationError, AuthorizationError, ResourceNotFoundError, ValueError) as exc:
-                # Fail closed on policy tightening, revoked connector/tool, or invalidated version — never crash-loop other schedules!
-                logger.warning("workflow.schedule_blocked_fail_closed", schedule_id=sched.schedule_id, reason=str(exc))
-                self._audit(
-                    exec_ctx,
-                    "workflow.schedule.blocked",
-                    "workflow_schedule",
-                    sched.schedule_id,
-                    {"workflow_id": sched.workflow_id, "reason": str(exc)[:240]},
-                    outcome=AuditOutcome.DENY,
-                )
-                try:
-                    self._repo.update_schedule(
-                        exec_ctx,
-                        sched.schedule_id,
-                        status="paused",
-                        paused_reason="policy_blocked",
-                        next_run_at=None,
-                    )
-                except Exception:  # noqa: BLE001
-                    if hasattr(self._repo, "revoke_schedule_as_system"):
-                        self._repo.revoke_schedule_as_system(sched.schedule_id, reason="policy_blocked")
-                continue
-            self._repo.update_schedule(
-                exec_ctx,
-                sched.schedule_id,
-                status=next_status,
-                last_run_id=run.workflow_run_id,
-                last_run_at=current_time,
-                next_run_at=next_run,
+        try:
+            following = None if plan.schedule_type == "once" else next_schedule_time(
+                plan.schedule_type, plan.cron_expr, plan.timezone, plan.run_at, after=now
             )
-            triggered_run_ids.append(run.workflow_run_id)
-        return triggered_run_ids
+            run = self.start_run(
+                ctx, plan.workflow_id, inputs=plan.inputs, version_id=plan.version_id, trigger_type="schedule",
+                occurrence=ScheduleOccurrence(plan, now, following), execute_inline=inline,
+            )
+            return run.workflow_run_id
+        except StaleScheduleError:
+            return None
+        except (AuthenticationError, AuthorizationError, ResourceNotFoundError, ValueError) as exc:
+            self._repo.deactivate_due_schedule(plan, reason="policy_blocked")
+            audit(
+                self._audits, ctx, "workflow.schedule.blocked", "workflow_schedule", plan.schedule_id,
+                metadata={"workflow_id": plan.workflow_id, "reason": str(exc)[:240]},
+                outcome=AuditOutcome.DENY,
+            )
+            return None
 
-    # ------------------------------------------------------------------
+    def tick_due_schedules(self, *, now: datetime | None = None, execute_inline: bool = False) -> list[str]:
+        if not self._resolve_context:
+            return []
+        current = now or datetime.now(UTC)
+        fired = []
+        for plan in self._repo.list_due_schedules(current, limit=10):
+            try:
+                run_id = self._fire_due_schedule(plan, current, execute_inline)
+                if run_id:
+                    fired.append(run_id)
+            except Exception:
+                logger.exception("workflow.schedule_tick_failed", schedule_id=plan.schedule_id)
+        return fired
+
     # Distill Reusable Parameterized Workflow from Conversation / Branch
     # ------------------------------------------------------------------
 

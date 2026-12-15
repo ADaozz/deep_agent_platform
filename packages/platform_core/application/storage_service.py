@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import uuid
 from pathlib import PurePosixPath
 
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.ports import AuditRepository, ObjectStoragePort, WorkspaceRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
@@ -57,35 +56,14 @@ class TenantStorageService:
     ) -> str:
         key = self._resolve_object_key(ctx, workspace_id, relative_path, write=True)
         stored_key = self._storage.put_object(key, data, content_type=content_type)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="storage.upload",
-                resource_type="object",
-                resource_id=stored_key,
-                outcome=AuditOutcome.ALLOW,
-                metadata={"bytes": len(data), "workspace_id": workspace_id},
-            ),
+        audit(
+            self._audits, ctx, "storage.upload", "object", stored_key,
+            metadata={"bytes": len(data), "workspace_id": workspace_id},
         )
         return stored_key
 
     def download_file(self, ctx: TenantContext, *, workspace_id: str, relative_path: str) -> bytes:
         key = self._resolve_object_key(ctx, workspace_id, relative_path, write=False)
         data = self._storage.get_object(key)
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action="storage.download",
-                resource_type="object",
-                resource_id=key,
-                outcome=AuditOutcome.ALLOW,
-                metadata={"workspace_id": workspace_id},
-            ),
-        )
+        audit(self._audits, ctx, "storage.download", "object", key, metadata={"workspace_id": workspace_id})
         return data

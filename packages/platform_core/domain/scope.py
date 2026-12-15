@@ -16,7 +16,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
+
+from packages.platform_core.domain.tenancy import TenantContext
 
 
 class ScopeType(StrEnum):
@@ -172,6 +174,12 @@ class ResourceScope:
                 raise ValueError("Personal-scoped resource record missing owner_principal_id")
             return cls.personal(str(tenant_id).strip(), str(owner_principal_id).strip())
         raise ValueError(f"Unrecognized or missing resource scope '{scope_value}'; fail-closed")
+
+
+@dataclass(frozen=True)
+class LinkSource:
+    scope: ResourceScope
+    browser_session: bool = False
 
 
 @dataclass(frozen=True)
@@ -517,3 +525,28 @@ def matches_policy_pattern(target: str, patterns: Iterable[str]) -> bool:
         elif pat == clean or pat in clean:
             return True
     return False
+
+
+class ResourceLinkRepository(Protocol):
+    def get_source(self, ctx: TenantContext, kind: ResourceType, resource_id: str) -> LinkSource | None: ...
+    def upsert_link(
+        self, ctx: TenantContext, *, resource_type: ResourceType, resource_id: str, target_project_id: str,
+        granted_actions: Iterable[ResourceAction], pinned_version: str | None = ...,
+        source_project_id: str | None = ...,
+    ) -> ResourceLink: ...
+    def get_link(self, ctx: TenantContext, link_id: str) -> ResourceLink | None: ...
+    def list_links(
+        self, ctx: TenantContext, *, resource_type: ResourceType | None = ..., resource_id: str | None = ...,
+        target_project_id: str | None = ..., include_revoked: bool = ...,
+    ) -> list[ResourceLink]: ...
+    def update_link(
+        self, ctx: TenantContext, link_id: str, *, expected_update: datetime, granted_actions: Iterable[ResourceAction] | None = ...,
+        pinned_version: str | None = ..., update_pinned_version: bool = ...,
+    ) -> ResourceLink | None: ...
+    def revoke_link(self, ctx: TenantContext, link_id: str) -> bool: ...
+
+
+class PolicyRepository(Protocol):
+    def get_org_policy(self, ctx: TenantContext) -> SecurityPolicy | None: ...
+    def get_project_policy(self, ctx: TenantContext, project_id: str) -> SecurityPolicy | None: ...
+    def upsert_policy(self, ctx: TenantContext, policy: SecurityPolicy) -> SecurityPolicy: ...

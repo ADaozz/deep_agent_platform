@@ -6,7 +6,8 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
+from packages.platform_core.domain.audit import AuditOutcome
 from packages.platform_core.domain.credentials import (
     CredentialGrant,
     CredentialMetadata,
@@ -53,28 +54,6 @@ class CredentialVaultService:
             return None
         return self._tenancy.get_project_member(ctx, project_id, ctx.principal_id)
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        *,
-        action: str,
-        credential_id: str,
-        outcome: AuditOutcome,
-        metadata: dict[str, object] | None = None,
-    ) -> None:
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="credential",
-                resource_id=credential_id,
-                outcome=outcome,
-                metadata=metadata or {},
-            ),
-        )
 
     def create_credential(
         self,
@@ -128,11 +107,8 @@ class CredentialVaultService:
             project_id=project_id.strip() if project_id and project_id.strip() else None,
         )
         created = self._credentials.create_credential(ctx, meta)
-        self._audit(
-            ctx,
-            action="credential.create",
-            credential_id=created.credential_id,
-            outcome=AuditOutcome.ALLOW,
+        audit(
+            self._audits, ctx, "credential.create", "credential", created.credential_id,
             metadata={"scope": scope.value, "type": credential_type.value, "project_id": created.project_id},
         )
         return created
@@ -165,11 +141,8 @@ class CredentialVaultService:
             permissions=permissions,
         )
         created = self._credentials.upsert_grant(ctx, grant)
-        self._audit(
-            ctx,
-            action="credential.grant",
-            credential_id=credential_id,
-            outcome=AuditOutcome.ALLOW,
+        audit(
+            self._audits, ctx, "credential.grant", "credential", credential_id,
             metadata={
                 "grantee": grantee_principal_id,
                 "permissions": sorted(p.value for p in permissions),
@@ -211,11 +184,8 @@ class CredentialVaultService:
         authorize_credential_permission(ctx, meta, CredentialPermission.MANAGE, grants, project_membership=pm)
         deleted = self._credentials.delete_grant(ctx, credential_id, grantee_principal_id)  # type: ignore[attr-defined]
         if deleted:
-            self._audit(
-                ctx,
-                action="credential.grant_revoke",
-                credential_id=credential_id,
-                outcome=AuditOutcome.ALLOW,
+            audit(
+                self._audits, ctx, "credential.grant_revoke", "credential", credential_id,
                 metadata={"grantee": grantee_principal_id},
             )
         return deleted
@@ -252,11 +222,8 @@ class CredentialVaultService:
         self._vault.put_secret(meta.vault_path, dict(secret_payload))
         rotated = self._credentials.mark_rotated(ctx, credential_id)  # type: ignore[attr-defined]
         assert rotated is not None
-        self._audit(
-            ctx,
-            action="credential.rotate",
-            credential_id=credential_id,
-            outcome=AuditOutcome.ALLOW,
+        audit(
+            self._audits, ctx, "credential.rotate", "credential", credential_id,
             metadata={"version": rotated.version},
         )
         return rotated
@@ -278,12 +245,12 @@ class CredentialVaultService:
                 is_runtime_execution=True,
             )
         except AuthorizationError:
-            self._audit(ctx, action="credential.use", credential_id=credential_id, outcome=AuditOutcome.DENY)
+            audit(self._audits, ctx, "credential.use", "credential", credential_id, outcome=AuditOutcome.DENY)
             raise
         secret = self._vault.get_secret(meta.vault_path)
         if secret is None:
             raise ResourceNotFoundError(f"Vault secret missing for credential '{credential_id}'")
-        self._audit(ctx, action="credential.use", credential_id=credential_id, outcome=AuditOutcome.ALLOW)
+        audit(self._audits, ctx, "credential.use", "credential", credential_id)
         return {str(k): str(v) for k, v in secret.items()}
 
     def reveal_secret(self, ctx: TenantContext, credential_id: str) -> dict[str, str]:
@@ -296,12 +263,12 @@ class CredentialVaultService:
         try:
             authorize_credential_permission(ctx, meta, CredentialPermission.REVEAL, grants, project_membership=pm)
         except AuthorizationError:
-            self._audit(ctx, action="credential.reveal", credential_id=credential_id, outcome=AuditOutcome.DENY)
+            audit(self._audits, ctx, "credential.reveal", "credential", credential_id, outcome=AuditOutcome.DENY)
             raise
         secret = self._vault.get_secret(meta.vault_path)
         if secret is None:
             raise ResourceNotFoundError(f"Vault secret missing for credential '{credential_id}'")
-        self._audit(ctx, action="credential.reveal", credential_id=credential_id, outcome=AuditOutcome.ALLOW)
+        audit(self._audits, ctx, "credential.reveal", "credential", credential_id)
         return {str(k): str(v) for k, v in secret.items()}
 
     def revoke_credential(self, ctx: TenantContext, credential_id: str) -> CredentialMetadata:
@@ -314,5 +281,5 @@ class CredentialVaultService:
         self._vault.delete_secret(meta.vault_path)
         revoked = self._credentials.revoke_credential(ctx, credential_id)
         assert revoked is not None
-        self._audit(ctx, action="credential.revoke", credential_id=credential_id, outcome=AuditOutcome.ALLOW)
+        audit(self._audits, ctx, "credential.revoke", "credential", credential_id)
         return revoked

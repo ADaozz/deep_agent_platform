@@ -8,15 +8,12 @@ import pytest
 from sqlalchemy import text
 
 from apps.api.settings import PlatformSettings
+from packages.platform_core.adapters.postgres.audit import PostgresAuditRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.postgres.identity import PostgresPrincipalRepository
 from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
-from packages.platform_core.adapters.postgres.repositories import (
-    PostgresAuditRepository,
-    PostgresPrincipalRepository,
-    PostgresProjectRepository,
-    PostgresTenantRepository,
-    PostgresWorkspaceRepository,
-)
+from packages.platform_core.adapters.postgres.projects import PostgresProjectRepository, PostgresWorkspaceRepository
+from packages.platform_core.adapters.postgres.tenants import PostgresTenantRepository
 from packages.platform_core.application.policy_service import PolicyService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.identity import AuthorizationError, Principal

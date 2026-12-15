@@ -1,0 +1,81 @@
+"""Bind the platform execution scope to deep-agent-core at the worker boundary."""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from agent.execution.policy import BindMount
+
+from packages.contracts.capabilities import DynamicToolCapabilityProvider
+from packages.contracts.runtime import (
+    ContextArchiveRecord,
+    ContextArchiveSink,
+    ExecutionLeaseProvider,
+    RunEventSink,
+    RuntimeModel,
+    RuntimeScope,
+)
+from packages.platform_core.domain.scope import ExecutionSource
+from packages.platform_core.domain.tenancy import TenantContext
+from packages.runtime_adapter.dynamic_capabilities import DynamicCapabilityMiddleware
+from packages.runtime_adapter.runner_factory import PlatformRunnerFactory, ScopedAgentRunner
+from packages.runtime_adapter.session_summary import (
+    extract_summary_profile,
+    fallback_conversation_title,
+    generate_core_conversation_title,
+)
+
+
+@dataclass(frozen=True)
+class CoreRuntime:
+    data_dir: Path
+    toolchain_mounts: tuple[BindMount, ...]
+    sandbox_env: Mapping[str, str]
+    checkpointer: Callable[[TenantContext], Any]
+    leases: Callable[[TenantContext], ExecutionLeaseProvider]
+    archives: Callable[[TenantContext, str | None, Callable[[ContextArchiveRecord], None] | None], ContextArchiveSink]
+
+    fallback_title = staticmethod(fallback_conversation_title)
+    generate_title = staticmethod(generate_core_conversation_title)
+
+    @staticmethod
+    def can_summarize(model: RuntimeModel) -> bool:
+        return extract_summary_profile(model.settings) is not None
+
+    def workspace(self, tenant_id: str, branch_id: str) -> Path:
+        root = self.data_dir / "workspaces"
+        for key in (tenant_id, branch_id):
+            if not key or key in {".", ".."} or "/" in key or "\\" in key:
+                raise ValueError("Invalid workspace scope")
+            root /= key
+            if root.is_symlink():
+                raise ValueError("Invalid workspace directory")
+        for name in ("files", "tmp"):
+            if (root / name).is_symlink():
+                raise ValueError("Invalid workspace directory")
+            (root / name).mkdir(parents=True, exist_ok=True)
+        return root
+
+    def create_runner(
+        self, ctx: TenantContext, scope: RuntimeScope, model: RuntimeModel, *,
+        providers: Sequence[DynamicToolCapabilityProvider], event_sink: RunEventSink | None,
+        instructions: str = "", on_archive: Callable[[ContextArchiveRecord], None] | None = None,
+        on_summary: Callable[[Any], None] | None = None,
+    ) -> ScopedAgentRunner:
+        persistent = scope.execution_source == ExecutionSource.CHAT
+        factory = PlatformRunnerFactory(
+            runtime_data_dir=self.data_dir, lease_provider=self.leases(ctx) if persistent else None,
+            owner_id=f"{'agent' if persistent else 'grp'}-worker-{scope.run_id}",
+        )
+        base = model.settings.agent_instructions if model.settings else None
+        if instructions:
+            base = f"{base}\n\n{instructions}".strip() if base else instructions
+        return factory.create_runner(
+            scope=scope, model=model.client, settings=model.settings, event_sink=event_sink, instructions=base,
+            checkpointer=self.checkpointer(ctx) if persistent else None,
+            archive_sink=self.archives(ctx, scope.project_id, on_archive) if persistent else None,
+            extra_middleware=[DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None,
+            extra_read_only_mounts=self.toolchain_mounts, sandbox_env_set=self.sandbox_env,
+            on_session_summary_requested=on_summary,
+        )

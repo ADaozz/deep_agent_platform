@@ -4,25 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import re
-import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
 from packages.contracts.runtime import ContextArchiveRecord, MemoryPolicy
-from packages.platform_core.adapters.postgres.archives import list_active_archives, revoke_archives
-from packages.platform_core.adapters.postgres.db import PostgresDatabase
-from packages.platform_core.adapters.postgres.memory import PostgresMemoryRepository
+from packages.platform_core.application.audit import audit
 from packages.platform_core.application.knowledge_service import terms
 from packages.platform_core.application.tenancy_service import TenancyService
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
 from packages.platform_core.domain.conversations import Conversation
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.memory import (
+    ArchiveRepository,
     ArchiveSummaryEntry,
     MemoryItem,
     MemoryKind,
     MemoryRecallEntry,
+    MemoryRepository,
     MemoryScope,
 )
 from packages.platform_core.domain.ports import AuditRepository
@@ -188,13 +186,13 @@ class MemoryService:
     def __init__(
         self,
         *,
-        db: PostgresDatabase,
-        repo: PostgresMemoryRepository,
+        archives: ArchiveRepository,
+        repo: MemoryRepository,
         tenancy: TenancyService | None = None,
         audits: AuditRepository | None = None,
         embedder: Callable[[Sequence[str], bool], Sequence[Sequence[float]]] | None = None,
     ) -> None:
-        self._db = db
+        self._archives = archives
         self._repo = repo
         self._tenancy = tenancy
         self._audits = audits
@@ -211,29 +209,6 @@ class MemoryService:
             return None
         return None
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        *,
-        action: str,
-        resource_id: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="memory",
-                resource_id=resource_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata=metadata or {},
-            ),
-        )
 
     def _authorize_project(self, ctx: TenantContext, project_id: str, *, write: bool = False) -> bool:
         if self._tenancy is None:
@@ -284,10 +259,8 @@ class MemoryService:
             expires_at=expires_at,
             embedding=emb,
         )
-        self._audit(
-            ctx,
-            action=f"memory.{outcome}",
-            resource_id=item.memory_id,
+        audit(
+            self._audits, ctx, f"memory.{outcome}", "memory", item.memory_id,
             metadata={"scope": item.scope.value, "kind": item.kind.value, "version": item.version},
         )
         return item, outcome
@@ -354,7 +327,7 @@ class MemoryService:
             update_expires=update_expires,
             embedding=emb,
         )
-        self._audit(ctx, action="memory.edit", resource_id=updated.memory_id, metadata={"version": updated.version})
+        audit(self._audits, ctx, "memory.edit", "memory", updated.memory_id, metadata={"version": updated.version})
         return updated
 
     def delete_memory(self, ctx: TenantContext, memory_id: str) -> bool:
@@ -365,7 +338,7 @@ class MemoryService:
             self._tenancy.require_project_access(ctx, current.project_id, minimum_role=ProjectRole.EDITOR)
         deleted = self._repo.delete_memory(ctx, memory_id)
         if deleted:
-            self._audit(ctx, action="memory.delete", resource_id=memory_id)
+            audit(self._audits, ctx, "memory.delete", "memory", memory_id)
         return deleted
 
     def deny_memory_key(
@@ -380,7 +353,7 @@ class MemoryService:
             self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
         count = self._repo.deny_by_key(ctx, scope=scope, memory_key=memory_key, project_id=project_id)
         if count:
-            self._audit(ctx, action="memory.deny", resource_id=memory_key, metadata={"count": count})
+            audit(self._audits, ctx, "memory.deny", "memory", memory_key, metadata={"count": count})
         return count
 
     def sweep_expired(self, ctx: TenantContext) -> int:
@@ -397,17 +370,9 @@ class MemoryService:
         revoked_memories = self._repo.propagate_revocation(
             ctx, resource_type=resource_type, resource_id=resource_id
         )
-        revoked_archives = 0
-        if resource_type == "conversation":
-            revoked_archives = revoke_archives(self._db, ctx, conversation_id=resource_id)
-        elif resource_type == "branch":
-            revoked_archives = revoke_archives(self._db, ctx, branch_id=resource_id)
-        elif resource_type == "archive":
-            revoked_archives = revoke_archives(self._db, ctx, archive_id=resource_id)
-        self._audit(
-            ctx,
-            action="memory.revoke_propagation",
-            resource_id=resource_id,
+        revoked_archives = self._archives.revoke(ctx, resource_type, resource_id)
+        audit(
+            self._audits, ctx, "memory.revoke_propagation", "memory", resource_id,
             metadata={
                 "resource_type": resource_type,
                 "revoked_memories": revoked_memories,
@@ -433,10 +398,8 @@ class MemoryService:
         )
         revoked_memories = self._repo.revoke_for_member(target_ctx, project_id=project_id)
 
-        self._audit(
-            ctx,
-            action="memory.member_revocation",
-            resource_id=project_id or ctx.tenant_id,
+        audit(
+            self._audits, ctx, "memory.member_revocation", "memory", project_id or ctx.tenant_id,
             metadata={
                 "target_principal_id": target_principal_id,
                 "project_id": project_id,
@@ -587,8 +550,7 @@ class MemoryService:
         allowed_projects: tuple[str, ...] = ()
         if project_id and policy.project_memory and self._authorize_project(ctx, project_id, write=False):
             allowed_projects = (project_id,)
-        return list_active_archives(
-            self._db,
+        return self._archives.list_active(
             ctx,
             branch_id=branch_id,
             include_cross_session=bool(policy.allows_cross_session_recall),
@@ -726,8 +688,7 @@ class MemoryService:
 
         scored_archives: list[tuple[float, ArchiveSummaryEntry, str]] = []
         if include_archives and policy.archive_recall and not query_targets_tombstone:
-            archives = list_active_archives(
-                self._db,
+            archives = self._archives.list_active(
                 ctx,
                 branch_id=branch_id,
                 include_cross_session=bool(policy.allows_cross_session_recall),

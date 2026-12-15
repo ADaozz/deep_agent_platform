@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Archive,
@@ -11,9 +11,7 @@ import {
   FolderKanban,
   KeyRound,
   LayoutGrid,
-  Loader2,
-  Lock,
-  MessageSquare,
+  Loader2, MessageSquare,
   Plug,
   Plus,
   Shield,
@@ -21,7 +19,7 @@ import {
   UserCheck,
   UserRound,
   Users,
-  Workflow,
+  Workflow
 } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 
@@ -121,8 +119,6 @@ export function ScopeManagementModal({
   onTenantDeleted,
   dismiss,
 }: ScopeManagementModalProps & ModalComponentProps<void>) {
-  const queryClient = useQueryClient();
-
   const defaultScopeType: ResourceScopeType =
     initialScopeType ?? (initialProjectId ? "project" : isOrgSpace ? "organization" : "personal");
 

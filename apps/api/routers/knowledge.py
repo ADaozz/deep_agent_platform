@@ -73,17 +73,14 @@ def upload(
 
 @router.delete("/spaces/{space}/files/{file_id}", status_code=204)
 def remove(ctx: TenantCtxDep, container: ContainerDep, space: str, file_id: str):
-    container.knowledge_service.index.remove(ctx, space, file_id)
-    container.memory_service.propagate_revocation(ctx, resource_type="file", resource_id=file_id)
+    if container.knowledge_service.remove(ctx, space, file_id):
+        container.memory_service.propagate_revocation(ctx, resource_type="file", resource_id=file_id)
 
 
 @router.get("/runs/{run_id}/sources")
 def sources(ctx: TenantCtxDep, container: ContainerDep, run_id: str):
     run = container.agent_run_service.get_run(ctx, run_id)
-    allowed_spaces = container.agent_run_service.resolve_run_knowledge_spaces(ctx, run)
-    if not allowed_spaces:
-        return []
-    return container.knowledge_service.index.sources(ctx, run_id, allowed_spaces=allowed_spaces)
+    return container.agent_run_service.run_sources(ctx, run)
 
 
 @router.post("/spaces/{space}/files/{file_id}/index", status_code=202)

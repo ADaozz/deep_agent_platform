@@ -15,7 +15,7 @@ from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
 from packages.contracts.runtime import MemoryPolicy, RuntimeScope
-from packages.platform_core.adapters.postgres.archives import PostgresArchiveSink, list_active_archives
+from packages.platform_core.adapters.postgres.archives import PostgresArchiveRepository, PostgresArchiveSink
 from packages.platform_core.domain.memory import MemoryKind, MemoryScope
 from packages.runtime_adapter import PlatformRunnerFactory
 from tests.integration.test_dynamic_agent_runtime import _DynamicScriptedModel, _TurnScriptFactory
@@ -295,7 +295,7 @@ def test_cross_compaction_3x_and_5x_recall_benchmark(tmp_path: Path) -> None:
                     permission_mode="allow",
                     memory_policy=policy,
                 )
-                checkpointer = container.agent_run_service._checkpointer_factory(ctx_a)
+                checkpointer = container.runtime.checkpointer(ctx_a)
                 sink = PostgresArchiveSink(
                     container.db,
                     ctx_a,
@@ -342,7 +342,7 @@ def test_cross_compaction_3x_and_5x_recall_benchmark(tmp_path: Path) -> None:
             finally:
                 runner.close()
 
-            archives_3x = list_active_archives(container.db, ctx_a, branch_id=branch_id, include_cross_session=False)
+            archives_3x = PostgresArchiveRepository(container.db).list_active(ctx_a, branch_id=branch_id, include_cross_session=False)
             assert len(archives_3x) == 3
             # Verify parent chain continuity across all 3 archives.
             parent_links_3 = [a.parent_id for a in archives_3x if a.parent_id is not None]
@@ -384,7 +384,7 @@ def test_cross_compaction_3x_and_5x_recall_benchmark(tmp_path: Path) -> None:
             finally:
                 runner2.close()
 
-            archives_5x = list_active_archives(container.db, ctx_a, branch_id=branch_id, include_cross_session=False)
+            archives_5x = PostgresArchiveRepository(container.db).list_active(ctx_a, branch_id=branch_id, include_cross_session=False)
             assert len(archives_5x) == 5
             assert len([a.parent_id for a in archives_5x if a.parent_id is not None]) == 4
 

@@ -122,8 +122,8 @@ def test_scoped_defaults_and_unauthorized_selection():
 def test_online_opencode_go_profile_supplies_required_session_header() -> None:
     from datetime import UTC, datetime
 
-    from packages.platform_core.adapters.postgres.model_configs import ModelConfig, ModelScope
-    from packages.platform_core.application.model_catalog_service import _to_profile
+    from packages.platform_core.adapters.models.catalog_factory import _to_profile
+    from packages.platform_core.domain.model_configs import ModelConfig, ModelScope
 
     now = datetime.now(UTC)
     cfg = ModelConfig(
@@ -154,3 +154,71 @@ def test_online_opencode_go_profile_supplies_required_session_header() -> None:
 
     custom = _to_profile(cfg, api_key="k-test", headers={"x-opencode-session": "fixed-id", "User-Agent": "custom/1"})
     assert custom.resolved_headers("sess-123") == {"x-opencode-session": "fixed-id", "User-Agent": "custom/1"}
+
+
+def _catalog(model):
+    from packages.platform_core.application.model_catalog_service import ModelCatalogService
+    from packages.platform_core.domain.identity import AuthorizationError
+
+    tenancy = Mock()
+    tenancy.require_project_access.side_effect = AuthorizationError("denied")
+    repo = Mock()
+    repo.list.return_value = []
+    return ModelCatalogService(repo=repo, provider=DeepAgentModelFactory((model,), Mock()),
+                               vault_service=Mock(), tenancy=tenancy), repo
+
+
+def test_denied_project_never_reaches_operator_catalog():
+    project = _models()[0].model_copy(update={"tenant_id": "org", "project_id": "p"})
+    catalog, repo = _catalog(project)
+    assert catalog.list_models(CTX, "p") == []
+    repo.list.assert_called_once_with(CTX, project_id=None, enabled_only=True)
+    with pytest.raises(ValueError, match="not configured"):
+        catalog.build_model(project.id, ctx=CTX, project_id="p")
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_probe_never_reflects_provider_text_or_exception(failed):
+    from packages.platform_core.domain.model_configs import ModelConfig, ModelScope
+
+    catalog, repo = _catalog(_models()[0])
+    repo.get.return_value = ModelConfig("cfg", "org", "user", ModelScope.PERSONAL,
+                                       "id", "label", "provider", "name", "responses", "https://test.invalid")
+    with patch("packages.platform_core.adapters.models.catalog_factory.build_chat_model") as build:
+        call = build.return_value.bind.return_value.invoke
+        if failed:
+            call.side_effect = ValueError("arbitrary provider details")
+        else:
+            call.return_value.content = "arbitrary provider details"
+        result = catalog.test_connectivity(CTX, "cfg")
+    assert result["ok"] is (not failed)
+    assert "arbitrary provider details" not in str(result)
+    assert repo.update.call_args.args[2]["last_test_status"] == ("error" if failed else "ok")
+
+
+@pytest.mark.parametrize("allowed", [(), ("other",), ("ALLOWED",)])
+def test_restricted_default_is_checked_before_credential_lookup(allowed):
+    from packages.platform_core.application.model_resolution import resolve_model
+    from packages.platform_core.domain.identity import AuthorizationError
+
+    factory = Mock()
+    factory.list_models.return_value = [Mock(model_id="allowed")]
+    with pytest.raises(AuthorizationError):
+        resolve_model(factory, "default", ctx=CTX, project_id="p", allowed=allowed, session_id="s")
+    factory.build_model.assert_not_called()
+
+
+def test_restricted_default_is_pinned_and_rechecked_on_binding():
+    from packages.contracts.runtime import RuntimeModel
+    from packages.platform_core.application.model_resolution import resolve_model
+    from packages.platform_core.domain.identity import AuthorizationError
+
+    factory = Mock()
+    factory.list_models.return_value = [Mock(model_id="allowed")]
+    factory.build_model.return_value = RuntimeModel(Mock(), model_id="changed")
+    kwargs = {"ctx": CTX, "project_id": "p", "allowed": ("allowed",), "session_id": "s"}
+    with pytest.raises(AuthorizationError):
+        resolve_model(factory, "default", **kwargs)
+    factory.build_model.assert_called_once_with("allowed", ctx=CTX, project_id="p", session_id="s", reasoning_effort=None)
+    factory.build_model.return_value = RuntimeModel(Mock(), model_id="allowed")
+    assert resolve_model(factory, "default", **kwargs).model_id == "allowed"

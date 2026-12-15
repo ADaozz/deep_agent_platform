@@ -84,6 +84,7 @@ class _MemGroupRepo:
         self.agents = {a.agent_id: a for a in agents}
         self.tasks: dict[str, GroupTaskRecord] = {}
         self.meta: dict[str, GroupMessageMeta] = {}
+        self.messages: list[Any] = []
 
     def get_group(self, _ctx: TenantContext, group_id: str) -> GroupRecord | None:
         return self.group if group_id == self.group.group_id else None
@@ -145,49 +146,36 @@ class _MemGroupRepo:
         self.tasks[task_id] = updated
         return updated
 
-    def list_message_meta(self, _ctx: TenantContext, _group_id: str) -> dict[str, GroupMessageMeta]:
-        return dict(self.meta)
+    def list_message_meta(self, _ctx: TenantContext, _group_id: str, *, node_ids=None) -> dict[str, GroupMessageMeta]:
+        return {key: meta for key, meta in self.meta.items() if node_ids is None or key in node_ids}
 
-    def list_reactions(self, _ctx: TenantContext, _group_id: str) -> dict[str, list[Any]]:
+    def list_reactions(self, _ctx: TenantContext, _group_id: str, *, node_ids=None) -> dict[str, list[Any]]:
         return {}
 
-    def put_message_meta(self, _ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta:
-        self.meta[meta.node_id] = meta
-        return meta
+    def list_messages(self, ctx, branch_id, *, limit):
+        return self.messages[-limit:]
+
+    def append_message(self, ctx, node, meta, *, task_id=None):
+        task = None
+        if task_id:
+            task = self.update_task(ctx, task_id, run_id=node.run_id, status="COMPLETED", if_not_cancelled=True)
+            if task.status == "CANCELLED":
+                return None, task
+        self.meta[node.node_id] = meta
+        self.messages.append(node)
+        return node, task
 
 
 class _StubRuns:
     def __init__(self) -> None:
-        self.messages: list[Any] = []
         self.calls: list[dict[str, Any]] = []
         self.handler: Any = None
-
-    def list_group_branch_messages(self, _ctx: TenantContext, _branch_id: str, *, limit: int = 200) -> list[Any]:
-        return self.messages[-limit:]
-
-    def append_group_message(self, _ctx: TenantContext, **kwargs: Any) -> Any:
-        nid = f"msg_{len(self.messages) + 1}"
-        node = type(
-            "Node",
-            (),
-            {
-                "node_id": nid,
-                "branch_id": kwargs["branch_id"],
-                "role": kwargs["role"],
-                "content": kwargs["content"],
-                "run_id": kwargs.get("run_id"),
-                "attachments": [],
-                "created_at": datetime.now(UTC),
-            },
-        )()
-        self.messages.append(node)
-        return node
 
     def execute_group_agent_turn(self, ctx: TenantContext, **kwargs: Any) -> tuple[str, str, list[str], str, str | None]:
         self.calls.append(kwargs)
         if self.handler is not None:
             return self.handler(ctx, **kwargs)
-        return f"reply from {kwargs['agent_id']}", f"grun_{len(self.calls)}", [], "COMPLETED", None
+        return f"reply from {kwargs['agent'].agent_id}", f"grun_{len(self.calls)}", [], "COMPLETED", None
 
 
 class _StubEventBus:
@@ -225,12 +213,12 @@ def test_sequential_three_agents_turn_order_persona_and_no_double_work_on_delega
     repo = _MemGroupRepo(agents, max_concurrency=2, max_collab_rounds=4)
     runs = _StubRuns()
     bus = _StubEventBus()
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits(), event_bus=bus)
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits(), event_bus=bus)
 
     # 1) All 3 mentioned agents run sequentially even when max_concurrency=2,
     #    and each receives roster + turn order context.
     res = svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 依次给出方案")
-    assert [c["agent_id"] for c in runs.calls] == ["a1", "a2", "a3"]
+    assert [c["agent"].agent_id for c in runs.calls] == ["a1", "a2", "a3"]
     assert "本轮依次发言顺序：规划师 → 工程师 → 审查员，你是第 1/3 位" in runs.calls[0]["agent_instructions"]
     assert "群内其他协作成员：@工程师" in runs.calls[0]["agent_instructions"]
     assert "前序成员（规划师）已发言" in runs.calls[1]["agent_instructions"]
@@ -243,7 +231,7 @@ def test_sequential_three_agents_turn_order_persona_and_no_double_work_on_delega
     bus.events.clear()
 
     def _delegating_handler(ctx: TenantContext, **kwargs: Any):
-        if kwargs["agent_id"] == "a1":
+        if kwargs["agent"].agent_id == "a1":
             d = svc.delegate_to_agent(
                 ctx,
                 "grp_1",
@@ -253,11 +241,11 @@ def test_sequential_three_agents_turn_order_persona_and_no_double_work_on_delega
             )
             assert d["status"] == "COMPLETED"
             return "规划收尾", "grun_a1", [], "COMPLETED", None
-        return f"完成 {kwargs['agent_id']}", f"grun_{kwargs['agent_id']}", [], "COMPLETED", None
+        return f"完成 {kwargs['agent'].agent_id}", f"grun_{kwargs['agent'].agent_id}", [], "COMPLETED", None
 
     runs.handler = _delegating_handler
     svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 协作完成")
-    assert [c["agent_id"] for c in runs.calls] == ["a1", "a2", "a3"]
+    assert [c["agent"].agent_id for c in runs.calls] == ["a1", "a2", "a3"]
     # Delegated reply by a2 emitted message_created event!
     agent_msg_events = [e for e in bus.events if e.get("type") == "message_created" and e.get("sender_kind") == "agent"]
     assert len(agent_msg_events) == 3
@@ -268,13 +256,13 @@ def test_silent_no_reply_does_not_post_synthetic_placeholder() -> None:
     repo = _MemGroupRepo(agents)
     runs = _StubRuns()
     runs.handler = lambda _ctx, **_kw: ("[NO_REPLY]", "grun_silent", [], "COMPLETED", None)
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, identity=None, audits=_StubAudits())
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
 
     res = svc.post_message(_ctx(), "grp_1", content="好的收到")
     assert res["tasks"][0]["status"] == "COMPLETED"
     assert res["replies"] == []
     # Only the user message was appended, zero synthetic "已完成处理。" bubble
-    assert len(runs.messages) == 1
+    assert len(repo.messages) == 1
 
 
 def test_workflow_capability_provider_summaries_intervention_and_workspace_isolation() -> None:

@@ -151,7 +151,8 @@ def _make_full_service(
         repo=repo,
         tenancy=tenancy,
         audits=_FakeAuditRepo(),
-        agent_run_service=fake_llm,
+        agent_run_service=None,
+        workflow_model=fake_llm,
         file_service=file_svc,
         connector_service=connector_service,
     )

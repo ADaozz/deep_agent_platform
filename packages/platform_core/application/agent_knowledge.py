@@ -179,8 +179,7 @@ def resolve_knowledge_scope(
                 space_names=("个人文件库",),
                 scope_summary="限定范围：当前用户授权的个人文件库（Base）",
             )
-        index.require_space(ctx, explicit_space_id)
-        name = (index.space_name(ctx, explicit_space_id) if hasattr(index, "space_name") else None) or "指定知识库"
+        name = index.require_space(ctx, explicit_space_id)["name"] or "指定知识库"
         return AuthorizedKnowledgeScope(
             mode="explicit",
             spaces=(explicit_space_id,),
@@ -197,17 +196,14 @@ def resolve_knowledge_scope(
 
     if project_id and project_space_resolver is not None:
         bound = project_space_resolver(ctx, project_id) or ()
-        for raw_sid in bound:
-            sid = str(raw_sid).strip()
-            if not sid or sid == "base" or sid in spaces:
-                continue
-            try:
-                index.require_space(ctx, sid)
-            except (ResourceNotFoundError, AuthorizationError):
-                continue
-            sname = (index.space_name(ctx, sid) if hasattr(index, "space_name") else None) or "项目绑定知识库"
-            spaces.append(sid)
-            names.append(sname)
+        ids = dict.fromkeys(str(s).strip() for s in bound)
+        ids.pop("base", None)
+        ids.pop("", None)
+        visible = index.visible_spaces(ctx, ids)
+        for sid in ids:
+            if sid in visible:
+                spaces.append(sid)
+                names.append(visible[sid]["name"] or "项目绑定知识库")
 
     if not spaces:
         raise AuthorizationError("No authorized knowledge scope is available for this run")

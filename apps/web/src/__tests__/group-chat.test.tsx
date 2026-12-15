@@ -734,3 +734,88 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     expect(composer).toHaveAttribute("data-expanded", "true");
   });
 });
+
+describe("Group chat lifecycle", () => {
+  function fixture() {
+    let events!: ReadableStreamDefaultController<Uint8Array>;
+    let revoked = false;
+    const reads = { messages: 0, tasks: 0, posts: 0 };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input), "http://test").pathname;
+      if (revoked || new Headers(init?.headers).get("Authorization") === "Bearer revoked") {
+        return new Response("无权限", { status: 403 });
+      }
+      if (path.endsWith("/events")) return new Response(new ReadableStream({ start(c) { events = c; } }));
+      if (init?.method === "POST") {
+        reads.posts++;
+        return new Response("暂时无法发送", { status: 503 });
+      }
+      if (path.endsWith("/messages")) {
+        reads.messages++;
+        return Response.json(MESSAGES);
+      }
+      if (path.endsWith("/tasks")) {
+        reads.tasks++;
+        return Response.json([]);
+      }
+      return Response.json(DETAIL);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (session: AuthSession) => (
+      <QueryClientProvider client={client}>
+        <GroupChatView session={session} groupId="grp_1" onOpenDrawer={vi.fn()} onSelectCitation={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const result = render(view(SESSION));
+    return {
+      reads,
+      deny() { revoked = true; },
+      otherMember() {
+        result.rerender(view({ ...SESSION, principalId: "usr_other", token: "revoked" }));
+      },
+      emit(type: string, count = 1) {
+        events.enqueue(new TextEncoder().encode((`data: ${JSON.stringify({ type })}\n\n`).repeat(count)));
+      },
+    };
+  }
+
+  it("does not reuse a draft or cached messages when another member opens the same group", async () => {
+    const { otherMember } = fixture();
+    await screen.findByTestId("group-bubble-m1");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "未发送" } });
+    otherMember();
+    expect(screen.queryByTestId("group-bubble-m1")).toBeNull();
+    expect(screen.queryByDisplayValue("未发送")).toBeNull();
+    await screen.findByTestId("group-detail-error");
+  });
+
+  it("coalesces a reaction burst into one message refresh and does not fetch tasks", async () => {
+    const { reads, emit } = fixture();
+    await screen.findByTestId("group-bubble-m1");
+    emit("reaction_updated", 250);
+    await waitFor(() => expect(reads.messages).toBeGreaterThan(1));
+    expect(reads.messages).toBe(2);
+    expect(reads.tasks).toBe(1);
+  });
+
+  it("hides cached messages after the server revokes access", async () => {
+    const { deny, emit } = fixture();
+    await screen.findByTestId("group-bubble-m1");
+    deny();
+    emit("message_created");
+    await screen.findByTestId("group-detail-error");
+    expect(screen.queryByTestId("group-bubble-m1")).toBeNull();
+  });
+
+  it("keeps IME confirmation separate from sending and restores a failed draft", async () => {
+    const { reads } = fixture();
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: "检查中文输入" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 });
+    expect(reads.posts).toBe(0);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("暂时无法发送");
+    expect(reads.posts).toBe(1);
+    expect(input).toHaveValue("检查中文输入");
+  });
+});

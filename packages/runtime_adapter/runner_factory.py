@@ -11,9 +11,7 @@ from typing import Any
 
 from agent import AgentRunner, create_agent
 from agent.bootstrap.runtime_settings import Settings
-from agent.execution.backend import BackendSelection, BubblewrapBackend, select_backend
 from agent.execution.policy import BindMount, SandboxConfig
-from agent.execution.types import SandboxUnavailableError
 from agent.runtime.contracts import RunResult
 from agent.secrets.store import SecretStore
 from langchain.agents.middleware import AgentMiddleware
@@ -33,6 +31,7 @@ from packages.contracts.runtime import (
 from packages.runtime_adapter.context_archive_hook import sync_archives
 from packages.runtime_adapter.event_projector import PresentationProjector, map_run_result_status
 from packages.runtime_adapter.leases import InMemoryExecutionLeaseProvider, LeaseConflictError
+from packages.runtime_adapter.sandbox import tenant_backend
 from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
 from packages.runtime_adapter.skills_mount import (
     PLATFORM_SKILLS_MOUNT_POINT,
@@ -42,22 +41,6 @@ from packages.runtime_adapter.skills_mount import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _tenant_backend(config: SandboxConfig) -> BackendSelection:
-    # Configure both shell mounts and file-tool routing before the first worker starts.
-    selected = select_backend(config, check=False)
-    executor = getattr(selected.backend, "executor", None)
-    if not isinstance(executor, BubblewrapBackend):
-        raise SandboxUnavailableError("Tenant execution requires Bubblewrap")
-    try:
-        probe = executor.execute("test ! -e /skills", timeout=5)
-        if probe.exit_code != 0:
-            raise SandboxUnavailableError("Tenant sandbox failed its isolation check")
-    finally:
-        if not executor.pool.shutdown("tenant preflight finished"):
-            raise SandboxUnavailableError("Sandbox preflight did not terminate")
-    return selected
 
 
 class ScopedAgentRunner:
@@ -260,7 +243,7 @@ class PlatformRunnerFactory:
                 fixed_mode=True,
             )
 
-            backend_selection = _tenant_backend(sandbox_cfg)
+            backend_selection = tenant_backend(sandbox_cfg)
             base_settings = settings or Settings()
             # Enforce blocked_tool_patterns across built-in tools so BOTH main agent and spawned SubAgents inherit hidden_tools.
             merged_hidden = list(base_settings.hidden_tools)

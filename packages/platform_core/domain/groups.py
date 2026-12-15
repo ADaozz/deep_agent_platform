@@ -9,11 +9,13 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 from packages.contracts.runtime import MemoryPolicy
+from packages.platform_core.domain.conversations import MessageNode
 from packages.platform_core.domain.tenancy import TenantContext
 
 GroupMemberRole = Literal["owner", "member"]
 GroupSenderKind = Literal["user", "agent", "system"]
 GroupReactorKind = Literal["user", "agent"]
+ReactionAction = Literal["add", "remove", "toggle"]
 GroupTaskStatus = Literal["RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "COMPLETED", "FAILED", "CANCELLED"]
 
 COMMON_GROUP_COLLAB_PRINCIPLE = (
@@ -309,7 +311,22 @@ def resolve_group_routing(
     return GroupRoutingDecision(mode="none", target_agents=[], mentioned_names=mentions)
 
 
+@dataclass(frozen=True)
+class GroupActivity:
+    group_id: str
+    member_count: int
+    agent_count: int
+    running_agent_count: int
+    waiting_action_count: int
+    task_status: GroupTaskStatus | None
+    last_activity_at: datetime
+    content: str | None
+    has_attachments: bool
+    sender_name: str | None
+
+
 class GroupRepositoryPort(Protocol):
+    def list_activity(self, ctx: TenantContext, group_ids: Sequence[str]) -> dict[str, GroupActivity]: ...
     def create_group(self, ctx: TenantContext, group: GroupRecord) -> GroupRecord: ...
     def get_group(self, ctx: TenantContext, group_id: str) -> GroupRecord | None: ...
     def list_groups_for_principal(self, ctx: TenantContext, *, include_archived: bool = False) -> list[GroupRecord]: ...
@@ -368,22 +385,24 @@ class GroupRepositoryPort(Protocol):
         round_count: int | None = None,
         run_id: str | None = None,
         error_message: str | None = None,
+        if_not_cancelled: bool = False,
     ) -> GroupTaskRecord: ...
+    def task_active(self, ctx: TenantContext, task_id: str) -> bool: ...
     def get_task(self, ctx: TenantContext, task_id: str) -> GroupTaskRecord | None: ...
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]: ...
     def count_active_tasks(self, ctx: TenantContext, group_id: str) -> int: ...
 
-    def put_message_meta(self, ctx: TenantContext, meta: GroupMessageMeta) -> GroupMessageMeta: ...
-    def list_message_meta(self, ctx: TenantContext, group_id: str) -> dict[str, GroupMessageMeta]: ...
+    def cancel_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]: ...
+    def list_tasks_page(
+        self, ctx: TenantContext, group_id: str, *, limit: int = 30, offset: int = 0,
+    ) -> tuple[list[GroupTaskRecord], bool]: ...
+    def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int) -> list[MessageNode]: ...
+    def append_message(
+        self, ctx: TenantContext, node: MessageNode, meta: GroupMessageMeta, *, task_id: str | None = None,
+    ) -> tuple[MessageNode | None, GroupTaskRecord | None]: ...
+    def list_message_meta(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, GroupMessageMeta]: ...
 
-    def add_reaction(self, ctx: TenantContext, reaction: GroupMessageReaction) -> GroupMessageReaction: ...
-    def remove_reaction(
-        self,
-        ctx: TenantContext,
-        group_id: str,
-        node_id: str,
-        reactor_kind: GroupReactorKind,
-        reactor_id: str,
-        emoji: str,
-    ) -> bool: ...
-    def list_reactions(self, ctx: TenantContext, group_id: str) -> dict[str, list[GroupMessageReaction]]: ...
+    def change_reaction(
+        self, ctx: TenantContext, reaction: GroupMessageReaction, action: ReactionAction,
+    ) -> tuple[ReactionAction, list[GroupMessageReaction]]: ...
+    def list_reactions(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, list[GroupMessageReaction]]: ...

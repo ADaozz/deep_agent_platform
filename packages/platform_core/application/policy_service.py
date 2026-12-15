@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Sequence
 
-from packages.platform_core.adapters.postgres.policies import PostgresPolicyRepository
-from packages.platform_core.domain.audit import AuditEvent, AuditOutcome
+from packages.platform_core.application.audit import audit
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.ports import AuditRepository, ProjectRepository
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.scope import (
     EffectivePolicy,
     OrgPermission,
+    PolicyRepository,
     ProjectPermission,
     ScopeType,
     SecurityPolicy,
@@ -28,7 +27,7 @@ class PolicyService:
     def __init__(
         self,
         *,
-        repo: PostgresPolicyRepository,
+        repo: PolicyRepository,
         projects: ProjectRepository,
         audits: AuditRepository | None = None,
     ) -> None:
@@ -36,29 +35,6 @@ class PolicyService:
         self._projects = projects
         self._audits = audits
 
-    def _audit(
-        self,
-        ctx: TenantContext,
-        *,
-        action: str,
-        resource_id: str,
-        metadata: dict[str, object] | None = None,
-    ) -> None:
-        if self._audits is None:
-            return
-        self._audits.append(
-            ctx,
-            AuditEvent(
-                audit_id=f"aud_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                action=action,
-                resource_type="security_policy",
-                resource_id=resource_id,
-                outcome=AuditOutcome.ALLOW,
-                metadata=metadata or {},
-            ),
-        )
 
     def get_org_policy(self, ctx: TenantContext) -> SecurityPolicy:
         return self._repo.get_org_policy(ctx) or SecurityPolicy.default_org(ctx.tenant_id)
@@ -134,7 +110,7 @@ class PolicyService:
             updated_by=ctx.principal_id,
         )
         saved = self._repo.upsert_policy(ctx, next_policy)
-        self._audit(ctx, action="policy.org.update", resource_id=saved.policy_id)
+        audit(self._audits, ctx, "policy.org.update", "security_policy", saved.policy_id)
         return saved
 
     def update_project_policy(
@@ -216,10 +192,8 @@ class PolicyService:
         except PermissionError as exc:
             raise AuthorizationError(str(exc)) from exc
         saved = self._repo.upsert_policy(ctx, candidate)
-        self._audit(
-            ctx,
-            action="policy.project.update",
-            resource_id=saved.policy_id,
+        audit(
+            self._audits, ctx, "policy.project.update", "security_policy", saved.policy_id,
             metadata={"project_id": project_id},
         )
         return saved
