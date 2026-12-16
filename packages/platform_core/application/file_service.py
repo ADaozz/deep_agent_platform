@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import mimetypes
 import re
 import uuid
@@ -10,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from packages.platform_core.application.audit import audit
 from packages.platform_core.application.tenancy_service import TenancyService
@@ -50,6 +51,7 @@ class LibraryFileService:
         workspace: WorkspaceFilesPort,
         audits: AuditRepository,
         upload_limit_mib: int = DEFAULT_UPLOAD_MIB,
+        quota_check: Any = None,
     ) -> None:
         self.max_upload_bytes = upload_limit_mib * 1024**2
         self.workspace = workspace
@@ -57,6 +59,7 @@ class LibraryFileService:
         self._storage = storage
         self._tenancy = tenancy
         self._audits = audits
+        self._quota_check = quota_check
 
     def upload_file(
         self,
@@ -90,6 +93,8 @@ class LibraryFileService:
             data.seek(0)
         if not size or size > self.max_upload_bytes:
             raise ValueError("Invalid file size")
+        if self._quota_check is not None:
+            self._quota_check(ctx, "storage_bytes", additional_bytes=size)
 
         safe_name = sanitize_filename(filename)
         guessed_ct, _ = mimetypes.guess_type(safe_name)
@@ -113,7 +118,14 @@ class LibraryFileService:
             object_key=object_key,
             source=source,
         )
-        created = self._files.create_file(ctx, record)
+        try:
+            created = self._files.create_file(ctx, record)
+        except Exception:
+            try:
+                self._storage.delete_object(object_key)
+            except Exception as del_exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("Failed to clean orphaned S3 object %s: %s", object_key, del_exc)
+            raise
         audit(
             self._audits, ctx, "library.upload", "file", created.file_id,
             metadata={"filename": safe_name, "size_bytes": size, "source": source},
@@ -179,8 +191,9 @@ class LibraryFileService:
     def delete_file(self, ctx: TenantContext, file_id: str) -> None:
         item = self.get_file(ctx, file_id)
         self._tenancy.get_workspace(ctx, item.workspace_id, write=True)
-        self._storage.delete_object(item.object_key)
+        # Mark deleted in PostgreSQL first so a DB failure never leaves a ready row pointing at a deleted S3 object.
         self._files.mark_deleted(ctx, item.file_id)
+        self._storage.delete_object(item.object_key)
         audit(self._audits, ctx, "library.delete", "file", item.file_id)
 
     def _verified(self, ctx: TenantContext, file_id: str) -> tuple[StoredFile, bytes]:
@@ -190,10 +203,16 @@ class LibraryFileService:
         return item, data
 
     def apply_snapshot(
-        self, ctx: TenantContext, root: Path, snapshot: Mapping[str, str], *, exclusive: bool = False,
+        self,
+        ctx: TenantContext,
+        root: Path,
+        snapshot: Mapping[str, str],
+        *,
+        exclusive: bool = False,
+        prune_missing: bool = False,
     ) -> None:
         entries = ((path, self._verified(ctx, fid)[1]) for path, fid in snapshot.items())
-        self.workspace.write(root, entries, exclusive=exclusive)
+        self.workspace.write(root, entries, exclusive=exclusive, prune_missing=prune_missing)
 
     def materialize_attachments_to_workspace(
         self, ctx: TenantContext, *, workspace_id: str, attachment_ids: Sequence[str], sandbox_workspace_root: Path,

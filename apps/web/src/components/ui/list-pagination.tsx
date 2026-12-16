@@ -1,5 +1,6 @@
 "use client";
 
+import { cn } from "cn";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import React from "react";
 
@@ -11,6 +12,7 @@ export interface ListPaginationProps {
   onPageSizeChange?: (nextSize: number) => void;
   pageSizeOptions?: readonly number[];
   testId?: string;
+  className?: string;
 }
 
 function buildPageTokens(current: number, total: number): Array<number | "ellipsis"> {
@@ -39,6 +41,7 @@ export function ListPagination({
   onPageSizeChange,
   pageSizeOptions = [10, 20, 50],
   testId = "list-pagination",
+  className,
 }: ListPaginationProps) {
   if (totalItems <= 0) return null;
 
@@ -52,7 +55,7 @@ export function ListPagination({
     <nav
       aria-label="分页导航"
       data-testid={testId}
-      className="mt-4 flex flex-wrap items-center justify-between gap-3 px-1 text-xs text-muted-foreground"
+      className={cn("mt-4 flex flex-wrap items-center justify-between gap-3 px-1 text-xs text-muted-foreground", className)}
     >
       <div className="flex items-center gap-3">
         <span className="tabular-nums">

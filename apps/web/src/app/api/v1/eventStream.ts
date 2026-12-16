@@ -12,7 +12,16 @@ export async function eventStream(request: NextRequest, resource: "runs" | "grou
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
-  const upstream = await fetch(url, { headers, cache: "no-store", signal: request.signal });
+  let upstream: Response;
+  try {
+    upstream = await fetch(url, { headers, cache: "no-store", signal: request.signal });
+  } catch (err) {
+    if (request.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+    const detail = err instanceof Error ? err.message : "Upstream stream unavailable";
+    return Response.json({ detail }, { status: 503, headers: { "cache-control": "no-store" } });
+  }
   const type = upstream.ok ? "text/event-stream; charset=utf-8" : upstream.headers.get("content-type") || "application/json";
   return new Response(upstream.body, {
     status: upstream.status,

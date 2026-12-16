@@ -69,8 +69,29 @@ class PostgresQuotaRepository(PostgresRepository):
                 return QuotaPolicy(tenant_id=ctx.tenant_id, principal_id=None)
             return _row_to_policy(row)
 
+    def get_exact_policy(self, ctx: TenantContext, principal_id: str | None = None) -> QuotaPolicy:
+        """Read the exact tenant-default (principal_id IS NULL) or principal-specific quota row without fallback."""
+        with self._db.tenant_transaction(ctx) as conn:
+            if principal_id is None:
+                row = conn.execute(
+                    text("SELECT * FROM governance.quotas WHERE tenant_id = :tid AND principal_id IS NULL LIMIT 1"),
+                    {"tid": ctx.tenant_id},
+                ).mappings().first()
+            else:
+                row = conn.execute(
+                    text("SELECT * FROM governance.quotas WHERE tenant_id = :tid AND principal_id = :pid LIMIT 1"),
+                    {"tid": ctx.tenant_id, "pid": principal_id},
+                ).mappings().first()
+            if row is None:
+                return QuotaPolicy(tenant_id=ctx.tenant_id, principal_id=principal_id)
+            return _row_to_policy(row)
+
     def upsert_policy(self, ctx: TenantContext, policy: QuotaPolicy) -> QuotaPolicy:
         with self._db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('quota_policy:' || :tid || ':' || COALESCE(:pid, '')))"),
+                {"tid": ctx.tenant_id, "pid": policy.principal_id},
+            )
             existing = conn.execute(
                 text(
                     """
@@ -141,41 +162,70 @@ class PostgresQuotaRepository(PostgresRepository):
                 ).mappings().one()
             return _row_to_policy(row)
 
+    def _read_usage_conn(self, conn: Any) -> QuotaUsageSnapshot:
+        active_runs = int(
+            conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM runtime.runs "
+                    "WHERE status IN ('QUEUED', 'PREPARING', 'RUNNING', 'RECOVERING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'PAUSED')"
+                )
+            ).scalar_one()
+            or 0
+        )
+        wf_runs = int(
+            conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM workflow.runs "
+                    "WHERE status IN ('PENDING', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'PAUSED')"
+                )
+            ).scalar_one()
+            or 0
+        )
+        grp_tasks = int(
+            conn.execute(
+                text("SELECT COUNT(*) FROM collab.group_tasks WHERE status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')")
+            ).scalar_one()
+            or 0
+        )
+        storage_bytes = int(
+            conn.execute(
+                text("SELECT COALESCE(SUM(size_bytes), 0) FROM artifact.files WHERE status = 'ready'")
+            ).scalar_one()
+            or 0
+        )
+        kb_spaces = int(
+            conn.execute(text("SELECT COUNT(*) FROM knowledge.spaces")).scalar_one() or 0
+        )
+        return QuotaUsageSnapshot(
+            active_runs=active_runs,
+            workflow_concurrency=wf_runs,
+            group_concurrency=grp_tasks,
+            storage_bytes=storage_bytes,
+            knowledge_spaces=kb_spaces,
+        )
+
     def get_usage(self, ctx: TenantContext) -> QuotaUsageSnapshot:
         with self._db.tenant_transaction(ctx) as conn:
-            active_runs = int(
-                conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM runtime.runs WHERE status IN ('QUEUED', 'PREPARING', 'RUNNING', 'RECOVERING')"
-                    )
-                ).scalar_one()
-                or 0
+            return self._read_usage_conn(conn)
+
+    def read_locked_policy_and_usage(self, ctx: TenantContext, resource: str) -> tuple[QuotaPolicy, QuotaUsageSnapshot]:
+        """Atomically serialize quota checks per (tenant, resource) using a transaction-scoped advisory lock."""
+        with self._db.tenant_transaction(ctx) as conn:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('quota:' || :tid || ':' || :res))"),
+                {"tid": ctx.tenant_id, "res": resource},
             )
-            wf_runs = int(
-                conn.execute(
-                    text("SELECT COUNT(*) FROM workflow.runs WHERE status IN ('PENDING', 'READY', 'RUNNING')")
-                ).scalar_one()
-                or 0
-            )
-            grp_tasks = int(
-                conn.execute(
-                    text("SELECT COUNT(*) FROM collab.group_tasks WHERE status = 'RUNNING'")
-                ).scalar_one()
-                or 0
-            )
-            storage_bytes = int(
-                conn.execute(
-                    text("SELECT COALESCE(SUM(size_bytes), 0) FROM artifact.files WHERE status = 'ready'")
-                ).scalar_one()
-                or 0
-            )
-            kb_spaces = int(
-                conn.execute(text("SELECT COUNT(*) FROM knowledge.spaces")).scalar_one() or 0
-            )
-            return QuotaUsageSnapshot(
-                active_runs=active_runs,
-                workflow_concurrency=wf_runs,
-                group_concurrency=grp_tasks,
-                storage_bytes=storage_bytes,
-                knowledge_spaces=kb_spaces,
-            )
+            row = conn.execute(
+                text(
+                    """
+                    SELECT * FROM governance.quotas
+                    WHERE tenant_id = :tid AND (principal_id = :pid OR principal_id IS NULL)
+                    ORDER BY (principal_id IS NOT NULL) DESC
+                    LIMIT 1
+                    """
+                ),
+                {"tid": ctx.tenant_id, "pid": ctx.principal_id},
+            ).mappings().first()
+            policy = _row_to_policy(row) if row is not None else QuotaPolicy(tenant_id=ctx.tenant_id, principal_id=None)
+            usage = self._read_usage_conn(conn)
+            return policy, usage

@@ -47,14 +47,20 @@ def _allow_local_git_file() -> bool:
 
 
 def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool, allow_private: bool) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         raise AuthorizationError(f"Blocked outbound target IP (link-local/metadata/reserved): {ip}")
     if ip.is_loopback:
         if not allow_loopback:
             raise AuthorizationError("Outbound loopback URLs are forbidden in this environment")
         return
-    if ip.is_private and not allow_private:
-        raise AuthorizationError("Outbound private-network URLs are forbidden (SSRF protection)")
+    if ip.is_private:
+        if not allow_private:
+            raise AuthorizationError("Outbound private-network URLs are forbidden (SSRF protection)")
+        return
+    if not ip.is_global:
+        raise AuthorizationError(f"Blocked non-public outbound target IP (SSRF protection): {ip}")
 
 
 def validate_outbound_http_url(
@@ -119,6 +125,65 @@ def validate_outbound_http_url(
     if require_resolution and not resolved_any:
         raise AuthorizationError(f"Outbound hostname resolved to no usable IP addresses: {host}")
     return clean
+
+
+def validate_outbound_smtp_url(
+    url: str,
+    *,
+    purpose: str = "SMTP endpoint",
+    require_resolution: bool = False,
+) -> str:
+    """Validate an outbound smtp(s)://host[:port] URL against SSRF and private/metadata ranges."""
+    clean = (url or "").strip()
+    parsed = urlparse(clean)
+    if parsed.scheme not in {"smtp", "smtps"} or not parsed.hostname:
+        raise ValueError(f"{purpose} must be a valid smtp:// or smtps:// URL (e.g. smtps://smtp.163.com:465)")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{purpose} must not contain embedded credentials; store them in OpenBao instead")
+    if parsed.query or parsed.fragment or (parsed.path and parsed.path != "/"):
+        raise ValueError(f"{purpose} must only contain scheme, host, and optional port")
+    port = parsed.port or (465 if parsed.scheme == "smtps" else 587)
+    if port < 1 or port > 65535:
+        raise ValueError(f"{purpose} port out of range: {port}")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _BLOCKED_HOSTNAMES or host.endswith(".internal"):
+        raise AuthorizationError(f"Blocked outbound SMTP hostname (SSRF protection): {host}")
+
+    allow_lb = _allow_loopback()
+    allow_priv = _allow_private_lan()
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        _check_ip(literal_ip, allow_loopback=allow_lb, allow_private=allow_priv)
+        return f"{parsed.scheme}://{host}:{port}"
+
+    if host == "localhost":
+        if not allow_lb:
+            raise AuthorizationError("Outbound localhost SMTP URLs are forbidden in this environment")
+        return f"{parsed.scheme}://{host}:{port}"
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if require_resolution:
+            raise AuthorizationError(f"Outbound SMTP hostname could not be resolved safely: {host}") from exc
+        return f"{parsed.scheme}://{host}:{port}"
+
+    resolved_any = False
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        try:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        resolved_any = True
+        _check_ip(resolved_ip, allow_loopback=allow_lb, allow_private=allow_priv)
+    if require_resolution and not resolved_any:
+        raise AuthorizationError(f"Outbound SMTP hostname resolved to no usable IP addresses: {host}")
+    return f"{parsed.scheme}://{host}:{port}"
 
 
 def validate_git_repo_url(url: str) -> str:

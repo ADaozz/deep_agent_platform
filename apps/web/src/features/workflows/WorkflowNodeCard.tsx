@@ -99,7 +99,7 @@ function BindingRow({
           consumerNodeId,
         })
       }
-      onMouseLeave={() => onHoverFocus?.(null)}
+      onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: consumerNodeId })}
       title={binding.sourceNodeTitle ? `来源：${binding.sourceNodeTitle} (${binding.path})` : binding.path}
       className="flex min-w-0 items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors hover:bg-muted/85"
     >
@@ -141,7 +141,7 @@ function OutputChipsRow({
           <span
             key={f.name}
             onMouseEnter={() => onHoverFocus?.({ kind: "output", sourceNodeId: nodeId, fieldName: f.name })}
-            onMouseLeave={() => onHoverFocus?.(null)}
+            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId })}
             title={
               hasConsumers
                 ? `被 ${consumers.map((c) => c.targetNodeTitle).join("、")} 引用`
@@ -285,6 +285,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
       data-testid={`wf-node-${spec.id}`}
       data-highlighted={highlighted ? "true" : "false"}
       data-dimmed={dimmed ? "true" : "false"}
+      onMouseEnter={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
+      onMouseLeave={() => onHoverFocus?.(null)}
       className={`group/wfnode relative w-[264px] cursor-pointer rounded-2xl border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow,opacity] duration-150 dark:bg-[#252629] ${borderClass} ${
         dimmed ? "opacity-35" : status === "SKIPPED" ? "opacity-60" : status === "CANCELLED" ? "opacity-65" : ""
       }`}
@@ -434,7 +436,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                       onMouseEnter={() =>
                         onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: field.name })
                       }
-                      onMouseLeave={() => onHoverFocus?.(null)}
+                      onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
                       title={
                         usedBy.length
                           ? `被 ${usedBy.map((u) => u.targetNodeTitle).join("、")} 引用`
@@ -520,7 +522,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                   key={port.id}
                   data-testid={`wf-cond-case-${spec.id}-${port.id}`}
                   onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
-                  onMouseLeave={() => onHoverFocus?.(null)}
+                  onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
                   className={`relative rounded-lg px-2 py-1.5 transition-colors ${
                     port.isElse
                       ? "flex items-center justify-between bg-muted/35"
@@ -728,6 +730,13 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
               />
             ))}
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] text-muted-foreground">
+              {(spec.notify_channels?.length ?? 0) > 0 && (
+                <span className="rounded bg-muted/70 px-1.5 py-0.5 text-foreground/80">
+                  +{spec.notify_channels!.length} 外部通知
+                </span>
+              )}
+              {(spec.review_attachment_sources?.length ?? 0) > 0 && <span>带附件审核</span>}
+              {spec.on_reject === "continue" && <span>拒绝走分支</span>}
               {(spec.review_fields?.length ?? 0) > 0 && <span>{spec.review_fields!.length} 项表单</span>}
               {spec.allow_skip && <span>可跳过</span>}
               <OutputChipsRow
@@ -738,6 +747,36 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                 onHoverFocus={onHoverFocus}
               />
             </div>
+          </>
+        )}
+
+        {/* SUBWORKFLOW NODE */}
+        {spec.type === "subworkflow" && (
+          <>
+            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
+              <span className="truncate font-medium text-foreground/90">
+                {spec.subworkflow_name || spec.subworkflow_id || "未选择子工作流"}
+              </span>
+              {spec.subworkflow_id && (
+                <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">子流程</span>
+              )}
+            </div>
+            {bindings.slice(0, 2).map((b, i) => (
+              <BindingRow
+                key={`${b.path}-${i}`}
+                binding={b}
+                consumerNodeId={spec.id}
+                onFocusNode={onFocusNode}
+                onHoverFocus={onHoverFocus}
+              />
+            ))}
+            <OutputChipsRow
+              nodeId={spec.id}
+              fields={outputFields.slice(0, 2)}
+              consumerMap={consumerMap}
+              onFocusNode={onFocusNode}
+              onHoverFocus={onHoverFocus}
+            />
           </>
         )}
 

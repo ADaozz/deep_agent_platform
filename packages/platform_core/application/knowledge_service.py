@@ -70,13 +70,14 @@ def vector(words, bucket=_bucket):
 
 
 class KnowledgeService:
-    def __init__(self, index, files, parse, formats, qa=None, tenancy=None):
+    def __init__(self, index, files, parse, formats, qa=None, tenancy=None, quota_check=None):
         self.qa = qa
         self.index = index
         self.files = files
         self.parse = parse
         self.formats = formats
         self.tenancy = tenancy
+        self._quota_check = quota_check
         self._index_locks_guard = threading.Lock()
         self._index_locks = WeakValueDictionary()
 
@@ -110,6 +111,8 @@ class KnowledgeService:
     ) -> dict[str, object]:
         visibility = (visibility or "").strip().lower()
         self._authorize_write(ctx, visibility, project_id)
+        if self._quota_check is not None:
+            self._quota_check(ctx, "knowledge_spaces")
         return self.index.create(ctx, name, visibility=visibility, project_id=project_id)
 
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
@@ -193,16 +196,34 @@ class KnowledgeService:
             self.index.progress(ctx, item, "unreadable", 0)
             return False
 
+    def is_supported_filename(self, filename: str) -> bool:
+        return Path(filename).suffix.lower() in self.formats
+
+    def list_documents(self, ctx, space) -> tuple[list[dict[str, object]], list[str]]:
+        """List space documents and identify legacy 'unsupported' items whose format is now supported."""
+        docs = self.index.documents(ctx, space)
+        requeue_ids: list[str] = []
+        for doc in docs:
+            if not doc.get("indexed") and doc.get("state") == "unsupported" and self.is_supported_filename(str(doc.get("filename") or "")):
+                doc["state"] = "pending"
+                requeue_ids.append(str(doc["file_id"]))
+        return docs, requeue_ids
+
     def index_documents(self, ctx, space):
         with self._tenant_index_lock(ctx.tenant_id):
             skipped = []
             deadline = monotonic() + 30
             for doc in self.index.documents(ctx, space):
-                if doc["indexed"]:
+                if doc["indexed"] or doc["state"] == "ready":
                     continue
+                is_still_unsupported = (
+                    doc["state"] == "unsupported"
+                    and not self.is_supported_filename(str(doc.get("filename") or ""))
+                )
                 if (
                     monotonic() >= deadline
-                    or doc["state"] in {"unreadable", "unsupported"}
+                    or doc["state"] == "unreadable"
+                    or is_still_unsupported
                     or not self.index_file(ctx, doc["file_id"])
                 ):
                     skipped.append(doc["filename"])

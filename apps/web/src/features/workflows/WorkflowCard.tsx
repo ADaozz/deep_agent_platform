@@ -61,6 +61,8 @@ export function nodeTypeIcon(type: WorkflowNodeType) {
       return GitMerge;
     case "human_review":
       return ShieldCheck;
+    case "subworkflow":
+      return Workflow;
     case "output":
       return FileOutput;
     default:
@@ -74,9 +76,12 @@ export function workflowStatusMeta(status: WorkflowRunStatus | undefined): {
 } {
   switch (status) {
     case "RUNNING":
+      return { label: "执行中", tone: "text-indigo-600 dark:text-indigo-400" };
     case "READY":
     case "PENDING":
-      return { label: "执行中", tone: "text-indigo-600 dark:text-indigo-400" };
+      return { label: "待执行", tone: "text-muted-foreground" };
+    case "SKIPPED":
+      return { label: "已跳过", tone: "text-muted-foreground" };
     case "WAITING_APPROVAL":
     case "WAITING_INPUT":
       return { label: "等待确认", tone: "text-amber-600 dark:text-amber-400" };

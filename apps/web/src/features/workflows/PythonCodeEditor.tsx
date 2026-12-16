@@ -275,7 +275,7 @@ export function PythonCodeEditor({
           ref={gutterRef}
           aria-hidden="true"
           data-testid="python-code-line-numbers"
-          className="w-10 shrink-0 select-none overflow-hidden border-r border-border/50 bg-muted/25 py-2.5 pr-2 text-right tabular-nums text-[10.5px] leading-[1.65] text-muted-foreground/60 dark:bg-white/[0.02]"
+          className="w-10 shrink-0 select-none overflow-hidden border-r border-border/50 bg-muted/25 py-2.5 pr-2 text-right tabular-nums text-[11.5px] leading-[1.65] text-muted-foreground/60 dark:bg-white/[0.02]"
         >
           {Array.from({ length: lineCount }, (_, idx) => (
             <div key={idx}>{idx + 1}</div>

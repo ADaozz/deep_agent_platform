@@ -20,12 +20,14 @@ import {
 import {
   AlertTriangle,
   Clock,
+  Download,
   History,
   Layers,
   LayoutGrid,
   Loader2,
   Maximize2,
   Minimize2,
+  Paperclip,
   Play,
   Plus,
   Redo2,
@@ -52,6 +54,8 @@ import {
   branchLabels,
   branchOf,
   buildWorkflowGraph,
+  canDeleteNode,
+  cloneNodeSpec,
   incomingNodes,
   canConnect,
   computeHoverHighlight,
@@ -75,6 +79,7 @@ import {
   type WorkflowNodeSpec,
   type WorkflowNodeType,
   type WorkflowStateFieldSpec,
+  uploadLibraryFile,
   workflowsApi,
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
@@ -94,6 +99,7 @@ const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   parallel: "#06b6d4",
   merge: "#a855f7",
   human_review: "#f59e0b",
+  subworkflow: "#f43f5e",
   output: "#14b8a6",
 };
 
@@ -177,6 +183,12 @@ function WorkflowCanvas({
     return () => clearTimeout(timer);
   }, [statusMessage]);
   const [reviewComment, setReviewComment] = useState("");
+  const [reviewFieldValues, setReviewFieldValues] = useState<Record<string, string>>({});
+  const [reviewAttachments, setReviewAttachments] = useState<Array<{ file_id: string; filename: string }>>([]);
+  const [uploadingReviewFile, setUploadingReviewFile] = useState(false);
+  const reviewFileInputRef = useRef<HTMLInputElement | null>(null);
+  const copiedNodeRef = useRef<WorkflowNodeSpec | null>(null);
+  const pasteCountRef = useRef(0);
   const [stepPicker, setStepPicker] = useState<StepLocation | null>(null);
   const stepPickerFromHoverRef = useRef(false);
   const pickerHoverCloseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -260,6 +272,7 @@ function WorkflowCanvas({
     setHoverFocus(null);
     setSelectedNodeId(nodeId);
     setActiveTab("inspector");
+    setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
     setViewportMode("focus");
     setFocusSeq((s) => s + 1);
   }, []);
@@ -305,27 +318,31 @@ function WorkflowCanvas({
     [agentBusy, workflow?.archived, dsl],
   );
 
-  const handleUndo = () => {
+  const handleUndo = useCallback(() => {
     if (!undoStack.length || !dsl) return;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((u) => u.slice(0, -1));
     setRedoStack((r) => [...r, dsl]);
     setDsl(prev);
     setDirty(true);
-  };
+  }, [dsl, undoStack]);
 
-  const handleRedo = () => {
+  const handleRedo = useCallback(() => {
     if (!redoStack.length || !dsl) return;
     const next = redoStack[redoStack.length - 1];
     setRedoStack((r) => r.slice(0, -1));
     setUndoStack((u) => [...u, dsl]);
     setDsl(next);
     setDirty(true);
-  };
+  }, [dsl, redoStack]);
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
       if (!dsl) return;
+      if (!canDeleteNode(dsl, nodeId)) {
+        setStatusMessage("输入节点为工作流起点，不可删除");
+        return;
+      }
       commitDsl({
         ...dsl,
         nodes: dsl.nodes.filter((n) => n.id !== nodeId),
@@ -334,6 +351,22 @@ function WorkflowCanvas({
       setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
     },
     [commitDsl, dsl],
+  );
+
+  const handleEditLoopEdge = useCallback(
+    (edgeIndex: number) => {
+      const current = latestDsl.current;
+      const edge = current?.edges[edgeIndex];
+      if (!edge) return;
+      setStepPicker(null);
+      setHoverFocus(null);
+      setSelectedNodeId(edge.source);
+      setActiveTab("inspector");
+      setInspectorSectionReq((prev) => ({ tab: "advanced", seq: (prev?.seq ?? 0) + 1 }));
+      setViewportMode("focus");
+      setFocusSeq((s) => s + 1);
+    },
+    [],
   );
 
   const nodeRunMap = useMemo(() => {
@@ -470,10 +503,12 @@ function WorkflowCanvas({
           branchLabel: labelText,
           edgeKind: e.edge_kind ?? "normal",
           maxIterations: e.max_iterations,
+          loopCondition: e.loop_condition ?? null,
           flowState,
           readOnly,
           onInsert: (edgeIndex: number) => setStepPicker({ edgeIndex }),
           onRemove: handleRemoveEdgeAt,
+          onEditLoop: handleEditLoopEdge,
         },
         style: {
           stroke: isLoopBack
@@ -514,6 +549,7 @@ function WorkflowCanvas({
     handleQuickAdd,
     handleFocusNode,
     handleRemoveEdgeAt,
+    handleEditLoopEdge,
     setRfEdges,
     setRfNodes,
   ]);
@@ -618,6 +654,7 @@ function WorkflowCanvas({
     if (!dsl || !moves.length) return onRfNodesChange(changes);
 
     const active = moves.some((move) => move.dragging);
+    if (active) setHoverFocus(null);
     const drag = active || dragging.current;
     dragging.current = active;
     const { positions, guides: nextGuides } = alignDrag(rfNodes, moves, drag ? zoom.current : null);
@@ -673,6 +710,7 @@ function WorkflowCanvas({
     commitDsl(next);
     setSelectedNodeId(id);
     setActiveTab("inspector");
+    setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
   };
 
   const {
@@ -739,16 +777,39 @@ function WorkflowCanvas({
 
   const handleRespondReview = async (nodeId: string, approved: boolean, action?: "approve" | "reject" | "skip") => {
     if (!resolvedRunId) return;
+    const trimmedReason = reviewComment.trim();
+    const pending = waitingNode?.pending_interaction;
+    if (action === "reject" && Boolean(pending?.require_reason_on_reject) && !trimmedReason) {
+      setStatusMessage("请填写拒绝审核原因后再提交");
+      return;
+    }
     setBusy("review");
     setStatusMessage(null);
     try {
+      const resolvedAction = action ?? (approved ? "approve" : "reject");
+      const fallbackText =
+        resolvedAction === "skip" ? "已跳过" : approved ? "确认通过" : "拒绝执行";
       await workflowsApi(session).respondReview(resolvedRunId, nodeId, {
         approved,
-        action: action ?? (approved ? "approve" : "reject"),
-        comment: reviewComment.trim() || (action === "skip" ? "已跳过" : approved ? "确认通过" : "拒绝执行"),
+        action: resolvedAction,
+        comment: trimmedReason || fallbackText,
+        reason: trimmedReason || fallbackText,
+        values: reviewFieldValues,
+        attachment_file_ids: reviewAttachments.map((a) => a.file_id),
       });
       setReviewComment("");
-      setStatusMessage(action === "skip" ? "已跳过并继续执行" : approved ? "已批准继续执行" : "已拒绝并终止流程");
+      setReviewFieldValues({});
+      setReviewAttachments([]);
+      const onRejectContinue = String(pending?.on_reject ?? "cancel") === "continue";
+      setStatusMessage(
+        resolvedAction === "skip"
+          ? "已跳过并继续执行"
+          : approved
+            ? "已批准继续执行"
+            : onRejectContinue
+              ? "已提交驳回结果，流程将沿下游分支继续"
+              : "已拒绝并终止流程",
+      );
       await refetchRunDetail();
       await refetchRuns();
       void queryClient.invalidateQueries({ queryKey: ["attention"] });
@@ -756,6 +817,27 @@ function WorkflowCanvas({
       setStatusMessage(err instanceof Error ? err.message : "提交失败");
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleUploadReviewAttachment = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingReviewFile(true);
+    try {
+      const uploaded: Array<{ file_id: string; filename: string }> = [];
+      for (const file of Array.from(files).slice(0, 5)) {
+        const saved = await uploadLibraryFile(session, file);
+        uploaded.push({ file_id: saved.file_id, filename: saved.filename });
+      }
+      setReviewAttachments((prev) => {
+        const seen = new Set(prev.map((a) => a.file_id));
+        return [...prev, ...uploaded.filter((u) => !seen.has(u.file_id))];
+      });
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "上传审核附件失败");
+    } finally {
+      setUploadingReviewFile(false);
+      if (reviewFileInputRef.current) reviewFileInputRef.current.value = "";
     }
   };
 
@@ -815,12 +897,127 @@ function WorkflowCanvas({
   const showMap =
     mapOverride ??
     (rfNodes.length >= 8 || (rfNodes.length >= 5 && new Set(rfEdges.map((edge) => edge.source)).size < rfEdges.length));
-  const closeDetails = () => {
+  const closeDetails = useCallback(() => {
     setActiveTab(null);
     setSelectedNodeId(null);
     setStepPicker(null);
     setViewportMode((m) => (m === "focus" ? "manual" : m));
-  };
+  }, []);
+
+  // Unified canvas keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Y or Shift+Z (redo),
+  // Ctrl/Cmd+C (copy node), Ctrl/Cmd+V (paste node), Delete/Backspace (delete selected edge/node), Escape.
+  useEffect(() => {
+    const isEditableTarget = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.closest('[role="dialog"]')) return true;
+      const tag = el.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      return el.isContentEditable || Boolean(el.closest('[contenteditable="true"]'));
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (key === "escape") {
+        if (stepPicker) {
+          e.preventDefault();
+          setStepPicker(null);
+        } else if (isFullscreen) {
+          e.preventDefault();
+          setIsFullscreen(false);
+        } else if (selectedNodeId || activeTab) {
+          e.preventDefault();
+          closeDetails();
+        }
+        return;
+      }
+
+      if (readOnly || !dsl) return;
+
+      if (mod && key === "z" && !e.shiftKey) {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+        return;
+      }
+
+      if ((mod && key === "y") || (mod && e.shiftKey && key === "z")) {
+        if (redoStack.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+        return;
+      }
+
+      if (mod && key === "c" && !e.shiftKey && !e.altKey) {
+        if (!selectedNodeId) return;
+        const sel = dsl.nodes.find((n) => n.id === selectedNodeId);
+        if (!sel) return;
+        if (sel.type === "input") {
+          setStatusMessage("输入节点不可复制");
+          return;
+        }
+        e.preventDefault();
+        copiedNodeRef.current = JSON.parse(JSON.stringify(sel)) as WorkflowNodeSpec;
+        pasteCountRef.current = 0;
+        setStatusMessage(`已复制节点「${sel.title || nodeLabels[sel.type]}」`);
+        return;
+      }
+
+      if (mod && key === "v" && !e.shiftKey && !e.altKey) {
+        const clip = copiedNodeRef.current;
+        if (!clip) return;
+        e.preventDefault();
+        pasteCountRef.current += 1;
+        const shift = 48 * pasteCountRef.current;
+        const res = cloneNodeSpec(dsl, clip, { x: shift, y: shift });
+        if (!res) {
+          setStatusMessage("无法粘贴该节点");
+          return;
+        }
+        commitDsl(res.dsl);
+        setSelectedNodeId(res.clonedId);
+        setActiveTab("inspector");
+        setStatusMessage(`已粘贴节点「${clip.title || nodeLabels[clip.type]} (副本)」`);
+        return;
+      }
+
+      if (e.key === "Delete" || e.key === "Backspace") {
+        const selectedEdges = rfEdges.filter((edge) => edge.selected);
+        if (selectedEdges.length > 0) {
+          e.preventDefault();
+          handleEdgesDelete(selectedEdges);
+          return;
+        }
+        if (selectedNodeId) {
+          e.preventDefault();
+          handleDeleteNode(selectedNodeId);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeTab,
+    closeDetails,
+    commitDsl,
+    dsl,
+    handleDeleteNode,
+    handleEdgesDelete,
+    handleRedo,
+    handleUndo,
+    isFullscreen,
+    readOnly,
+    redoStack.length,
+    rfEdges,
+    selectedNodeId,
+    stepPicker,
+    undoStack.length,
+  ]);
   const detailPanelOpen = Boolean(activeTab && (activeTab !== "inspector" || selectedSpec));
   useEffect(() => {
     if (!detailPanelOpen) {
@@ -851,7 +1048,7 @@ function WorkflowCanvas({
     [dsl, graph, selectedSpec],
   );
   const incomingSources = useMemo(
-    () => (graph && selectedSpec ? incomingNodes(graph, selectedSpec.id, true) : []),
+    () => (graph && selectedSpec ? incomingNodes(graph, selectedSpec.id, false) : []),
     [graph, selectedSpec],
   );
   const stepPickerContextLabel = useMemo(() => {
@@ -1004,7 +1201,7 @@ function WorkflowCanvas({
           ? "fixed inset-3 z-50 flex flex-col overflow-hidden rounded-2xl border border-border bg-[var(--wf-canvas-bg)] shadow-2xl"
           : embedded
             ? "flex h-full min-h-0 min-w-0 flex-1 flex-col bg-transparent"
-            : "flex h-full w-full shrink-0 flex-col border-l border-border bg-[var(--wf-canvas-bg)] lg:w-[min(54vw,660px)] xl:w-[min(52vw,760px)]"
+            : "fixed inset-y-0 right-0 z-40 flex h-full w-full shrink-0 flex-col border-l border-border bg-[var(--wf-canvas-bg)] shadow-xl lg:static lg:z-auto lg:w-[min(54vw,660px)] lg:shadow-none xl:w-[min(52vw,760px)]"
       }
     >
       {embedded ? (
@@ -1016,57 +1213,172 @@ function WorkflowCanvas({
         actions
       )}
 
-      {waitingNode && (
-        <div
-          data-testid="workflow-human-review-banner"
-          data-wf-canvas-overlay="true"
-          style={leftOverlayInset ? { paddingLeft: `${leftOverlayInset + 12}px` } : undefined}
-          className="max-h-[40%] overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs transition-[padding] duration-200 ease-out"
-        >
-          <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
-            <ShieldCheck className="size-4" />
-            等待人工确认：{String(waitingNode.pending_interaction?.title || waitingNode.node_id)}
-          </div>
-          {Boolean(waitingNode.pending_interaction?.prompt) && (
-            <p className="mt-1 text-foreground/90">{String(waitingNode.pending_interaction?.prompt)}</p>
-          )}
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={reviewComment}
-              onChange={(e) => setReviewComment(e.target.value)}
-              placeholder="补充意见（可选）"
-              className="min-w-[160px] flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
-            />
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleRespondReview(waitingNode.node_id, false, "reject")}
-              className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
-            >
-              拒绝
-            </button>
-            {Boolean(waitingNode.pending_interaction?.allow_skip) && (
+      {waitingNode && (() => {
+        const pending = waitingNode.pending_interaction ?? {};
+        const incomingAttachments = Array.isArray(pending.attachments)
+          ? (pending.attachments as Array<{ file_id?: string; filename?: string }>).filter((a) => a?.file_id)
+          : [];
+        const sentNotifications = Array.isArray(pending.notifications)
+          ? (pending.notifications as Array<{ label?: string; status?: string; detail?: string }>)
+          : [];
+        const customFields = Array.isArray(pending.fields)
+          ? (pending.fields as Array<{ key?: string; name?: string; label?: string; required?: boolean; placeholder?: string }>)
+          : [];
+        const allowResponseAtt = pending.allow_response_attachments !== false;
+        const requireRejectReason = Boolean(pending.require_reason_on_reject);
+        const reviewLeftPadding = Math.max(leftOverlayInset ? leftOverlayInset + 12 : 0, topLeftInset);
+        return (
+          <div
+            data-testid="workflow-human-review-banner"
+            data-wf-canvas-overlay="true"
+            style={reviewLeftPadding ? { paddingLeft: `${reviewLeftPadding}px` } : undefined}
+            className="max-h-[45%] overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs transition-[padding] duration-200 ease-out"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
+                <ShieldCheck className="size-4 shrink-0" />
+                等待人工确认：{String(pending.title || waitingNode.node_id)}
+              </div>
+              {sentNotifications.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                  {sentNotifications.map((n, i) => (
+                    <span
+                      key={i}
+                      title={n.detail || undefined}
+                      className={`rounded-full px-2 py-0.5 ${
+                        n.status === "failed"
+                          ? "bg-destructive/15 text-destructive"
+                          : "bg-background/80 text-muted-foreground"
+                      }`}
+                    >
+                      {n.status === "failed" ? `通知失败：${n.label}` : `已通知：${n.label}`}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            {Boolean(pending.prompt) && (
+              <p className="mt-1 whitespace-pre-wrap text-foreground/90">{String(pending.prompt)}</p>
+            )}
+            {incomingAttachments.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="workflow-review-incoming-attachments">
+                <span className="text-[11px] text-muted-foreground">待审核附件：</span>
+                {incomingAttachments.map((att) => (
+                  <button
+                    key={att.file_id}
+                    type="button"
+                    onClick={() => void downloadFile(String(att.file_id))}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border/80 bg-background px-2 py-1 text-[11px] text-foreground hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-300"
+                  >
+                    <Download className="size-3 shrink-0" />
+                    <span className="max-w-[180px] truncate">{att.filename || att.file_id}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {customFields.length > 0 && (
+              <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {customFields.map((f, idx) => {
+                  const key = String(f.key || f.name || `field_${idx}`);
+                  return (
+                    <label key={key} className="space-y-0.5">
+                      <span className="text-[10.5px] text-muted-foreground">
+                        {f.label || key}
+                        {f.required && <span className="ml-0.5 text-destructive">*</span>}
+                      </span>
+                      <input
+                        type="text"
+                        value={reviewFieldValues[key] ?? ""}
+                        onChange={(e) => setReviewFieldValues((prev) => ({ ...prev, [key]: e.target.value }))}
+                        placeholder={f.placeholder || `填写 ${f.label || key}`}
+                        className="w-full rounded-lg border border-border bg-background px-2.5 py-1 text-xs"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            {reviewAttachments.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="workflow-review-response-attachments">
+                <span className="text-[11px] text-muted-foreground">回传附件：</span>
+                {reviewAttachments.map((att) => (
+                  <span
+                    key={att.file_id}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-background px-2 py-0.5 text-[11px] text-foreground"
+                  >
+                    <Paperclip className="size-3 shrink-0 text-indigo-500" />
+                    <span className="max-w-[160px] truncate">{att.filename}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除回传附件 ${att.filename}`}
+                      onClick={() => setReviewAttachments((prev) => prev.filter((a) => a.file_id !== att.file_id))}
+                      className="rounded p-0.5 text-muted-foreground hover:text-destructive"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={reviewComment}
+                onChange={(e) => setReviewComment(e.target.value)}
+                placeholder={requireRejectReason ? "填写审核意见（拒绝时必填原因）" : "审核意见或拒绝原因（可选）"}
+                className="min-w-[160px] flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
+              />
+              {allowResponseAtt && (
+                <>
+                  <input
+                    ref={reviewFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => void handleUploadReviewAttachment(e.target.files)}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy !== null || uploadingReviewFile}
+                    onClick={() => reviewFileInputRef.current?.click()}
+                    title="上传审核回传附件"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
+                  >
+                    {uploadingReviewFile ? <Loader2 className="size-3.5 animate-spin" /> : <Paperclip className="size-3.5" />}
+                    附带文件
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 disabled={busy !== null}
-                onClick={() => void handleRespondReview(waitingNode.node_id, true, "skip")}
-                className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
+                onClick={() => void handleRespondReview(waitingNode.node_id, false, "reject")}
+                className="cursor-pointer rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
               >
-                跳过
+                拒绝
               </button>
-            )}
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleRespondReview(waitingNode.node_id, true, "approve")}
-              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
-            >
-              确认通过
-            </button>
+              {Boolean(pending.allow_skip) && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleRespondReview(waitingNode.node_id, true, "skip")}
+                  className="cursor-pointer rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
+                >
+                  跳过
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleRespondReview(waitingNode.node_id, true, "approve")}
+                className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
+              >
+                确认通过
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <div className="@container relative flex min-h-0 flex-1 overflow-hidden">
         <div
@@ -1108,6 +1420,10 @@ function WorkflowCanvas({
                   type="button"
                   onClick={() => {
                     clearPickerHoverTimer();
+                    if (stepPicker && stepPickerFromHoverRef.current) {
+                      stepPickerFromHoverRef.current = false;
+                      return;
+                    }
                     stepPickerFromHoverRef.current = false;
                     setStepPicker((cur) => (cur ? null : selectedNodeId ? { source: selectedNodeId } : {}));
                   }}
@@ -1119,7 +1435,7 @@ function WorkflowCanvas({
                   <div className="absolute left-0 top-full z-20 pt-1">
                     <div
                       data-testid="workflow-step-picker"
-                      className="grid max-h-[min(55vh,24rem)] w-56 grid-cols-1 gap-0.5 overflow-y-auto rounded-xl border border-border bg-background p-1 shadow-md"
+                      className="grid max-h-[min(78vh,38rem)] w-60 grid-cols-1 gap-0.5 overflow-y-auto rounded-xl border border-border bg-background p-1 shadow-md"
                     >
                       {stepPickerContextLabel && (
                         <div className="flex items-center justify-between gap-1 border-b border-border/60 px-2 py-1.5 text-[11px] text-muted-foreground">
@@ -1179,6 +1495,7 @@ function WorkflowCanvas({
                 type="button"
                 disabled={!undoStack.length}
                 onClick={handleUndo}
+                title="撤销 (Ctrl+Z)"
                 aria-label="撤销"
                 className="shrink-0 rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-35"
               >
@@ -1188,6 +1505,7 @@ function WorkflowCanvas({
                 type="button"
                 disabled={!redoStack.length}
                 onClick={handleRedo}
+                title="重做 (Ctrl+Y)"
                 aria-label="重做"
                 className="shrink-0 rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-35"
               >
@@ -1238,7 +1556,7 @@ function WorkflowCanvas({
                 nodes={rfNodes}
                 nodesDraggable={!readOnly}
                 nodesConnectable={!readOnly}
-                deleteKeyCode={readOnly ? null : "Backspace"}
+                deleteKeyCode={null}
                 onPaneClick={closeDetails}
                 minZoom={0.02}
                 edges={rfEdges}
@@ -1255,6 +1573,11 @@ function WorkflowCanvas({
                 }}
                 onEdgesChange={onRfEdgesChange}
                 onEdgesDelete={handleEdgesDelete}
+                onEdgeClick={(_, edge) => {
+                  if (edge.data?.edgeKind === "loop_back" && typeof edge.data.edgeIndex === "number") {
+                    handleEditLoopEdge(edge.data.edgeIndex);
+                  }
+                }}
                 isValidConnection={handleIsValidConnection}
                 onConnect={handleConnect}
                 onNodeClick={(_, node) => handleFocusNode(node.id)}
@@ -1313,7 +1636,7 @@ function WorkflowCanvas({
               {activeTab === "state" && dsl && (
                 <div className="space-y-4" data-testid="workflow-state-panel">
                   <p className="rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                    定义工作流跨节点、跨循环共享的状态字段（支持覆盖 / 追加 / 合并 Reducer），所有节点均可通过{" "}
+                    跨节点共享状态变量，各节点可通过{" "}
                     <code className="font-mono text-[10px]">{`{{state.字段名}}`}</code> 读写。
                   </p>
                   <div className="space-y-2">

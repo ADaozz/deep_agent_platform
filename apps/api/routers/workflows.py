@@ -48,6 +48,8 @@ class HumanReviewResponseRequest(BaseModel):
     action: str | None = None
     values: dict[str, Any] = Field(default_factory=dict)
     comment: str = ""
+    reason: str = ""
+    attachment_file_ids: list[str] = Field(default_factory=list, max_length=10)
     execute_inline: bool = False
 
 
@@ -381,6 +383,7 @@ def validate_workflow(workflow_id: str, body: ValidateWorkflowRequest, ctx: Tena
         body.dsl if body.dsl is not None else wf.draft_dsl,
         visibility=wf.visibility,
         project_id=wf.project_id,
+        current_workflow_id=workflow_id,
     )
     return report.to_dict()
 

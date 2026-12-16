@@ -16,8 +16,18 @@ class PostgresDatabase:
 
     def __init__(self, app_dsn: str) -> None:
         # Prepare repeated statements without preparing one-offs. Never pin user values in a plan.
-        args = {"prepare_threshold": 1} if app_dsn.startswith("postgresql+psycopg:") else {}
-        self._engine: Engine = create_engine(app_dsn, pool_pre_ping=True, connect_args=args)
+        args: dict[str, Any] = {"connect_timeout": 5} if app_dsn.startswith("postgresql") else {}
+        if app_dsn.startswith("postgresql+psycopg:"):
+            args["prepare_threshold"] = 1
+        self._engine: Engine = create_engine(
+            app_dsn,
+            pool_size=20,
+            max_overflow=30,
+            pool_pre_ping=True,
+            pool_recycle=1800,
+            pool_timeout=15,
+            connect_args=args,
+        )
 
     @property
     def engine(self) -> Engine:

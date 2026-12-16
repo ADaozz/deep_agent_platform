@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
-from packages.contracts.runtime import PlatformRunStatus, PresentationEventType
+from packages.contracts.runtime import PlatformRunStatus
 from packages.platform_core.application.run_events import serialize_presentation_event
 from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.run_trace import extract_run_telemetry, project_run_trace
@@ -68,13 +68,22 @@ async def _stream(ctx: TenantCtxDep, container: ContainerDep, run_id: str, curso
         current = container.identity_service.worker_context(ctx.principal_id, ctx.tenant_id)
         return service.run_event_page(current, run_id, after_sequence=after, limit=_PAGE_SIZE)
 
-    async with aclosing(container.event_bus.subscribe_run(ctx.tenant_id, run_id, poll_timeout=0.5)) as notifications:
+    async with aclosing(container.event_bus.subscribe_run(ctx.tenant_id, run_id, poll_timeout=1.0)) as notifications:
         idle_ticks = 0
+        consecutive_db_errors = 0
         while True:
             try:
                 run, page = await run_in_threadpool(read, cursor)
+                consecutive_db_errors = 0
             except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
                 return
+            except Exception:  # noqa: BLE001 - tolerate transient DB blips without abruptly terminating SSE
+                consecutive_db_errors += 1
+                if consecutive_db_errors >= 5:
+                    return
+                yield ": keepalive\n\n"
+                await notifications.__anext__()
+                continue
             # Preserve one frame per event while batching response writes for historical deltas.
             for batch in batched(page, 64):
                 yield "".join(
@@ -84,14 +93,18 @@ async def _stream(ctx: TenantCtxDep, container: ContainerDep, run_id: str, curso
                 cursor = batch[-1].sequence
             if len(page) == _PAGE_SIZE:
                 continue
-            if run.status in _SSE_TERMINAL_STATES or (page and page[-1].event_type is PresentationEventType.RUN_COMPLETED):
+            # Only terminate when the run itself is actually in a terminal/paused state (not on a historical PAUSED event during resume!).
+            if run.status in _SSE_TERMINAL_STATES:
                 return
             async for raw in notifications:
                 if raw is None:
                     idle_ticks += 1
-                    if idle_ticks % 20 == 0:
+                    if idle_ticks % 15 == 0:
                         yield ": keepalive\n\n"
-                    break
+                    # Fallback DB reconciliation every 5s when Redis is quiet/degraded instead of hammering DB every 0.5s.
+                    if idle_ticks % 5 == 0:
+                        break
+                    continue
                 try:
                     notice = json.loads(raw)
                 except ValueError:

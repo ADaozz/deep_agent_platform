@@ -5,7 +5,9 @@ import time
 from http.client import HTTPConnection
 from pathlib import Path
 
-key_file = Path.home() / ".local/share/deep-agent-platform/config/openbao-init.json"
+_DEFAULT_KEY_FILE = Path.home() / ".local/share/deep-agent-platform/config/openbao-init.json"
+_REPO_KEY_FILE = Path(__file__).resolve().parents[2] / ".platform/secrets/openbao-init.json"
+key_file = _REPO_KEY_FILE if _REPO_KEY_FILE.is_file() else _DEFAULT_KEY_FILE
 
 
 def request(path, data=None):
@@ -34,6 +36,9 @@ if not state["initialized"]:
         key_file.chmod(0o600)
         json.dump(request("init", {"secret_shares": 1, "secret_threshold": 1}), out)
 if state["sealed"]:
-    key = json.loads(key_file.read_text())["keys_base64"][0]
-    if request("unseal", {"key": key})["sealed"]:
+    data = json.loads(key_file.read_text())
+    keys = data.get("keys_base64") or data.get("unseal_keys_b64") or data.get("keys") or []
+    if not keys:
+        raise RuntimeError(f"No unseal key found in {key_file}")
+    if request("unseal", {"key": keys[0]})["sealed"]:
         raise RuntimeError("OpenBao remains sealed")

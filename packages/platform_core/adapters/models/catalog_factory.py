@@ -190,7 +190,7 @@ class DeepAgentModelFactory:
 
     @staticmethod
     def probe(model: RuntimeModel) -> None:
-        model.client.bind(max_tokens=12).invoke([HumanMessage(content="Reply with OK.")])
+        model.client.bind(max_tokens=16).invoke([HumanMessage(content="Reply with OK.")])
 
     def _static_secret(self, name: str) -> tuple[str, dict[str, str]]:
         return _credentials(self._vault.get_secret(f"platform/models/{name}") or {})

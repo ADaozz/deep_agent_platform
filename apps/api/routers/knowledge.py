@@ -45,9 +45,17 @@ def create(ctx: TenantCtxDep, container: ContainerDep, body: Space):
         raise HTTPException(400, str(exc)) from None
 
 
+@router.get("/formats")
+def supported_formats(container: ContainerDep) -> list[str]:
+    return sorted(container.knowledge_service.formats)
+
+
 @router.get("/spaces/{space}/files")
-def documents(ctx: TenantCtxDep, container: ContainerDep, space: str):
-    return container.knowledge_service.index.documents(ctx, space)
+def documents(background: BackgroundTasks, ctx: TenantCtxDep, container: ContainerDep, space: str):
+    docs, requeue_ids = container.knowledge_service.list_documents(ctx, space)
+    for file_id in requeue_ids[:10]:
+        background.add_task(container.knowledge_service.index_file, ctx, file_id)
+    return docs
 
 
 @router.put("/spaces/{space}/files/{file_id}", status_code=204)
@@ -104,3 +112,4 @@ def bind_project_space(ctx: TenantCtxDep, container: ContainerDep, project_id: s
 @router.delete("/projects/{project_id}/spaces/{space_id}", status_code=204)
 def unbind_project_space(ctx: TenantCtxDep, container: ContainerDep, project_id: str, space_id: str):
     container.knowledge_service.unbind_project_space(ctx, project_id, space_id)
+    container.memory_service.propagate_revocation(ctx, resource_type="knowledge_space", resource_id=space_id)

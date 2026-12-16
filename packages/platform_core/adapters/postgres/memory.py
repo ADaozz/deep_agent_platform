@@ -466,12 +466,12 @@ class PostgresMemoryRepository(PostgresRepository):
         keys, _texts = self.list_tombstoned_records(ctx)
         return keys
 
-    def list_tombstoned_records(self, ctx: TenantContext) -> tuple[set[str], set[str]]:
+    def list_tombstoned_records(self, ctx: TenantContext, *, limit: int = 500) -> tuple[set[str], set[str]]:
         """Return both tombstoned keys AND deleted/revoked/expired/superseded contents so old archives cannot leak them."""
         with self._db.tenant_transaction(ctx) as conn:
             deleted_rows = conn.execute(
                 text("""
-                    SELECT DISTINCT i.memory_key, i.content
+                    SELECT i.memory_key, i.content
                     FROM memory.items i
                     WHERE i.status IN ('deleted', 'revoked', 'expired')
                       AND NOT EXISTS (
@@ -482,14 +482,20 @@ class PostgresMemoryRepository(PostgresRepository):
                             AND a.status = 'active'
                             AND (a.expires_at IS NULL OR a.expires_at > NOW())
                       )
-                """)
+                    ORDER BY i.updated_at DESC
+                    LIMIT :lim
+                """),
+                {"lim": limit},
             ).mappings().all()
             superseded_rows = conn.execute(
                 text("""
-                    SELECT DISTINCT content
+                    SELECT content
                     FROM memory.items
                     WHERE status = 'superseded'
-                """)
+                    ORDER BY updated_at DESC
+                    LIMIT :lim
+                """),
+                {"lim": limit},
             ).scalars().all()
         keys = {str(r["memory_key"]).upper() for r in deleted_rows if r["memory_key"]}
         texts = {
@@ -578,6 +584,14 @@ class PostgresMemoryRepository(PostgresRepository):
                            OR (:rtype = 'branch' AND m.source_branch_id = :rid)
                            OR (:rtype = 'archive' AND m.source_archive_id = :rid)
                            OR (:rtype = 'project' AND m.project_id = :rid)
+                           OR (
+                               :rtype = 'knowledge_space'
+                               AND EXISTS (
+                                   SELECT 1 FROM knowledge.members km
+                                   WHERE km.space_id = :rid
+                                     AND km.file_id = ANY(m.source_file_ids)
+                               )
+                           )
                        )
                 """),
                 {"rtype": resource_type, "rid": resource_id},
@@ -610,6 +624,12 @@ class PostgresMemoryRepository(PostgresRepository):
                                    SELECT 1 FROM artifact.files f
                                    WHERE f.project_id = :pid
                                      AND f.file_id = ANY(m.source_file_ids)
+                               )
+                               OR EXISTS (
+                                   SELECT 1 FROM knowledge.spaces ks
+                                   JOIN knowledge.members km ON km.space_id = ks.space_id AND km.tenant_id = ks.tenant_id
+                                   WHERE ks.project_id = :pid
+                                     AND km.file_id = ANY(m.source_file_ids)
                                )
                            )
                         """

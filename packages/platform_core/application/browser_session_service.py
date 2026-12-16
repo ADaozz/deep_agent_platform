@@ -69,6 +69,27 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
+_BLOCKED_CALLER_HEADERS = frozenset({"cookie", "host", "authorization", "proxy-authorization"})
+_LOGIN_REDIRECT_RE = re.compile(r"(?i)(?:^|/)(?:login|signin|sign-in|sso|oauth|auth/login|accounts/login)(?:/|$|\?)")
+_MAX_RESPONSE_BYTES = 65536
+
+
+def _cookie_path_matches(target_path: str, cookie_path: str) -> bool:
+    """RFC 6265 §5.1.4 path-match: '/app' matches '/app' and '/app/x', NOT '/apple'."""
+    cpath = cookie_path or "/"
+    tpath = target_path or "/"
+    if tpath == cpath:
+        return True
+    if not tpath.startswith(cpath):
+        return False
+    return cpath.endswith("/") or tpath[len(cpath)] == "/"
+
+
+def _is_login_redirect(status_code: int, location: str) -> bool:
+    if status_code not in {301, 302, 303, 307, 308} or not location:
+        return False
+    loc_parsed = urlparse(location.strip())
+    return bool(_LOGIN_REDIRECT_RE.search(loc_parsed.path or ""))
 
 
 def normalize_allowed_domains(domains: Sequence[str]) -> tuple[str, ...]:
@@ -84,6 +105,11 @@ def normalize_allowed_domains(domains: Sequence[str]) -> tuple[str, ...]:
         if "://" in text:
             parsed = urlparse(text)
             host = (parsed.hostname or "").strip().lower()
+        elif text.startswith("["):
+            parsed = urlparse(f"http://{text}")
+            host = (parsed.hostname or "").strip().lower()
+        elif text == "::1":
+            host = "::1"
         else:
             host = text.split("/", 1)[0].split(":", 1)[0].strip().lower()
         host = host.lstrip(".").rstrip(".")
@@ -134,7 +160,9 @@ def _normalize_cookie_record(
 ) -> dict[str, Any] | None:
     name = str(raw.get("name") or "").strip()
     value = str(raw.get("value") or "")
-    domain = str(raw.get("domain") or "").strip().lower().lstrip(".")
+    raw_domain = str(raw.get("domain") or "").strip().lower()
+    host_only = bool(raw.get("hostOnly")) if "hostOnly" in raw else not raw_domain.startswith(".")
+    domain = raw_domain.lstrip(".")
     if not name or not _COOKIE_NAME_RE.fullmatch(name) or not domain:
         return None
     if not host_matches_allowed_domains(domain, allowed_domains):
@@ -149,6 +177,7 @@ def _normalize_cookie_record(
         "name": name,
         "value": value,
         "domain": domain,
+        "hostOnly": host_only,
         "path": str(raw.get("path") or "/"),
         "secure": bool(raw.get("secure", False)),
         "httpOnly": bool(raw.get("httpOnly", False)),
@@ -413,6 +442,15 @@ class BrowserSessionService:
         connector_slug: str | None = None,
         base_url: str | None = None,
     ) -> BrowserSessionSummary:
+        target_url: str | None = None
+        if create_connector and self._connector_service is not None:
+            target_url = (base_url or f"https://{allowed_domains[0]}").strip()
+            parsed = urlparse(target_url)
+            if not host_matches_allowed_domains(parsed.hostname or "", allowed_domains):
+                raise AuthorizationError(
+                    f"Connector base_url host '{parsed.hostname}' must be within allowed_domains"
+                )
+
         synced_at = datetime.now(UTC).isoformat()
         expires_at = self._compute_earliest_expiry(cookies)
         secret_payload = {
@@ -433,13 +471,7 @@ class BrowserSessionService:
         )
 
         installation_id: str | None = None
-        if create_connector and self._connector_service is not None:
-            target_url = (base_url or f"https://{allowed_domains[0]}").strip()
-            parsed = urlparse(target_url)
-            if not host_matches_allowed_domains(parsed.hostname or "", allowed_domains):
-                raise AuthorizationError(
-                    f"Connector base_url host '{parsed.hostname}' must be within allowed_domains"
-                )
+        if create_connector and self._connector_service is not None and target_url is not None:
             slug = (
                 (connector_slug or "").strip()
                 or f"browser_{re.sub(r'[^a-z0-9]+', '_', allowed_domains[0]).strip('_')[:18]}_{uuid.uuid4().hex[:4]}"
@@ -649,100 +681,181 @@ class BrowserSessionService:
                 f"Target host '{target_host}' is outside browser session allowed_domains {list(allowed_domains)}"
             )
 
-        # Build SecretRefs for every sensitive cookie/header value so NOTHING can leak in output/errors.
+        # Build SecretRefs for sensitive cookie/header values (len >= 4 avoids corrupting ordinary digits/flags).
         secret_refs: list[SecretRef] = []
         matched_pairs: list[str] = []
         now_ts = datetime.now(UTC).timestamp()
+        had_cookies = bool(isinstance(cookies_raw, list) and len(cookies_raw) > 0)
+        expired_cookie_count = 0
+
+        # Pre-flight session expiry check from stored metadata.
+        stored_exp_raw = str(secret.get("expires_at") or "").strip()
+        session_known_expired = False
+        if stored_exp_raw:
+            try:
+                exp_dt = datetime.fromisoformat(stored_exp_raw)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                if exp_dt.timestamp() <= now_ts:
+                    session_known_expired = True
+            except ValueError:
+                pass
+
         for c in cookies_raw if isinstance(cookies_raw, list) else []:
             if not isinstance(c, Mapping):
                 continue
             cname = str(c.get("name") or "")
             cval = str(c.get("value") or "")
             cdom = str(c.get("domain") or "").strip().lower().lstrip(".")
+            chost_only = bool(c.get("hostOnly", False))
             cpath = str(c.get("path") or "/")
             csec = bool(c.get("secure", False))
             cexp = c.get("expires")
-            if cval:
+            if len(cval) >= 4:
                 secret_refs.append(SecretRef(name=f"browser_cookie.{cname}", value=cval))
             if isinstance(cexp, (int, float)) and cexp > 0 and float(cexp) <= now_ts:
+                expired_cookie_count += 1
                 continue
             if csec and not is_https and target_host not in _LOOPBACK_HOSTS:
                 continue
-            if not host_matches_allowed_domains(target_host, [cdom]):
+            if chost_only:
+                if target_host != cdom:
+                    continue
+            elif not host_matches_allowed_domains(target_host, [cdom]):
                 continue
-            if not target_path.startswith(cpath):
+            if not _cookie_path_matches(target_path, cpath):
                 continue
             matched_pairs.append(f"{cname}={cval}")
 
         req_headers: dict[str, str] = {}
+        has_stored_auth = False
         if user_agent:
             req_headers["User-Agent"] = user_agent
         if isinstance(stored_headers, Mapping):
             for hk, hv in stored_headers.items():
                 val = str(hv)
                 req_headers[str(hk)] = val
-                if str(hk).lower() in {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"} and val:
+                hkl = str(hk).lower()
+                if hkl == "authorization" and val.strip():
+                    has_stored_auth = True
+                if hkl in {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"} and len(val) >= 4:
                     secret_refs.append(SecretRef(name=f"browser_header.{hk}", value=val))
         if headers:
             for hk, hv in headers.items():
-                if str(hk).lower() == "cookie":
-                    continue  # Never allow caller to override/smuggle Cookie header
+                if str(hk).lower() in _BLOCKED_CALLER_HEADERS:
+                    continue  # Never allow caller to override/smuggle Cookie, Host, or Authorization
                 req_headers[str(hk)] = str(hv)
-        if matched_pairs:
-            cookie_hdr = "; ".join(matched_pairs)
-            req_headers["Cookie"] = cookie_hdr
-            secret_refs.append(SecretRef(name="browser_cookie_header", value=cookie_hdr))
 
-        try:
-            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-                resp = client.request(
-                    clean_method,
-                    clean_url,
-                    headers=req_headers,
-                    params=dict(params) if params else None,
-                    content=body.encode("utf-8") if body is not None else None,
-                    json=json_body,
-                )
-        except Exception as exc:  # noqa: BLE001
-            safe_err = redact_diagnostic_text(str(exc), secret_refs)
-            raise RuntimeError(f"HTTP session request failed: {safe_err}") from None
-
-        if resp.status_code in {401, 403}:
+        # Fail closed before outbound I/O if stored session/cookies have already expired.
+        if (session_known_expired and not matched_pairs and not has_stored_auth) or (
+            had_cookies and expired_cookie_count > 0 and not matched_pairs and not has_stored_auth
+        ):
             if connection_id and self._connector_service is not None:
                 self._connector_service.mark_connection_status(
                     ctx, connection_id, status=ConnectionStatus.EXPIRED
                 )
             audit(
                 self._audits, ctx, "browser_session.request.expired", "browser_session", credential_id,
-                metadata={"target_host": target_host, "status_code": resp.status_code},
+                metadata={"target_host": target_host, "reason": "cookies_expired"},
                 outcome=AuditOutcome.DENY,
             )
             return {
                 "ok": False,
                 "session_expired": True,
-                "status_code": resp.status_code,
+                "status_code": 401,
                 "url": clean_url,
-                "message": "浏览器登录态已过期或权限不足，请重新同步本地 Chrome 登录态。",
+                "message": "浏览器登录态已过期，请重新同步或导入会话。",
+            }
+
+        if matched_pairs:
+            cookie_hdr = "; ".join(matched_pairs)
+            req_headers["Cookie"] = cookie_hdr
+            if len(cookie_hdr) >= 4:
+                secret_refs.append(SecretRef(name="browser_cookie_header", value=cookie_hdr))
+
+        try:
+            with (
+                httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client,
+                client.stream(
+                    clean_method,
+                    clean_url,
+                    headers=req_headers,
+                    params=dict(params) if params else None,
+                    content=body.encode("utf-8") if body is not None else None,
+                    json=json_body,
+                ) as resp,
+            ):
+                    status_code = resp.status_code
+                    resp_headers_raw = dict(resp.headers.items())
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        remaining = _MAX_RESPONSE_BYTES - total_bytes
+                        if remaining <= 0:
+                            break
+                        chunks.append(chunk[:remaining])
+                        total_bytes += min(len(chunk), remaining)
+                        if total_bytes >= _MAX_RESPONSE_BYTES:
+                            break
+                    raw_body_bytes = b"".join(chunks)
+                    encoding = resp.encoding or "utf-8"
+        except Exception as exc:  # noqa: BLE001
+            safe_err = redact_diagnostic_text(str(exc), secret_refs)
+            raise RuntimeError(f"HTTP session request failed: {safe_err}") from None
+
+        location_hdr = resp_headers_raw.get("location") or resp_headers_raw.get("Location") or ""
+        if status_code == 401 or _is_login_redirect(status_code, location_hdr):
+            if connection_id and self._connector_service is not None:
+                self._connector_service.mark_connection_status(
+                    ctx, connection_id, status=ConnectionStatus.EXPIRED
+                )
+            audit(
+                self._audits, ctx, "browser_session.request.expired", "browser_session", credential_id,
+                metadata={"target_host": target_host, "status_code": status_code},
+                outcome=AuditOutcome.DENY,
+            )
+            return {
+                "ok": False,
+                "session_expired": True,
+                "status_code": status_code,
+                "url": clean_url,
+                "message": "浏览器登录态已过期，请重新同步本地 Chrome 登录态。",
+            }
+
+        if status_code == 403:
+            audit(
+                self._audits, ctx, "browser_session.request.forbidden", "browser_session", credential_id,
+                metadata={"target_host": target_host, "status_code": status_code},
+                outcome=AuditOutcome.DENY,
+            )
+            return {
+                "ok": False,
+                "session_expired": False,
+                "status_code": status_code,
+                "url": clean_url,
+                "message": "目标资源拒绝访问（HTTP 403），当前会话仍有效但无该资源权限。",
             }
 
         # Redact every known cookie/header value from returned response text and headers.
-        raw_text = resp.text[:32000]
+        raw_text = raw_body_bytes.decode(encoding, errors="replace")[:32000]
         redacted_body = replace_known_secrets(raw_text, secret_refs)
         safe_resp_headers = {
             k: replace_known_secrets(v, secret_refs)
-            for k, v in resp.headers.items()
+            for k, v in resp_headers_raw.items()
             if k.lower() not in {"set-cookie"}
         }
         audit(
             self._audits, ctx, "browser_session.request", "browser_session", credential_id,
-            metadata={"method": clean_method, "target_host": target_host, "status_code": resp.status_code},
+            metadata={"method": clean_method, "target_host": target_host, "status_code": status_code},
         )
         return {
-            "ok": 200 <= resp.status_code < 400,
+            "ok": 200 <= status_code < 400,
             "session_expired": False,
-            "status_code": resp.status_code,
+            "status_code": status_code,
             "url": clean_url,
-            "content_type": resp.headers.get("content-type", ""),
+            "content_type": resp_headers_raw.get("content-type", resp_headers_raw.get("Content-Type", "")),
             "headers": safe_resp_headers,
             "body": redacted_body,
         }

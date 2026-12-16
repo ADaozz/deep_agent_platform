@@ -492,11 +492,17 @@ class GroupService:
         token_budget: int | None = None,
         archived: bool | None = None,
     ) -> GroupRecord:
-        self.require_group_member(ctx, group_id, require_owner_or_admin=True)
+        group, _ = self.require_group_member(ctx, group_id, require_owner_or_admin=True)
         safe_spaces = (
-            self._validate_org_knowledge_spaces(ctx, knowledge_space_ids) if knowledge_space_ids is not None else None
+            self._validate_org_knowledge_spaces(ctx, knowledge_space_ids, project_id=group.project_id)
+            if knowledge_space_ids is not None
+            else None
         )
-        safe_conns = self._validate_org_connectors(ctx, connector_ids) if connector_ids is not None else None
+        safe_conns = (
+            self._validate_org_connectors(ctx, connector_ids, project_id=group.project_id)
+            if connector_ids is not None
+            else None
+        )
         updated = self._repo.update_group(
             ctx,
             group_id,
@@ -573,8 +579,8 @@ class GroupService:
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("Agent name is required")
-        safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids)
-        safe_conns = self._validate_org_connectors(ctx, connector_ids)
+        safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids, project_id=group.project_id)
+        safe_conns = self._validate_org_connectors(ctx, connector_ids, project_id=group.project_id)
         now = datetime.now(UTC)
         should_be_default = bool(is_default or group.default_agent_id is None)
         agent = self._repo.create_agent(
@@ -658,9 +664,13 @@ class GroupService:
         if existing is None or existing.group_id != group_id:
             raise ResourceNotFoundError(f"Agent '{agent_id}' not found in group '{group_id}'")
         if "knowledge_space_ids" in kwargs and kwargs["knowledge_space_ids"] is not None:
-            kwargs["knowledge_space_ids"] = self._validate_org_knowledge_spaces(ctx, kwargs["knowledge_space_ids"])
+            kwargs["knowledge_space_ids"] = self._validate_org_knowledge_spaces(
+                ctx, kwargs["knowledge_space_ids"], project_id=group.project_id
+            )
         if "connector_ids" in kwargs and kwargs["connector_ids"] is not None:
-            kwargs["connector_ids"] = self._validate_org_connectors(ctx, kwargs["connector_ids"])
+            kwargs["connector_ids"] = self._validate_org_connectors(
+                ctx, kwargs["connector_ids"], project_id=group.project_id
+            )
         updated = self._repo.update_agent(ctx, agent_id, **kwargs)
         if updated.is_default:
             self._repo.clear_default_agents(ctx, group_id, except_agent_id=updated.agent_id)
@@ -851,6 +861,7 @@ class GroupService:
         reply_to_node_id: str | None = None,
         attachment_ids: Sequence[str] = (),
         trigger_agents: bool = True,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Post a human message into the group's shared Conversation, then run controlled Agent routing."""
         group, member = self.require_group_member(ctx, group_id)
@@ -860,8 +871,45 @@ class GroupService:
         if not clean_text and not attachment_ids:
             raise ValueError("Message content or attachments required")
 
+        deterministic_node_id: str | None = None
+        if idempotency_key and idempotency_key.strip():
+            deterministic_node_id = (
+                f"msg_{uuid.uuid5(uuid.NAMESPACE_URL, f'dap-gmsg:{ctx.tenant_id}:{group_id}:{ctx.principal_id}:{idempotency_key.strip()}').hex[:20]}"
+            )
+            existing_meta = self._repo.list_message_meta(ctx, group_id, node_ids=[deterministic_node_id]).get(
+                deterministic_node_id
+            )
+            if existing_meta is not None:
+                existing_msgs = self._messages.list(ctx, group, limit=50)
+                matched = next((m for m in existing_msgs if m["node_id"] == deterministic_node_id), None)
+                return {
+                    "message": matched
+                    or {
+                        "node_id": deterministic_node_id,
+                        "branch_id": group.default_branch_id,
+                        "role": "user",
+                        "content": clean_text,
+                        "created_at": existing_meta.created_at.isoformat(),
+                        "sender_kind": existing_meta.sender_kind,
+                        "sender_id": existing_meta.sender_id,
+                        "sender_name": existing_meta.sender_name,
+                        "reply_to_node_id": existing_meta.reply_to_node_id,
+                        "mentions": existing_meta.mentions,
+                    },
+                    "routing_mode": "idempotent_replay",
+                    "triggered_agent_ids": [],
+                    "tasks": [],
+                    "replies": [],
+                }
+
         user_node, user_meta, _ = self._messages.append(
-            ctx, group, member, clean_text, attachment_ids=attachment_ids, reply_to=reply_to_node_id,
+            ctx,
+            group,
+            member,
+            clean_text,
+            attachment_ids=attachment_ids,
+            reply_to=reply_to_node_id,
+            node_id=deterministic_node_id,
         )
         assert user_node is not None
 

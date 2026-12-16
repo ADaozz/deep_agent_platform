@@ -92,27 +92,35 @@ export async function streamRunPresentationEvents(
   const path = `/runs/${encodeURIComponent(runId)}/events?after_sequence=`;
   for (let attempt = 0; !signal.aborted; attempt++) {
     let waiting = false;
+    let sawEvent = false;
     try {
       for await (const data of eventData(session, path + cursor, signal, cursor)) {
         if (signal.aborted) return;
         const evt: PresentationEventEnvelope = JSON.parse(data);
         if (evt?.tenant_id !== session.tenantId || evt.run_id !== runId ||
             !Number.isSafeInteger(evt.sequence) || evt.sequence <= cursor) continue;
+        sawEvent = true;
         onEvent(evt);
         cursor = evt.sequence;
-        if (evt.event_type === "RunCompleted") return;
+        if (evt.event_type === "RunCompleted") {
+          const st = typeof evt.payload?.status === "string" ? evt.payload.status.toUpperCase() : "";
+          if (!st || st === "COMPLETED" || st === "FAILED" || st === "CANCELLED") return;
+          waiting = st === "PAUSED" || st === "WAITING_INPUT" || st === "WAITING_APPROVAL";
+        }
         if (evt.event_type === "HumanInputRequired" || evt.event_type === "ApprovalRequired") waiting = true;
         if (evt.event_type === "RunStateChanged" && typeof evt.payload.status === "string") {
           waiting = ["WAITING_INPUT", "WAITING_APPROVAL", "PAUSED"].includes(evt.payload.status);
         }
       }
-      // A decision may have just been submitted while the worker still reports a waiting state.
+      // Reset retry budget after a healthy stream segment so multi-hour runs survive transient proxy resets.
+      if (sawEvent) attempt = 0;
       if (waiting || attempt >= 4) return;
     } catch (error) {
       if (signal.aborted) return;
+      if (sawEvent) attempt = 0;
       if (attempt >= 4 || (error instanceof HttpError && !error.retryable)) throw error;
     }
-    if (!signal.aborted) await backoff(signal, 400 * (attempt + 1));
+    if (!signal.aborted) await backoff(signal, Math.min(4000, 400 * (attempt + 1)));
   }
 }
 
@@ -132,17 +140,32 @@ export function subscribeGroupEvents(
   if (signal.aborted) return;
   void (async () => {
     const path = `/groups/${encodeURIComponent(groupId)}/events`;
-    for await (const data of eventData(session, path, signal)) {
-      if (signal.aborted) return;
-      let event: GroupEvent;
+    let consecutiveFailures = 0;
+    while (!signal.aborted) {
+      let sawAny = false;
       try {
-        event = JSON.parse(data);
-      } catch {
-        continue;
+        for await (const data of eventData(session, path, signal)) {
+          if (signal.aborted) return;
+          sawAny = true;
+          consecutiveFailures = 0;
+          let event: GroupEvent;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            continue;
+          }
+          if (event?.type && (!event.group_id || event.group_id === groupId)) {
+            onEvent({ type: event.type, group_id: groupId, node_id: event.node_id, emoji: event.emoji });
+          }
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof HttpError && !error.retryable) return;
+        consecutiveFailures += 1;
       }
-      if (event?.type && (!event.group_id || event.group_id === groupId)) {
-        onEvent({ type: event.type, group_id: groupId, node_id: event.node_id, emoji: event.emoji });
-      }
+      if (!sawAny) consecutiveFailures += 1;
+      if (signal.aborted) return;
+      await backoff(signal, Math.min(15_000, 500 * Math.pow(2, Math.min(consecutiveFailures, 5))));
     }
   })().catch(() => { /* Polling remains active if group notifications disconnect. */ });
 }

@@ -32,6 +32,7 @@ WorkflowNodeType = Literal[
     "parallel",
     "merge",
     "human_review",
+    "subworkflow",
     "output",
 ]
 
@@ -136,6 +137,21 @@ class WorkflowResourceBudget(BaseModel):
 _NODE_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 
 
+class WorkflowHumanNotifyChannel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default="", max_length=64)
+    channel_type: Literal["connector", "webhook"] = "connector"
+    label: str = Field(default="", max_length=80)
+    connector_id: str | None = Field(default=None, max_length=128)
+    tool_name: str | None = Field(default=None, max_length=128)
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    webhook_url: str | None = Field(default=None, max_length=500)
+    recipients: list[str] = Field(default_factory=list, max_length=32)
+    title_template: str = Field(default="", max_length=200)
+    message_template: str = Field(default="", max_length=2000)
+
+
 class WorkflowNodeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -171,6 +187,15 @@ class WorkflowNodeSpec(BaseModel):
     reviewer_principal_ids: list[str] = Field(default_factory=list, max_length=32)
     reviewer_roles: list[str] = Field(default_factory=list, max_length=16)
     allow_agent_review: bool = False
+    notify_platform: bool = True
+    notify_channels: list[WorkflowHumanNotifyChannel] = Field(default_factory=list, max_length=8)
+    review_attachment_sources: list[str] = Field(default_factory=list, max_length=12)
+    allow_response_attachments: bool = True
+    require_reason_on_reject: bool = False
+    on_reject: Literal["cancel", "continue"] = "cancel"
+    subworkflow_id: str | None = Field(default=None, max_length=64)
+    subworkflow_version_id: str | None = Field(default=None, max_length=64)
+    subworkflow_name: str = Field(default="", max_length=140)
     input_mapping: dict[str, str] = Field(default_factory=dict)
     state_updates: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=300, ge=5, le=7200)
@@ -198,6 +223,7 @@ class WorkflowEdgeSpec(BaseModel):
     edge_kind: WorkflowEdgeKind = "normal"
     max_iterations: int = Field(default=3, ge=1, le=20)
     stagnation_key: str | None = Field(default=None, max_length=160)
+    loop_condition: str | None = Field(default=None, max_length=500)
 
 
 class WorkflowDSL(BaseModel):
@@ -673,6 +699,18 @@ def validate_workflow_dsl(
                     edge.source,
                 )
             )
+        if edge.loop_condition and edge.loop_condition.strip():
+            try:
+                validate_safe_condition(edge.loop_condition)
+            except UnsafeExpressionError as exc:
+                issues.append(
+                    WorkflowValidationIssue(
+                        "unsafe_loop_condition",
+                        "error",
+                        f"Loop-back condition on {edge.source}->{edge.target}: {exc}",
+                        edge.source,
+                    )
+                )
 
     if graph.disconnected:
         for node in dsl.nodes:
@@ -711,6 +749,47 @@ def validate_workflow_dsl(
             )
         if node.type == "tool" and not node.tool_name:
             issues.append(WorkflowValidationIssue("missing_tool_name", "error", "Tool node requires tool_name", node.id))
+        if node.type == "subworkflow" and not (node.subworkflow_id or "").strip():
+            issues.append(
+                WorkflowValidationIssue(
+                    "missing_subworkflow",
+                    "error",
+                    "Subworkflow node requires a target subworkflow_id",
+                    node.id,
+                )
+            )
+        if node.type == "human_review":
+            for ch in node.notify_channels:
+                if ch.channel_type == "connector":
+                    if not (ch.connector_id and ch.tool_name):
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "missing_notify_channel",
+                                "error",
+                                "外部通知连接器渠道需要选择已授权的连接器与工具",
+                                node.id,
+                            )
+                        )
+                    elif authorized_connectors is not None and ch.connector_id not in authorized_connectors:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unauthorized_connector",
+                                "error",
+                                f"Notify connector '{ch.connector_id}' is not authorized in this scope",
+                                node.id,
+                            )
+                        )
+                elif ch.channel_type == "webhook":
+                    url = (ch.webhook_url or "").strip()
+                    if not url.startswith(("https://", "http://")):
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "invalid_webhook_url",
+                                "error",
+                                "Webhook 通知地址必须以 http:// 或 https:// 开头",
+                                node.id,
+                            )
+                        )
         if node.type == "condition":
             if node.cases:
                 seen_case_ids: set[str] = set()
@@ -743,6 +822,15 @@ def validate_workflow_dsl(
             node.query,
             node.file_source,
             node.review_prompt,
+            *node.review_attachment_sources,
+            *(ch.title_template for ch in node.notify_channels),
+            *(ch.message_template for ch in node.notify_channels),
+            *(r for ch in node.notify_channels for r in ch.recipients),
+            *(
+                v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                for ch in node.notify_channels
+                for v in ch.tool_args.values()
+            ),
             *node.input_mapping.values(),
             *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.tool_args.values()),
         ]
@@ -874,7 +962,7 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
                 op.get("edge")
                 or {
                     k: op[k]
-                    for k in ("source", "target", "condition_label", "id", "edge_kind", "max_iterations", "stagnation_key")
+                    for k in ("source", "target", "condition_label", "id", "edge_kind", "max_iterations", "stagnation_key", "loop_condition")
                     if k in op
                 }
             )

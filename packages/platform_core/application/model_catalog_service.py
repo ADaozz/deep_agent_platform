@@ -232,6 +232,7 @@ class ModelCatalogService:
 
     def test_connectivity(self, ctx: TenantContext, config_id: str) -> dict[str, Any]:
         cfg = self.get_config(ctx, config_id)
+        self._authorize_write(ctx, cfg.scope, owner_id=cfg.owner_principal_id, project_id=cfg.project_id)
         started = time.perf_counter()
         failure = None
         try:

@@ -25,7 +25,22 @@ AND (
          AND s.space_id = m.space_id
         WHERE m.space_id = ANY(CAST(:space_ids AS text[]))
           AND m.file_id = f.file_id
-          AND ((s.principal_id = :owner AND w.workspace_id IS NOT NULL) OR s.visibility IN ('tenant', 'project'))
+          AND (
+              (s.principal_id = :owner AND w.workspace_id IS NOT NULL)
+              OR s.visibility IN ('tenant', 'project')
+              OR EXISTS (
+                  SELECT 1 FROM governance.resource_links rl
+                  JOIN identity.project_members pm
+                    ON pm.tenant_id = rl.tenant_id
+                   AND pm.project_id = rl.target_project_id
+                  WHERE rl.tenant_id = s.tenant_id
+                    AND rl.resource_type = 'knowledge_space'
+                    AND rl.resource_id = s.space_id
+                    AND rl.revoked_at IS NULL
+                    AND rl.granted_actions && ARRAY['read', 'use']::text[]
+                    AND pm.principal_id = :owner
+              )
+          )
     )
 ))
 """
@@ -218,6 +233,12 @@ class KnowledgeIndex:
             if not conn.scalar(text("SELECT pg_try_advisory_xact_lock(hashtextextended(:f,0))"), {"f": file.file_id}):
                 return False
             if conn.scalar(
+                text("""
+                SELECT 1 FROM knowledge.ingestion
+                WHERE file_id=:f AND version_id=:v AND state='ready' LIMIT 1
+                """),
+                {"f": file.file_id, "v": file.sha256},
+            ) or conn.scalar(
                 text("SELECT 1 FROM knowledge.chunks WHERE file_id=:f AND version_id=:v LIMIT 1"),
                 {"f": file.file_id, "v": file.sha256},
             ):
@@ -240,8 +261,6 @@ class KnowledgeIndex:
                 start += len(batch)
                 if start % 1024 == 0:
                     self.progress(ctx, file, "parsing", start)
-            if not start:
-                raise ValueError("No readable content")
             conn.execute(
                 text("""
                 UPDATE knowledge.ingestion SET state='ready',chunks=:n,updated_at=now()
@@ -289,7 +308,7 @@ class KnowledgeIndex:
                         "ordinal": row.ordinal,
                         "vector": json.dumps(vector),
                         "tf": json.dumps(tf),
-                        "length": sum(tf.values()),
+                        "length": max(1, sum(tf.values())),
                     }
                     for row, vector, tf in rows
                 ],

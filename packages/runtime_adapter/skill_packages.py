@@ -132,7 +132,19 @@ class SkillPackages:
                     mode = info.external_attr >> 16
                     if stat.S_IFMT(mode) not in {0, stat.S_IFREG} or info.flag_bits & 1:
                         raise ValueError("Unsupported ZIP entry")
-                    entries.add(path, info.file_size, bool(mode & 0o111), lambda info=info: archive.read(info))
+                    remaining = MAX_PACKAGE_BYTES - entries._size
+                    if info.file_size < 0 or info.file_size > remaining:
+                        raise ValueError("Skill package exceeds safety limits")
+
+                    def _read_bounded(zinfo: zipfile.ZipInfo = info, limit: int = remaining) -> bytes:
+                        # Stream-read with a hard upper bound so spoofed ZIP headers (ZIP bombs) cannot OOM RAM.
+                        with archive.open(zinfo, "r") as member_fp:
+                            chunk = member_fp.read(limit + 1)
+                        if len(chunk) > limit:
+                            raise ValueError("Skill package exceeds safety limits")
+                        return chunk
+
+                    entries.add(path, info.file_size, bool(mode & 0o111), _read_bounded)
         except (zipfile.BadZipFile, NotImplementedError, EOFError) as exc:
             raise ValueError("Invalid ZIP archive") from exc
         return entries.pack(allow_wrapper=True)

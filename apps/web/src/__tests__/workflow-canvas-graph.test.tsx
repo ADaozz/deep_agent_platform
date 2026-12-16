@@ -132,11 +132,8 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(screen.getByRole("button", { name: "插入变量" }));
     fireEvent.click(screen.getByTestId("wf-node-out"));
 
-    // Converged node shows convergence panel with both incoming branches
-    const convergencePanel = await screen.findByTestId("workflow-convergence-panel");
-    expect(convergencePanel).toHaveTextContent("已汇合 2 条上游分支");
-    expect(convergencePanel).toHaveTextContent("左侧分析");
-    expect(convergencePanel).toHaveTextContent("右侧检索");
+    // Convergence helper banner is intentionally omitted to keep the inspector uncluttered
+    expect(screen.queryByTestId("workflow-convergence-panel")).toBeNull();
 
     // Open variable picker on converged node `out`: BOTH branches + inputs must be visible
     fireEvent.click(screen.getByRole("button", { name: "插入变量" }));
@@ -149,22 +146,6 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(screen.getByTitle("nodes.a.output"));
     const instructionTextarea = screen.getByLabelText("任务说明");
     expect(instructionTextarea).toHaveValue("{{nodes.a.output}}");
-
-    // Clicking "按来源分组汇总" inserts an explicit merge node between [a, b] and out
-    fireEvent.click(screen.getByRole("button", { name: "按来源分组汇总" }));
-    await waitFor(() => {
-      const latest = savedDsls.at(-1);
-      expect(latest).toBeDefined();
-      const mergeNode = latest?.nodes.find((n) => n.type === "merge");
-      expect(mergeNode).toBeDefined();
-      expect(latest?.edges).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ source: "a", target: mergeNode?.id }),
-          expect.objectContaining({ source: "b", target: mergeNode?.id }),
-          expect.objectContaining({ source: mergeNode?.id, target: "out" }),
-        ]),
-      );
-    });
   });
 
   it("supports condition true/false branch quick-add and excludes duplicate input / synthetic types from picker", async () => {

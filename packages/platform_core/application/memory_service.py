@@ -199,10 +199,12 @@ class MemoryService:
         self._embedder = embedder
 
     def _embed_one(self, text_value: str, *, query: bool = False) -> list[float] | None:
-        if self._embedder is None or not text_value.strip():
+        clean = text_value.strip()
+        if self._embedder is None or not clean:
             return None
         try:
-            vectors = self._embedder([text_value.strip()], query)
+            # Sidecar enforces 2048-char limit; truncate gracefully so 2049..4000-char memories remain vector-searchable.
+            vectors = self._embedder([clean[:2048]], query)
             if vectors and len(vectors[0]) == 1024:
                 return [float(x) for x in vectors[0]]
         except Exception:  # noqa: BLE001 - graceful fallback to lexical search when retrieval sidecar is offline
@@ -397,6 +399,12 @@ class MemoryService:
             role=TenantRole.MEMBER,
         )
         revoked_memories = self._repo.revoke_for_member(target_ctx, project_id=project_id)
+        if project_id:
+            revoked_archives = self._archives.revoke(target_ctx, "project", project_id)
+        elif hasattr(self._archives, "revoke_all_for_principal"):
+            revoked_archives = self._archives.revoke_all_for_principal(target_ctx)
+        else:
+            revoked_archives = 0
 
         audit(
             self._audits, ctx, "memory.member_revocation", "memory", project_id or ctx.tenant_id,
@@ -404,9 +412,10 @@ class MemoryService:
                 "target_principal_id": target_principal_id,
                 "project_id": project_id,
                 "revoked_memories": revoked_memories,
+                "revoked_archives": revoked_archives,
             },
         )
-        return {"revoked_memories": revoked_memories}
+        return {"revoked_memories": revoked_memories, "revoked_archives": revoked_archives}
 
     def _apply_denial(
         self,
@@ -567,6 +576,7 @@ class MemoryService:
         project_id: str | None = None,
         exclude_conversation_id: str | None = None,
         limit: int = 6,
+        tombstones: tuple[set[str], set[str]] | None = None,
     ) -> list[MemoryRecallEntry]:
         """Minimal viable Conversation Index over authorized past conversations."""
         clean_query = query.strip()
@@ -586,7 +596,9 @@ class MemoryService:
             exclude_conversation_id=exclude_conversation_id,
             limit=limit,
         )
-        tombstoned_keys, tombstoned_texts = self._repo.list_tombstoned_records(ctx)
+        tombstoned_keys, tombstoned_texts = (
+            tombstones if tombstones is not None else self._repo.list_tombstoned_records(ctx)
+        )
         scored: list[tuple[float, dict[str, Any], str]] = []
         for row in rows:
             body = _scrub_archive_text(str(row["content"] or ""), tombstoned_keys, tombstoned_texts)
@@ -732,6 +744,7 @@ class MemoryService:
                 project_id=project_id,
                 exclude_conversation_id=exclude_conversation_id,
                 limit=max(2, limit // 2),
+                tombstones=(tombstoned_keys, tombstoned_texts),
             )
 
         combined_ranked: list[tuple[float, str, Any]] = [

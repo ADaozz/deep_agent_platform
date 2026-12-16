@@ -21,6 +21,7 @@ class StartRunRequest(BaseModel):
     model_id: str | None = None
     permission_mode: str | None = None
     reasoning_effort: str | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class RunCommandRequest(BaseModel):

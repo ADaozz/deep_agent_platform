@@ -13,12 +13,14 @@ export interface FlowEdgeData extends Record<string, unknown> {
   branchLabel?: string;
   edgeKind?: WorkflowEdgeKind;
   maxIterations?: number;
+  loopCondition?: string | null;
   flowState?: "idle" | "running" | "waiting" | "completed" | "failed" | "skipped" | "loop_back";
   highlighted?: boolean;
   dimmed?: boolean;
   readOnly?: boolean;
   onInsert?: (edgeIndex: number) => void;
   onRemove?: (edgeIndex: number) => void;
+  onEditLoop?: (edgeIndex: number) => void;
 }
 
 export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
@@ -80,7 +82,7 @@ export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   // Condition CASE labels already live inside the aligned CASE rows on the card;
   // only show explicit edge pill for loop_back or when selected/hovered.
   const displayLabel = isLoopBack
-    ? `循环 · 最多 ${edgeData?.maxIterations ?? 3} 次`
+    ? `循环 · 最多 ${edgeData?.maxIterations ?? 3} 次${edgeData?.loopCondition ? " · 条件" : ""}`
     : edgeData?.branchLabel
       ? edgeData.branchLabel
       : edgeData?.branch
@@ -123,18 +125,35 @@ export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
           }`}
         >
           {displayLabel && (isLoopBack || isHighlighted) && (
-            <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-2xs ${
-                isLoopBack
-                  ? "border-violet-500/40 bg-violet-50 text-violet-700 dark:bg-violet-950/90 dark:text-violet-300"
-                  : isHighlighted
+            isLoopBack ? (
+              <button
+                type="button"
+                data-testid={`wf-loop-edge-pill-${edgeData?.edgeIndex ?? props.id}`}
+                title={
+                  edgeData?.loopCondition
+                    ? `点击配置循环规则（当前条件：${edgeData.loopCondition}）`
+                    : "点击设置循环条件、最大次数与停滞熔断"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (edgeData) edgeData.onEditLoop?.(edgeData.edgeIndex);
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-violet-500/45 bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700 shadow-2xs transition-colors hover:border-violet-500 hover:bg-violet-100 dark:bg-violet-950/90 dark:text-violet-300 dark:hover:bg-violet-900/90"
+              >
+                <Repeat className="size-2.5" />
+                {displayLabel}
+              </button>
+            ) : (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium shadow-2xs ${
+                  isHighlighted
                     ? "border-indigo-500/40 bg-background/95 text-indigo-600 dark:text-indigo-300"
                     : "border-border bg-background/95 text-muted-foreground"
-              }`}
-            >
-              {isLoopBack && <Repeat className="size-2.5" />}
-              {displayLabel}
-            </span>
+                }`}
+              >
+                {displayLabel}
+              </span>
+            )
           )}
           {!edgeData?.readOnly && edgeData && (
             <div

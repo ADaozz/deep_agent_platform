@@ -229,7 +229,19 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     expect(menu).toHaveTextContent("重命名");
     expect(menu).toHaveTextContent("归档");
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.getByTestId("groups-pagination")).toHaveTextContent("共 1 项");
+    const groupsPagination = screen.getByTestId("groups-pagination");
+    expect(groupsPagination).toHaveTextContent("共 1 项");
+
+    // Outer section does not scroll globally; only the inner list region scrolls under a top fade mask
+    const groupsView = screen.getByTestId("groups-home-view");
+    const groupsFade = screen.getByTestId("groups-scroll-fade-mask");
+    const groupsScroller = screen.getByTestId("groups-scroll-container");
+    expect(groupsView).toHaveClass("overflow-hidden");
+    expect(groupsView).not.toHaveClass("overflow-y-auto");
+    expect(groupsFade.style.maskImage).toContain("linear-gradient");
+    expect(groupsScroller).toContainElement(row);
+    expect(groupsScroller).not.toContainElement(screen.getByTestId("groups-home-create-btn"));
+    expect(groupsScroller).not.toContainElement(groupsPagination);
 
     fireEvent.click(screen.getByRole("tab", { name: /已归档/ }));
     expect(screen.getByTestId("group-list-item-grp_arch")).toBeInTheDocument();
@@ -286,7 +298,19 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     expect(wfMenu).toHaveTextContent("置顶");
     expect(wfMenu).toHaveTextContent("重命名");
     expect(wfMenu).toHaveTextContent("归档");
-    expect(screen.getByTestId("workflows-pagination")).toHaveTextContent("共 1 项");
+    const wfPagination = screen.getByTestId("workflows-pagination");
+    expect(wfPagination).toHaveTextContent("共 1 项");
+
+    // Outer section does not scroll globally; only the inner list region scrolls under a top fade mask
+    const wfView = screen.getByTestId("workflows-home-view");
+    const wfFade = screen.getByTestId("workflows-scroll-fade-mask");
+    const wfScroller = screen.getByTestId("workflows-scroll-container");
+    expect(wfView).toHaveClass("overflow-hidden");
+    expect(wfView).not.toHaveClass("overflow-y-auto");
+    expect(wfFade.style.maskImage).toContain("linear-gradient");
+    expect(wfScroller).toContainElement(wf1);
+    expect(wfScroller).not.toContainElement(screen.getByTestId("workflows-home-create-btn"));
+    expect(wfScroller).not.toContainElement(wfPagination);
   });
 
   it("keeps copy and more buttons persistently visible (not opacity-0) and portals More menu to document.body", () => {

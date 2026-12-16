@@ -375,10 +375,13 @@ class PostgresConnectorRepository(PostgresRepository):
             sets.append("last_used_at = NOW()")
         if status is ConnectionStatus.REVOKED:
             sets.append("revoked_at = NOW()")
+            where_clause = "WHERE connection_id = :cid"
+        else:
+            where_clause = "WHERE connection_id = :cid AND revoked_at IS NULL"
         row = self._db.row(ctx, f"""
             UPDATE capability.connector_connections
             SET {', '.join(sets)}
-            WHERE connection_id = :cid
+            {where_clause}
             RETURNING {_CONN_COLS}
         """, **params)
         return _to_conn(row) if row else None

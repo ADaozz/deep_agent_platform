@@ -2,7 +2,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, BookOpen, FileText, FolderKanban, Plus, Settings2, Trash2, Users, X } from "lucide-react";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
 import {
   type AuthSession,
@@ -38,6 +38,10 @@ export function ProjectDrawer({
   const queryClient = useQueryClient();
   const [nameDraft, setNameDraft] = useState(project.name);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setNameDraft(project.name);
+  }, [project.project_id, project.name]);
 
   const scopeKey = [session.tenantId, session.principalId, project.project_id];
 
@@ -99,7 +103,7 @@ export function ProjectDrawer({
     <aside
       data-testid="project-drawer"
       aria-label="项目上下文与配置"
-      className="flex h-full w-full shrink-0 flex-col border-l border-border bg-background lg:w-[360px]"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-[min(360px,100vw)] shrink-0 flex-col border-l border-border bg-background shadow-xl lg:static lg:z-auto lg:w-[360px] lg:shadow-none"
     >
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <div className="flex min-w-0 items-center gap-2">

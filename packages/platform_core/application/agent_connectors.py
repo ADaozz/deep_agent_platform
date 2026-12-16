@@ -69,6 +69,10 @@ class ConnectorCapabilityProvider:
         self._session: ActiveMCPSession | None = None
         self._wrapped_tools: list[BaseTool] | None = None
 
+    @property
+    def installation_id(self) -> str:
+        return self._installation_id
+
     def _live_auth(self, scope: RuntimeScope) -> tuple[TenantContext | None, AuthorizedConnectorContext | None, str | None]:
         try:
             ctx = self._resolve_context(scope.principal_id, scope.tenant_id)
@@ -243,6 +247,38 @@ class ConnectorCapabilityProvider:
                 self.tool_names = (get_name, req_name)
                 self._wrapped_tools = session_tools
                 return session_tools
+
+            if auth_ctx.definition.transport is ConnectorTransport.SMTP:
+                if self._wrapped_tools is not None:
+                    return self._wrapped_tools
+                from agent.mcp.contracts import external_tool_name
+
+                slug = auth_ctx.definition.slug
+                send_name = external_tool_name(slug, "send_email")
+
+                def _call_send_email(
+                    to: str | list[str] = "",
+                    subject: str = "",
+                    body: str = "",
+                    cc: str | list[str] | None = None,
+                ) -> Any:
+                    return self._service.invoke_installation_tool(
+                        ctx,
+                        installation_id=self._installation_id,
+                        tool_name="send_email",
+                        arguments={"to": to, "subject": subject, "body": body, "cc": cc},
+                        project_id=self._project_id or scope.project_id,
+                    )
+
+                raw_tool = StructuredTool.from_function(
+                    func=_call_send_email,
+                    name=send_name,
+                    description=f"通过 {auth_ctx.definition.display_name}（SMTP 邮箱连接器）发送邮件",
+                )
+                wrapped = [self._wrap_mcp_tool(scope, raw_tool, remote_name="send_email")]
+                self.tool_names = (send_name,)
+                self._wrapped_tools = wrapped
+                return wrapped
 
             if self._session is None:
                 try:

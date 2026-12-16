@@ -120,6 +120,7 @@ class AgentRunService:
         policy_service: Any = None,
         dispatch: Callable[[dict[str, str]], None],
         vault: CredentialVaultPort,
+        quota_check: Callable[[TenantContext, str], None] | None = None,
     ) -> None:
         self._knowledge = knowledge
         self._memory = memory_service
@@ -146,6 +147,7 @@ class AgentRunService:
         self._branch_convergences = branch_convergences
         self._dispatch = dispatch
         self._vault = vault
+        self._quota_check = quota_check
         self._workflow_service: Any = None
         self._skill_builder_service: Any = None
 
@@ -484,9 +486,15 @@ class AgentRunService:
         conflict_resolutions: Mapping[str, str] | None = None,
         calling_run_id: str | None = None,
     ) -> dict[str, Any]:
+        # Authorize target branch ownership BEFORE reading or exposing any convergence metadata.
+        target_branch = self._conversations.get_branch(ctx, target_branch_id)
+        if target_branch is None:
+            raise ResourceNotFoundError(f"Branch '{target_branch_id}' not found")
+        self._require_conversation(ctx, target_branch.conversation_id)
+
         repo = self._convergence_repo()
         rec = repo.get(ctx, convergence_id)
-        if rec is None or rec["target_branch_id"] != target_branch_id:
+        if rec is None or rec["target_branch_id"] != target_branch_id or rec["conversation_id"] != target_branch.conversation_id:
             raise ResourceNotFoundError(f"Convergence '{convergence_id}' not found")
         if rec["status"] == "committed":
             return {
@@ -506,12 +514,12 @@ class AgentRunService:
         # Concurrency check: verify target head and every source head are unchanged since Prepare.
         cur_target = self._conversations.list_messages(ctx, target_branch_id, limit=1)
         if not cur_target or cur_target[0].node_id != rec["target_head_node_id"]:
-            repo.mark_status(ctx, convergence_id, status="stale")
+            repo.mark_status(ctx, convergence_id, status="stale", expected_status="prepared")
             raise RunConflictError("Target branch head changed since prepare; please re-prepare")
         for sid, expected_head in source_heads.items():
             cur_src = self._conversations.list_messages(ctx, sid, limit=1)
             if not cur_src or cur_src[0].node_id != expected_head:
-                repo.mark_status(ctx, convergence_id, status="stale")
+                repo.mark_status(ctx, convergence_id, status="stale", expected_status="prepared")
                 raise RunConflictError(f"Source branch '{sid}' head changed since prepare; please re-prepare")
 
         conflicts = list(rec["conflicts"] or [])
@@ -524,13 +532,9 @@ class AgentRunService:
         if unresolved and rec["mode"] in {"adopt", "apply"}:
             raise RunConflictError(f"Unresolved file conflicts: {', '.join(unresolved)}")
 
-        # Apply file snapshot to target branch sandbox workspace when mutating files.
-        if rec["mode"] in {"adopt", "apply"}:
-            root = self._runtime.workspace(ctx.tenant_id, target_branch_id)
-            self._files.apply_snapshot(ctx, root, final_plan)
-
         effective_summary = summary.strip() or str(rec["summary"] or "").strip() or f"分支收束（{rec['mode']}）"
         node_id = deterministic_convergence_node_id(ctx.tenant_id, target_branch_id, convergence_id)
+        # Commit DB state under branch lock BEFORE mutating workspace files on disk so a head conflict never leaves dirty files.
         node = self._conversations.append_message(
             ctx,
             MessageNode(
@@ -546,14 +550,33 @@ class AgentRunService:
                 file_snapshot=final_plan,
             ),
         )
-        repo.mark_status(
+        transitioned = repo.mark_status(
             ctx,
             convergence_id,
             status="committed",
+            expected_status="prepared",
             commit_node_id=node.node_id,
             summary=effective_summary,
             file_plan=final_plan,
         )
+        if not transitioned:
+            winner = repo.get(ctx, convergence_id)
+            if winner and winner["status"] == "committed":
+                return {
+                    "convergence_id": convergence_id,
+                    "status": "committed",
+                    "mode": winner["mode"],
+                    "commit_node_id": winner["commit_node_id"],
+                    "source_heads": dict(winner["source_heads"] or {}),
+                    "file_plan": dict(winner["file_plan"] or {}),
+                }
+            raise RunConflictError(f"Convergence '{convergence_id}' was concurrently modified")
+
+        # Apply file snapshot to target branch sandbox workspace ONLY after winning the DB commit, pruning removed files.
+        if rec["mode"] in {"adopt", "apply"}:
+            root = self._runtime.workspace(ctx.tenant_id, target_branch_id)
+            self._files.apply_snapshot(ctx, root, final_plan, prune_missing=True)
+
         return {
             "convergence_id": convergence_id,
             "status": "committed",
@@ -628,7 +651,11 @@ class AgentRunService:
         if not self._knowledge:
             return ()
         conv, _ = self.get_conversation(ctx, run.conversation_id)
-        memory_policy = self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else MemoryPolicy()
+        memory_policy = (
+            self._memory_policy_resolver(ctx, conv)
+            if self._memory_policy_resolver
+            else conv.memory_policy
+        )
         try:
             resolved = resolve_knowledge_scope(
                 service=self._knowledge,
@@ -687,6 +714,7 @@ class AgentRunService:
         permission_mode: str | None = None,
         reasoning_effort: str | None = None,
         knowledge_space_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> RunRecord:
         clean_prompt = prompt.strip()
         if not clean_prompt and not attachment_ids:
@@ -698,6 +726,18 @@ class AgentRunService:
 
         if ctx.principal_id != conv.owner_principal_id:
             raise AuthorizationError("Only the conversation owner can start a private run")
+        clean_idem = (idempotency_key or "").strip()
+        if clean_idem:
+            run_id = f"run_{uuid.uuid5(uuid.NAMESPACE_URL, f'{ctx.tenant_id}:{branch.branch_id}:{clean_idem}').hex[:20]}"
+            existing_run = self._runs.get_run(ctx, run_id)
+            if existing_run is not None:
+                if existing_run.branch_id != branch.branch_id or existing_run.principal_id != ctx.principal_id:
+                    raise RunConflictError("Idempotency key already used for another branch or principal")
+                return existing_run
+        else:
+            run_id = f"run_{uuid.uuid4().hex[:20]}"
+        if self._quota_check is not None:
+            self._quota_check(ctx, "active_runs")
         effective_model = model_id or conv.model_id
         options = self.list_models(ctx, conv.project_id)
         if effective_model == "default" and options:
@@ -722,7 +762,6 @@ class AgentRunService:
             if self._skill_service is not None
             else {pin.skill_id: pin.version for pin in self._builtin_skills}
         )
-        run_id = f"run_{uuid.uuid4().hex[:20]}"
         run = RunRecord(
             run_id=run_id,
             tenant_id=ctx.tenant_id,
@@ -738,7 +777,14 @@ class AgentRunService:
             skill_versions=skill_versions,
             prompt_text=clean_prompt,
         )
-        created_run = self._runs.create_run(ctx, run)
+        try:
+            created_run = self._runs.create_run(ctx, run)
+        except Exception:
+            if clean_idem:
+                existing_run = self._runs.get_run(ctx, run_id)
+                if existing_run is not None and existing_run.branch_id == branch.branch_id:
+                    return existing_run
+            raise
 
         try:
             # The previous turn could have committed a new head during model resolution.
@@ -846,9 +892,14 @@ class AgentRunService:
         if run.completed_at is not None:
             conflict()
         if command_type is RunCommandType.CANCEL:
-            if run.status is PlatformRunStatus.RUNNING:
+            if run.status in {PlatformRunStatus.RUNNING, PlatformRunStatus.PREPARING}:
                 return stored
-            elif run.status in {PlatformRunStatus.PAUSED, PlatformRunStatus.WAITING_INPUT, PlatformRunStatus.QUEUED}:
+            elif run.status in {
+                PlatformRunStatus.PAUSED,
+                PlatformRunStatus.WAITING_INPUT,
+                PlatformRunStatus.QUEUED,
+                PlatformRunStatus.RECOVERING,
+            }:
                 if self._runs.update_run_state(
                     ctx, run.run_id, status=PlatformRunStatus.CANCELLED, completed=True, expected=run,
                 ) is None:
@@ -979,6 +1030,8 @@ class AgentRunService:
         )
         runner: AgentHandle | None = None
         connector_providers: list[ConnectorCapabilityProvider] = []
+        claimed_fencing_token: int | None = None
+        human_input_secret_path: str | None = None
         try:
             if self._runs.update_run_state(
                 ctx, run.run_id, status=PlatformRunStatus.PREPARING, started=True, expected=run,
@@ -1019,7 +1072,7 @@ class AgentRunService:
                 form = self._vault.get_secret(path)
                 if form is None:
                     raise ValueError("Missing form")
-                self._vault.delete_secret(path)
+                human_input_secret_path = path
                 action = lambda r: r.submit_human_input(form["values"], secrets=form["secrets"] or None)
             memory_policy = (
                 self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
@@ -1256,8 +1309,15 @@ class AgentRunService:
                 is None
             ):
                 raise RuntimeError("Execution ownership lost (fencing token rejected)")
+            claimed_fencing_token = fencing_token
             with monitor(runner):
                 result = action(runner)
+            if human_input_secret_path is not None:
+                try:
+                    self._vault.delete_secret(human_input_secret_path)
+                except Exception as del_exc:  # noqa: BLE001
+                    logger.warning("agent_run.human_input_secret_cleanup_failed", run_id=run.run_id, error=str(del_exc))
+                human_input_secret_path = None
             if needs_core_summary and not summary_dispatched:
                 _dispatch_core_summary(None)
             if not runner.lease.heartbeat():
@@ -1364,21 +1424,32 @@ class AgentRunService:
                 self._runs.mark_command_processed(ctx, command_id, status="processed")
         except Exception as exc:  # noqa: BLE001 - sanitize all worker failures at this boundary
             logger.error("agent_run.failed", run_id=run.run_id, error_type=type(exc).__name__)
-            active_ftok = int(getattr(runner.lease, "fencing_token", 0) or 0) or None if runner is not None else None
-            sink.emit_custom(
-                PresentationEventType.RUN_COMPLETED,
-                {"status": PlatformRunStatus.FAILED.value, "output": "", "error": RUN_FAILURE_MESSAGE},
-            )
-            self._runs.update_run_state(
-                ctx,
-                run.run_id,
-                status=PlatformRunStatus.FAILED,
-                error_message=RUN_FAILURE_MESSAGE,
-                completed=True,
-                fencing_token=active_ftok,
-            )
+            updated_fail = None
+            try:
+                updated_fail = self._runs.update_run_state(
+                    ctx,
+                    run.run_id,
+                    status=PlatformRunStatus.FAILED,
+                    error_message=RUN_FAILURE_MESSAGE,
+                    completed=True,
+                    fencing_token=claimed_fencing_token,
+                )
+            except Exception as upd_exc:  # noqa: BLE001
+                logger.warning("agent_run.fail_state_persist_error", run_id=run.run_id, error=str(upd_exc))
+            # Only emit terminal FAILED SSE event if THIS worker actually owned the run state transition.
+            if updated_fail is not None:
+                try:
+                    sink.emit_custom(
+                        PresentationEventType.RUN_COMPLETED,
+                        {"status": PlatformRunStatus.FAILED.value, "output": "", "error": RUN_FAILURE_MESSAGE},
+                    )
+                except Exception as emit_exc:  # noqa: BLE001
+                    logger.warning("agent_run.fail_event_emit_error", run_id=run.run_id, error=str(emit_exc))
             if command_id is not None:
-                self._runs.mark_command_processed(ctx, command_id, status="failed")
+                try:
+                    self._runs.mark_command_processed(ctx, command_id, status="failed")
+                except Exception as cmd_exc:  # noqa: BLE001
+                    logger.warning("agent_run.fail_command_mark_error", run_id=run.run_id, error=str(cmd_exc))
         finally:
             for cp in connector_providers:
                 try:

@@ -26,8 +26,10 @@ import {
   type WorkflowOutputFieldSpec,
 } from "@/lib/api";
 import { fieldClass, MappingFields, Section, smallButton, TemplateField } from "./WorkflowFields";
-import { InputDefinitions, reviewFields, reviewInputs } from "./WorkflowInputs";
+import { HumanReviewSettingsSection } from "./WorkflowHumanReviewSettings";
+import { InputDefinitions } from "./WorkflowInputs";
 import { PythonCodeEditor } from "./PythonCodeEditor";
+import { SubworkflowSettingsSection } from "./WorkflowSubworkflowSettings";
 import { directBranches, type WorkflowVariable } from "./workflowGraph";
 import type { LocalizedNodeIssue } from "./workflowValidation";
 import { ConditionVisualEditor } from "./WorkflowConditionEditor";
@@ -190,7 +192,7 @@ export function WorkflowNodeSettings({
   );
   const { data: workflowTools = [] } = useQuery({
     ...workflowQueries(session, workflowId).tools,
-    enabled: spec.type === "tool",
+    enabled: spec.type === "tool" || spec.type === "human_review",
   });
 
   const simplifiedParallel = useMemo(
@@ -576,42 +578,25 @@ export function WorkflowNodeSettings({
       )}
 
       {spec.type === "human_review" && (
-        <div className="space-y-4">
-          <TemplateField
-            label="审批提示说明"
-            rows={3}
-            value={spec.review_prompt ?? ""}
-            onChange={(review_prompt) => onUpdateNode({ review_prompt })}
-            variables={scopedVariables}
-            placeholder="例如：请确认以下方案细节：\n{{nodes.gen.output}}"
-          />
-          <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
-            <span className="text-foreground/85">允许用户跳过此节点继续后续流程</span>
-            <input
-              type="checkbox"
-              checked={Boolean(spec.allow_skip)}
-              onChange={(e) => onUpdateNode({ allow_skip: e.target.checked })}
-              className="accent-indigo-600"
-            />
-          </label>
-          <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
-            <span className="text-foreground/85">允许授权 Agent 代为审核</span>
-            <input
-              type="checkbox"
-              checked={Boolean(spec.allow_agent_review)}
-              onChange={(e) => onUpdateNode({ allow_agent_review: e.target.checked })}
-              className="accent-indigo-600"
-            />
-          </label>
-          <InputDefinitions
-            review
-            session={session}
-            fields={reviewInputs(spec.review_fields)}
-            onChange={(fields) =>
-              onUpdateNode({ review_fields: reviewFields(fields, spec.review_fields) })
-            }
-          />
-        </div>
+        <HumanReviewSettingsSection
+          session={session}
+          spec={spec}
+          scopedVariables={scopedVariables}
+          workflowTools={workflowTools}
+          notifyError={issueByField.get("notify_channels")}
+          onUpdateNode={onUpdateNode}
+        />
+      )}
+
+      {spec.type === "subworkflow" && (
+        <SubworkflowSettingsSection
+          session={session}
+          currentWorkflowId={workflowId}
+          spec={spec}
+          scopedVariables={scopedVariables}
+          error={issueByField.get("subworkflow_id")}
+          onUpdateNode={onUpdateNode}
+        />
       )}
 
       {spec.type === "output" && (

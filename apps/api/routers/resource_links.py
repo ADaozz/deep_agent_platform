@@ -74,6 +74,15 @@ def revoke_resource_link(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> Response:
+    link = None
+    try:
+        link = container.resource_link_service.get_link(ctx, link_id)
+    except Exception:  # noqa: BLE001 - missing/unauthorized link handled by revoke_link below
+        link = None
     if not container.resource_link_service.revoke_link(ctx, link_id):
         raise HTTPException(status_code=404, detail="Resource link not found")
+    if link is not None and link.resource_type is ResourceType.KNOWLEDGE_SPACE:
+        container.memory_service.propagate_revocation(
+            ctx, resource_type="knowledge_space", resource_id=link.resource_id
+        )
     return Response(status_code=204)

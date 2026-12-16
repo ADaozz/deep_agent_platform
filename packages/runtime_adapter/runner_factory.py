@@ -115,8 +115,8 @@ class ScopedAgentRunner:
         config = {"configurable": {"thread_id": self.scope.runtime_thread_id}}
         if self.has_checkpoint():
             raise RuntimeError("Cannot seed an existing runtime thread")
-        types = {"user": HumanMessage, "assistant": AIMessage}
-        messages = [types[role](id=node_id, content=text) for node_id, role, text in history if role in types]
+        types = {"user": HumanMessage, "assistant": AIMessage, "system": AIMessage}
+        messages = [types[role](id=node_id, content=text) for node_id, role, text in history if role in types and text]
         if messages:
             graph.update_state(config, {"messages": messages}, as_node="__start__")
 
@@ -164,17 +164,29 @@ class ScopedAgentRunner:
         if self._closed:
             return
         self._status = PlatformRunStatus.CLEANUP_PENDING
-        # AgentRunner.close() can refuse to release a still-active sandbox. Allow retry.
+        # AgentRunner.close() can refuse to release a still-active sandbox: keep the lease held until it succeeds.
         self.runner.close()
-        self.session_store.close()
-        if self.skill_snapshot_dir is not None:
-            snap_dir = self.skill_snapshot_dir
-            self.skill_snapshot_dir = None
-            shutil.rmtree(snap_dir, ignore_errors=True)
-            release_snapshot_lock(snap_dir, self._skill_snapshot_lock)
-            self._skill_snapshot_lock = None
-        self.lease.release()
-        self._closed = True
+        first_err: Exception | None = None
+        try:
+            self.session_store.close()
+        except Exception as exc:  # noqa: BLE001
+            first_err = exc
+        finally:
+            if self.skill_snapshot_dir is not None:
+                snap_dir = self.skill_snapshot_dir
+                self.skill_snapshot_dir = None
+                try:
+                    shutil.rmtree(snap_dir, ignore_errors=True)
+                finally:
+                    release_snapshot_lock(snap_dir, self._skill_snapshot_lock)
+                    self._skill_snapshot_lock = None
+            try:
+                self.lease.release()
+            except Exception as exc:  # noqa: BLE001
+                first_err = first_err or exc
+            self._closed = True
+        if first_err is not None:
+            raise first_err
 
 
 class PlatformRunnerFactory:

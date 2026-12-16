@@ -15,7 +15,7 @@ import { extractKnowledgeCitationKeys } from "@/features/knowledge/ChatKnowledge
 import { type AuthSession, knowledgeApi } from "@/lib/api";
 import { extractWebSources } from "@/lib/citations";
 
-export function AssistantMessageContent({
+export const AssistantMessageContent = React.memo(function AssistantMessageContent({
   session,
   runId,
   content,
@@ -72,4 +72,4 @@ export function AssistantMessageContent({
       <CitationFooterBar citations={orderedCitations} onSelect={handleSelect} />
     </div>
   );
-}
+});

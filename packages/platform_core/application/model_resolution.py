@@ -17,7 +17,7 @@ def resolve_model(
     if allowed is not None:
         if requested == "default" and allowed:
             options = factory.list_models(ctx, project_id=project_id)
-            requested = options[0].model_id if options else "default"
+            requested = next((o.model_id for o in options if o.model_id in allowed), "default")
         if requested == "default" or requested not in allowed:
             raise AuthorizationError(f"Model '{requested}' is not allowed by organization/project security policy")
 

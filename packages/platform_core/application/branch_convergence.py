@@ -66,10 +66,11 @@ class BranchConvergenceRepositoryPort(Protocol):
         convergence_id: str,
         *,
         status: str,
+        expected_status: str | None = None,
         commit_node_id: str | None = None,
         summary: str | None = None,
         file_plan: Mapping[str, str] | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
     def list_for_branch(
         self,
@@ -90,7 +91,7 @@ def compute_file_merge_plan(
     """Compute merged file_snapshot, conflict list, and whether confirmation is required."""
     del target_branch_id
     target_map = dict(target_snapshot or {})
-    if mode == "synthesis":
+    if mode in {"synthesis", "reference"}:
         return target_map, [], False
 
     conflicts: list[dict[str, Any]] = []

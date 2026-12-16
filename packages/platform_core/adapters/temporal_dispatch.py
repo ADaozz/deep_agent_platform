@@ -1,12 +1,69 @@
 """Only opaque references cross the Temporal boundary."""
 import asyncio
 import hashlib
+import logging
+import threading
 from datetime import timedelta
+from typing import Any
 
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.common import RetryPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import ActivityError
+
+logger = logging.getLogger(__name__)
+
+
+class _PersistentTemporalClients:
+    """Thread-safe persistent Temporal Client cache on a dedicated daemon event loop.
+
+    Eliminates per-dispatch gRPC reconnects and avoids asyncio.run() collisions when called
+    from threads that already have a running event loop.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._clients: dict[str, Client] = {}
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._guard:
+            if self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            thread = threading.Thread(target=_runner, daemon=True, name="dap-temporal-dispatch")
+            thread.start()
+            ready.wait(timeout=5.0)
+            self._loop = loop
+            self._thread = thread
+            return loop
+
+    async def get_client(self, target: str) -> Client:
+        client = self._clients.get(target)
+        if client is not None:
+            return client
+        client = await Client.connect(target)
+        self._clients[target] = client
+        return client
+
+    def invalidate(self, target: str) -> None:
+        self._clients.pop(target, None)
+
+    def run(self, coro: Any, *, timeout: float = 15.0) -> Any:
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        return future.result(timeout=timeout)
+
+
+_CLIENTS = _PersistentTemporalClients()
 
 
 @workflow.defn
@@ -46,7 +103,7 @@ class WorkflowExecution:
                 ready_nodes: list[str] = list(plan.get("ready_nodes") or [])
                 if not ready_nodes:
                     return
-                await asyncio.gather(
+                results = await asyncio.gather(
                     *[
                         workflow.execute_activity(
                             "execute_workflow_node",
@@ -56,8 +113,18 @@ class WorkflowExecution:
                             retry_policy=RetryPolicy(maximum_attempts=1),
                         )
                         for nid in ready_nodes
-                    ]
+                    ],
+                    return_exceptions=True,
                 )
+                for res in results:
+                    if isinstance(res, BaseException):
+                        raise res
+            await workflow.execute_activity(
+                "fail_workflow_run",
+                {**ref, "error_message": "Workflow exceeded maximum wave cap (100)"},
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
         except ActivityError as exc:
             detail = str(getattr(exc, "cause", None) or exc)[:800]
             await workflow.execute_activity(
@@ -75,15 +142,20 @@ class TemporalDispatch:
         self.queue = queue
 
     def __call__(self, ref: dict[str, str]) -> None:
-        asyncio.run(asyncio.wait_for(self.start(ref), timeout=15))
+        _CLIENTS.run(asyncio.wait_for(self.start(ref), timeout=15.0), timeout=16.0)
 
     async def start(self, ref: dict[str, str]) -> None:
-        client = await Client.connect(self.target)
         digest = hashlib.sha256(f"{self.queue}/{ref['run']}/{ref['revision']}".encode()).hexdigest()
-        await client.start_workflow(
-            AgentTurn.run, ref, id=f"agent-{digest}", task_queue=self.queue,
-            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-        )
+        try:
+            client = await _CLIENTS.get_client(self.target)
+            await client.start_workflow(
+                AgentTurn.run, ref, id=f"agent-{digest}", task_queue=self.queue,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            )
+        except Exception as exc:
+            if type(exc).__name__ != "WorkflowAlreadyStartedError":
+                _CLIENTS.invalidate(self.target)
+            raise
 
 
 class TemporalWorkflowDispatch:
@@ -92,25 +164,20 @@ class TemporalWorkflowDispatch:
         self.queue = queue
 
     def __call__(self, ref: dict[str, str]) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None and loop.is_running():
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(lambda: asyncio.run(asyncio.wait_for(self.start(ref), timeout=15))).result()
-            return
-        asyncio.run(asyncio.wait_for(self.start(ref), timeout=15))
+        _CLIENTS.run(asyncio.wait_for(self.start(ref), timeout=15.0), timeout=16.0)
 
     async def start(self, ref: dict[str, str]) -> None:
-        client = await Client.connect(self.target)
         digest = hashlib.sha256(f"{self.queue}/wf/{ref['workflow_run_id']}/{ref['revision']}".encode()).hexdigest()
-        await client.start_workflow(
-            WorkflowExecution.run,
-            ref,
-            id=f"wf-{digest}",
-            task_queue=self.queue,
-            id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
-        )
+        try:
+            client = await _CLIENTS.get_client(self.target)
+            await client.start_workflow(
+                WorkflowExecution.run,
+                ref,
+                id=f"wf-{digest}",
+                task_queue=self.queue,
+                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+            )
+        except Exception as exc:
+            if type(exc).__name__ != "WorkflowAlreadyStartedError":
+                _CLIENTS.invalidate(self.target)
+            raise

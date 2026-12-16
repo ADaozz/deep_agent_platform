@@ -239,7 +239,7 @@ export function GroupDrawer({
     <aside
       data-testid="group-drawer"
       aria-label="群组配置与成员"
-      className="flex h-full w-full shrink-0 flex-col border-l border-border bg-background sm:w-[340px]"
+      className="fixed inset-y-0 right-0 z-40 flex h-full w-[min(340px,100vw)] shrink-0 flex-col border-l border-border bg-background shadow-xl lg:static lg:z-auto lg:w-[340px] lg:shadow-none"
     >
       {/* Minimal Header with Top More Menu */}
       <div className="flex items-center justify-between gap-2 border-b border-border/70 px-4 py-3">

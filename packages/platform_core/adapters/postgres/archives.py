@@ -109,22 +109,46 @@ class PostgresArchiveRepository(PostgresRepository):
         if not branch_id and not include_cross_session:
             return []
         rows = self._db.rows(ctx, """
-            SELECT archive_id, tenant_id, principal_id, conversation_id, branch_id,
-                   runtime_thread_id, checkpoint_ref, parent_id, project_id,
-                   source_message_ids, summary_text, constraints, decisions,
-                   raw_message_count, created_at
-            FROM runtime.context_archives
-            WHERE revoked_at IS NULL AND (
-                branch_id=:branch OR (:cross AND (project_id IS NULL OR project_id=ANY(CAST(:projects AS text[]))))
+            SELECT a.archive_id, a.tenant_id, a.principal_id, a.conversation_id, a.branch_id,
+                   a.runtime_thread_id, a.checkpoint_ref, a.parent_id, a.project_id,
+                   a.source_message_ids, a.summary_text, a.constraints, a.decisions,
+                   a.raw_message_count, a.created_at
+            FROM runtime.context_archives a
+            JOIN conversation.conversations c ON c.conversation_id = a.conversation_id
+            WHERE a.revoked_at IS NULL
+              AND c.status != 'deleted'
+              AND (
+                a.branch_id=:branch OR (:cross AND (a.project_id IS NULL OR a.project_id=ANY(CAST(:projects AS text[]))))
             )
-            ORDER BY created_at DESC LIMIT :lim
+            ORDER BY a.created_at DESC LIMIT :lim
         """, branch=branch_id, cross=include_cross_session, projects=list(allowed_project_ids), lim=limit)
         return [_to_archive_entry(row) for row in rows]
 
     def revoke(self, ctx: TenantContext, resource_type: str, resource_id: str) -> int:
-        if not resource_id or resource_type not in {"conversation", "branch", "archive"}:
+        if not resource_id:
             return 0
-        return self._db.execute(ctx, f"""
+        if resource_type in {"conversation", "branch", "archive", "project"}:
+            return self._db.execute(ctx, f"""
+                UPDATE runtime.context_archives SET revoked_at=NOW()
+                WHERE revoked_at IS NULL AND {resource_type}_id=:resource
+            """, resource=resource_id)
+        if resource_type == "file":
+            return self._db.execute(ctx, """
+                UPDATE runtime.context_archives a SET revoked_at=NOW()
+                WHERE a.revoked_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM conversation.message_nodes m
+                      WHERE m.conversation_id = a.conversation_id
+                        AND (
+                            m.attachments::text LIKE :pattern
+                            OR m.file_snapshot::text LIKE :pattern
+                        )
+                  )
+            """, pattern=f"%{resource_id}%")
+        return 0
+
+    def revoke_all_for_principal(self, ctx: TenantContext) -> int:
+        return self._db.execute(ctx, """
             UPDATE runtime.context_archives SET revoked_at=NOW()
-            WHERE revoked_at IS NULL AND {resource_type}_id=:resource
-        """, resource=resource_id)
+            WHERE revoked_at IS NULL AND principal_id=:pid
+        """, pid=ctx.principal_id)

@@ -170,6 +170,7 @@ def delete_conversation(
     container: ContainerDep,
 ) -> Response:
     container.agent_run_service.delete_conversation(ctx, conversation_id)
+    container.memory_service.propagate_revocation(ctx, resource_type="conversation", resource_id=conversation_id)
     return Response(status_code=204)
 
 

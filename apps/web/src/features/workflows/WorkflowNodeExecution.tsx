@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Copy, Download, Eye, Terminal } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, Eye, Paperclip, Terminal } from "lucide-react";
 import { useState } from "react";
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
 import { type AuthSession, type WorkflowNodeRunItem } from "@/lib/api";
@@ -262,6 +262,49 @@ export function NodeExecutionDetailsSection({
               </div>
             )}
           </div>
+
+          {Boolean(selectedRunNode.output_data?.sub_run_id && selectedRunNode.output_data?.sub_workflow_id) && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2">
+              <div className="min-w-0">
+                <div className="truncate font-medium text-foreground">
+                  子工作流：{String(selectedRunNode.output_data.sub_workflow_name || selectedRunNode.output_data.sub_workflow_id)}
+                </div>
+                <div className="font-mono text-[10px] text-muted-foreground">
+                  Run #{String(selectedRunNode.output_data.sub_run_id).slice(-6)} · {String(selectedRunNode.output_data.status || "")}
+                </div>
+              </div>
+              <a
+                href={`/workflows/${encodeURIComponent(String(selectedRunNode.output_data.sub_workflow_id))}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[10.5px] text-indigo-600 hover:bg-muted dark:text-indigo-400"
+              >
+                <ExternalLink className="size-3" /> 查看子流程
+              </a>
+            </div>
+          )}
+
+          {Array.isArray(selectedRunNode.output_data?.attachments) &&
+            (selectedRunNode.output_data.attachments as Array<{ file_id?: string; filename?: string }>).length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] text-muted-foreground">回传附件</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(selectedRunNode.output_data.attachments as Array<{ file_id?: string; filename?: string }>).map((att) =>
+                    att?.file_id ? (
+                      <button
+                        key={att.file_id}
+                        type="button"
+                        onClick={() => onDownloadFile(String(att.file_id))}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border/75 bg-background px-2 py-1 text-[10.5px] text-foreground hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-300"
+                      >
+                        <Paperclip className="size-3 shrink-0" />
+                        <span className="max-w-[160px] truncate">{att.filename || att.file_id}</span>
+                      </button>
+                    ) : null,
+                  )}
+                </div>
+              </div>
+            )}
 
           {(selectedRunNode.artifact_ids.length > 0 || isHtmlArtifact) && (
             <div className="flex flex-wrap items-center gap-3">

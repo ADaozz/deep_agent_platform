@@ -17,6 +17,7 @@ class ConnectorTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
     STDIO = "stdio"
     HTTP_SESSION = "http_session"
+    SMTP = "smtp"
 
 
 class ConnectorAuthType(StrEnum):

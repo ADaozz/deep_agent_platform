@@ -257,12 +257,49 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     fireEvent.click(m2Actions.querySelector('button[aria-label="表情回应"]')!);
     expect(screen.getByTestId("group-emoji-picker")).toBeInTheDocument();
 
-    fireEvent.click(m2Actions.querySelector('button[aria-label="引用回复"]')!);
-    expect(screen.getByTestId("group-composer-reply-preview")).toHaveTextContent("架构师");
+    const replyBtn = m2Actions.querySelector('button[aria-label="引用回复"]')!;
+    expect(replyBtn.querySelector("svg path")?.getAttribute("d")).toContain("M5.33334 5.66669");
+    fireEvent.click(replyBtn);
 
-    // Clicking quote block inside m2 highlights original message m1
-    fireEvent.click(screen.getByTestId("group-quote-m2"));
+    // Minimal single-line reply context renders INSIDE composer top (no external card, no @mention auto-injected)
+    const composer = screen.getByTestId("group-pill-composer");
+    const replyPreview = screen.getByTestId("group-composer-reply-preview");
+    expect(composer.contains(replyPreview)).toBe(true);
+    expect(screen.getByTestId("group-composer-reply-author")).toHaveTextContent("架构师");
+    expect(screen.getByRole("textbox")).toHaveValue("");
+
+    // Clicking composer reply summary jumps to and spotlights target bubble m2 (not full row)
+    fireEvent.click(screen.getByTestId("group-composer-reply-jump"));
+    expect(screen.getByTestId("group-bubble-m2")).toHaveAttribute("data-spotlight", "true");
+    expect(screen.getByTestId("group-msg-m2")).not.toHaveClass("bg-sky-500/10");
+
+    // Clicking × cancels reply context with zero residual container
+    fireEvent.click(screen.getByRole("button", { name: "取消引用回复" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("group-composer-reply-preview")).not.toBeInTheDocument();
+    });
+
+    // Discord-style quote renders ABOVE (outside) the bubble with curved connector, unified 16px UserAvatar, author & truncated excerpt
+    const quoteBtn = screen.getByTestId("group-quote-m2");
+    const m2Bubble = screen.getByTestId("group-bubble-m2");
+    expect(m2Bubble.contains(quoteBtn)).toBe(false);
+    expect(quoteBtn).toHaveClass("bg-transparent", "border-0", "shadow-none", "text-[12px]");
+    expect(screen.getByTestId("group-quote-connector-m2")).toBeInTheDocument();
+    expect(screen.getByTestId("group-quote-avatar-m2")).toHaveClass("size-4");
+    expect(screen.getByTestId("group-quote-avatar-m2").querySelector('[data-user-avatar="self"]')).toBeInTheDocument();
+    expect(screen.getByTestId("group-quote-author-m2")).toHaveTextContent("Alice");
+    expect(screen.getByTestId("group-quote-excerpt-m2")).toHaveClass("truncate");
+
+    // Clicking quote triggers bubble-only spotlight and rapid second click toggles keyframe class to reset cleanly
+    fireEvent.click(quoteBtn);
+    const m1Bubble = screen.getByTestId("group-bubble-m1");
     expect(screen.getByTestId("group-msg-m1")).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByTestId("group-msg-m1")).not.toHaveClass("bg-sky-500/10", "ring-2");
+    expect(m1Bubble).toHaveAttribute("data-spotlight", "true");
+    const firstClass = m1Bubble.className.includes("dap-msg-spotlight-a") ? "dap-msg-spotlight-a" : "dap-msg-spotlight-b";
+    fireEvent.click(quoteBtn);
+    const secondClass = m1Bubble.className.includes("dap-msg-spotlight-a") ? "dap-msg-spotlight-a" : "dap-msg-spotlight-b";
+    expect(secondClass).not.toBe(firstClass);
 
     // Self bubble uses sky blue with white text, and @Mention opens inline info popover
     expect(screen.getByTestId("group-bubble-m1")).toHaveClass("bg-[#129bf2]", "text-white");
@@ -817,5 +854,102 @@ describe("Group chat lifecycle", () => {
     await screen.findByText("暂时无法发送");
     expect(reads.posts).toBe(1);
     expect(input).toHaveValue("检查中文输入");
+  });
+
+  it("renders Discord-style right-aligned reply quote above self bubble and jumps to Agent target", async () => {
+    const replyMessages: GroupMessageItem[] = [
+      MESSAGES[1],
+      {
+        ...MESSAGES[0],
+        node_id: "m_self_reply",
+        reply_to_node_id: "m2",
+        content: "收到，我会按建议推进。",
+        created_at: "2026-06-01T10:02:00Z",
+      },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/groups/grp_1")) return new Response(JSON.stringify(DETAIL), { status: 200 });
+      if (url.includes("/groups/grp_1/messages")) return new Response(JSON.stringify(replyMessages), { status: 200 });
+      if (url.includes("/groups/grp_1/tasks")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/models")) return new Response(JSON.stringify([]), { status: 200 });
+      return new Response("{}", { status: 200 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const selfQuote = await screen.findByTestId("group-quote-m_self_reply");
+    const selfBubble = screen.getByTestId("group-bubble-m_self_reply");
+    expect(selfBubble.contains(selfQuote)).toBe(false);
+    expect(selfQuote).toHaveAttribute("data-reply-align", "right");
+    expect(selfQuote).toHaveAttribute("data-reply-target", "m2");
+    expect(screen.getByTestId("group-quote-author-m_self_reply")).toHaveTextContent("架构师");
+    expect(screen.getByTestId("group-quote-avatar-m_self_reply").querySelector("svg")).toBeInTheDocument();
+
+    fireEvent.click(selfQuote);
+    expect(screen.getByTestId("group-msg-m2")).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByTestId("group-bubble-m2")).toHaveAttribute("data-spotlight", "true");
+  });
+
+  it("strips Markdown syntax cleanly in composer reply summary and skips scrolling when target bubble is already visible", async () => {
+    const mdMessages: GroupMessageItem[] = [
+      {
+        ...MESSAGES[1],
+        node_id: "m_md",
+        content: "### 方案总结\n- **协作推进**：查看 [架构文档](https://example.com) 与 `group_service.py`",
+      },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/groups/grp_1")) return new Response(JSON.stringify(DETAIL), { status: 200 });
+      if (url.includes("/groups/grp_1/messages")) return new Response(JSON.stringify(mdMessages), { status: 200 });
+      if (url.includes("/groups/grp_1/tasks")) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.includes("/models")) return new Response(JSON.stringify([]), { status: 200 });
+      return new Response("{}", { status: 200 });
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupChatView
+          session={SESSION}
+          groupId="grp_1"
+          onOpenDrawer={vi.fn()}
+          onSelectCitation={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const actions = await screen.findByTestId("group-msg-actions-m_md");
+    fireEvent.click(actions.querySelector('button[aria-label="引用回复"]')!);
+
+    const excerpt = await screen.findByTestId("group-composer-reply-excerpt");
+    expect(excerpt.textContent).toBe("方案总结 协作推进：查看 架构文档 与 group_service.py");
+
+    // Simulate target bubble already fully visible inside the scroll container's safe band -> no scrollIntoView call
+    const scroller = screen.getByLabelText("群组消息");
+    const bubble = screen.getByTestId("group-bubble-m_md");
+    const scrollSpy = vi.fn();
+    bubble.scrollIntoView = scrollSpy;
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0, bottom: 800, left: 0, right: 1000, width: 1000, height: 800, x: 0, y: 0, toJSON: () => ({}),
+    });
+    vi.spyOn(bubble, "getBoundingClientRect").mockReturnValue({
+      top: 300, bottom: 380, left: 100, right: 500, width: 400, height: 80, x: 100, y: 300, toJSON: () => ({}),
+    });
+
+    fireEvent.click(screen.getByTestId("group-composer-reply-jump"));
+    expect(scrollSpy).not.toHaveBeenCalled();
+    expect(bubble).toHaveAttribute("data-spotlight", "true");
   });
 });

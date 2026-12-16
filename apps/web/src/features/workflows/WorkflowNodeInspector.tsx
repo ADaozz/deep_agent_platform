@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, GitMerge, Plus, Repeat, RotateCcw, Trash2, X } from "lucide-react";
+import { AlertTriangle, Plus, Repeat, RotateCcw, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { type WorkflowNodeRunItem } from "@/lib/api";
@@ -8,7 +8,6 @@ import { nodeTypeIcon } from "./WorkflowCard";
 import { fieldClass, MappingFields, Section, smallButton } from "./WorkflowFields";
 import {
   formatNodeMetricSummary,
-  groupInputs,
   nodeLabels,
   NODE_ICON_TONES,
   type WorkflowGraph,
@@ -226,36 +225,6 @@ export function WorkflowNodeInspector(props: InspectorProps) {
               <span className="text-amber-900/85 dark:text-amber-200/85">
                 {errorIssues.map((i) => i.fieldLabel || i.message).join("、")}
               </span>
-            </div>
-          )}
-
-          {/* Convergence helper when >= 2 upstream branches merge into this node */}
-          {incomingSources.length >= 2 && spec.type !== "merge" && (
-            <div
-              data-testid="workflow-convergence-panel"
-              className="space-y-2 rounded-xl border border-border/75 bg-muted/35 p-2.5"
-            >
-              <div className="text-[11px] text-foreground/85">
-                已汇合 {incomingSources.length} 条上游分支：
-                <span className="font-medium">{incomingSources.map((s) => s.title || s.id).join("、")}</span>
-              </div>
-              <p className="text-[10.5px] leading-relaxed text-muted-foreground">
-                可在下方直接插入任意汇入分支变量，或先按来源分组汇总。
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  const id = `merge_${Math.random().toString(36).slice(2, 6)}`;
-                  const next = groupInputs(dsl, spec.id, id);
-                  if (next !== dsl) {
-                    onCommitDsl(next);
-                    onSelectNode(id);
-                  }
-                }}
-                className={`${smallButton} border border-border bg-background text-foreground`}
-              >
-                <GitMerge className="size-3.5" /> 按来源分组汇总
-              </button>
             </div>
           )}
 
@@ -484,7 +453,7 @@ export function WorkflowNodeInspector(props: InspectorProps) {
                     />
                   </Section>
                 )}
-                {(spec.type === "llm" || spec.type === "tool" || spec.type === "code") && (
+                {(spec.type === "llm" || spec.type === "tool" || spec.type === "code" || spec.type === "subworkflow") && (
                   <Section title="异常失败策略">
                     <SelectMenu
                       ariaLabel="异常失败策略"

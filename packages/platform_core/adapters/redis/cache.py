@@ -7,7 +7,14 @@ import redis
 
 class RedisCacheAdapter:
     def __init__(self, redis_url: str) -> None:
-        self._client = redis.Redis.from_url(redis_url, decode_responses=True)
+        self._client = redis.Redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_timeout=5.0,
+            socket_connect_timeout=3.0,
+            retry_on_timeout=True,
+            health_check_interval=30,
+        )
 
     def set_value(self, key: str, value: str, *, ttl_seconds: int = 300) -> None:
         self._client.set(name=key, value=value, ex=ttl_seconds)

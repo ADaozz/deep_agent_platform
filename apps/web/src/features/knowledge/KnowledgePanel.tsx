@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { cn } from "cn";
 import { BookOpen, FolderOpen, MessageSquare, X } from "lucide-react";
 import { useState } from "react";
 
@@ -11,16 +12,56 @@ import { Input } from "@/components/ui/input";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { type AuthSession, type KnowledgeSpace, knowledgeApi } from "@/lib/api";
 
+const KNOWLEDGE_UPLOAD_ACCEPT = [
+  ".docx",
+  ".xlsx",
+  ".xlsm",
+  ".pptx",
+  ".pdf",
+  ".md",
+  ".markdown",
+  ".txt",
+  ".rst",
+  ".csv",
+  ".tsv",
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".log",
+  ".sql",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".bmp",
+  ".tif",
+  ".tiff",
+  ".gif",
+  ".svg",
+].join(",");
+
 export function KnowledgePanel({
   session,
   refresh,
   version,
   onAskInChat,
+  className,
 }: {
   version: string;
   session: AuthSession;
   refresh: () => void;
   onAskInChat?: (space: KnowledgeSpace | null) => void;
+  className?: string;
 }) {
   const api = knowledgeApi(session);
   const modal = useModalHost();
@@ -50,9 +91,11 @@ export function KnowledgePanel({
   });
   const pending = busy.isPending;
   const activeSpaceObj = spaces.data?.find((s) => s.space_id === space) ?? null;
+  const unindexedDocs =
+    documents.data?.filter((d) => !d.indexed && d.state !== "pending" && d.state !== "ready") ?? [];
 
   return (
-    <div className="mb-5 space-y-3 rounded-2xl border p-3 text-sm">
+    <div className={cn("mb-5 space-y-3 rounded-2xl border border-border/70 bg-background/70 p-3 text-sm", className)}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <SelectMenu
@@ -96,7 +139,7 @@ export function KnowledgePanel({
                   type="file"
                   className="sr-only"
                   disabled={pending}
-                  accept=".docx,.xlsx,.pdf,.md,.txt,.pptx"
+                  accept={KNOWLEDGE_UPLOAD_ACCEPT}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     e.target.value = "";
@@ -172,34 +215,36 @@ export function KnowledgePanel({
         </div>
       )}
 
-      {documents.data
-        ?.filter((d) => !d.indexed && d.state !== "pending")
-        .map((d) => (
-          <div key={d.file_id} className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="truncate">{d.filename}</span>
-            {d.state === "parsing" ? (
-              <span className="shrink-0">正在解析...</span>
-            ) : d.state === "unsupported" ? (
-              <span className="shrink-0">暂不支持此格式</span>
-            ) : (
-              <>
-                <span className="shrink-0">{d.state === "interrupted" ? "处理已中断" : "解析失败"}</span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={pending}
-                  onClick={() =>
-                    busy.mutate(async () => {
-                      await api.retry(space, d.file_id);
-                    })
-                  }
-                >
-                  重试
-                </Button>
-              </>
-            )}
-          </div>
-        ))}
+      {unindexedDocs.length > 0 && (
+        <div className="dap-subtle-scroll max-h-24 space-y-1.5 overflow-y-auto">
+          {unindexedDocs.map((d) => (
+            <div key={d.file_id} className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="truncate">{d.filename}</span>
+              {d.state === "parsing" ? (
+                <span className="shrink-0">正在解析...</span>
+              ) : d.state === "unsupported" ? (
+                <span className="shrink-0">暂不支持此格式</span>
+              ) : (
+                <>
+                  <span className="shrink-0">{d.state === "interrupted" ? "处理已中断" : "解析失败"}</span>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={pending}
+                    onClick={() =>
+                      busy.mutate(async () => {
+                        await api.retry(space, d.file_id);
+                      })
+                    }
+                  >
+                    重试
+                  </Button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {(busy.isError || spaces.isError || documents.isError) && (
         <p role="alert" className="text-destructive">

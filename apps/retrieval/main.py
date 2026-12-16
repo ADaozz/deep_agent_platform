@@ -63,7 +63,7 @@ def rank(batch: Batch):
         )
         suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         texts = [prefix + t + suffix for t in batch.texts]
-        inputs = tok(texts, padding=True, return_tensors="pt").to(device)
+        inputs = tok(texts, padding=True, truncation=True, max_length=2048, return_tensors="pt").to(device)
         if device == "cpu":
             inputs["inputs_embeds"] = model.get_input_embeddings()(inputs.pop("input_ids")).float()
         states = model(**inputs, use_cache=False).last_hidden_state[:, -1].float()

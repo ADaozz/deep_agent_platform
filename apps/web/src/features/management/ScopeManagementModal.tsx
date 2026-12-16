@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 
-import type { ModalComponentProps } from "@/components/modal/ModalHost";
+import { type ModalComponentProps, useOptionalModalHost } from "@/components/modal/ModalHost";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { ConnectorsPanel } from "@/features/capabilities/ConnectorsPanel";
@@ -504,6 +504,7 @@ export function ScopeManagementModal({
     }
   };
 
+  const modal = useOptionalModalHost();
   const activeTabLabel = tabs.find((t) => t.id === tab)?.label ?? "概览";
   const ScopeIcon =
     scopeType === "organization" ? Building2 : scopeType === "project" ? FolderKanban : UserRound;
@@ -512,10 +513,10 @@ export function ScopeManagementModal({
     <div
       data-testid="scope-management-modal"
       data-scope-type={scopeType}
-      className="flex h-[min(78dvh,640px)] min-w-0 w-full gap-5"
+      className="flex h-[min(78dvh,640px)] min-w-0 w-full flex-col gap-4 md:flex-row md:gap-5"
     >
-      {/* Clean Left Navigation Rail with integrated Scope Switcher */}
-      <aside className="flex w-48 shrink-0 flex-col gap-3 border-r border-border/60 pr-3.5">
+      {/* Clean Left Navigation Rail (collapses to compact horizontal tabs on mobile) */}
+      <aside className="flex shrink-0 flex-col gap-2.5 border-b border-border/60 pb-2.5 md:w-48 md:gap-3 md:border-r md:border-b-0 md:pr-3.5 md:pb-0">
         <div className="space-y-2">
           <SelectMenu
             ariaLabel="切换管理作用域"
@@ -540,7 +541,7 @@ export function ScopeManagementModal({
         <nav
           role="tablist"
           aria-label="作用域管理导航"
-          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto text-xs"
+          className="flex min-h-0 gap-1 overflow-x-auto text-xs md:flex-1 md:flex-col md:gap-0.5 md:overflow-x-hidden md:overflow-y-auto"
         >
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
@@ -554,7 +555,7 @@ export function ScopeManagementModal({
                 setFeedback(null);
               }}
               className={cn(
-                "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium transition-colors",
+                "flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left font-medium transition-colors md:w-full",
                 tab === id
                   ? "bg-foreground/[0.08] text-foreground"
                   : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
@@ -775,7 +776,7 @@ export function ScopeManagementModal({
                 data-testid="scope-danger-zone"
                 className="rounded-xl border border-destructive/30 bg-destructive/[0.04] p-4 space-y-3"
               >
-                <div className="text-sm font-medium text-destructive">高风险管理（仅 Owner 可操作）</div>
+                <div className="text-sm font-medium text-destructive">危险操作</div>
 
                 {canTransferOwnership && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -799,6 +800,15 @@ export function ScopeManagementModal({
                       type="button"
                       disabled={busy || !transferTarget}
                       onClick={async () => {
+                        if (modal) {
+                          const ok = await modal.confirm({
+                            title: "转移所有权",
+                            description: "转移后你将降为管理员，新 Owner 将拥有完全管理与删除权限。",
+                            action: "确认转移",
+                            destructive: true,
+                          });
+                          if (!ok) return;
+                        }
                         setBusy(true);
                         setFeedback(null);
                         try {
@@ -811,7 +821,7 @@ export function ScopeManagementModal({
                           }
                           setTransferTarget("");
                           onDataChanged?.();
-                          setFeedback("所有权已转移，原 Owner 已自动保留为 Admin");
+                          setFeedback("所有权已转移");
                         } catch (err) {
                           setFeedback(err instanceof Error ? err.message : "转移所有权失败");
                         } finally {
@@ -826,16 +836,28 @@ export function ScopeManagementModal({
                 )}
 
                 {canDeleteScope && (
-                  <div className="flex items-center justify-between gap-2 border-t border-destructive/20 pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-destructive/20 pt-2.5">
                     <span className="text-xs text-muted-foreground">
                       {scopeType === "organization"
-                        ? "永久删除当前组织空间及其全部关联资源（不可撤销）"
-                        : "永久删除当前项目及其专属配置（不可撤销）"}
+                        ? "删除当前组织及其全部关联资源"
+                        : "删除当前项目及其专属配置"}
                     </span>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={async () => {
+                        if (modal) {
+                          const ok = await modal.confirm({
+                            title: scopeType === "organization" ? "删除组织" : "删除项目",
+                            description:
+                              scopeType === "organization"
+                                ? "此操作不可撤销，组织内全部项目、资源和会话将被永久删除。"
+                                : "此操作不可撤销，项目内专属配置与关联会话将被永久删除。",
+                            action: scopeType === "organization" ? "永久删除组织" : "永久删除项目",
+                            destructive: true,
+                          });
+                          if (!ok) return;
+                        }
                         setBusy(true);
                         setFeedback(null);
                         try {
@@ -982,7 +1004,7 @@ export function ScopeManagementModal({
                 return (
                   <div
                     key={m.principal_id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <UserAvatar
@@ -1050,6 +1072,15 @@ export function ScopeManagementModal({
                           disabled={busy}
                           aria-label={`移除成员 ${display}`}
                           onClick={async () => {
+                            if (modal) {
+                              const ok = await modal.confirm({
+                                title: "移除成员",
+                                description: `确定移除「${display}」？移除后该成员将立即失去访问权限。`,
+                                action: "确认移除",
+                                destructive: true,
+                              });
+                              if (!ok) return;
+                            }
                             setBusy(true);
                             setFeedback(null);
                             try {

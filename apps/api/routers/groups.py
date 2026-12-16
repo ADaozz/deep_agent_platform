@@ -110,6 +110,7 @@ class PostGroupMessageBody(BaseModel):
     reply_to_node_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list)
     trigger_agents: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class DelegateGroupBody(BaseModel):

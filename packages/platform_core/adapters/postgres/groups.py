@@ -482,6 +482,42 @@ class PostgresGroupRepository(PostgresRepository):
             """), {"group_id": task.group_id, "principal": ctx.principal_id}).scalar_one_or_none()
             if limit is None:
                 raise RunConflictError("Group unavailable")
+            if task.parent_task_id:
+                parent_status = conn.execute(
+                    text("SELECT status FROM collab.group_tasks WHERE group_id=:group_id AND task_id=:pid"),
+                    {"group_id": task.group_id, "pid": task.parent_task_id},
+                ).scalar_one_or_none()
+                if parent_status is None or parent_status == "CANCELLED":
+                    raise RunConflictError("Parent task was cancelled")
+            # Cap total tasks spawned under a single root trigger to prevent 6^depth delegation fan-out storms.
+            root_budget = max(12, int(limit) * 4)
+            if task.parent_task_id or task.trigger_message_id:
+                root_count = conn.execute(text("""
+                    WITH RECURSIVE chain AS (
+                        SELECT task_id, parent_task_id, trigger_message_id FROM collab.group_tasks
+                        WHERE group_id=:group_id AND task_id=:parent_task_id
+                        UNION
+                        SELECT t.task_id, t.parent_task_id, t.trigger_message_id FROM collab.group_tasks t
+                        JOIN chain c ON t.task_id=c.parent_task_id WHERE t.group_id=:group_id
+                    ),
+                    root_msg AS (
+                        SELECT COALESCE(
+                            (SELECT trigger_message_id FROM chain WHERE trigger_message_id IS NOT NULL LIMIT 1),
+                            :trigger_message_id
+                        ) AS mid
+                    ),
+                    tree AS (
+                        SELECT t.task_id FROM collab.group_tasks t, root_msg r
+                        WHERE t.group_id=:group_id AND r.mid IS NOT NULL AND t.trigger_message_id=r.mid
+                        UNION
+                        SELECT child.task_id FROM collab.group_tasks child
+                        JOIN tree tr ON child.parent_task_id=tr.task_id
+                        WHERE child.group_id=:group_id
+                    )
+                    SELECT count(*) FROM tree
+                """), params).scalar_one()
+                if root_count >= root_budget:
+                    raise RunConflictError(f"Group delegation budget exceeded ({root_count}/{root_budget})")
             active = conn.execute(text("""
                 WITH RECURSIVE ancestors AS (
                     SELECT task_id, parent_task_id FROM collab.group_tasks
@@ -547,7 +583,7 @@ class PostgresGroupRepository(PostgresRepository):
             params["err"] = error_message
         where_clause = "WHERE task_id = :tkid"
         if if_not_cancelled:
-            where_clause += " AND status != 'CANCELLED'"
+            where_clause += " AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(f"UPDATE collab.group_tasks SET {', '.join(sets)} {where_clause} RETURNING *"),
@@ -570,6 +606,37 @@ class PostgresGroupRepository(PostgresRepository):
                 {"tkid": task_id},
             ).mappings().first()
             return _to_task(row) if row else None
+
+    def reconcile_orphaned_tasks(self, ctx: TenantContext, *, stale_after_seconds: int = 900) -> int:
+        """Fail RUNNING group tasks whose linked runtime.runs already terminated or vanished past staleness threshold."""
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text(
+                    """
+                    UPDATE collab.group_tasks t
+                       SET status = 'FAILED',
+                           error_message = COALESCE(t.error_message, 'Worker interrupted before task completed'),
+                           updated_at = NOW()
+                     WHERE t.status = 'RUNNING'
+                       AND (
+                           (
+                               t.run_id IS NOT NULL
+                               AND EXISTS (
+                                   SELECT 1 FROM runtime.runs r
+                                   WHERE r.run_id = t.run_id
+                                     AND r.status IN ('FAILED', 'CANCELLED', 'CLEANUP_PENDING')
+                               )
+                           )
+                           OR (
+                               t.run_id IS NULL
+                               AND t.updated_at < NOW() - make_interval(secs => :secs)
+                           )
+                       )
+                    """
+                ),
+                {"secs": max(60, int(stale_after_seconds))},
+            )
+            return int(res.rowcount or 0)
 
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]:
         items, _ = self.list_tasks_page(ctx, group_id, limit=limit, offset=0)

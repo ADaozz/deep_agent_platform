@@ -19,6 +19,8 @@ class QuotaService:
         self._audits = audits
 
     def get_policy(self, ctx: TenantContext, principal_id: str | None = None) -> Any:
+        if principal_id and principal_id != ctx.principal_id and not ctx.is_org_admin_or_owner:
+            raise AuthorizationError("Viewing another user's quota requires org_owner or org_admin")
         return self._repo.get_effective_policy(ctx, principal_id=principal_id)
 
     def get_usage(self, ctx: TenantContext) -> Any:
@@ -40,7 +42,10 @@ class QuotaService:
     ) -> Any:
         if not ctx.is_org_admin_or_owner:
             raise AuthorizationError("Updating tenant or user quotas requires org_owner or org_admin")
-        current = self._repo.get_effective_policy(ctx, principal_id=principal_id)
+        if hasattr(self._repo, "get_exact_policy"):
+            current = self._repo.get_exact_policy(ctx, principal_id=principal_id)
+        else:
+            current = self._repo.get_effective_policy(ctx, principal_id=principal_id)
         updated = type(current)(
             tenant_id=ctx.tenant_id,
             principal_id=principal_id,
@@ -75,8 +80,11 @@ class QuotaService:
         return saved
 
     def enforce(self, ctx: TenantContext, resource: str, *, additional_bytes: int = 0) -> None:
-        policy = self._repo.get_effective_policy(ctx)
-        usage = self._repo.get_usage(ctx)
+        if hasattr(self._repo, "read_locked_policy_and_usage"):
+            policy, usage = self._repo.read_locked_policy_and_usage(ctx, resource)
+        else:
+            policy = self._repo.get_effective_policy(ctx)
+            usage = self._repo.get_usage(ctx)
         if resource == "active_runs" and usage.active_runs >= policy.max_active_runs:
             raise QuotaExceededError(f"Active runs quota exceeded ({usage.active_runs}/{policy.max_active_runs})")
         if resource == "workflow_concurrency" and usage.workflow_concurrency >= policy.max_workflow_concurrency:

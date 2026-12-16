@@ -11,6 +11,7 @@ import {
 import { cn } from "@/lib/utils";
 
 const SIZE_CLASSES = {
+  "2xs": "size-4 text-[8px] leading-none",
   xs: "size-6 text-[10px]",
   sm: "size-7 text-[11px]",
   md: "size-8 text-xs",

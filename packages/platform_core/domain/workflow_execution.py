@@ -17,6 +17,7 @@ from packages.platform_core.domain.workflows import (
     WorkflowProgress,
     WorkflowRunRecord,
     apply_state_reducer,
+    evaluate_safe_condition,
     resolve_context_path,
     resolve_templates,
 )
@@ -151,14 +152,26 @@ class WavePlanner:
         counts = dict(outputs.get("_loop_counts") or {})
         signatures = dict(outputs.get("_loop_signatures") or {})
         count = counts.get(key, 0)
+        needs_ctx = bool(edge.stagnation_key or (edge.loop_condition and edge.loop_condition.strip()))
+        ctx = node_context(self.progress.run, list(self.nodes.values()), self.dsl, source.attempt) if needs_ctx else None
+        handled[key] = source.attempt
+        outputs["_loop_handled"] = handled
+        if edge.loop_condition and edge.loop_condition.strip() and ctx is not None:
+            cond_expr = edge.loop_condition.strip()
+            cond_met = evaluate_safe_condition(cond_expr, ctx)
+            if not cond_met:
+                state = _state(self.progress.run, self.dsl)
+                state["loop_stopped_reason"] = "condition_unmet"
+                self.progress.update(outputs={**outputs, "_state": state})
+                logs = list(source.output_data.get("_logs") or [])
+                logs.append(node_log("info", "循环继续条件未满足，正常结束循环", detail=cond_expr, ts=now))
+                self.progress.change_node(edge.source, output_data={**source.output_data, "_logs": logs[-40:]})
+                return False
         signature = ""
-        if edge.stagnation_key:
-            ctx = node_context(self.progress.run, list(self.nodes.values()), self.dsl, source.attempt)
+        if edge.stagnation_key and ctx is not None:
             value = resolve_context_path(edge.stagnation_key, ctx)
             if value is not None and value != "":
                 signature = json.dumps(value, sort_keys=True, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
-        handled[key] = source.attempt
-        outputs["_loop_handled"] = handled
         limit = edge.max_iterations if self.loop_limit is None else min(edge.max_iterations, self.loop_limit)
         stagnant = bool(signature and signatures.get(key) == signature)
         if stagnant or count >= limit:

@@ -125,8 +125,8 @@ def preview_library_file(file_id: str, ctx: TenantCtxDep, container: ContainerDe
 def preview_library_spreadsheet(file_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     """Return original spreadsheet sheets & cell rows for native Excel preview with exact row highlighting."""
     with container.file_service.open_version(ctx, file_id) as (meta, stream):
-        if Path(meta.filename).suffix.lower() != ".xlsx":
-            raise HTTPException(status_code=415, detail="Spreadsheet preview requires .xlsx")
+        if Path(meta.filename).suffix.lower() not in {".xlsx", ".xlsm"}:
+            raise HTTPException(status_code=415, detail="Spreadsheet preview requires .xlsx or .xlsm")
         sheets = container.spreadsheet_preview(stream)
     return {"file_id": meta.file_id, "filename": meta.filename, "sheets": sheets}
 

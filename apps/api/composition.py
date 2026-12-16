@@ -128,13 +128,27 @@ class PlatformContainer:
     group_service: GroupService
     skill_builder_service: SkillBuilderService
     quota_service: QuotaService
+    dispatch: Callable[[dict[str, str]], None]
+    groups: PostgresGroupRepository
+    retrieval_client: QwenRetrieval | None = None
 
     def close(self) -> None:
-        self.event_bus.close()
-        self.vault.close()
-        self.redis.close()
-        self.checkpoint_pool.close()
-        self.db.dispose()
+        closers: list[Callable[[], Any]] = [
+            self.event_bus.close,
+            self.vault.close,
+            self.redis.close,
+            self.checkpoint_pool.close,
+            self.db.dispose,
+        ]
+        if self.retrieval_client is not None:
+            closers.insert(0, self.retrieval_client.close)
+        for fn in closers:
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - isolate cleanup failures so all pools/sockets release
+                import logging
+
+                logging.getLogger(__name__).debug("container.close_ignored: %s", exc)
 
 
 def build_container(
@@ -148,7 +162,9 @@ def build_container(
     checkpoint_pool = ConnectionPool(
         conninfo=cfg.pg_checkpoint_url,
         min_size=1,
-        max_size=10,
+        max_size=20,
+        timeout=15.0,
+        check=ConnectionPool.check_connection,
         open=True,
         kwargs={"autocommit": True, "prepare_threshold": 0},
     )
@@ -216,6 +232,7 @@ def build_container(
             toolchain_mounts = (BindMount(source=venv_path, destination="/opt/dap-venv"),)
             sandbox_env = {"PATH": "/opt/dap-venv/bin:/usr/local/bin:/usr/bin:/bin"}
 
+    quota_service = QuotaService(repo=PostgresQuotaRepository(db), audits=audits)
     policy_service = PolicyService(repo=PostgresPolicyRepository(db), projects=projects, audits=audits)
     tenancy = TenancyService(
         tenants=tenants,
@@ -228,6 +245,7 @@ def build_container(
     file_service = LibraryFileService(
         files=files, storage=s3_adapter, tenancy=tenancy, workspace=WorkspaceFiles(), audits=audits,
         upload_limit_mib=cfg.upload_limit_mib,
+        quota_check=quota_service.enforce,
     )
     artifact_service = ArtifactService(
         artifacts=artifacts,
@@ -256,7 +274,10 @@ def build_container(
     retrieval_client = QwenRetrieval(cfg.retrieval_port)
     qa = HybridQA(index,retrieval_client,factory,cfg.knowledge_model_id,
                   cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
-    knowledge = KnowledgeService(index, file_service, documents.parse_document, documents.FORMATS, qa, tenancy=tenancy)
+    knowledge = KnowledgeService(
+        index, file_service, documents.parse_document, documents.FORMATS, qa,
+        tenancy=tenancy, quota_check=quota_service.enforce,
+    )
     memory_repo = PostgresMemoryRepository(db)
     memory_service = MemoryService(
         archives=PostgresArchiveRepository(db),
@@ -296,6 +317,7 @@ def build_container(
         checkpointer=_make_checkpointer, leases=_make_lease_provider,
         archives=lambda ctx, pid, notify: PostgresArchiveSink(db, ctx, project_id=pid, on_archive_written=notify),
     )
+    agent_dispatch = TemporalDispatch(cfg.temporal_target, cfg.agent_queue)
     agent_run_service = AgentRunService(
         runtime=runtime,
         knowledge=knowledge,
@@ -306,7 +328,7 @@ def build_container(
         project_space_resolver=knowledge.bound_project_space_ids,
         web_search_api_key_resolver=lambda _ctx: cfg.resolved_deepseek_api_key() or None,
         web_search_trust_env=cfg.web_search_trust_env,
-        dispatch=TemporalDispatch(cfg.temporal_target, cfg.agent_queue),
+        dispatch=agent_dispatch,
         vault=vault_adapter,
         tenancy=tenancy,
         conversations=conversations,
@@ -320,6 +342,7 @@ def build_container(
         builtin_skills=builtin_skills,
         branch_convergences=PostgresBranchConvergenceRepository(db),
         policy_service=policy_service,
+        quota_check=quota_service.enforce,
     )
 
     workflow_service = WorkflowService(
@@ -334,14 +357,15 @@ def build_container(
         connector_service=connector_service,
         resolve_context=identity.worker_context,
         dispatch_workflow=TemporalWorkflowDispatch(cfg.temporal_target, cfg.agent_queue),
+        quota_service=quota_service,
         policy_service=policy_service,
         resource_links=resource_link_service,
     )
     agent_run_service.set_workflow_service(workflow_service)
 
-    quota_service = QuotaService(repo=PostgresQuotaRepository(db), audits=audits)
+    groups_repo = PostgresGroupRepository(db)
     group_service = GroupService(
-        repo=PostgresGroupRepository(db),
+        repo=groups_repo,
         tenancy=tenancy,
         agent_runs=agent_run_service,
         turn=GroupTurnExecutor(
@@ -399,4 +423,7 @@ def build_container(
         group_service=group_service,
         skill_builder_service=skill_builder_service,
         quota_service=quota_service,
+        dispatch=agent_dispatch,
+        groups=groups_repo,
+        retrieval_client=retrieval_client,
     )

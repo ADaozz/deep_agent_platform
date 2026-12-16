@@ -11,9 +11,23 @@ export type WorkflowNodeType =
   | "parallel"
   | "merge"
   | "human_review"
+  | "subworkflow"
   | "output";
 
 export type WorkflowEdgeKind = "normal" | "loop_back";
+
+export interface WorkflowHumanNotifyChannel {
+  id?: string;
+  channel_type: "connector" | "webhook";
+  label?: string;
+  connector_id?: string | null;
+  tool_name?: string | null;
+  tool_args?: Record<string, unknown>;
+  webhook_url?: string | null;
+  recipients?: string[];
+  title_template?: string;
+  message_template?: string;
+}
 
 export interface WorkflowOutputFieldSpec {
   type?: "string" | "number" | "boolean" | "array" | "object";
@@ -80,6 +94,15 @@ export interface WorkflowNodeSpec {
   reviewer_roles?: string[];
   allow_agent_review?: boolean;
   allow_skip?: boolean;
+  notify_platform?: boolean;
+  notify_channels?: WorkflowHumanNotifyChannel[];
+  review_attachment_sources?: string[];
+  allow_response_attachments?: boolean;
+  require_reason_on_reject?: boolean;
+  on_reject?: "cancel" | "continue";
+  subworkflow_id?: string | null;
+  subworkflow_version_id?: string | null;
+  subworkflow_name?: string;
   artifact_type?: string | null;
   artifact_filename?: string | null;
   input_mapping?: Record<string, string>;
@@ -114,6 +137,7 @@ export interface WorkflowEdgeSpec {
   edge_kind?: WorkflowEdgeKind;
   max_iterations?: number;
   stagnation_key?: string | null;
+  loop_condition?: string | null;
 }
 
 export interface WorkflowDSL {
@@ -324,7 +348,15 @@ export function workflowsApi(session: AuthSession) {
     respondReview: (
       workflowRunId: string,
       nodeId: string,
-      body: { approved: boolean; action?: "submit" | "approve" | "reject" | "skip"; comment?: string; values?: Record<string, unknown>; execute_inline?: boolean },
+      body: {
+        approved: boolean;
+        action?: "submit" | "approve" | "reject" | "skip";
+        comment?: string;
+        reason?: string;
+        attachment_file_ids?: string[];
+        values?: Record<string, unknown>;
+        execute_inline?: boolean;
+      },
     ) =>
       http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/nodes/${segment(nodeId)}/respond`, body),
     resumeRun: (workflowRunId: string, body: { retry_node_id?: string | null; replay_downstream?: boolean; execute_inline?: boolean } = {}) =>

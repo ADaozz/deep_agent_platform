@@ -76,7 +76,11 @@ def snapshot_lock_path(snapshot_dir: Path) -> Path:
 
 def acquire_snapshot_lock(snapshot_dir: Path) -> BufferedRandom:
     lock_file = snapshot_lock_path(snapshot_dir).open("w+b")
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        lock_file.close()
+        raise
     return lock_file
 
 

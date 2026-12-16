@@ -1,13 +1,15 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { AtSign, Bot, Check, Copy, Ellipsis, Paperclip, Reply, SmilePlus, Users, X } from "lucide-react";
+import { AtSign, Bot, Check, Copy, Ellipsis, Paperclip, SmilePlus, Users, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
 import { messageAttachments, MessageMedia } from "@/components/chat/MediaAttachment";
 import type { CitationRef } from "@/components/citation/types";
 import { VoiceNoteGroup } from "@/components/ui/voice-note";
+import { UserAvatar } from "@/components/ui/user-avatar";
 import { type AgentAvatarTone, getAgentAvatarTone } from "@/features/groups/agentAvatar";
+import { GroupReplyQuote, ReplyActionIcon } from "@/features/groups/GroupReplyQuote";
 import {
   type AuthSession,
   type GroupDetailResponse,
@@ -136,11 +138,6 @@ function formatDividerTime(iso: string): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function initials(name: string): string {
-  const clean = (name || "?").trim();
-  return clean.slice(0, 2).toUpperCase();
-}
-
 export function singleLineExcerpt(text: string, maxLen = 90): string {
   const collapsed = (text || "").replace(/\s+/g, " ").trim();
   if (!collapsed) return "（附件消息）";
@@ -159,6 +156,7 @@ interface TimelineProps {
   msgRefs: React.RefObject<Map<string, HTMLDivElement>>;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   highlightedNodeId: string | null;
+  highlightSeq?: number;
   onOpenDrawer: () => void;
   onReply: (msg: GroupMessageItem) => void;
   onMention: (name: string) => void;
@@ -169,7 +167,7 @@ interface TimelineProps {
 
 export const GroupTimeline = React.memo(function GroupTimeline({
   session, groupId, detail, queryKey, messages, messagesLoading, agentToneMap, isOneOnOne,
-  msgRefs, scrollContainerRef, highlightedNodeId, onReply, onMention, onSelectCitation,
+  msgRefs, scrollContainerRef, highlightedNodeId, highlightSeq = 0, onReply, onMention, onSelectCitation,
   handleJumpToMessage, setError, onOpenDrawer,
 }: TimelineProps) {
   const queryClient = useQueryClient();
@@ -415,13 +413,11 @@ export const GroupTimeline = React.memo(function GroupTimeline({
               data-testid={`group-msg-${msg.node_id}`}
               data-sender-grouped={sameSenderRecent ? "true" : "false"}
               data-highlighted={isHighlighted ? "true" : "false"}
-              className={`group/gmsg flex rounded-2xl transition-shadow ${
+              className={`group/gmsg flex ${
                 isOneOnOne ? "gap-0" : "gap-2"
               } ${
                 isSelf ? "justify-end" : "justify-start"
-              } ${sameSenderRecent ? "mt-0.5" : "mt-3.5"} ${
-                isHighlighted ? "bg-sky-500/10 ring-2 ring-sky-500/50" : ""
-              }`}
+              } ${sameSenderRecent ? "mt-0.5" : "mt-3.5"}`}
             >
               {!isSelf && !isOneOnOne && (
                 <div className="w-[26px] shrink-0 pt-0.5" data-testid={`group-msg-avatar-col-${msg.node_id}`}>
@@ -433,18 +429,20 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                       data-group-floating-popover
                       aria-label={`查看 ${msg.sender_name} 成员信息`}
                       onClick={() => handleInspectSender(msg)}
-                      className={`flex size-[26px] cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${memberTone.avatarClass}`}
+                      className={`flex size-[26px] cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                        isAgent ? memberTone.avatarClass : ""
+                      }`}
                     >
                       {isAgent ? (
                         <Bot className="size-3.5" />
-                      ) : msg.sender_avatar ? (
-                        <img
-                          src={msg.sender_avatar}
-                          alt={msg.sender_name}
-                          className="size-full rounded-full object-cover"
-                        />
                       ) : (
-                        <span>{initials(msg.sender_name)}</span>
+                        <UserAvatar
+                          name={msg.sender_name}
+                          principalId={msg.sender_id}
+                          currentUserPrincipalId={session.principalId}
+                          imageOverride={msg.sender_avatar || undefined}
+                          className="size-[26px] text-[10px]"
+                        />
                       )}
                     </button>
                   )}
@@ -477,6 +475,17 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                       {formatShortTime(msg.created_at)}
                     </time>
                   </div>
+                )}
+                {quoted && (
+                  <GroupReplyQuote
+                    messageId={msg.node_id}
+                    quoted={quoted}
+                    align={isSelf ? "right" : "left"}
+                    currentUserPrincipalId={session.principalId}
+                    hasTopReactions={reactions.length > 0}
+                    tone={getAgentAvatarTone(quoted.sender_id || quoted.sender_name, agentToneMap)}
+                    onJump={handleJumpToMessage}
+                  />
                 )}
                 <div className="relative max-w-full">
                   {reactions.length > 0 && (
@@ -608,7 +617,7 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                       onClick={() => { closeActions(); onReply(msg); }}
                       className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                     >
-                      <Reply className="size-4" strokeWidth={1.6} />
+                      <ReplyActionIcon className="size-[15px]" />
                     </button>
 
                     {/* Permission-differentiated trailing action:
@@ -738,8 +747,13 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                       !isAgent &&
                       hasMedia &&
                       !hasText &&
-                      otherAttachments.length === 0 &&
-                      !quoted;
+                      otherAttachments.length === 0;
+
+                    const spotlightClass = isHighlighted
+                      ? highlightSeq % 2 === 0
+                        ? "dap-msg-spotlight-a"
+                        : "dap-msg-spotlight-b"
+                      : "";
 
                     if (isPureMedia) {
                       return (
@@ -747,11 +761,13 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                           data-testid={`group-bubble-${msg.node_id}`}
                           data-voice-bubble={audioAttachments.length > 0 ? "true" : undefined}
                           data-media-bubble="true"
+                          data-bubble-tone={isSelf ? "self" : "other"}
+                          data-spotlight={isHighlighted ? "true" : "false"}
                           onClick={(e) => {
                             if ((e.target as HTMLElement).closest("button, a, video, [role='slider']")) return;
                             setActiveActionNodeId((cur) => (cur === msg.node_id ? null : msg.node_id));
                           }}
-                          className={`flex flex-col gap-1.5 ${isSelf ? "items-end" : "items-start"}`}
+                          className={`flex flex-col gap-1.5 rounded-[20px] ${isSelf ? "items-end" : "items-start"} ${spotlightClass}`}
                         >
                           <MessageMedia session={session} media={media} accent={isSelf ? "#129bf2" : undefined} />
                         </div>
@@ -761,6 +777,8 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                     return (
                       <div
                         data-testid={`group-bubble-${msg.node_id}`}
+                        data-bubble-tone={isSelf ? "self" : "other"}
+                        data-spotlight={isHighlighted ? "true" : "false"}
                         onClick={(e) => {
                           if ((e.target as HTMLElement).closest("button, a, video, [role='slider']")) return;
                           setActiveActionNodeId((cur) => (cur === msg.node_id ? null : msg.node_id));
@@ -769,32 +787,8 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                           isSelf
                             ? "bg-[#129bf2] text-white dark:bg-[#0ea5e9] dark:text-white"
                             : "bg-[#f6f6f7] text-neutral-900 dark:bg-[#2c2c2e] dark:text-neutral-100"
-                        }`}
+                        } ${spotlightClass}`}
                       >
-                        {quoted && (
-                          <button
-                            type="button"
-                            data-testid={`group-quote-${msg.node_id}`}
-                            onClick={() => handleJumpToMessage(quoted.node_id)}
-                            className={`mb-2 flex w-full max-w-full cursor-pointer flex-col items-start rounded-xl border-l-2 px-2.5 py-1 text-left transition-colors ${
-                              isSelf
-                                ? "border-white/70 bg-white/15 text-white/90 hover:bg-white/25"
-                                : "border-neutral-400/70 bg-black/[0.04] text-muted-foreground hover:bg-black/[0.07] dark:border-neutral-500/70 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
-                            }`}
-                          >
-                            <span
-                              className={`truncate text-[10px] font-medium ${
-                                isSelf ? "text-white" : "text-foreground/80"
-                              }`}
-                            >
-                              {quoted.sender_name}
-                            </span>
-                            <span className="line-clamp-1 w-full text-[11px] opacity-85">
-                              {singleLineExcerpt(quoted.content, 72)}
-                            </span>
-                          </button>
-                        )}
-
                         {hasMedia && (
                           <div className={hasText ? "mb-2 flex flex-col gap-1.5" : "flex flex-col gap-1.5"}>
                             <MessageMedia session={session} media={media} compact accent={isSelf ? "#129bf2" : undefined} />

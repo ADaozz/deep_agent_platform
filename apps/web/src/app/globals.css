@@ -2,7 +2,6 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @custom-variant dark (&:where(.dark, .dark *));
-@source "../../node_modules/streamdown/dist/*.js";
 
 @theme {
   --font-runde: "SF Pro Rounded", ui-rounded, "Nunito", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -51,6 +50,14 @@
   --wf-canvas-dot-highlight: rgba(0, 0, 0, 0.78);
   --wf-floating-panel-bg: rgba(244, 245, 248, 0.72);
   --wf-floating-panel-border: rgba(0, 0, 0, 0.09);
+  --wf-edge-flow-idle: rgba(99, 102, 241, 0.58);
+  --scrollbar-thumb-idle: 0;
+  --scrollbar-thumb-active: 0.18;
+  --scrollbar-thumb-hover: 0.36;
+  --scrollbar-thumb-pressed: 0.50;
+  --msg-spotlight-brightness: 1.04;
+  --msg-spotlight-glow: 0 0 0 2px color-mix(in srgb, var(--foreground) 12%, transparent), 0 4px 18px -4px color-mix(in srgb, var(--foreground) 14%, transparent);
+  --msg-spotlight-self-glow: 0 0 0 2px rgba(18, 155, 242, 0.28), 0 4px 18px -4px rgba(18, 155, 242, 0.26);
 }
 
 .dark {
@@ -93,15 +100,14 @@
   --wf-canvas-dot-highlight: rgba(255, 255, 255, 0.80);
   --wf-floating-panel-bg: rgba(24, 25, 28, 0.68);
   --wf-floating-panel-border: rgba(255, 255, 255, 0.11);
-}
-
-html,
-body {
-  height: 100%;
-  margin: 0;
-  background: var(--background);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  -webkit-font-smoothing: antialiased;
+  --wf-edge-flow-idle: rgba(129, 140, 248, 0.72);
+  --scrollbar-thumb-idle: 0;
+  --scrollbar-thumb-active: 0.22;
+  --scrollbar-thumb-hover: 0.40;
+  --scrollbar-thumb-pressed: 0.54;
+  --msg-spotlight-brightness: 1.14;
+  --msg-spotlight-glow: 0 0 0 1.5px rgba(255, 255, 255, 0.16), 0 0 20px -2px rgba(255, 255, 255, 0.12);
+  --msg-spotlight-self-glow: 0 0 0 1.5px rgba(56, 189, 248, 0.36), 0 0 20px -2px rgba(56, 189, 248, 0.24);
 }
 
 
@@ -127,6 +133,60 @@ body {
   100% {
     transform: scale(1);
     opacity: 1;
+  }
+}
+
+/* Message Spotlight: 150ms fade-in (9.68%) -> 600ms hold (48.39%) -> 800ms fade-out (100%) = 1550ms total.
+ * Two identical keyframes allow rapid repeated clicks to reset cleanly without forced reflow or remounting. */
+@keyframes dap-msg-spotlight-a {
+  0% {
+    filter: brightness(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  9.68%,
+  48.39% {
+    filter: brightness(var(--msg-spotlight-brightness));
+    box-shadow: var(--_spotlight-shadow, var(--msg-spotlight-glow));
+  }
+  100% {
+    filter: brightness(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes dap-msg-spotlight-b {
+  0% {
+    filter: brightness(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  9.68%,
+  48.39% {
+    filter: brightness(var(--msg-spotlight-brightness));
+    box-shadow: var(--_spotlight-shadow, var(--msg-spotlight-glow));
+  }
+  100% {
+    filter: brightness(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.dap-msg-spotlight-a {
+  animation: dap-msg-spotlight-a 1550ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.dap-msg-spotlight-b {
+  animation: dap-msg-spotlight-b 1550ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+[data-bubble-tone="self"] {
+  --_spotlight-shadow: var(--msg-spotlight-self-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dap-msg-spotlight-a,
+  .dap-msg-spotlight-b {
+    animation: none;
+    box-shadow: var(--_spotlight-shadow, var(--msg-spotlight-glow));
   }
 }
 
@@ -205,6 +265,12 @@ body {
   * {
     @apply border-border outline-ring/50;
   }
+  html,
+  body {
+    height: 100%;
+    margin: 0;
+    -webkit-font-smoothing: antialiased;
+  }
   body {
     @apply bg-background text-foreground;
   }
@@ -280,14 +346,6 @@ body {
 }
 
 /* Smooth directional flow animation along workflow node edges (period = 40px) */
-:root {
-  --wf-edge-flow-idle: rgba(99, 102, 241, 0.58);
-}
-
-.dark {
-  --wf-edge-flow-idle: rgba(129, 140, 248, 0.72);
-}
-
 @keyframes wf-edge-flow-dash {
   from {
     stroke-dashoffset: 40;
@@ -323,5 +381,99 @@ body {
   .wf-edge-flow-overlay {
     animation: none;
     opacity: 0.35;
+  }
+}
+
+/* Global macOS-style Minimal Overlay Scrollbar:
+ * - 6px thin pill thumb, transparent track, zero stepper arrows or borders
+ * - Auto-fades when idle & unhovered (180ms smooth @property transition)
+ * - Brightens on container hover/scroll and intensifies on direct thumb hover
+ * - Uses theme --foreground token for light & dark harmony, zero layout shift */
+@property --dap-sb-alpha {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@layer base {
+  * {
+    --dap-sb-alpha: var(--scrollbar-thumb-idle);
+    scrollbar-gutter: auto;
+  }
+
+  :is(
+    html,
+    body,
+    textarea,
+    pre,
+    .dap-subtle-scroll,
+    [class*="overflow-y-auto"],
+    [class*="overflow-auto"],
+    [class*="overflow-x-auto"],
+    [class*="overflow-scroll"]
+  ) {
+    transition: --dap-sb-alpha 180ms ease;
+  }
+
+  *:hover,
+  *[data-scrolling="true"] {
+    --dap-sb-alpha: var(--scrollbar-thumb-active);
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-track-piece,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+    border: 0;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    border: 0;
+    border-radius: 9999px;
+    background-color: color-mix(in srgb, var(--foreground) calc(var(--dap-sb-alpha) * 100%), transparent);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in srgb, var(--foreground) calc(var(--scrollbar-thumb-hover) * 100%), transparent);
+  }
+
+  *::-webkit-scrollbar-thumb:active {
+    background-color: color-mix(in srgb, var(--foreground) calc(var(--scrollbar-thumb-pressed) * 100%), transparent);
+  }
+}
+
+.scrollbar-none::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  *:hover,
+  *[data-scrolling="true"] {
+    scrollbar-color: color-mix(in srgb, var(--foreground) calc(var(--scrollbar-thumb-active) * 100%), transparent) transparent;
+  }
+
+  .scrollbar-none,
+  .no-scrollbar {
+    scrollbar-width: none;
   }
 }

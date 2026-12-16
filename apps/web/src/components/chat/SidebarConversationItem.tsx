@@ -312,7 +312,7 @@ export function SidebarConversationItem({
                 ? "w-6 opacity-80 text-foreground/80"
                 : showActions
                   ? "w-6 opacity-100"
-                  : "w-0 overflow-hidden opacity-0 group-hover/chat-row:w-6 group-hover/chat-row:opacity-100 group-focus-within/chat-row:w-6 group-focus-within/chat-row:opacity-100"
+                  : "w-0 overflow-hidden opacity-0 group-hover/chat-row:w-6 group-hover/chat-row:opacity-100 group-focus-within/chat-row:w-6 group-focus-within/chat-row:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
             }`}
           >
             <Pin className={`size-3.5 ${isPinned ? "fill-current" : ""}`} />
@@ -337,7 +337,7 @@ export function SidebarConversationItem({
             className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-all hover:bg-neutral-300/60 hover:text-foreground dark:hover:bg-neutral-700/70 ${
               showActions
                 ? "w-6 opacity-100 text-foreground"
-                : "w-0 overflow-hidden opacity-0 group-hover/chat-row:w-6 group-hover/chat-row:opacity-100 group-focus-within/chat-row:w-6 group-focus-within/chat-row:opacity-100"
+                : "w-0 overflow-hidden opacity-0 group-hover/chat-row:w-6 group-hover/chat-row:opacity-100 group-focus-within/chat-row:w-6 group-focus-within/chat-row:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
             }`}
           >
             <MoreHorizontal className="size-3.5" />

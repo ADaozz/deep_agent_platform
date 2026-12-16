@@ -176,6 +176,7 @@ export function startRun(
     model_id?: string;
     permission_mode?: string;
     reasoning_effort?: string;
+    idempotency_key?: string;
   },
 ): Promise<RunItem> {
   return apiClient(session).post(`/branches/${segment(branchId)}/runs`, body);
@@ -186,8 +187,10 @@ export function sendRunCommand(
   runId: string,
   command_type: string,
   payload: Record<string, unknown> = {},
+  idempotencyKey?: string,
 ): Promise<{ command_id: string; status: string }> {
-  const idempotency_key = `${command_type}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const idempotency_key =
+    idempotencyKey ?? `${command_type}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return apiClient(session).post(`/runs/${segment(runId)}/commands`, { command_type, idempotency_key, payload });
 }
 

@@ -90,6 +90,7 @@ export type PromptBoxProps = Omit<React.ComponentProps<'div'>, 'onSubmit' | 'chi
     voiceAction?: React.ReactNode
     plusAction?: React.ReactNode
     disabled?: boolean
+    allowEmpty?: boolean
     inputRef?: React.Ref<HTMLTextAreaElement>
     inputProps?: Omit<React.ComponentProps<'textarea'>, 'ref' | 'value' | 'defaultValue' | 'onChange' | 'disabled' | 'rows'>
 }
@@ -114,6 +115,7 @@ function PromptBox({
     voiceAction,
     plusAction,
     disabled = false,
+    allowEmpty = false,
     inputRef,
     inputProps,
     className,
@@ -128,7 +130,7 @@ function PromptBox({
     const [inner, setInner] = useState(defaultValue)
     const value = valueProp ?? inner
     const streaming = status === 'streaming'
-    const canSend = !disabled && !streaming && value.trim().length > 0
+    const canSend = !disabled && !streaming && (value.trim().length > 0 || allowEmpty)
 
     const rootRef = useRef<HTMLDivElement>(null)
     const fieldRef = useRef<HTMLDivElement>(null)
@@ -486,7 +488,7 @@ function PromptBox({
                         }}
                         style={{ ...inputProps?.style, height: LINE }}
                         className={cn(
-                            'relative block w-full resize-none break-words bg-transparent text-base sm:text-[15px] leading-6 outline-none [scrollbar-width:thin] disabled:cursor-not-allowed',
+                            'relative block w-full resize-none break-words bg-transparent text-base sm:text-[15px] leading-6 outline-none disabled:cursor-not-allowed',
                             inputProps?.className,
                         )}
                     />

@@ -110,11 +110,12 @@ export function WorkflowDetailView({
     return () => onFocusChange?.(false);
   }, [mode, onFocusChange]);
   const narrow = width > 0 && width < 700;
+  const tightCanvas = width > 0 && width < 760;
   const isFocusMode = mode === "canvas";
   const showCanvas = mode !== "chat";
-  const floatingPanelWidth = width > 0 ? Math.min(400, Math.max(280, Math.min(360, width - 24))) : 360;
-  const leftOverlayInset = showCanvas && floatingChatOpen ? floatingPanelWidth + 24 : 0;
-  const topLeftInset = showCanvas ? (floatingChatOpen ? floatingPanelWidth + 24 : 64) : 0;
+  const floatingPanelWidth = width > 0 ? Math.min(400, Math.max(260, Math.min(360, width - 24))) : 360;
+  const leftOverlayInset = showCanvas && floatingChatOpen && !tightCanvas ? floatingPanelWidth + 24 : 0;
+  const topLeftInset = showCanvas ? (floatingChatOpen ? (tightCanvas ? 12 : floatingPanelWidth + 24) : 64) : 0;
   const [promptInput, setPromptInput] = useState("");
   const [wfAttachments, setWfAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);

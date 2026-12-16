@@ -128,12 +128,17 @@ class HybridQA:
     def retrieve(self, ctx, space, question):
         missing = self.index.missing(ctx, space, self.generation, limit=17)
         if len(missing) > 16:
-            # Immediate lookup while the versioned semantic projection is catching up.
+            # Keep cold queries fast & non-blocking when many chunks await background embedding.
             candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
             if not candidates:
                 return []
             return self._rerank(question, candidates)
-        self._project(ctx, missing)
+        if missing:
+            try:
+                self._project(ctx, missing)
+            except Exception:  # noqa: BLE001 - read-only viewers lack search_index INSERT; fall back gracefully
+                candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
+                return self._rerank(question, candidates) if candidates else []
         vector = self.inference.embed([question], query=True)[0]
         channels = self.index.hybrid(ctx, space, self.generation, vector, frequencies(question))
         hits = fuse(*channels)[:16]
@@ -143,7 +148,19 @@ class HybridQA:
 
     def _rerank(self, question, hits):
         scores = self.inference.rank(question, [f"{h['filename']} {h['location']}\n{h['text']}" for h in hits])
-        return [h for _, h in sorted(zip(scores, hits, strict=True), key=lambda p: -p[0])[:10]]
+        ranked = [h for _, h in sorted(zip(scores, hits, strict=True), key=lambda p: -p[0])]
+        # Preserve cross-document diversity: cap any single file to 4 top slots first, then backfill up to 10.
+        per_file: dict[str, int] = {}
+        primary: list[dict] = []
+        overflow: list[dict] = []
+        for h in ranked:
+            fid = str(h.get("file_id") or "")
+            if fid and per_file.get(fid, 0) >= 4:
+                overflow.append(h)
+            else:
+                per_file[fid] = per_file.get(fid, 0) + 1
+                primary.append(h)
+        return (primary + overflow)[:10]
 
     def _authorize(self, ctx, space, hits):
         ctx = self.resolve_context(ctx.principal_id, ctx.tenant_id)

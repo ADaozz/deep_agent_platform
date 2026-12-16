@@ -13,12 +13,17 @@ const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|mkv|avi|ogv)$/i;
 const AUDIO_EXT_RE = /\.(webm|ogg|mp3|m4a|wav|aac|opus)$/i;
 
+export function isImageFile(filename: string, contentType?: string | null): boolean {
+  const type = contentType?.toLowerCase() ?? "";
+  return type.startsWith("image/") || IMAGE_EXT_RE.test(filename);
+}
+
 export function messageAttachments(attachments: MessageAttachment[]) {
   const images: MessageAttachment[] = [], videos: MessageAttachment[] = [];
   const audio: MessageAttachment[] = [], files: MessageAttachment[] = [];
   for (const item of attachments) {
     const type = item.content_type?.toLowerCase() ?? "";
-    if (type.startsWith("image/") || IMAGE_EXT_RE.test(item.filename)) images.push(item);
+    if (isImageFile(item.filename, item.content_type)) images.push(item);
     else if (type.startsWith("video/") || VIDEO_EXT_RE.test(item.filename)) videos.push(item);
     else if (type.startsWith("audio/") || AUDIO_EXT_RE.test(item.filename)) audio.push(item);
     else files.push(item);
@@ -40,9 +45,10 @@ export function MessageMedia({ session, media, compact, accent }: {
   </>;
 }
 
-function useAuthorizedMediaUrl(session: AuthSession, fileId: string) {
+export function useAuthorizedMediaUrl(session: AuthSession | null, fileId: string, enabled = true) {
   const [result, setResult] = useState<{ session: AuthSession; fileId: string; url: string | null }>();
   useEffect(() => {
+    if (!enabled || !session || !fileId) return;
     const ctrl = new AbortController();
     let url: string | null = null;
     fetchAuthorizedBlob(session, `/api/v1/files/${segment(fileId)}/content`, ctrl.signal)
@@ -58,9 +64,9 @@ function useAuthorizedMediaUrl(session: AuthSession, fileId: string) {
       ctrl.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [session, fileId]);
+  }, [session, fileId, enabled]);
 
-  const url = result?.session === session && result.fileId === fileId ? result.url : undefined;
+  const url = enabled && session && result?.session === session && result.fileId === fileId ? result.url : undefined;
   return { url, failed: url === null };
 }
 

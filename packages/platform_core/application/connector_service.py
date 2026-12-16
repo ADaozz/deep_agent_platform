@@ -12,25 +12,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import math
 import os
 import re
 import secrets
 import shutil
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from agent.mcp.adapter import LoadedServer, SyncAsyncBridge, _http_client, _load, close_client
+from agent.mcp.adapter import LoadedServer, SyncAsyncBridge, _load, close_client
 from agent.mcp.config import MCPServerConfig
 from agent.mcp.contracts import external_tool_name, valid_server_name
 from agent.redaction import SecretRef
 
+from packages.platform_core.adapters.email.smtp_client import send_smtp_email, verify_smtp_connection
 from packages.platform_core.application.audit import audit
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
@@ -49,7 +51,7 @@ from packages.platform_core.domain.connectors import (
 )
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
-from packages.platform_core.domain.network_policy import validate_outbound_http_url
+from packages.platform_core.domain.network_policy import validate_outbound_http_url, validate_outbound_smtp_url
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
@@ -72,11 +74,48 @@ def _safe_httpx_client(*, timeout: float = 15.0) -> httpx.Client:
         event_hooks={"request": [_check_request]},
     )
 
+
+def _safe_mcp_http_client(**kwargs: Any) -> httpx.AsyncClient:
+    """Egress-guarded AsyncClient factory for MCP StreamableHttpTransport (no redirects + SSRF hook)."""
+
+    async def _check_async_request(request: httpx.Request) -> None:
+        validate_outbound_http_url(
+            str(request.url),
+            purpose="MCP outbound HTTP request",
+            allow_query=True,
+            require_resolution=True,
+        )
+
+    client_kwargs = dict(kwargs)
+    client_kwargs["follow_redirects"] = False
+    client_kwargs.setdefault("trust_env", False)
+    existing_hooks = dict(client_kwargs.get("event_hooks") or {})
+    req_hooks = list(existing_hooks.get("request") or [])
+    req_hooks.insert(0, _check_async_request)
+    existing_hooks["request"] = req_hooks
+    client_kwargs["event_hooks"] = existing_hooks
+    return httpx.AsyncClient(**client_kwargs)
+
+
+def _parse_expires_in(raw: Any) -> datetime | None:
+    """Parse OAuth `expires_in` (seconds as positive int/float/numeric string) safely into UTC expiry."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(secs) or secs <= 0:
+        return None
+    return datetime.now(UTC) + timedelta(seconds=int(secs))
+
+
 logger = logging.getLogger(__name__)
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _URL_SECRET_RE = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
+_OAUTH_STATE_RE = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _OAUTH_STATE_TTL = timedelta(minutes=10)
 
 
@@ -145,6 +184,16 @@ class ConnectorService:
         self._allow_stdio_exec = allow_stdio_exec
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
+        self._refresh_locks_guard = threading.Lock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
+
+    def _connection_refresh_lock(self, connection_id: str) -> threading.Lock:
+        with self._refresh_locks_guard:
+            lock = self._refresh_locks.get(connection_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[connection_id] = lock
+            return lock
 
     def set_browser_session_service(self, browser_session_service: Any) -> None:
         self._browser_session_service = browser_session_service
@@ -236,6 +285,8 @@ class ConnectorService:
             parsed = urlparse(clean_url)
             if _URL_SECRET_RE.search(parsed.query or ""):
                 raise ValueError("Do not embed secrets in endpoint_url query parameters; bind a credential instead")
+        elif transport is ConnectorTransport.SMTP:
+            clean_url = validate_outbound_smtp_url(endpoint_url or "", purpose="SMTP endpoint_url")
         else:
             clean_cmd = (stdio_command or "").strip()
             if not clean_cmd or any(c in clean_cmd for c in "\r\n;&|`$"):
@@ -585,6 +636,8 @@ class ConnectorService:
         clean_state = (state or "").strip()
         if not clean_state:
             raise AuthorizationError("OAuth state parameter is required")
+        if not _OAUTH_STATE_RE.fullmatch(clean_state):
+            raise AuthorizationError("Invalid or mismatched OAuth state")
         clean_redirect = validate_outbound_http_url(redirect_uri, purpose="OAuth redirect_uri", allow_query=False)
         state_path = f"platform/oauth_states/{ctx.tenant_id}/{ctx.principal_id}/{clean_state}"
         saved = self._vault_port.get_secret(state_path)
@@ -596,15 +649,16 @@ class ConnectorService:
             raise AuthorizationError("Invalid or mismatched OAuth state")
         created_raw = saved.get("created_at")
         self._vault_port.delete_secret(state_path)
-        if isinstance(created_raw, str):
-            try:
-                created_at = datetime.fromisoformat(created_raw)
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=UTC)
-                if datetime.now(UTC) - created_at > _OAUTH_STATE_TTL:
-                    raise AuthorizationError("OAuth state has expired; restart authorization")
-            except ValueError as exc:
-                raise AuthorizationError("Corrupt OAuth state timestamp") from exc
+        if not isinstance(created_raw, str) or not created_raw.strip():
+            raise AuthorizationError("Corrupt OAuth state timestamp")
+        try:
+            created_at = datetime.fromisoformat(created_raw)
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=UTC)
+            if datetime.now(UTC) - created_at > _OAUTH_STATE_TTL:
+                raise AuthorizationError("OAuth state has expired; restart authorization")
+        except ValueError as exc:
+            raise AuthorizationError("Corrupt OAuth state timestamp") from exc
 
         token_url = validate_outbound_http_url(
             str(defn.oauth_config["token_url"]), purpose="OAuth token_url", allow_query=False
@@ -630,12 +684,7 @@ class ConnectorService:
         access_token = str(tok.get("access_token") or "").strip()
         if not access_token:
             raise AuthorizationError("OAuth token endpoint did not return access_token")
-        expires_in = tok.get("expires_in")
-        expires_at = (
-            datetime.now(UTC) + timedelta(seconds=int(expires_in))
-            if isinstance(expires_in, (int, float))
-            else None
-        )
+        expires_at = _parse_expires_in(tok.get("expires_in"))
         scopes = tuple(str(tok.get("scope") or "").split())
         secret_body: dict[str, Any] = {
             "access_token": access_token,
@@ -692,70 +741,74 @@ class ConnectorService:
         if exp > now + timedelta(seconds=30):
             return secret
 
-        refresh_token = str(secret.get("refresh_token") or "").strip()
-        token_url = str(defn.oauth_config.get("token_url") or "").strip()
-        if not refresh_token or not token_url or not conn.credential_id:
-            self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
-            raise AuthorizationError("OAuth token expired and cannot be refreshed; reconnect required")
+        with self._connection_refresh_lock(conn.connection_id):
+            latest_conn = self._repo.get_connection(ctx, conn.connection_id)
+            if latest_conn is not None and latest_conn.token_expires_at is not None:
+                latest_exp = latest_conn.token_expires_at
+                if latest_exp.tzinfo is None:
+                    latest_exp = latest_exp.replace(tzinfo=UTC)
+                if latest_exp > datetime.now(UTC) + timedelta(seconds=30) and latest_conn.credential_id:
+                    return self._vault_service.resolve_for_runtime_use(ctx, latest_conn.credential_id)
 
-        payload: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": str(defn.oauth_config.get("client_id") or ""),
-        }
-        client_secret = self._resolve_oauth_client_secret(ctx, defn)
-        if client_secret:
-            payload["client_secret"] = client_secret
+            refresh_token = str(secret.get("refresh_token") or "").strip()
+            token_url = str(defn.oauth_config.get("token_url") or "").strip()
+            if not refresh_token or not token_url or not conn.credential_id:
+                self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+                raise AuthorizationError("OAuth token expired and cannot be refreshed; reconnect required")
 
-        try:
-            safe_token_url = validate_outbound_http_url(token_url, purpose="OAuth token_url", allow_query=False)
-            with _safe_httpx_client(timeout=15.0) as http_client:
-                resp = http_client.post(safe_token_url, data=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"HTTP {resp.status_code}")
-            tok = resp.json()
-            new_access = str(tok.get("access_token") or "").strip()
-            if not new_access:
-                raise RuntimeError("Missing access_token in refresh response")
-        except Exception as exc:
-            self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+            payload: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": str(defn.oauth_config.get("client_id") or ""),
+            }
+            client_secret = self._resolve_oauth_client_secret(ctx, defn)
+            if client_secret:
+                payload["client_secret"] = client_secret
+
+            try:
+                safe_token_url = validate_outbound_http_url(token_url, purpose="OAuth token_url", allow_query=False)
+                with _safe_httpx_client(timeout=15.0) as http_client:
+                    resp = http_client.post(safe_token_url, data=payload)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                tok = resp.json()
+                new_access = str(tok.get("access_token") or "").strip()
+                if not new_access:
+                    raise RuntimeError("Missing access_token in refresh response")
+            except Exception as exc:
+                self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+                audit(
+                    self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
+                    metadata={"error": str(exc)[:160]},
+                    outcome=AuditOutcome.DENY,
+                )
+                raise AuthorizationError("OAuth token refresh failed; reconnect required") from exc
+
+            new_exp = _parse_expires_in(tok.get("expires_in"))
+            rotated_secret = {
+                **secret,
+                "access_token": new_access,
+                "refresh_token": str(tok.get("refresh_token") or refresh_token),
+                "token_type": str(tok.get("token_type") or secret.get("token_type") or "Bearer"),
+            }
+            if new_exp is not None:
+                rotated_secret["expires_at"] = new_exp.isoformat()
+            self._vault_service.rotate_credential(
+                ctx,
+                conn.credential_id,
+                secret_payload={k: str(v) for k, v in rotated_secret.items()},
+            )
+            self._repo.update_connection_status(
+                ctx,
+                conn.connection_id,
+                status=ConnectionStatus.ACTIVE,
+                token_expires_at=new_exp,
+            )
             audit(
                 self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
-                metadata={"error": str(exc)[:160]},
-                outcome=AuditOutcome.DENY,
+                metadata={"installation_id": conn.installation_id},
             )
-            raise AuthorizationError("OAuth token refresh failed; reconnect required") from exc
-
-        expires_in = tok.get("expires_in")
-        new_exp = (
-            datetime.now(UTC) + timedelta(seconds=int(expires_in))
-            if isinstance(expires_in, (int, float))
-            else None
-        )
-        rotated_secret = {
-            **secret,
-            "access_token": new_access,
-            "refresh_token": str(tok.get("refresh_token") or refresh_token),
-            "token_type": str(tok.get("token_type") or secret.get("token_type") or "Bearer"),
-        }
-        if new_exp is not None:
-            rotated_secret["expires_at"] = new_exp.isoformat()
-        self._vault_service.rotate_credential(
-            ctx,
-            conn.credential_id,
-            secret_payload={k: str(v) for k, v in rotated_secret.items()},
-        )
-        self._repo.update_connection_status(
-            ctx,
-            conn.connection_id,
-            status=ConnectionStatus.ACTIVE,
-            token_expires_at=new_exp,
-        )
-        audit(
-            self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
-            metadata={"installation_id": conn.installation_id},
-        )
-        return rotated_secret
+            return rotated_secret
 
     # ------------------------------------------------------------------
     # 4. Grants
@@ -1075,7 +1128,7 @@ class ConnectorService:
             safe_endpoint,
             headers=headers or None,
             auth=auth,
-            httpx_client_factory=partial(_http_client, trust_env=False, http_proxy_mode="inherit"),
+            httpx_client_factory=_safe_mcp_http_client,
         )
         return server_cfg, transport
 
@@ -1191,6 +1244,42 @@ class ConnectorService:
                 "tools": discovered,
             }
 
+        if defn.transport is ConnectorTransport.SMTP:
+            secret, _secret_refs = self._resolve_secret_material(ctx, auth_ctx)
+            username, password = self._extract_smtp_credentials(secret, auth_ctx)
+            discovered = [
+                {
+                    "name": external_tool_name(defn.slug, "send_email"),
+                    "remote_name": "send_email",
+                    "description": f"通过 {defn.display_name} ({username or defn.endpoint_url}) 发送邮件通知或审批提醒",
+                }
+            ]
+            try:
+                probe = verify_smtp_connection(defn.endpoint_url or "", username=username, password=password)
+            except AuthorizationError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc).replace(password, "***")[:240] if password else str(exc)[:240]
+                self._repo.record_test_result(ctx, installation_id, status="error", error=err, cached_tools=discovered)
+                return {"ok": False, "installation_id": installation_id, "error": err, "tools": discovered}
+            self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
+            if auth_ctx.connection is not None:
+                self._repo.update_connection_status(
+                    ctx, auth_ctx.connection.connection_id, status=ConnectionStatus.ACTIVE, touch_used=True
+                )
+            audit(
+                self._audits, ctx, "connector.test", "connector_installation", installation_id,
+                metadata={"tool_count": len(discovered), "transport": "smtp"},
+            )
+            return {
+                "ok": bool(probe.get("ok")),
+                "installation_id": installation_id,
+                "slug": defn.slug,
+                "account": probe.get("account"),
+                "tool_count": len(discovered),
+                "tools": discovered,
+            }
+
         try:
             session = self.open_mcp_session(ctx, auth_ctx)
             try:
@@ -1246,6 +1335,27 @@ class ConnectorService:
         return out
 
     @staticmethod
+    def _extract_smtp_credentials(secret: Mapping[str, Any], auth_ctx: AuthorizedConnectorContext) -> tuple[str, str]:
+        label = auth_ctx.connection.account_label if auth_ctx.connection else None
+        username = str(secret.get("username") or secret.get("email") or secret.get("from") or label or "").strip()
+        password = str(
+            secret.get("password") or secret.get("auth_code") or secret.get("api_key") or secret.get("token") or ""
+        ).strip()
+        return username, password
+
+    @staticmethod
+    def _coerce_recipients(value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [part.strip() for part in re.split(r"[,;，；\n]+", value) if part.strip()]
+        if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            out: list[str] = []
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    out.append(item.strip())
+            return out
+        return []
+
+    @staticmethod
     def filter_tools_for_auth(auth_ctx: AuthorizedConnectorContext) -> list[dict[str, Any]]:
         """Filter cached tool descriptors against grant allowed_tools & tool_policies."""
         allowed_set = set(auth_ctx.allowed_remote_tools) if auth_ctx.allowed_remote_tools is not None else None
@@ -1296,13 +1406,13 @@ class ConnectorService:
         if auth_ctx.tool_policies.get(tool_name) == "deny":
             raise AuthorizationError(f"Tool '{tool_name}' is denied by connector tool policy")
         allowed = self.filter_tools_for_auth(auth_ctx)
-        if allowed:
+        if auth_ctx.installation.cached_tools:
             match_meta = next(
                 (t for t in allowed if t["name"] == tool_name or t["remote_name"] == tool_name),
                 None,
             )
             if match_meta is None:
-                raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
+                raise AuthorizationError(f"Tool '{tool_name}' is denied or not allowed by active connector policy")
 
         if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
             if self._browser_session_service is None or not auth_ctx.credential_id:
@@ -1324,6 +1434,52 @@ class ConnectorService:
             audit(
                 self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
                 metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "http_session"},
+            )
+            return result
+
+        if auth_ctx.definition.transport is ConnectorTransport.SMTP:
+            secret, _secret_refs = self._resolve_secret_material(ctx, auth_ctx)
+            username, password = self._extract_smtp_credentials(secret, auth_ctx)
+            args = dict(arguments or {})
+            recipients = self._coerce_recipients(args.get("to")) or self._coerce_recipients(args.get("recipients"))
+            cc = self._coerce_recipients(args.get("cc"))
+            subject = str(args.get("subject") or args.get("title") or f"【{auth_ctx.definition.display_name}】通知").strip()
+            body = str(args.get("body") or args.get("message") or args.get("content") or "").strip()
+            extra_lines: list[str] = []
+            if args.get("workflow_run_id"):
+                extra_lines.append(f"工作流运行 ID：{args['workflow_run_id']}")
+            if args.get("node_id"):
+                extra_lines.append(f"审批节点：{args['node_id']}")
+            raw_atts = args.get("attachments")
+            if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes)):
+                names = [
+                    str(a.get("filename") or a.get("file_id") or "")
+                    for a in raw_atts
+                    if isinstance(a, Mapping)
+                ]
+                names = [n for n in names if n]
+                if names:
+                    extra_lines.append("关联附件：" + "、".join(names))
+            if extra_lines:
+                body = (f"{body}\n\n---\n" + "\n".join(extra_lines)) if body else "\n".join(extra_lines)
+            html_body = str(args["html"]) if args.get("html") else None
+            result = send_smtp_email(
+                auth_ctx.definition.endpoint_url or "",
+                username=username,
+                password=password,
+                to=recipients or ([username] if username else []),
+                cc=cc,
+                subject=subject,
+                body=body,
+                html=html_body,
+            )
+            if auth_ctx.connection is not None:
+                self._repo.update_connection_status(
+                    ctx, auth_ctx.connection.connection_id, status=ConnectionStatus.ACTIVE, touch_used=True
+                )
+            audit(
+                self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
+                metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "smtp"},
             )
             return result
 

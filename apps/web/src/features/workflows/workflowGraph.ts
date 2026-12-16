@@ -24,6 +24,7 @@ export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
   parallel: "bg-cyan-500 text-white",
   merge: "bg-purple-500 text-white",
   human_review: "bg-amber-500 text-white",
+  subworkflow: "bg-rose-500 text-white",
   output: "bg-teal-500 text-white",
 };
 
@@ -36,6 +37,7 @@ export const nodeLabels: Record<WorkflowNodeType, string> = {
   tool: "工具",
   condition: "条件分支",
   human_review: "人工确认",
+  subworkflow: "子工作流",
   output: "成果输出",
   parallel: "并行",
   merge: "按来源汇总",
@@ -48,7 +50,8 @@ export const nodeDescriptions = {
   knowledge: "从知识库检索相关内容",
   tool: "调用个人或组织已授权的连接器工具",
   condition: "根据单路或多路条件走不同路径",
-  human_review: "请求审批或填写结构化澄清表单",
+  human_review: "多渠道提醒、带附件审核及结果/原因回传",
+  subworkflow: "引用已有工作流作为可复用子节点接入",
   output: "整理结果或生成 HTML / Word / Excel / PPT 交付文件",
   input: "定义运行时输入参数",
 };
@@ -65,7 +68,12 @@ function makeEdge(
   source: string,
   target: string,
   branch?: Branch,
-  opts?: { edge_kind?: WorkflowEdgeKind; max_iterations?: number; stagnation_key?: string | null },
+  opts?: {
+    edge_kind?: WorkflowEdgeKind;
+    max_iterations?: number;
+    stagnation_key?: string | null;
+    loop_condition?: string | null;
+  },
 ): WorkflowEdgeSpec {
   return {
     source,
@@ -76,6 +84,7 @@ function makeEdge(
           edge_kind: "loop_back",
           max_iterations: opts.max_iterations ?? 3,
           ...(opts.stagnation_key ? { stagnation_key: opts.stagnation_key } : {}),
+          ...(opts.loop_condition ? { loop_condition: opts.loop_condition } : {}),
         }
       : {}),
   };
@@ -86,7 +95,12 @@ export function connectSteps(
   source: string,
   target: string,
   branch?: Branch,
-  opts?: { edge_kind?: WorkflowEdgeKind; max_iterations?: number; stagnation_key?: string | null },
+  opts?: {
+    edge_kind?: WorkflowEdgeKind;
+    max_iterations?: number;
+    stagnation_key?: string | null;
+    loop_condition?: string | null;
+  },
 ): WorkflowDSL {
   const kind: WorkflowEdgeKind = opts?.edge_kind ?? "normal";
   if (!canConnect(dsl, source, target, branch, kind)) return dsl;
@@ -169,7 +183,15 @@ export function addStep(dsl: WorkflowDSL, request: StepLocation & { type: NewNod
     ...(type === "file_parse" ? { file_source: "", parse_mode: "auto" as const } : {}),
     ...(type === "code" ? { code: DEFAULT_CODE_TEMPLATE, code_language: "python" as const } : {}),
     ...(type === "output" ? { artifact_type: "markdown" } : {}),
-    ...(type === "human_review" ? { review_prompt: "请确认是否继续" } : {}),
+    ...(type === "human_review"
+      ? {
+          review_prompt: "请确认是否继续",
+          notify_platform: true,
+          allow_response_attachments: true,
+          on_reject: "cancel" as const,
+        }
+      : {}),
+    ...(type === "subworkflow" ? { subworkflow_id: null, subworkflow_name: "", input_mapping: {} } : {}),
   };
   let edges = dsl.edges;
   if (selectedEdge) {
@@ -232,4 +254,50 @@ export function directBranches(dsl: WorkflowDSL, id: string): WorkflowDSL | null
     });
   }
   return { ...dsl, nodes, edges };
+}
+
+export function canDeleteNode(dsl: WorkflowDSL, nodeId: string): boolean {
+  const node = dsl.nodes.find((n) => n.id === nodeId);
+  if (!node) return false;
+  if (node.type === "input") {
+    return dsl.nodes.filter((n) => n.type === "input").length > 1;
+  }
+  return true;
+}
+
+export function cloneNodeSpec(
+  dsl: WorkflowDSL,
+  sourceNode: WorkflowNodeSpec,
+  offset: Point = { x: 48, y: 48 },
+): { dsl: WorkflowDSL; clonedId: string } | null {
+  if (sourceNode.type === "input" && dsl.nodes.some((n) => n.type === "input")) {
+    return null;
+  }
+  const existingIds = new Set(dsl.nodes.map((n) => n.id));
+  const prefix = sourceNode.type.replace(/[^a-zA-Z0-9_]/g, "_");
+  let clonedId = `${prefix}_${Math.random().toString(36).slice(2, 6)}`;
+  let guard = 0;
+  while (existingIds.has(clonedId) && guard < 20) {
+    clonedId = `${prefix}_${Math.random().toString(36).slice(2, 6)}`;
+    guard++;
+  }
+  const deepCopy = JSON.parse(JSON.stringify(sourceNode)) as WorkflowNodeSpec;
+  const sourceIdx = Math.max(
+    0,
+    dsl.nodes.findIndex((n) => n.id === sourceNode.id),
+  );
+  const basePos = sourceNode.position ?? fallbackPosition(sourceIdx);
+  const desired = { x: Math.round(basePos.x + offset.x), y: Math.round(basePos.y + offset.y) };
+  const baseTitle = (sourceNode.title || nodeLabels[sourceNode.type]).replace(/\s*\(副本(?:\s*\d+)?\)$/, "");
+  const title = `${baseTitle} (副本)`;
+  const cloned: WorkflowNodeSpec = {
+    ...deepCopy,
+    id: clonedId,
+    title,
+    position: place(dsl.nodes, desired),
+  };
+  return {
+    dsl: { ...dsl, nodes: [...dsl.nodes, cloned] },
+    clonedId,
+  };
 }

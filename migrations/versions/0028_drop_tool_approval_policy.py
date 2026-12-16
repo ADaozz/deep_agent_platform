@@ -64,5 +64,9 @@ def downgrade() -> None:
         """
         ALTER TABLE governance.policies
             ADD COLUMN IF NOT EXISTS require_approval_tool_patterns JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE conversation.conversations
+            ALTER COLUMN permission_mode SET DEFAULT 'ask';
+        ALTER TABLE runtime.runs
+            ALTER COLUMN permission_mode SET DEFAULT 'ask';
         """
     )

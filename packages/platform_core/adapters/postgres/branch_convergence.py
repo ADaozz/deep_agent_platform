@@ -70,25 +70,37 @@ class PostgresBranchConvergenceRepository:
         convergence_id: str,
         *,
         status: str,
+        expected_status: str | None = None,
         commit_node_id: str | None = None,
         summary: str | None = None,
         file_plan: Mapping[str, str] | None = None,
-    ) -> None:
-        self._db.execute(ctx, """
+    ) -> bool:
+        where = "WHERE convergence_id = :cid"
+        params: dict[str, Any] = {
+            "cid": convergence_id,
+            "status": status,
+            "cnid": commit_node_id,
+            "summary": summary,
+            "fplan": json.dumps(dict(file_plan)) if file_plan is not None else None,
+        }
+        if expected_status is not None:
+            where += " AND status = :expected_status"
+            params["expected_status"] = expected_status
+        row = self._db.row(
+            ctx,
+            f"""
             UPDATE conversation.branch_convergences
                SET status = :status,
                    commit_node_id = COALESCE(:cnid, commit_node_id),
                    summary = COALESCE(:summary, summary),
                    file_plan = COALESCE(CAST(:fplan AS jsonb), file_plan),
                    committed_at = CASE WHEN :status = 'committed' THEN NOW() ELSE committed_at END
-             WHERE convergence_id = :cid
-        """,
-            cid=convergence_id,
-            status=status,
-            cnid=commit_node_id,
-            summary=summary,
-            fplan=json.dumps(dict(file_plan)) if file_plan is not None else None,
+             {where}
+            RETURNING convergence_id
+            """,
+            **params,
         )
+        return row is not None
 
     def list_for_branch(
         self,

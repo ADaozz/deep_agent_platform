@@ -27,6 +27,14 @@ const issues: Record<string, [message: string, fieldLabel?: string, field?: stri
   missing_query: ["请填写检索内容或插入上游变量", "查询内容", "query"],
   missing_file_source: ["请选择输入文件变量或绑定资料库文件", "文件来源", "file_source"],
   missing_tool_name: ["请选择或填写要调用的工具", "调用工具", "tool_name"],
+  missing_subworkflow: ["请选择要引用的已有工作流", "目标工作流", "subworkflow_id"],
+  unavailable_subworkflow: ["引用的子工作流不存在或已归档，请重新选择", "目标工作流", "subworkflow_id"],
+  unauthorized_subworkflow: ["当前空间或账号无权调用所选子工作流", "目标工作流", "subworkflow_id"],
+  subworkflow_cycle: ["检测到子工作流循环引用，请移除闭环引用", "目标工作流", "subworkflow_id"],
+  subworkflow_depth_exceeded: ["子工作流嵌套层级超过上限（最多 5 层）", "目标工作流", "subworkflow_id"],
+  missing_notify_channel: ["外部通知连接器渠道缺少连接器或工具配置", "外部通知渠道", "notify_channels"],
+  invalid_webhook_url: ["Webhook 地址必须以 http:// 或 https:// 开头", "外部通知渠道", "notify_channels"],
+  unsafe_loop_condition: ["循环继续条件表达式格式无效", "循环条件", "loop_condition"],
   unsafe_condition: ["条件规则尚未填写完整或表达式格式无效", "判断条件", "expression"],
   duplicate_condition_case: ["存在重复的分支标识，请修改分支名称或标识", "多路条件分支", "expression"],
   missing_condition: ["请配置至少一条判断条件", "判断条件", "expression"],
@@ -74,6 +82,21 @@ function checkRequired(node: WorkflowNodeSpec, push: (item: LocalizedNodeIssue) 
     case "tool":
       if (!node.tool_name?.trim()) missing("missing_tool_name");
       break;
+    case "subworkflow":
+      if (!node.subworkflow_id?.trim()) missing("missing_subworkflow");
+      break;
+    case "human_review":
+      for (const ch of node.notify_channels ?? []) {
+        if (ch.channel_type === "connector" && (!ch.connector_id || !ch.tool_name)) {
+          missing("missing_notify_channel");
+        } else if (
+          ch.channel_type === "webhook" &&
+          !/^https?:\/\//i.test((ch.webhook_url ?? "").trim())
+        ) {
+          missing("invalid_webhook_url");
+        }
+      }
+      break;
     case "condition":
       if (!node.cases?.length) {
         if (!node.expression?.trim()) missing("unsafe_condition", issues.missing_condition[0]);
@@ -116,8 +139,21 @@ function checkGraph(dsl: WorkflowDSL, graph: WorkflowTopology, push: (item: Loca
         }
       }
     };
-    for (const value of [node.system_prompt, node.instruction, node.query, node.file_source, node.review_prompt,
-      ...Object.values(node.input_mapping ?? {}), ...Object.values(node.tool_args ?? {})]) scan(value);
+    for (const value of [
+      node.system_prompt,
+      node.instruction,
+      node.query,
+      node.file_source,
+      node.review_prompt,
+      ...(node.review_attachment_sources ?? []),
+      ...(node.notify_channels ?? []).flatMap((ch) => [
+        ch.title_template,
+        ch.message_template,
+        ...Object.values(ch.tool_args ?? {}),
+      ]),
+      ...Object.values(node.input_mapping ?? {}),
+      ...Object.values(node.tool_args ?? {}),
+    ]) scan(value);
     for (const value of Object.values(node.state_updates ?? {})) scan(value, true);
   }
 

@@ -56,6 +56,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute(
         """
+        DELETE FROM capability.connector_definitions
+         WHERE auth_type = 'browser_session' OR transport = 'http_session';
+        DELETE FROM capability.credentials
+         WHERE credential_type = 'browser_session';
         ALTER TABLE capability.connector_definitions
             DROP CONSTRAINT IF EXISTS connector_definitions_browser_session_personal_only_check;
         ALTER TABLE capability.connector_definitions

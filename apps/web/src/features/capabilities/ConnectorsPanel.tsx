@@ -46,6 +46,7 @@ export function ConnectorsPanel({
   const [stdioCommand, setStdioCommand] = useState("");
   const [authType, setAuthType] = useState<ConnectorDefinitionItem["auth_type"]>("bearer");
   const [initialToken, setInitialToken] = useState("");
+  const [smtpUsername, setSmtpUsername] = useState("");
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectToken, setConnectToken] = useState("");
   const [accountLabel, setAccountLabel] = useState("");
@@ -79,6 +80,8 @@ export function ConnectorsPanel({
     setBusy(true);
     setFeedback(null);
     try {
+      const effectiveAuthType: ConnectorDefinitionItem["auth_type"] =
+        transport === "smtp" ? "api_key" : authType;
       const def = await connectorsApi(session).createDefinition({
         scope: effectiveScope,
         project_id: effectiveProjectId,
@@ -86,12 +89,12 @@ export function ConnectorsPanel({
         display_name: displayName.trim(),
         description: description.trim(),
         transport,
-        endpoint_url: transport === "streamable_http" ? endpointUrl.trim() : null,
+        endpoint_url: transport === "streamable_http" || transport === "smtp" ? endpointUrl.trim() : null,
         stdio_command: transport === "stdio" ? stdioCommand.trim() : null,
-        auth_type: authType,
+        auth_type: effectiveAuthType,
       });
       const effectiveMode: ConnectorInstallationItem["auth_mode"] =
-        authType === "none"
+        effectiveAuthType === "none"
           ? "none"
           : effectiveScope === "organization" || effectiveScope === "project"
             ? "member_personal"
@@ -102,20 +105,35 @@ export function ConnectorsPanel({
         project_id: effectiveProjectId,
         auth_mode: effectiveMode,
       });
-      if (initialToken.trim() && authType !== "none") {
-        const keyField = authType === "api_key" ? "api_key" : "token";
-        await connectorsApi(session).connectPersonal(inst.installation_id, {
-          secret_payload: { [keyField]: initialToken.trim() },
-          account_label: "个人账户",
-        });
+      if (initialToken.trim() && effectiveAuthType !== "none") {
+        if (transport === "smtp") {
+          await connectorsApi(session).connectPersonal(inst.installation_id, {
+            secret_payload: {
+              username: smtpUsername.trim(),
+              password: initialToken.trim(),
+            },
+            account_label: smtpUsername.trim() || "个人邮箱",
+          });
+        } else {
+          const keyField = effectiveAuthType === "api_key" ? "api_key" : "token";
+          await connectorsApi(session).connectPersonal(inst.installation_id, {
+            secret_payload: { [keyField]: initialToken.trim() },
+            account_label: "个人账户",
+          });
+        }
       }
-      // Auto-test HTTP connectors right after save so tools are discovered immediately (saves manual clicks).
+      // Auto-test HTTP / SMTP connectors right after save so tools are discovered immediately.
       let testSummary = "已连接服务，任务需要时会自动按需调用";
-      if (transport === "streamable_http" && (authType === "none" || initialToken.trim())) {
+      if (
+        (transport === "streamable_http" && (effectiveAuthType === "none" || initialToken.trim())) ||
+        (transport === "smtp" && smtpUsername.trim() && initialToken.trim())
+      ) {
         try {
           const t = await connectorsApi(session).testInstallation(inst.installation_id);
           if (t.ok) {
             testSummary = `已连接服务，发现 ${t.tool_count ?? t.tools.length} 项可用能力`;
+          } else if (t.error) {
+            testSummary = `已保存服务（测试未通过：${t.error}）`;
           }
         } catch {
           testSummary = "已保存服务（暂未连通，稍后可点击测试）";
@@ -129,6 +147,7 @@ export function ConnectorsPanel({
       setEndpointUrl("");
       setStdioCommand("");
       setInitialToken("");
+      setSmtpUsername("");
       await refetch();
       setFeedback(testSummary);
     } catch (err) {
@@ -143,9 +162,12 @@ export function ConnectorsPanel({
     setBusy(true);
     setFeedback(null);
     try {
-      const keyField = bundle.definition.auth_type === "api_key" ? "api_key" : "token";
+      const payload: Record<string, string> =
+        bundle.definition.transport === "smtp"
+          ? { username: accountLabel.trim(), password: connectToken.trim() }
+          : { [bundle.definition.auth_type === "api_key" ? "api_key" : "token"]: connectToken.trim() };
       await connectorsApi(session).connectPersonal(bundle.installation.installation_id, {
-        secret_payload: { [keyField]: connectToken.trim() },
+        secret_payload: payload,
         account_label: accountLabel.trim() || "个人账户",
       });
       setConnectingId(null);
@@ -236,6 +258,14 @@ export function ConnectorsPanel({
                 placeholder="服务地址（https://...）"
                 className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
               />
+            ) : transport === "smtp" ? (
+              <input
+                required
+                value={endpointUrl}
+                onChange={(e) => setEndpointUrl(e.target.value)}
+                placeholder="SMTP 服务器（如 smtps://smtp.163.com:465）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              />
             ) : (
               <input
                 required
@@ -249,32 +279,53 @@ export function ConnectorsPanel({
           <input
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            placeholder="用途说明（可选，帮助助手识别何时调用，如：查询工单与 Issue）"
+            placeholder="用途说明（可选，帮助助手识别何时调用，如：发送审批提醒邮件）"
             className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
           />
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <SelectMenu
-              ariaLabel="认证方式"
-              value={authType}
-              onChange={(v) => setAuthType(v as ConnectorDefinitionItem["auth_type"])}
-              options={[
-                { value: "bearer", label: "访问令牌（Token）" },
-                { value: "api_key", label: "API Key" },
-                { value: "none", label: "无需认证" },
-                { value: "oauth", label: "OAuth 授权" },
-              ]}
-            />
-            {authType !== "none" && authType !== "oauth" && (
+          {transport === "smtp" ? (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <input
+                required
+                type="email"
+                value={smtpUsername}
+                onChange={(e) => setSmtpUsername(e.target.value)}
+                placeholder="发件邮箱账号（如 name@163.com）"
+                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+              />
+              <input
+                required
                 type="password"
                 value={initialToken}
                 onChange={(e) => setInitialToken(e.target.value)}
-                placeholder="密钥 / Token（加密存储）"
+                placeholder="SMTP 授权码（加密存入保险库）"
                 className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
               />
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <SelectMenu
+                ariaLabel="认证方式"
+                value={authType}
+                onChange={(v) => setAuthType(v as ConnectorDefinitionItem["auth_type"])}
+                options={[
+                  { value: "bearer", label: "访问令牌（Token）" },
+                  { value: "api_key", label: "API Key" },
+                  { value: "none", label: "无需认证" },
+                  { value: "oauth", label: "OAuth 授权" },
+                ]}
+              />
+              {authType !== "none" && authType !== "oauth" && (
+                <input
+                  type="password"
+                  value={initialToken}
+                  onChange={(e) => setInitialToken(e.target.value)}
+                  placeholder="密钥 / Token（加密存储）"
+                  className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                />
+              )}
+            </div>
+          )}
 
           <button
             type="button"
@@ -304,6 +355,7 @@ export function ConnectorsPanel({
                 onChange={(v) => setTransport(v as ConnectorDefinitionItem["transport"])}
                 options={[
                   { value: "streamable_http", label: "远程 HTTP MCP" },
+                  { value: "smtp", label: "邮箱 SMTP（163 / QQ / 企业邮）" },
                   { value: "stdio", label: "受控本地 Stdio" },
                 ]}
               />

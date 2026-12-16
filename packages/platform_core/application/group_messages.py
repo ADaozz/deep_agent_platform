@@ -71,12 +71,12 @@ class GroupMessages:
     def append(
         self, ctx: TenantContext, group: GroupRecord, sender: GroupAgentRecord | GroupMemberRecord, content: str, *,
         reply_to: str | None = None, attachment_ids: Sequence[str] = (), proactive: bool = False,
-        run_id: str | None = None, task_id: str | None = None,
+        run_id: str | None = None, task_id: str | None = None, node_id: str | None = None,
     ) -> tuple[MessageNode | None, GroupMessageMeta, GroupTaskRecord | None]:
         kind, sender_id, name, avatar = _sender(sender)
         attachments = [self.files.get_file(ctx, fid) for fid in attachment_ids]
         node = MessageNode(
-            node_id=f"msg_{uuid4().hex[:20]}", conversation_id=group.conversation_id, branch_id=group.default_branch_id,
+            node_id=node_id or f"msg_{uuid4().hex[:20]}", conversation_id=group.conversation_id, branch_id=group.default_branch_id,
             tenant_id=ctx.tenant_id, role="assistant" if kind == "agent" else "user", content=content, run_id=run_id,
             attachments=tuple(FileAttachmentRef(f.file_id, f.filename, f.content_type, f.size_bytes) for f in attachments),
         )

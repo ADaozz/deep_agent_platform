@@ -176,6 +176,8 @@ class SkillBuilderService:
             package, result = self._skills.verify_draft(name, files, test_command)
         except ValueError as exc:
             return None, {"ok": False, "errors": [f"agentskills.io 格式校验失败: {exc}"], "sandbox_tested": False}
+        except Exception as exc:  # noqa: BLE001 - sandbox failure must return structured failure, not crash run
+            return None, {"ok": False, "errors": [f"沙箱验证异常，请稍后重试: {str(exc)[:180]}"], "sandbox_tested": False}
 
         if not result.readable:
             errors.append("沙箱内无法读取 SKILL.md")

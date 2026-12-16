@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, KeyRound, Loader2, Plus, RefreshCw, ShieldOff } from "lucide-react";
 import React, { useState } from "react";
 
+import { useOptionalModalHost } from "@/components/modal/ModalHost";
 import { SelectMenu } from "@/components/ui/select-menu";
 import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
 import { type AuthSession, type CredentialItem, browserSessionApi, credentialsApi } from "@/lib/api";
@@ -18,6 +19,7 @@ export function CredentialsPanel({
   scopeContext?: PanelScopeContext;
 }) {
   const queryClient = useQueryClient();
+  const modal = useOptionalModalHost();
   const [creating, setCreating] = useState(false);
   const [browserSyncOpen, setBrowserSyncOpen] = useState(false);
   const [browserMode, setBrowserMode] = useState<"cdp" | "import">("cdp");
@@ -112,11 +114,20 @@ export function CredentialsPanel({
   };
 
   const handleRevoke = async (credentialId: string) => {
+    if (modal) {
+      const ok = await modal.confirm({
+        title: "撤销凭证",
+        description: "撤销后密文将永久销毁，已绑定的模型或连接器会立即失效。",
+        action: "确认撤销",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     setFeedback(null);
     try {
       await credentialsApi(session).revoke(credentialId);
       await refetch();
-      setFeedback("凭证已撤销并销毁 OpenBao 密文");
+      setFeedback("凭证已撤销");
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "撤销失败");
     }

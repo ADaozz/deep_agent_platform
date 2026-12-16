@@ -9,7 +9,8 @@ import { DocxDocumentViewer } from "@/components/citation/viewers/DocxDocumentVi
 import { PdfDocumentViewer } from "@/components/citation/viewers/PdfDocumentViewer";
 import { SpreadsheetDocumentViewer } from "@/components/citation/viewers/SpreadsheetDocumentViewer";
 import { TextDocumentViewer } from "@/components/citation/viewers/TextDocumentViewer";
-import { GridReveal } from "@/components/ui/grid-reveal";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { StreamingResponse } from "@/components/ui/streaming-response";
 import {
   type AuthSession,
   type SpreadsheetPreview,
@@ -23,22 +24,32 @@ type LoadedOriginal =
   | { kind: "pdf"; data: ArrayBuffer }
   | { kind: "spreadsheet"; data: SpreadsheetPreview }
   | { kind: "image"; url: string }
-  | { kind: "text"; text: string }
+  | { kind: "audio"; url: string }
+  | { kind: "video"; url: string }
+  | { kind: "text"; text: string; ext: string }
   | { kind: "unsupported" };
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"]);
+const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "aac", "opus", "webm"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "mkv", "avi", "ogv"]);
+const MARKDOWN_EXTS = new Set(["md", "markdown"]);
+const HTML_EXTS = new Set(["html", "htm", "xhtml"]);
 const TEXT_EXTS = new Set([
   "md",
   "markdown",
   "txt",
+  "rst",
   "csv",
   "tsv",
   "json",
+  "jsonl",
+  "ndjson",
   "yaml",
   "yml",
   "xml",
   "html",
   "htm",
+  "xhtml",
   "py",
   "ts",
   "tsx",
@@ -49,6 +60,8 @@ const TEXT_EXTS = new Set([
   "sh",
   "log",
   "ini",
+  "cfg",
+  "conf",
   "toml",
   "env",
 ]);
@@ -111,8 +124,14 @@ export function CitationPreviewDrawer({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [localJumpNonce, setLocalJumpNonce] = useState(0);
+  const [imageZoomOpen, setImageZoomOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
   const objectUrlRef = useRef<string | null>(null);
   const effectiveJumpNonce = jumpNonce + localJumpNonce;
+
+  useEffect(() => {
+    setViewMode(citation.snippet?.trim() ? "source" : "rendered");
+  }, [citation.fileId, citation.snippet]);
 
   useEffect(() => {
     if (citation.kind !== "file" || !citation.fileId) {
@@ -188,11 +207,29 @@ export function CitationPreviewDrawer({
           return;
         }
 
+        if (VIDEO_EXTS.has(ext)) {
+          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
+          if (!active) return;
+          const url = URL.createObjectURL(blob);
+          objectUrlRef.current = url;
+          setLoaded({ fileId, payload: { kind: "video", url } });
+          return;
+        }
+
+        if (AUDIO_EXTS.has(ext)) {
+          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
+          if (!active) return;
+          const url = URL.createObjectURL(blob);
+          objectUrlRef.current = url;
+          setLoaded({ fileId, payload: { kind: "audio", url } });
+          return;
+        }
+
         if (TEXT_EXTS.has(ext)) {
           const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
           const text = await readBlobAsText(blob);
           if (!active) return;
-          setLoaded({ fileId, payload: { kind: "text", text } });
+          setLoaded({ fileId, payload: { kind: "text", text, ext } });
           return;
         }
 
@@ -208,10 +245,18 @@ export function CitationPreviewDrawer({
           const url = URL.createObjectURL(blob);
           objectUrlRef.current = url;
           setLoaded({ fileId, payload: { kind: "image", url } });
+        } else if (lowerType.startsWith("video/")) {
+          const url = URL.createObjectURL(blob);
+          objectUrlRef.current = url;
+          setLoaded({ fileId, payload: { kind: "video", url } });
+        } else if (lowerType.startsWith("audio/")) {
+          const url = URL.createObjectURL(blob);
+          objectUrlRef.current = url;
+          setLoaded({ fileId, payload: { kind: "audio", url } });
         } else if (isTextMime(lowerType)) {
           const text = await readBlobAsText(blob);
           if (!active) return;
-          setLoaded({ fileId, payload: { kind: "text", text } });
+          setLoaded({ fileId, payload: { kind: "text", text, ext } });
         } else {
           setLoaded({ fileId, payload: { kind: "unsupported" } });
         }
@@ -438,22 +483,117 @@ export function CitationPreviewDrawer({
             jumpNonce={effectiveJumpNonce}
           />
         ) : payload.kind === "image" ? (
-          <div className="flex-1 overflow-auto p-4">
-            <GridReveal
+          <div className="flex flex-1 flex-col items-center justify-center overflow-auto p-4">
+            <button
+              type="button"
+              onClick={() => setImageZoomOpen(true)}
+              aria-label={`放大查看 ${citation.sourceName}`}
+              className="cursor-zoom-in rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+            >
+              <img
+                src={payload.url}
+                alt={citation.sourceName}
+                className="max-h-[75dvh] max-w-full rounded-xl border border-border bg-muted/30 object-contain shadow-xs"
+              />
+            </button>
+            <Dialog open={imageZoomOpen} onOpenChange={setImageZoomOpen}>
+              <DialogContent
+                showCloseButton={false}
+                onClick={() => setImageZoomOpen(false)}
+                className="h-dvh w-screen max-w-none place-items-center rounded-none bg-black/70 p-4 backdrop-blur-xs sm:max-w-none"
+              >
+                <DialogTitle className="sr-only">预览图片 {citation.sourceName}</DialogTitle>
+                <button
+                  type="button"
+                  aria-label="关闭图片预览"
+                  onClick={() => setImageZoomOpen(false)}
+                  className="absolute top-4 right-4 flex size-9 cursor-pointer items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25"
+                >
+                  <X className="size-5" />
+                </button>
+                <img
+                  src={payload.url}
+                  alt={citation.sourceName}
+                  onClick={(e) => e.stopPropagation()}
+                  className="max-h-[90dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+                />
+              </DialogContent>
+            </Dialog>
+          </div>
+        ) : payload.kind === "video" ? (
+          <div className="flex flex-1 items-center justify-center overflow-auto p-4">
+            <video
               src={payload.url}
-              alt={citation.sourceName}
-              aspect={4 / 3}
-              estimatedDuration={900}
-              className="border border-border bg-muted"
+              controls
+              playsInline
+              aria-label={citation.sourceName}
+              className="max-h-[75dvh] max-w-full rounded-xl border border-border bg-black object-contain shadow-xs"
             />
           </div>
+        ) : payload.kind === "audio" ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+            <audio src={payload.url} controls aria-label={citation.sourceName} className="w-full max-w-md" />
+          </div>
         ) : (
-          <TextDocumentViewer
-            text={payload.text}
-            highlightText={citation.snippet}
-            location={citation.location}
-            jumpNonce={effectiveJumpNonce}
-          />
+          (() => {
+            const isMarkdown = MARKDOWN_EXTS.has(payload.ext);
+            const isHtml = HTML_EXTS.has(payload.ext);
+            const canRenderRich = isMarkdown || isHtml;
+            const showRendered = canRenderRich && viewMode === "rendered";
+            return (
+              <div className="flex h-full min-h-0 flex-col">
+                {canRenderRich && (
+                  <div className="flex items-center justify-end gap-1 border-b border-border/60 px-3 py-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("rendered")}
+                      className={cn(
+                        "cursor-pointer rounded-md px-2 py-0.5 font-medium transition-colors",
+                        showRendered
+                          ? "bg-foreground/10 text-foreground"
+                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                    >
+                      预览
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("source")}
+                      className={cn(
+                        "cursor-pointer rounded-md px-2 py-0.5 font-medium transition-colors",
+                        !showRendered
+                          ? "bg-foreground/10 text-foreground"
+                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                    >
+                      源码
+                    </button>
+                  </div>
+                )}
+                {showRendered && isHtml ? (
+                  <iframe
+                    title={`预览 ${citation.sourceName}`}
+                    sandbox=""
+                    srcDoc={payload.text}
+                    className="h-full min-h-0 w-full flex-1 bg-white"
+                  />
+                ) : showRendered && isMarkdown ? (
+                  <div className="flex-1 overflow-auto p-5">
+                    <StreamingResponse text={payload.text} status="done" actions={false} />
+                  </div>
+                ) : (
+                  <div className="min-h-0 flex-1">
+                    <TextDocumentViewer
+                      text={payload.text}
+                      highlightText={citation.snippet}
+                      location={citation.location}
+                      jumpNonce={effectiveJumpNonce}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()
         )}
       </div>
     </aside>

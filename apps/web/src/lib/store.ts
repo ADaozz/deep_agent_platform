@@ -90,7 +90,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   inspectedArtifact: null,
   inspectedCitation: null,
 
-  setSession: (session) => set({ session, runs: {}, inspectedArtifact: null, inspectedCitation: null }),
+  setSession: (session) =>
+    set((state) => {
+      const sameIdentity =
+        Boolean(session && state.session) &&
+        session!.tenantId === state.session!.tenantId &&
+        session!.principalId === state.session!.principalId;
+      return sameIdentity
+        ? { session }
+        : { session, runs: {}, inspectedArtifact: null, inspectedCitation: null };
+    }),
   setActiveView: (activeView) => set({ activeView, inspectedArtifact: null, inspectedCitation: null }),
   setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>
     set((state) => {

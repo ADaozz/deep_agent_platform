@@ -323,15 +323,23 @@ type Ctx = {
 }
 
 function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
-    return nodes.flatMap((node): React.ReactNode[] => {
-        const key = ctx.i
+    return nodes.flatMap((node, nodeIdx): React.ReactNode[] => {
         if (node.type === 'text') {
+            // Static / settled / reduced-motion text needs zero per-word <Word> fibers or Web Animations.
+            if (ctx.from === Infinity) {
+                if (!node.text.includes('\n')) {
+                    return [node.text]
+                }
+                return node.text.split('\n').flatMap((part, idx) =>
+                    idx === 0 ? [part] : [<br key={`b${nodeIdx}-${idx}`} />, part],
+                )
+            }
             return node.text.split(INLINE_SPLIT).map((token, t) => {
                 if (!token) {
                     return null
                 }
                 if (/^\s+$/.test(token)) {
-                    return token.includes('\n') ? <br key={`b${key}-${t}`} /> : token
+                    return token.includes('\n') ? <br key={`b${nodeIdx}-${t}`} /> : token
                 }
                 ctx.i += 1
                 return (
@@ -349,7 +357,7 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
             ctx.i += 1
             return [
                 <InlineCitationPill
-                    key={`cit${key}-${ctx.i}`}
+                    key={`cit${nodeIdx}-${ctx.i}`}
                     citations={resolved}
                     onSelect={ctx.onSelectCitation}
                 />,
@@ -368,13 +376,13 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
         const children = renderInline(node.children, ctx)
         if (node.type === 'strong') {
             return [
-                <strong key={`s${key}`} className="font-semibold">
+                <strong key={`s${nodeIdx}`} className="font-semibold">
                     {children}
                 </strong>,
             ]
         }
         if (node.type === 'em') {
-            return [<em key={`e${key}`}>{children}</em>]
+            return [<em key={`e${nodeIdx}`}>{children}</em>]
         }
         if (node.type === 'link' && node.href && /^https?:\/\//i.test(node.href) && ctx.onSelectCitation) {
             ctx.i += 1
@@ -382,7 +390,7 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
             const matched = ctx.citations?.get(node.href) ?? webLinkToCitationRef(node.href, linkLabel)
             return [
                 <InlineCitationPill
-                    key={`wcit${key}-${ctx.i}`}
+                    key={`wcit${nodeIdx}-${ctx.i}`}
                     citations={[matched]}
                     onSelect={ctx.onSelectCitation}
                 />,
@@ -391,7 +399,7 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
         return [
             node.href ? (
                 <a
-                    key={`a${key}`}
+                    key={`a${nodeIdx}`}
                     href={node.href}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -401,7 +409,7 @@ function renderInline(nodes: Inline[], ctx: Ctx): React.ReactNode[] {
                     {children}
                 </a>
             ) : (
-                <span key={`a${key}`} className="underline decoration-[1.5px] underline-offset-4 opacity-80">
+                <span key={`a${nodeIdx}`} className="underline decoration-[1.5px] underline-offset-4 opacity-80">
                     {children}
                 </span>
             ),
@@ -558,17 +566,24 @@ function StreamingResponse({
     const [initial] = useState(() => (status === 'streaming' ? 0 : text.length))
     const [shown, setShown] = useState(initial)
     const [initialWords] = useState(() => {
+        if (status !== 'streaming' || initial === 0) return Infinity
         const ctx: Ctx = { i: 0, from: Infinity, ink, caret: null }
         parseBlocks(text.slice(0, initial)).forEach((block) => renderBlock(block, ctx, false))
         return ctx.i
     })
-    const count = useRef(wordEnds(text.slice(0, initial), true).length)
+    const count = useRef(status === 'streaming' ? wordEnds(text.slice(0, initial), true).length : 0)
     const wait = useRef(0)
     const [run, setRun] = useState(0)
     const seen = useRef(text.slice(0, initial))
 
     useEffect(() => {
         if (status === 'stopped') {
+            return
+        }
+        // Historical / completed static text never needs wordEnds() or requestAnimationFrame ticks.
+        if (!streaming && (shown >= text.length || reduced)) {
+            if (shown !== text.length) setShown(text.length)
+            seen.current = text
             return
         }
         const ends = wordEnds(text, !streaming)
@@ -607,25 +622,28 @@ function StreamingResponse({
         }
         frame = requestAnimationFrame(tick)
         return () => cancelAnimationFrame(frame)
-    }, [text, status, streaming, speed, reduced])
+    }, [text, status, streaming, speed, reduced, shown])
 
-    const visible = text.slice(0, shown)
+    const visible = streaming || status === 'stopped' ? text.slice(0, shown) : text
     const settled = status === 'stopped' || (!streaming && shown >= text.length)
     const caretTrack = useRef<CaretTrack>(null)
+    const staticRender = reduced || !streaming
+    const content = React.useMemo(() => {
+        const caret = !settled ? <Caret key="caret" ink={ink} reduced={reduced} trackRef={caretTrack} /> : null
+        const ctx: Ctx = {
+            i: 0,
+            from: staticRender ? Infinity : run ? 0 : initialWords,
+            ink,
+            caret,
+            citations,
+            onSelectCitation,
+        }
+        const blocks = parseBlocks(visible)
+        return blocks.map((block, n) => (
+            <React.Fragment key={`b${run}-${n}`}>{renderBlock(block, ctx, n === blocks.length - 1 && !!caret, !streaming)}</React.Fragment>
+        ))
+    }, [visible, settled, staticRender, run, initialWords, ink, reduced, citations, onSelectCitation, streaming])
     const caret = !settled ? <Caret key="caret" ink={ink} reduced={reduced} trackRef={caretTrack} /> : null
-
-    const ctx: Ctx = {
-        i: 0,
-        from: reduced ? Infinity : run ? 0 : initialWords,
-        ink,
-        caret,
-        citations,
-        onSelectCitation,
-    }
-    const blocks = parseBlocks(visible)
-    const content = blocks.map((block, n) => (
-        <React.Fragment key={`b${run}-${n}`}>{renderBlock(block, ctx, n === blocks.length - 1 && !!caret, !streaming)}</React.Fragment>
-    ))
 
     const [feedback, setFeedback] = useState<StreamingResponseFeedback>(defaultFeedback)
     const [copied, setCopied] = useState(false)
@@ -654,7 +672,7 @@ function StreamingResponse({
             data-slot="streaming-response"
             data-status={status}
             aria-busy={!settled}
-            className={cn('flex flex-col text-[15px] leading-7', className)}
+            className={cn('flex flex-col text-[0.9375rem] leading-7', className)}
             {...props}
         >
             <div className="flex flex-col gap-4 break-words">{content.length ? content : caret && <p>{caret}</p>}</div>
@@ -671,14 +689,14 @@ function StreamingResponse({
                         className="-ml-2 mt-2 flex items-center text-black/45 dark:text-white/45"
                     >
                         <motion.span variants={itemVariants}>
-                            <IconButton label={copied ? 'Copied' : 'Copy'} onClick={copy}>
+                            <IconButton label={copied ? '已复制' : '复制'} onClick={copy}>
                                 <SwapIcon on={copied} off={<Copy className="size-4" />} onIcon={<Check className="size-4" />} />
                             </IconButton>
                         </motion.span>
                         {onRetry && (
                             <motion.span variants={itemVariants}>
                                 <IconButton
-                                    label="Retry"
+                                    label="重试"
                                     onClick={() => {
                                         setSpins((n) => n + 1)
                                         onRetry()
@@ -702,7 +720,7 @@ function StreamingResponse({
                             return (
                                 <motion.span key={value} variants={itemVariants}>
                                     <IconButton
-                                        label={value === 'up' ? 'Good response' : 'Bad response'}
+                                        label={value === 'up' ? '有帮助' : '需改进'}
                                         pressed={active}
                                         onClick={() => vote(value)}
                                         className={active ? 'text-black dark:text-white' : undefined}
@@ -817,5 +835,7 @@ function renderBlock(block: Block, ctx: Ctx, caret: boolean, final = true): Reac
     return <p>{inline(block.text, caret)}</p>
 }
 
-export { StreamingResponse }
-export default StreamingResponse
+const MemoStreamingResponse = React.memo(StreamingResponse)
+
+export { MemoStreamingResponse as StreamingResponse }
+export default MemoStreamingResponse

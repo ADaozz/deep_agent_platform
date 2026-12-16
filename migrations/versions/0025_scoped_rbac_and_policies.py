@@ -1141,7 +1141,7 @@ def downgrade() -> None:
         """
     )
 
-    # Restore knowledge tables
+    # Restore knowledge tables and their pre-0025 (0020/0021) RLS policies so downgrade never locks out queries
     for tbl, pols in (
         ("project_spaces", ("project_spaces_select", "project_spaces_insert", "project_spaces_delete")),
         ("search_index", ("search_index_select", "search_index_insert", "search_index_delete")),
@@ -1160,6 +1160,162 @@ def downgrade() -> None:
         ALTER TABLE knowledge.spaces DROP CONSTRAINT IF EXISTS spaces_visibility_check;
         ALTER TABLE knowledge.spaces ADD CONSTRAINT spaces_visibility_check CHECK (visibility IN ('personal', 'tenant'));
         ALTER TABLE knowledge.spaces DROP COLUMN IF EXISTS project_id;
+
+        CREATE POLICY spaces_select ON knowledge.spaces FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (principal_id = current_setting('app.principal_id', true) OR visibility = 'tenant')
+        );
+        CREATE POLICY spaces_write ON knowledge.spaces FOR ALL USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR (visibility = 'tenant' AND EXISTS (
+                    SELECT 1 FROM identity.memberships m
+                    WHERE m.tenant_id = current_setting('app.tenant_id', true)
+                      AND m.principal_id = current_setting('app.principal_id', true)
+                      AND m.role = 'org_admin'
+                ))
+            )
+        ) WITH CHECK (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR (visibility = 'tenant' AND EXISTS (
+                    SELECT 1 FROM identity.memberships m
+                    WHERE m.tenant_id = current_setting('app.tenant_id', true)
+                      AND m.principal_id = current_setting('app.principal_id', true)
+                      AND m.role = 'org_admin'
+                ))
+            )
+        );
+
+        CREATE POLICY members_select ON knowledge.members FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.spaces s
+                    WHERE s.tenant_id = knowledge.members.tenant_id
+                      AND s.principal_id = knowledge.members.principal_id
+                      AND s.space_id = knowledge.members.space_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY members_write ON knowledge.members FOR ALL USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.spaces s
+                    JOIN identity.memberships m
+                      ON m.tenant_id = s.tenant_id
+                     AND m.principal_id = current_setting('app.principal_id', true)
+                     AND m.role = 'org_admin'
+                    WHERE s.tenant_id = knowledge.members.tenant_id
+                      AND s.principal_id = knowledge.members.principal_id
+                      AND s.space_id = knowledge.members.space_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+
+        CREATE POLICY chunks_select ON knowledge.chunks FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.members m
+                    JOIN knowledge.spaces s
+                      ON s.tenant_id = m.tenant_id AND s.principal_id = m.principal_id AND s.space_id = m.space_id
+                    WHERE m.tenant_id = knowledge.chunks.tenant_id
+                      AND m.file_id = knowledge.chunks.file_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY chunks_write ON knowledge.chunks FOR ALL USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND principal_id = current_setting('app.principal_id', true)
+        );
+
+        CREATE POLICY project_spaces_select ON knowledge.project_spaces FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.spaces s
+                    WHERE s.tenant_id = knowledge.project_spaces.tenant_id
+                      AND s.principal_id = knowledge.project_spaces.principal_id
+                      AND s.space_id = knowledge.project_spaces.space_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY project_spaces_write ON knowledge.project_spaces FOR ALL USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM identity.memberships m
+                    WHERE m.tenant_id = current_setting('app.tenant_id', true)
+                      AND m.principal_id = current_setting('app.principal_id', true)
+                      AND m.role = 'org_admin'
+                )
+            )
+        );
+
+        CREATE POLICY search_index_select ON knowledge.search_index FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.members m
+                    JOIN knowledge.spaces s
+                      ON s.tenant_id = m.tenant_id AND s.principal_id = m.principal_id AND s.space_id = m.space_id
+                    WHERE m.tenant_id = knowledge.search_index.tenant_id
+                      AND m.file_id = knowledge.search_index.file_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY search_index_insert ON knowledge.search_index FOR INSERT WITH CHECK (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.members m
+                    JOIN knowledge.spaces s
+                      ON s.tenant_id = m.tenant_id AND s.principal_id = m.principal_id AND s.space_id = m.space_id
+                    WHERE m.tenant_id = knowledge.search_index.tenant_id
+                      AND m.file_id = knowledge.search_index.file_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY search_index_delete ON knowledge.search_index FOR DELETE USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND principal_id = current_setting('app.principal_id', true)
+        );
+
+        CREATE POLICY ingestion_select ON knowledge.ingestion FOR SELECT USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND (
+                principal_id = current_setting('app.principal_id', true)
+                OR EXISTS (
+                    SELECT 1 FROM knowledge.members m
+                    JOIN knowledge.spaces s
+                      ON s.tenant_id = m.tenant_id AND s.principal_id = m.principal_id AND s.space_id = m.space_id
+                    WHERE m.tenant_id = knowledge.ingestion.tenant_id
+                      AND m.file_id = knowledge.ingestion.file_id
+                      AND s.visibility = 'tenant'
+                )
+            )
+        );
+        CREATE POLICY ingestion_write ON knowledge.ingestion FOR ALL USING (
+            tenant_id = current_setting('app.tenant_id', true)
+            AND principal_id = current_setting('app.principal_id', true)
+        );
         """
     )
 

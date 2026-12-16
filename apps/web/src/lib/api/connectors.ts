@@ -7,7 +7,7 @@ export interface ConnectorDefinitionItem {
   slug: string;
   display_name: string;
   description: string;
-  transport: "streamable_http" | "stdio" | "http_session";
+  transport: "streamable_http" | "stdio" | "http_session" | "smtp";
   endpoint_url: string | null;
   stdio_command: string | null;
   stdio_args: string[];
@@ -62,7 +62,7 @@ export function connectorsApi(session: AuthSession) {
       slug: string;
       display_name: string;
       description?: string;
-      transport: "streamable_http" | "stdio" | "http_session";
+      transport: "streamable_http" | "stdio" | "http_session" | "smtp";
       endpoint_url?: string | null;
       stdio_command?: string | null;
       stdio_args?: string[];

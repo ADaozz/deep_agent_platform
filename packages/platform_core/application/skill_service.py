@@ -155,21 +155,30 @@ class SkillService:
         obj_key = f"tenants/{ctx.tenant_id}/skills/{scope_seg}/{slug}/{sha_hex}.tar.gz"
         self._storage.put_object(obj_key, package.content, content_type="application/gzip")
 
-        skill, ver = self._repo.upsert_skill_with_version(
-            ctx,
-            scope=scope,
-            project_id=clean_pid,
-            slug=slug,
-            name=slug, description=parsed["description"], license_text=parsed["license"],
-            compatibility=parsed["compatibility"], allowed_tools=parsed["allowed_tools"], metadata=parsed["metadata"],
-            version_sha256=ver_sha,
-            source_type=source_type,
-            source_ref=source_ref,
-            archive_object_key=obj_key,
-            size_bytes=len(package.content),
-            file_list=package.files,
-            frontmatter=parsed["frontmatter"],
-        )
+        try:
+            skill, ver = self._repo.upsert_skill_with_version(
+                ctx,
+                scope=scope,
+                project_id=clean_pid,
+                slug=slug,
+                name=slug, description=parsed["description"], license_text=parsed["license"],
+                compatibility=parsed["compatibility"], allowed_tools=parsed["allowed_tools"], metadata=parsed["metadata"],
+                version_sha256=ver_sha,
+                source_type=source_type,
+                source_ref=source_ref,
+                archive_object_key=obj_key,
+                size_bytes=len(package.content),
+                file_list=package.files,
+                frontmatter=parsed["frontmatter"],
+            )
+        except BaseException:
+            try:
+                self._storage.delete_object(obj_key)
+            except Exception as exc:  # noqa: BLE001
+                import logging
+
+                logging.getLogger(__name__).debug("skill.orphan_archive_cleanup_ignored: %s", exc)
+            raise
         audit(
             self._audits, ctx, f"skill.{source_type}", "skill", skill.skill_id,
             metadata={"slug": skill.slug, "scope": scope.value, "project_id": clean_pid, "version": ver.version_sha256},

@@ -93,9 +93,22 @@ def delete_project(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> Response:
+    # Revoke all project-scoped memories & archives for every member BEFORE deleting the project
+    # so ON DELETE SET NULL on project_id can never promote project archives into global recall.
+    members = container.tenancy_service.list_project_members(ctx, project_id)
     deleted = container.tenancy_service.delete_project(ctx, project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")
+    seen_pids: set[str] = set()
+    for m in members:
+        if m.principal_id in seen_pids:
+            continue
+        seen_pids.add(m.principal_id)
+        container.memory_service.propagate_member_revocation(
+            ctx, target_principal_id=m.principal_id, project_id=project_id
+        )
+    if ctx.principal_id not in seen_pids:
+        container.memory_service.propagate_revocation(ctx, resource_type="project", resource_id=project_id)
     return Response(status_code=204)
 
 

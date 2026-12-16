@@ -402,4 +402,29 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
     await user.click(footer.querySelector('[aria-label="查看来源 预算表.xlsx"]')!);
     expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ sourceName: "预算表.xlsx", index: 4 }));
   });
+
+  it("assigns unique React keys to multiple inline strong, em, link, and line-break siblings in static and streaming modes", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const sample = [
+        "- **第一项**：说明 *斜体一* 与 **第二项** 和 *斜体二*，见 [链接A](https://a.example) 与 [链接B](https://b.example)",
+        "第一行\n第二行 **加粗一** 隔开 **加粗二**\n第三行",
+      ].join("\n\n");
+
+      const { container, rerender } = render(
+        <StreamingResponse text={sample} status="done" actions={false} />,
+      );
+      expect(container.querySelectorAll("strong").length).toBe(4);
+      expect(container.querySelectorAll("em").length).toBe(2);
+      expect(container.querySelectorAll("a").length).toBe(2);
+
+      rerender(<StreamingResponse text={sample} status="streaming" actions={false} />);
+      const keyWarnings = errorSpy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+      );
+      expect(keyWarnings).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

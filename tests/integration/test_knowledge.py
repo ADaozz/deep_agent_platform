@@ -193,3 +193,104 @@ def test_hybrid_scope_generation_and_purge():
 
         with container.db.tenant_transaction(ctx) as conn:
             assert conn.scalar(text("SELECT count(*) FROM knowledge.search_index WHERE file_id=:f"), {"f": source}) == 0
+
+
+@pytest.mark.integration
+def test_expanded_formats_html_json_csv_image_ocr_and_scanned_pdf():
+    import os
+    import shutil
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    with TestClient(create_app()) as client:
+        ws = login(client)
+        formats = client.get("/api/v1/knowledge/formats").raise_for_status().json()
+        for ext in (".png", ".jpg", ".webp", ".html", ".json", ".csv", ".yaml", ".xml", ".svg"):
+            assert ext in formats
+
+        uploads: list[tuple[str, bytes, str, str]] = [
+            (
+                "audit.html",
+                "<html><title>财务审计</title><body><p>苏州研发中心季度预算为 8850 万元。</p></body></html>".encode(),
+                "苏州研发中心季度预算是多少？",
+                "8850",
+            ),
+            (
+                "policy.json",
+                '{"region": "成都", "allowance": {"meal_cny": 165}}'.encode(),
+                "成都 allowance meal_cny 是多少？",
+                "165",
+            ),
+            (
+                "rates.csv",
+                "城市,交通补贴\n南京,320\n".encode("gb18030"),
+                "南京交通补贴是多少？",
+                "320",
+            ),
+        ]
+
+        if shutil.which("tesseract"):
+            font_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+            font = (
+                ImageFont.truetype(font_path, 36, index=2)
+                if os.path.exists(font_path)
+                else ImageFont.load_default()
+            )
+            img = Image.new("RGB", (960, 180), color=(255, 255, 255))
+            ImageDraw.Draw(img).text((32, 60), "Ningbo Policy Code NB-9472", fill=(0, 0, 0), font=font)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            uploads.append(("notice.png", buf.getvalue(), "What is Ningbo Policy Code?", "NB-9472"))
+
+            if shutil.which("pdftoppm"):
+                pdf_buf = io.BytesIO()
+                img2 = Image.new("RGB", (960, 220), color=(255, 255, 255))
+                ImageDraw.Draw(img2).text((32, 80), "Scanned Memo Code SC-7315", fill=(0, 0, 0), font=font)
+                img2.save(pdf_buf, format="PDF", resolution=200.0)
+                uploads.append(("scanned.pdf", pdf_buf.getvalue(), "What is Scanned Memo Code?", "SC-7315"))
+
+        ids = {}
+        for name, data, *_ in uploads:
+            resp = client.post("/api/v1/files/uploads", data={"workspace_id": ws}, files={"file": (name, data)})
+            assert resp.status_code == 201, resp.text
+            ids[name] = resp.json()["file_id"]
+
+        for name, _, question, expected in uploads:
+            ans = client.post("/api/v1/knowledge/ask", json={"question": question}).raise_for_status().json()
+            assert expected in ans["answer"], (name, ans)
+            assert any(hit["file_id"] == ids[name] for hit in ans["citations"]), (name, ans)
+
+
+@pytest.mark.integration
+def test_valid_empty_pdf_and_textless_image_mark_ready_while_corrupted_image_fails():
+    from PIL import Image
+    from pypdf import PdfWriter
+
+    with TestClient(create_app()) as client:
+        ws = login(client)
+
+        blank_pdf = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        writer.write(blank_pdf)
+
+        solid_png = io.BytesIO()
+        Image.new("RGB", (64, 64), color=(24, 120, 240)).save(solid_png, format="PNG")
+
+        for fname, payload in [
+            ("blank.pdf", blank_pdf.getvalue()),
+            ("solid.png", solid_png.getvalue()),
+            ("broken.png", b"not-a-valid-png"),
+        ]:
+            resp = client.post("/api/v1/files/uploads", data={"workspace_id": ws}, files={"file": (fname, payload)})
+            assert resp.status_code == 201, resp.text
+
+        ans = client.post("/api/v1/knowledge/ask", json={"question": "任意问题"}).raise_for_status().json()
+        assert "blank.pdf" not in ans["skipped"]
+        assert "solid.png" not in ans["skipped"]
+        assert "broken.png" in ans["skipped"]
+
+        docs = {d["filename"]: d for d in client.get("/api/v1/knowledge/spaces/base/files").raise_for_status().json()}
+        assert docs["blank.pdf"]["state"] == "ready"
+        assert docs["solid.png"]["state"] == "ready"
+        assert docs["broken.png"]["state"] == "unreadable"

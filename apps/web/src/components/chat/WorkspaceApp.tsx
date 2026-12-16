@@ -30,7 +30,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
 import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
+import { LibraryFileRow } from "@/features/knowledge/LibraryFileRow";
 import type { KnowledgeSpace } from "@/lib/api";
+import { CollectionScrollArea } from "@/components/ui/collection-scroll-area";
 import { ListPagination } from "@/components/ui/list-pagination";
 import { AttentionPopover } from "@/features/attention/AttentionPopover";
 import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
@@ -217,7 +219,7 @@ export function WorkspaceApp() {
   const [deleteFailed, setDeleteFailed] = useState(false);
   const [libraryPage, setLibraryPage] = useState(1);
   const [libraryPageSize, setLibraryPageSize] = useState(10);
-  const libraryScrollRef = useRef<HTMLElement | null>(null);
+  const libraryScrollRef = useRef<HTMLDivElement | null>(null);
   const [navOpen, setNavOpen] = useDialogState();
   const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -460,7 +462,11 @@ export function WorkspaceApp() {
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
-  const [lastFailedPrompt, setLastFailedPrompt] = useState<{ text: string; convId: string | null } | null>(null);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<{
+    text: string;
+    convId: string | null;
+    idempotencyKey?: string;
+  } | null>(null);
 
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
@@ -705,6 +711,8 @@ export function WorkspaceApp() {
         role: targetSpace.role,
       };
       setSession(nextSession);
+      lastSequencesRef.current = {};
+      chatDraftsRef.current.clear();
 
       let restored = false;
       try {
@@ -749,6 +757,8 @@ export function WorkspaceApp() {
       const updatedSpaces = [...(session.spaces ?? []), created];
       const nextSession = { ...session, spaces: updatedSpaces };
       setSession(nextSession);
+      lastSequencesRef.current = {};
+      chatDraftsRef.current.clear();
       handleSwitchSpace(created);
     },
     [handleSwitchSpace, session, setSession],
@@ -1327,7 +1337,7 @@ export function WorkspaceApp() {
   }, [session, modal, addAttachment]);
 
   const handleSend = useCallback(
-    async (text: string, effort?: PromptEffort) => {
+    async (text: string, effort?: PromptEffort, idempotencyKey?: string) => {
       if (!session) return;
       const readyIds = attachments.filter((a) => a.status === "ready" && a.fileId).map((a) => a.fileId!);
       if (!text.trim() && readyIds.length === 0) return;
@@ -1362,6 +1372,7 @@ export function WorkspaceApp() {
         knowledge_space_id: selectedSpace?.space_id,
         model_id: selectedModelId,
         reasoning_effort: effort?.id,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       });
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
       void queryClient.invalidateQueries({
@@ -2021,7 +2032,7 @@ export function WorkspaceApp() {
       }}
     >
       {!compact && !(route.kind === "workflow" && workflowFocus) && sidebar}
-      <main className="relative flex min-w-0 flex-1 flex-col">
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {compact && (
           <header className="flex shrink-0 items-center justify-between px-2 py-1">
             <Dialog open={navOpen} onOpenChange={setNavOpen}>
@@ -2123,86 +2134,121 @@ export function WorkspaceApp() {
             libSafePage * libraryPageSize,
           );
           return (
-          <section ref={libraryScrollRef} className="mx-auto flex w-full max-w-4xl flex-1 flex-col overflow-y-auto p-2 sm:p-8">
-            <div className="mb-6 flex items-center justify-between">
-              <h1 className="text-lg font-semibold">资料</h1>
-              <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200">
-                上传文件
-                <input
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files?.length) {
-                      if (!session) return;
-                      const files = Array.from(e.target.files);
-                      e.target.value = "";
-                      setUploadFailures(0);
-                      void Promise.allSettled(files.map((f) => uploadLibraryFile(session, f))).then((results) => {
-                        setUploadFailures(results.filter((r) => r.status === "rejected").length);
-                        return refetchLibrary();
-                      });
-                    }
-                  }}
-                />
-              </label>
+          <section data-testid="library-view" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="shrink-0 px-4 pt-6 sm:px-8 sm:pt-8">
+              <div className="mx-auto w-full max-w-[900px]">
+                <div className="mb-5 flex items-center justify-between">
+                  <h1 className="text-lg font-semibold">资料</h1>
+                  <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200">
+                    上传文件
+                    <input
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files?.length) {
+                          if (!session) return;
+                          const files = Array.from(e.target.files);
+                          e.target.value = "";
+                          setUploadFailures(0);
+                          void Promise.allSettled(files.map((f) => uploadLibraryFile(session, f))).then((results) => {
+                            setUploadFailures(results.filter((r) => r.status === "rejected").length);
+                            return refetchLibrary();
+                          });
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+                {session && (
+                  <KnowledgePanel
+                    key={[session.tenantId, session.principalId].join(":")}
+                    version={libraryFiles.map((f) => f.file_id).join(":")}
+                    session={session}
+                    refresh={() => void refetchLibrary()}
+                    className="mb-0"
+                    onAskInChat={(sp) => {
+                      navigateTo({ kind: "chat-new" });
+                      if (sp) {
+                        setKnowledge({ ...sp, scope: draftScope });
+                      } else {
+                        setKnowledge(null);
+                      }
+                    }}
+                  />
+                )}
+                {uploadFailures > 0 && <p role="alert" className="mt-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
+                {deleteFailed && <p role="alert" className="mt-2 text-sm text-destructive">文件删除失败，请重试。</p>}
+              </div>
             </div>
-            {session && (
-              <KnowledgePanel
-                key={[session.tenantId, session.principalId].join(":")}
-                version={libraryFiles.map((f) => f.file_id).join(":")}
-                session={session}
-                refresh={() => void refetchLibrary()}
-                onAskInChat={(sp) => {
-                  navigateTo({ kind: "chat-new" });
-                  if (sp) {
-                    setKnowledge({ ...sp, scope: draftScope });
-                  } else {
-                    setKnowledge(null);
-                  }
-                }}
-              />
-            )}
-            {uploadFailures > 0 && <p role="alert" className="mb-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
-            {deleteFailed && <p role="alert" className="mb-2 text-sm text-destructive">文件删除失败，请重试。</p>}
-            <div className="divide-y divide-neutral-200 rounded-2xl border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+
+            <CollectionScrollArea
+              scrollRef={libraryScrollRef}
+              maskTestId="library-scroll-fade-mask"
+              scrollTestId="library-scroll-container"
+              ariaLabel="资料文件列表"
+              viewportClassName="px-4 sm:px-8"
+            >
               {libraryFiles.length === 0 ? (
-                <div className="py-12 text-center text-sm text-neutral-500">暂无文件</div>
+                <div className="rounded-2xl border border-dashed border-border/80 bg-background/40 py-12 text-center text-sm text-muted-foreground">
+                  暂无文件
+                </div>
               ) : (
-                pagedLibraryFiles.map((file) => (
-                  <div key={file.file_id} className="flex items-center justify-between px-4 py-3 text-sm">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <FileText className="size-4 shrink-0 text-neutral-400" />
-                      <span className="truncate font-medium" title={file.filename}>{file.filename}</span>
-                      <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">{Math.max(1, Math.round(file.size_bytes / 1024))} KB</span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={`删除 ${file.filename}`}
-                      disabled={deleting}
-                      onClick={() => void handleDelete(file)}
-                      className="shrink-0 rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                    >
-                      <Trash2 className="size-4" />
-                    </button>
-                  </div>
-                ))
+                <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
+                  {pagedLibraryFiles.map((file) => (
+                    <LibraryFileRow
+                      key={file.file_id}
+                      session={session}
+                      file={file}
+                      active={inspectedCitation?.active.fileId === file.file_id}
+                      deleting={deleting}
+                      onPreviewDocument={(f) => {
+                        setGroupDrawerOpen(false);
+                        setWorkflowDrawer(null);
+                        setProjectDrawerId(null);
+                        setInspectedArtifact(null);
+                        setInspectedCitation(
+                          {
+                            id: f.file_id,
+                            kind: "file",
+                            label: f.filename,
+                            title: "原件预览",
+                            sourceName: f.filename,
+                            fileId: f.file_id,
+                            snippet: "",
+                          },
+                          [],
+                        );
+                      }}
+                      onDelete={(f) => void handleDelete(f)}
+                    />
+                  ))}
+                </div>
               )}
-            </div>
-            <ListPagination
-              totalItems={libraryFiles.length}
-              page={libSafePage}
-              pageSize={libraryPageSize}
-              onPageChange={(nextPage) => {
-                setLibraryPage(nextPage);
-                libraryScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-              }}
-              onPageSizeChange={(nextSize) => {
-                setLibraryPageSize(nextSize);
-                setLibraryPage(1);
-              }}
-              testId="library-pagination"
-            />
+            </CollectionScrollArea>
+
+            {libraryFiles.length > 0 && (
+              <div className="shrink-0 px-4 pt-3 pb-4 sm:px-8 sm:pb-6">
+                <div className="mx-auto w-full max-w-[900px]">
+                  <ListPagination
+                    className="mt-0"
+                    totalItems={libraryFiles.length}
+                    page={libSafePage}
+                    pageSize={libraryPageSize}
+                    onPageChange={(nextPage) => {
+                      setLibraryPage(nextPage);
+                      libraryScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    onPageSizeChange={(nextSize) => {
+                      setLibraryPageSize(nextSize);
+                      setLibraryPage(1);
+                      libraryScrollRef.current?.scrollTo({ top: 0 });
+                    }}
+                    testId="library-pagination"
+                  />
+                </div>
+              </div>
+            )}
           </section>
           );
         })() : (
@@ -2253,11 +2299,19 @@ export function WorkspaceApp() {
                   </MessageScrollerItem>
                 )}
 
-                {messages.map((msg) => (
+                {(() => {
+                  let lastUserNodeId: string | null = null;
+                  for (let i = messages.length - 1; i >= 0; i--) {
+                    if (messages[i].role === "user") {
+                      lastUserNodeId = messages[i].node_id;
+                      break;
+                    }
+                  }
+                  return messages.map((msg) => (
                   <MessageScrollerItem
                     key={msg.node_id}
                     messageId={msg.node_id}
-                    scrollAnchor={msg.role === "user" && msg.node_id === [...messages].reverse().find((item) => item.role === "user")?.node_id}
+                    scrollAnchor={msg.role === "user" && msg.node_id === lastUserNodeId}
                   >
                   <div className="group/message">
                   <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
@@ -2425,7 +2479,8 @@ export function WorkspaceApp() {
                   })()}
                   </div>
                   </MessageScrollerItem>
-                ))}
+                  ));
+                })()}
 
                 {/* Active Run: Level 1 Single-Line AiStatus + Level 0 Streaming Response */}
                 {activeRunId && !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId) && (
@@ -2548,8 +2603,12 @@ export function WorkspaceApp() {
                     lastUserMsg?.content?.trim() ||
                     "";
 
+                  const retryIdemKey =
+                    lastFailedPrompt?.convId === activeConversationId ? lastFailedPrompt.idempotencyKey : undefined;
+
                   const handleRetryFailed = async () => {
                     if (!retryPrompt || sending) return;
+                    const idem = retryIdemKey ?? `send-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
                     setSending(true);
                     setSendError(null);
                     setLastFailedPrompt(null);
@@ -2557,9 +2616,9 @@ export function WorkspaceApp() {
                       void handleDismissAttention(failedAttentionForConv.item_id);
                     }
                     try {
-                      await handleSend(retryPrompt);
+                      await handleSend(retryPrompt, undefined, idem);
                     } catch {
-                      setLastFailedPrompt({ text: retryPrompt, convId: activeConversationId });
+                      setLastFailedPrompt({ text: retryPrompt, convId: activeConversationId, idempotencyKey: idem });
                       setSendError("消息未发出，请检查网络或服务后重试");
                     } finally {
                       setSending(false);
@@ -2654,6 +2713,7 @@ export function WorkspaceApp() {
                 )}
                 <PromptBox
                   disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
+                  allowEmpty={attachments.some((a) => a.status === "ready")}
                   className="mx-auto"
                   value={promptInput}
                   onValueChange={(nextVal) => {
@@ -2670,14 +2730,15 @@ export function WorkspaceApp() {
                       workflowComposeMode && !parseWorkflowPromptIntent(prompt)
                         ? `${WORKFLOW_INTENT_PREFIX}${prompt}`
                         : prompt;
+                    const idem = `send-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
                     setSending(true);
                     setSendError(null);
                     setLastFailedPrompt(null);
                     try {
-                      await handleSend(finalPrompt, effort);
+                      await handleSend(finalPrompt, effort, idem);
                       if (workflowComposeMode) setWorkflowComposeMode(false);
                     } catch {
-                      setLastFailedPrompt({ text: finalPrompt, convId: activeConversationId });
+                      setLastFailedPrompt({ text: finalPrompt, convId: activeConversationId, idempotencyKey: idem });
                       setSendError("消息未发出，请检查网络或服务后重试");
                     } finally {
                       setSending(false);

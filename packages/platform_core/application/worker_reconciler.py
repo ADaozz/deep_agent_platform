@@ -17,6 +17,7 @@ class ReconciliationReport:
     redispatched: int = 0
     quarantined: int = 0
     snapshots_cleaned: int = 0
+    group_tasks_reconciled: int = 0
 
 
 def reconcile_tenant_runs(
@@ -25,8 +26,9 @@ def reconcile_tenant_runs(
     *,
     dispatch: Callable[[dict[str, str]], None],
     stale_after_seconds: int = 20,
+    group_repo: object | None = None,
 ) -> ReconciliationReport:
-    """Reconcile orphaned QUEUED/RECOVERING runs and expired-lease PREPARING/RUNNING runs for one tenant."""
+    """Reconcile orphaned QUEUED/RECOVERING runs, expired-lease active runs, and orphaned group tasks."""
     redispatched = 0
     quarantined = 0
     orphans, expired_active = run_repo.list_reconciliation_candidates(
@@ -54,4 +56,53 @@ def reconcile_tenant_runs(
         if run_repo.quarantine(ctx, str(row["run_id"]), rev.isoformat()):
             quarantined += 1
 
-    return ReconciliationReport(redispatched=redispatched, quarantined=quarantined)
+    group_reconciled = 0
+    if group_repo is not None and hasattr(group_repo, "reconcile_orphaned_tasks"):
+        group_reconciled = int(group_repo.reconcile_orphaned_tasks(ctx) or 0)
+
+    return ReconciliationReport(
+        redispatched=redispatched,
+        quarantined=quarantined,
+        group_tasks_reconciled=group_reconciled,
+    )
+
+
+def reconcile_all_active_tenants(
+    container: object,
+    *,
+    list_tenant_principals: Callable[[], dict[str, list[str]]],
+    stale_after_seconds: int = 20,
+) -> ReconciliationReport:
+    """Reconcile orphaned runs & group tasks across active (tenant, principal) pairs supplied by composition root."""
+    identity = getattr(container, "identity_service", None)
+    runs = getattr(container, "runs", None)
+    dispatch = getattr(container, "dispatch", None)
+    groups = getattr(container, "groups", None)
+    if not all((identity, runs, dispatch)):
+        return ReconciliationReport()
+
+    seen_tenant_principals = list_tenant_principals()
+    total_redisp = 0
+    total_quar = 0
+    total_gtasks = 0
+    for tid, pids in seen_tenant_principals.items():
+        for pid in pids:
+            try:
+                ctx = identity.worker_context(pid, tid)
+                rep = reconcile_tenant_runs(
+                    runs,
+                    ctx,
+                    dispatch=dispatch,
+                    stale_after_seconds=stale_after_seconds,
+                    group_repo=groups,
+                )
+                total_redisp += rep.redispatched
+                total_quar += rep.quarantined
+                total_gtasks += rep.group_tasks_reconciled
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("reconciler.tenant_principal_skipped tenant=%s error=%s", tid, type(exc).__name__)
+    return ReconciliationReport(
+        redispatched=total_redisp,
+        quarantined=total_quar,
+        group_tasks_reconciled=total_gtasks,
+    )

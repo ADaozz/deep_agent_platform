@@ -17,7 +17,8 @@ import {
 import { GroupActivityPanel } from "./GroupActivityPanel";
 import { ACTIVE_TASK_STATUSES, groupKeys, useGroupFeed } from "./groupFeed";
 import { useDismiss } from "@/components/ui/useDismiss";
-import { GroupTimeline, singleLineExcerpt } from "./GroupTimeline";
+import { GroupComposerReplyBar } from "./GroupReplyQuote";
+import { GroupTimeline } from "./GroupTimeline";
 
 function formatTaskError(raw: string): string {
   if (/model is not configured/i.test(raw)) {
@@ -68,7 +69,8 @@ function GroupChatSession({
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
+  const [highlightState, setHighlightState] = useState<{ nodeId: string; seq: number } | null>(null);
+  const highlightSeqRef = useRef(0);
   const highlightTimerRef = useRef<number | undefined>(undefined);
   const msgRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -114,19 +116,20 @@ function GroupChatSession({
     return () => window.cancelAnimationFrame(raf);
   }, [groupId, messagesLoading, messages.length, scrollToLatest]);
 
-  // Track new messages arriving: auto-follow if near bottom, else mark unread without forcing scroll.
+  const prevLatestMsgIdRef = useRef<string | null>(null);
+  const latestMessageId = messages.length > 0 ? messages[messages.length - 1].node_id : null;
+
+  // Track new messages arriving by latest node_id (not length, which caps at 200!).
   useEffect(() => {
-    const prev = prevMessageCountRef.current;
-    prevMessageCountRef.current = messages.length;
-    if (prev === null) return;
-    if (messages.length > prev) {
-      if (isNearBottomRef.current) {
-        scrollToLatest("smooth");
-      } else {
-        setHasUnreadNewMessages(true);
-      }
+    const prev = prevLatestMsgIdRef.current;
+    prevLatestMsgIdRef.current = latestMessageId;
+    if (prev === null || latestMessageId === null || latestMessageId === prev) return;
+    if (isNearBottomRef.current) {
+      scrollToLatest("smooth");
+    } else {
+      setHasUnreadNewMessages(true);
     }
-  }, [messages.length, scrollToLatest]);
+  }, [latestMessageId, scrollToLatest]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -228,12 +231,40 @@ function GroupChatSession({
   const handleJumpToMessage = useCallback((nodeId: string) => {
     const el = msgRefs.current.get(nodeId);
     if (!el) return;
-    el.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    setHighlightedNodeId(nodeId);
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const scroller = scrollContainerRef.current;
+    const bubbleEl = (el.querySelector(`[data-testid="group-bubble-${nodeId}"]`) as HTMLElement | null) ?? el;
+    let needsScroll = true;
+    if (scroller) {
+      const cRect = scroller.getBoundingClientRect();
+      const tRect = bubbleEl.getBoundingClientRect();
+      if (cRect.height > 0 && tRect.height > 0) {
+        // Account for the 132px top scroll-edge fade mask so partially faded messages still center smoothly.
+        const safeTop = cRect.top + Math.min(132, cRect.height * 0.25);
+        const safeBottom = cRect.bottom - 20;
+        const safeHeight = Math.max(0, safeBottom - safeTop);
+        const midY = safeTop + safeHeight / 2;
+        const fullyVisible = tRect.top >= safeTop && tRect.bottom <= safeBottom;
+        const tallAndCentered = tRect.height >= safeHeight && tRect.top <= midY && tRect.bottom >= midY;
+        if (fullyVisible || tallAndCentered) {
+          needsScroll = false;
+        }
+      }
+    }
+    if (needsScroll) {
+      bubbleEl.scrollIntoView?.({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+    }
+
+    const nextSeq = ++highlightSeqRef.current;
+    setHighlightState({ nodeId, seq: nextSeq });
     window.clearTimeout(highlightTimerRef.current);
     highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedNodeId((cur) => (cur === nodeId ? null : cur));
-    }, 1600);
+      setHighlightState((cur) => (cur?.seq === nextSeq ? null : cur));
+    }, prefersReduced ? 950 : 1600);
   }, []);
 
   const handleMentionSender = useCallback((senderName: string) => {
@@ -243,6 +274,7 @@ function GroupChatSession({
 
   const handleStartReply = useCallback((msg: GroupMessageItem) => {
     setReplyTo(msg);
+    setComposerFocused(true);
     inputRef.current?.focus();
   }, []);
 
@@ -399,10 +431,10 @@ function GroupChatSession({
               src="/group-dot-avatar.png"
               alt=""
               aria-hidden="true"
-              className="size-[68px] object-contain select-none"
+              className="size-12 object-contain select-none sm:size-[68px]"
             />
-            <span className="relative inline-flex items-center justify-center text-[15px] font-medium leading-tight tracking-tight text-foreground">
-              <span className="max-w-[220px] truncate text-center">{group?.name ?? "群组"}</span>
+            <span className="relative inline-flex items-center justify-center text-sm font-medium leading-tight tracking-tight text-foreground sm:text-[15px]">
+              <span className="max-w-[140px] truncate text-center sm:max-w-[220px]">{group?.name ?? "群组"}</span>
               <span className="absolute left-full ml-0.5 inline-flex items-center gap-1">
                 {runningAgentCount > 0 && (
                   <span className="size-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
@@ -458,9 +490,9 @@ function GroupChatSession({
         className="min-h-0 flex-1 overflow-hidden"
         style={{
           WebkitMaskImage:
-            "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.08) 36px, rgba(0, 0, 0, 0.6) 84px, #000 120px)",
+            "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
           maskImage:
-            "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.08) 36px, rgba(0, 0, 0, 0.6) 84px, #000 120px)",
+            "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
         }}
       >
       <div
@@ -472,7 +504,9 @@ function GroupChatSession({
         <GroupTimeline
           session={session} groupId={groupId} detail={detail} queryKey={queryKey} messages={messages}
           messagesLoading={messagesLoading} agentToneMap={agentToneMap} isOneOnOne={isOneOnOne}
-          msgRefs={msgRefs} scrollContainerRef={scrollContainerRef} highlightedNodeId={highlightedNodeId}
+          msgRefs={msgRefs} scrollContainerRef={scrollContainerRef}
+          highlightedNodeId={highlightState?.nodeId ?? null}
+          highlightSeq={highlightState?.seq ?? 0}
           onReply={handleStartReply} onMention={handleMentionSender} onSelectCitation={onSelectCitation}
           handleJumpToMessage={handleJumpToMessage} setError={setError} onOpenDrawer={onOpenDrawer}
         />
@@ -621,27 +655,6 @@ function GroupChatSession({
             </div>
           )}
 
-          {replyTo && (
-            <div
-              data-testid="group-composer-reply-preview"
-              className="mb-1.5 flex items-center justify-between gap-2 rounded-2xl bg-white/80 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur-xs dark:bg-[#2c2c2e]/85"
-            >
-              <div className="min-w-0 flex-1 truncate">
-                <span className="font-medium text-foreground">{replyTo.sender_name}</span>
-                <span className="mx-1 opacity-60">·</span>
-                <span>{singleLineExcerpt(replyTo.content, 80)}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReplyTo(null)}
-                aria-label="取消引用回复"
-                className="shrink-0 cursor-pointer rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
-            </div>
-          )}
-
           <input
             ref={fileInputRef}
             type="file"
@@ -655,7 +668,15 @@ function GroupChatSession({
 
           {(() => {
             const composerExpanded =
-              composerFocused || plusMenuOpen || input.trim().length > 0 || attachedFiles.length > 0 || isExecuting;
+              composerFocused ||
+              plusMenuOpen ||
+              Boolean(replyTo) ||
+              input.trim().length > 0 ||
+              attachedFiles.length > 0 ||
+              isExecuting;
+            const replyTone = replyTo
+              ? getAgentAvatarTone(replyTo.sender_id || replyTo.sender_name, agentToneMap)
+              : null;
             return (
               <form
                 ref={composerRef}
@@ -675,6 +696,12 @@ function GroupChatSession({
                   composerExpanded ? "gap-x-1.5" : "min-h-[50px] cursor-text gap-1.5 py-1.5 pr-2 pl-2.5"
                 }`}
               >
+                <GroupComposerReplyBar
+                  replyTo={replyTo}
+                  tone={replyTone}
+                  onJump={handleJumpToMessage}
+                  onCancel={() => setReplyTo(null)}
+                />
 
                 <div
                   className={`group/gplus relative flex shrink-0 items-center ${
@@ -708,7 +735,7 @@ function GroupChatSession({
                 <div
                   className={
                     composerExpanded
-                      ? "order-1 w-full px-4 pt-3.5"
+                      ? `order-1 w-full px-4 ${replyTo ? "pt-2.5" : "pt-3.5"}`
                       : "order-2 flex min-w-0 flex-1 items-center py-1"
                   }
                 >
@@ -719,6 +746,11 @@ function GroupChatSession({
                     onChange={(e) => handleInputChange(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Escape" && mentionQuery === null && replyTo) {
+                        e.preventDefault();
+                        setReplyTo(null);
+                        return;
+                      }
                       if (e.key === "Enter" && !e.shiftKey) {
                         if (mentionQuery !== null && mentionCandidates.length > 0) {
                           e.preventDefault();
@@ -729,8 +761,8 @@ function GroupChatSession({
                         void handleSend();
                       }
                     }}
-                    placeholder="发送群组消息，输入 @ 提及成员或 Agent…"
-                    className="block max-h-36 min-h-6 w-full resize-none bg-transparent text-[15px] leading-6 text-foreground outline-none placeholder:text-[#868593]"
+                    placeholder={replyTo ? "回复消息…" : "发送群组消息，输入 @ 提及成员或 Agent…"}
+                    className="block max-h-36 min-h-6 w-full resize-none bg-transparent text-base leading-6 text-foreground outline-none placeholder:text-[#868593] sm:text-[15px]"
                   />
                 </div>
 
@@ -799,8 +831,8 @@ function GroupChatSession({
       </div>
 
       {activityPanelOpen && (
-        <div className="pointer-events-none absolute top-14 right-4 z-30 flex items-start">
-          <div className="pointer-events-auto">
+        <div className="pointer-events-none absolute top-24 right-3 z-30 flex max-w-[calc(100%-1.5rem)] items-start sm:top-14 sm:right-4">
+          <div className="pointer-events-auto max-w-full">
             <GroupActivityPanel
               session={session}
               groupId={groupId}

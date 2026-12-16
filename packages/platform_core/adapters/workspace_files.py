@@ -101,8 +101,16 @@ class WorkspaceFiles:
                 raise ValueError("Workspace file changed after scan")
             return data
 
-    def write(self, root: Path, items: Iterable[tuple[str, bytes]], *, exclusive: bool = False) -> None:
+    def write(
+        self,
+        root: Path,
+        items: Iterable[tuple[str, bytes]],
+        *,
+        exclusive: bool = False,
+        prune_missing: bool = False,
+    ) -> None:
         """Validate the full batch before replacing any file. Stage outside the mounted workspace."""
+        root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root.parent) as staging:
             ready = {}
             for path, content in items:
@@ -126,3 +134,12 @@ class WorkspaceFiles:
                         os.link(source, name, dst_dir_fd=directory)
                     else:
                         os.replace(source, name, dst_dir_fd=directory)
+            if prune_missing and not exclusive:
+                keep = set(ready)
+                for existing_path in list(self.snapshot(root)):
+                    if existing_path not in keep:
+                        with _parent(root, existing_path) as (directory, name):
+                            try:
+                                os.unlink(name, dir_fd=directory)
+                            except FileNotFoundError:
+                                pass

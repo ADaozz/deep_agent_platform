@@ -15,12 +15,12 @@ import {
   HelpCircle,
   ListFilter,
   Loader2,
-  Reply,
   ShieldAlert,
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import { type AgentAvatarTone, getAgentAvatarTone } from "@/features/groups/agentAvatar";
+import { ReplyActionIcon } from "@/features/groups/GroupReplyQuote";
 import {
   type AuthSession,
   type GroupAgentItem,
@@ -432,7 +432,7 @@ export function GroupActivityPanel({
                 onClick={() => onReplyToMessage(selectedActivity.targetMessage!)}
                 className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
               >
-                <Reply className="size-3.5" />
+                <ReplyActionIcon className="size-3.5" />
               </button>
             )}
 

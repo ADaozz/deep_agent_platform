@@ -66,9 +66,9 @@ export function CommandPalette({
       description="搜索对话或执行操作"
       className="max-h-[min(520px,70dvh)] w-[calc(100vw-32px)] max-w-[640px] p-0 sm:max-w-[640px] max-sm:top-[8vh]"
     >
-      <Command className="max-h-[inherit] w-full gap-0 rounded-[16px] p-0">
+      <Command className="flex max-h-[inherit] w-full flex-col gap-0 rounded-[16px] p-0">
         <CommandInput placeholder="搜索对话、文件或执行命令..." />
-        <CommandList className="max-h-[calc(min(520px,70dvh)-92px)] p-2">
+        <CommandList className="min-h-0 flex-1 overflow-y-auto p-2">
           <CommandEmpty>没有匹配结果</CommandEmpty>
           <CommandGroup heading="快捷操作">
             <CommandItem className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]" onSelect={() => run(onNewChat)}>

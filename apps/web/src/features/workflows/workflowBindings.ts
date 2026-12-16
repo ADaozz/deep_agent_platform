@@ -59,12 +59,22 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
     }
     if (node.type === "human_review") {
       add("approved", "是否通过", "boolean");
+      add("decision", "审核结果 (approved/rejected/skipped)");
       add("action", "操作动作");
+      add("reason", "审核/拒绝原因");
       add("comment", "审批意见");
+      add("attachments", "回传附件列表", "json");
+      add("attachment_ids", "回传附件 ID", "json");
       for (const field of node.review_fields ?? []) {
         const key = field.key ?? field.name ?? field.id;
         if (typeof key === "string") add("values." + key, String(field.label ?? key), String(field.type ?? "string"));
       }
+    }
+    if (node.type === "subworkflow") {
+      add("sub_run_id", "子流程运行 ID");
+      add("status", "子流程状态");
+      add("outputs", "子流程全部节点输出", "json");
+      add("state", "子流程共享状态", "json");
     }
     if (node.type === "tool") add("result", "工具结果", "json");
     if (node.type === "output") add("file_id", "文件 ID");
@@ -207,6 +217,16 @@ export function nodeInputBindings(dsl: WorkflowDSL, node: WorkflowNodeSpec, grap
     }
   } else if (node.type === "human_review") {
     for (const ref of extractTemplateRefs(node.review_prompt)) push(ref, "确认内容");
+    for (const src of node.review_attachment_sources ?? []) {
+      for (const ref of extractTemplateRefs(src)) push(ref, "审核附件");
+    }
+    for (const ch of node.notify_channels ?? []) {
+      for (const ref of extractTemplateRefs(ch.title_template)) push(ref, ch.label || "通知标题");
+      for (const ref of extractTemplateRefs(ch.message_template)) push(ref, ch.label || "通知正文");
+      for (const [k, v] of Object.entries(ch.tool_args ?? {})) {
+        for (const ref of extractTemplateRefs(typeof v === "string" ? v : JSON.stringify(v))) push(ref, k);
+      }
+    }
   } else if (node.type === "output") {
     for (const ref of extractTemplateRefs(node.instruction)) push(ref, "输出内容");
   }
@@ -297,14 +317,23 @@ export function nodeOutputFields(dsl: WorkflowDSL, spec: WorkflowNodeSpec): Node
   if (spec.type === "human_review") {
     const base: NodeOutputField[] = [
       { name: "approved", type: "Boolean", desc: "是否通过" },
-      { name: "action", type: "String", desc: "submit / skip / reject" },
-      { name: "comment", type: "String", desc: "审批意见" },
+      { name: "decision", type: "String", desc: "approved / rejected / skipped" },
+      { name: "reason", type: "String", desc: "审核或拒绝原因" },
+      { name: "attachment_ids", type: "Array", desc: "回传附件 ID 列表" },
     ];
     for (const f of spec.review_fields ?? []) {
       const key = String(f.key ?? f.name ?? f.id ?? "");
       if (key) base.push({ name: `values.${key}`, type: shortTypeLabel(String(f.type ?? "string")), desc: String(f.label ?? key) });
     }
     return base;
+  }
+  if (spec.type === "subworkflow") {
+    return [
+      { name: "output", type: "String", desc: "子工作流主输出" },
+      { name: "outputs", type: "Object", desc: "子工作流全部节点结果" },
+      { name: "sub_run_id", type: "String", desc: "子运行 ID" },
+      { name: "artifact_ids", type: "Array", desc: "子流程成果附件" },
+    ];
   }
   if (spec.type === "output") {
     return [
