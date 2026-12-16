@@ -88,6 +88,11 @@ def transfer_attention_item(
     return serialize_blocking_item(updated, viewer_principal_id=ctx.principal_id)
 
 
+def _sse(event_type: str, **payload: Any) -> str:
+    data = json.dumps({"event_type": event_type, **payload}, ensure_ascii=False)
+    return f"event: {event_type}\ndata: {data}\n\n"
+
+
 @router.get("/attention/events")
 def stream_attention_events(ctx: TenantCtxDep, container: ContainerDep) -> StreamingResponse:
     """Real-time SSE stream for Attention Center blocking items & activity invalidation."""
@@ -101,63 +106,50 @@ def stream_attention_events(ctx: TenantCtxDep, container: ContainerDep) -> Strea
 
     async def _gen() -> AsyncIterator[str]:
         try:
-            initial_items, known_versions = await run_in_threadpool(load_snapshot)
+            items, known = await run_in_threadpool(load_snapshot)
+            yield _sse("attention.snapshot", items=items, count=len(items))
+
+            sub = container.event_bus.subscribe_attention(ctx.tenant_id, ctx.principal_id, poll_timeout=15.0)
+            async with aclosing(sub) as notifications:
+                idle_ticks = 0
+                async for raw in notifications:
+                    transferred = False
+                    if raw is None:
+                        idle_ticks += 1
+                        yield ": keepalive\n\n"
+                        if idle_ticks % 2:
+                            continue
+                    else:
+                        try:
+                            notice = json.loads(raw)
+                        except ValueError:
+                            notice = None
+                        if isinstance(notice, dict):
+                            if notice.get("event_type") == "activity.invalidated":
+                                yield _sse("activity.invalidated", tenant_id=ctx.tenant_id, timestamp=notice.get("timestamp"))
+                                continue
+                            transferred = notice.get("event_type") == "attention.transferred"
+                        idle_ticks = 0
+
+                    # Redis only wakes us. Never use its payload as authorization or item data.
+                    items, versions = await run_in_threadpool(load_snapshot)
+                    if raw is None:
+                        if versions != known:
+                            yield _sse("attention.snapshot", items=items, count=len(items))
+                    else:
+                        # One write per reconciliation, with a complete SSE frame per change.
+                        frames = [_sse("attention.resolved", item_id=uid) for uid in known if uid not in versions]
+                        for item in items:
+                            previous = known.get(item["id"])
+                            if previous is not None and previous == item.get("version"):
+                                continue
+                            kind = "attention.created" if previous is None else "attention.updated"
+                            frames.append(_sse("attention.transferred" if transferred else kind, item=item))
+                        if frames:
+                            yield "".join(frames)
+                    known = versions
         except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
             return
-        yield (
-            "event: attention.snapshot\n"
-            f"data: {json.dumps({'event_type': 'attention.snapshot', 'items': initial_items, 'count': len(initial_items)}, ensure_ascii=False)}\n\n"
-        )
-
-        sub = container.event_bus.subscribe_attention(ctx.tenant_id, ctx.principal_id, poll_timeout=15.0)
-        async with aclosing(sub) as notifications:
-            idle_ticks = 0
-            async for raw in notifications:
-                if raw is not None:
-                    try:
-                        evt = json.loads(raw)
-                    except ValueError:
-                        evt = {}
-                    ev_type = str(evt.get("event_type") or "")
-                    if ev_type == "activity.invalidated":
-                        yield f"event: activity.invalidated\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                        continue
-                    # Always reconcile against PostgreSQL under caller's live RLS before pushing blocking deltas!
-                    try:
-                        current_items, next_versions = await run_in_threadpool(load_snapshot)
-                    except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
-                        return
-                    for id_, ver in list(known_versions.items()):
-                        if id_ not in next_versions:
-                            yield (
-                                "event: attention.resolved\n"
-                                f"data: {json.dumps({'event_type': 'attention.resolved', 'item_id': id_}, ensure_ascii=False)}\n\n"
-                            )
-                    for item in current_items:
-                        prev_ver = known_versions.get(item["id"])
-                        if prev_ver is None:
-                            push_type = "attention.transferred" if ev_type == "attention.transferred" else "attention.created"
-                            yield f"event: {push_type}\ndata: {json.dumps({'event_type': push_type, 'item': item}, ensure_ascii=False)}\n\n"
-                        elif prev_ver != item.get("version"):
-                            push_type = "attention.transferred" if ev_type == "attention.transferred" else "attention.updated"
-                            yield f"event: {push_type}\ndata: {json.dumps({'event_type': push_type, 'item': item}, ensure_ascii=False)}\n\n"
-                    known_versions = next_versions
-                    idle_ticks = 0
-                    continue
-
-                idle_ticks += 1
-                yield ": keepalive\n\n"
-                if idle_ticks % 2 == 0:
-                    try:
-                        current_items, next_versions = await run_in_threadpool(load_snapshot)
-                    except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
-                        return
-                    if next_versions != known_versions:
-                        known_versions = next_versions
-                        yield (
-                            "event: attention.snapshot\n"
-                            f"data: {json.dumps({'event_type': 'attention.snapshot', 'items': current_items, 'count': len(current_items)}, ensure_ascii=False)}\n\n"
-                        )
 
     return StreamingResponse(
         _gen(),

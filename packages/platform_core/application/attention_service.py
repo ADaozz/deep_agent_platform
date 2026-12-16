@@ -232,20 +232,27 @@ class AttentionService:
     ) -> None:
         if self._bus is None or not events:
             return
-        for ev in events:
-            item: BlockingAttentionItem = ev["item"]
-            ev_type = str(ev["event_type"])
-            payload = {"item": serialize_blocking_item(item, viewer_principal_id=ctx.principal_id)}
+        # Redis wakes an SSE reader; each wake reconciles *all* visible changes
+        # against PostgreSQL. Do not repeat that work once per item in a commit.
+        targets: set[str | None] = set()
+        for event in events:
+            item: BlockingAttentionItem = event["item"]
             if broadcast_tenant or item.visibility_scope in {"group", "workflow_reviewers"}:
-                self._publish(ctx.tenant_id, principal_id=None, event_type=ev_type, payload=payload)
-            else:
-                targets = set(item.eligible_principal_ids or ())
-                if item.assignee_id:
-                    targets.add(item.assignee_id)
-                if not targets:
-                    targets.add(ctx.principal_id)
-                for target in targets:
-                    self._publish(ctx.tenant_id, principal_id=target, event_type=ev_type, payload=payload)
+                # All attention streams already subscribe to their tenant channel.
+                targets = {None}
+                break
+            recipients = set(filter(None, item.eligible_principal_ids or ()))
+            if item.assignee_id:
+                recipients.add(item.assignee_id)
+            targets.update(recipients or {ctx.principal_id})
+
+        event_type = "attention.reconcile"
+        payload = {}
+        if len(events) == 1:
+            event_type = str(events[0]["event_type"])
+            payload = {"item": serialize_blocking_item(events[0]["item"], viewer_principal_id=ctx.principal_id)}
+        for target in targets:
+            self._publish(ctx.tenant_id, principal_id=target, event_type=event_type, payload=payload)
 
     def _publish(
         self,

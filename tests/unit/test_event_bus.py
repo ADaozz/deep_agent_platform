@@ -9,9 +9,13 @@ def test_unavailable_notifications_keep_producing_poll_ticks():
     bus = RedisRunEventBus("unix:///nonexistent/dap-event-bus.sock")
 
     async def probe():
-        async with aclosing(bus.subscribe_run("tenant", "run", poll_timeout=0.01)) as events:
-            for _ in range(2):
-                assert await asyncio.wait_for(anext(events), 1) is None
+        for subscription in (
+            bus.subscribe_run("tenant", "run", poll_timeout=0.01),
+            bus.subscribe_attention("tenant", "user", poll_timeout=0.01),
+        ):
+            async with aclosing(subscription) as events:
+                for _ in range(2):
+                    assert await asyncio.wait_for(anext(events), 1) is None
 
     try:
         asyncio.run(probe())

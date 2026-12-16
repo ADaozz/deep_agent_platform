@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -56,7 +58,7 @@ class _StubRepo:
 
     def sync_and_list_open(self, ctx: TenantContext, *, record_events: bool = True):
         self.record_flags.append(record_events)
-        events = [{"event_type": "attention.created", "item": self._items[0]}] if (record_events and self._items) else []
+        events = [{"event_type": "attention.created", "item": item} for item in self._items] if record_events else []
         return list(self._items), events
 
     def count_open(self, ctx: TenantContext) -> int:
@@ -90,9 +92,9 @@ class _StubRepo:
         )
 
 
-def test_list_items_does_not_publish_sse_feedback_while_mutations_do():
+def _blocking_input() -> BlockingAttentionItem:
     now = datetime.now(UTC)
-    item = BlockingAttentionItem(
+    return BlockingAttentionItem(
         id="att_1",
         tenant_id="ten_1",
         dedup_key="run:r1:wait:i1",
@@ -111,6 +113,10 @@ def test_list_items_does_not_publish_sse_feedback_while_mutations_do():
         branch_id="br_1",
         run_id="r1",
     )
+
+
+def test_list_items_does_not_publish_sse_feedback_while_mutations_do():
+    item = _blocking_input()
     repo = _StubRepo([item])
     bus = _SpyBus()
     svc = AttentionService(repo=repo, event_bus=bus)
@@ -129,6 +135,86 @@ def test_list_items_does_not_publish_sse_feedback_while_mutations_do():
     assert len(bus.events) == 2
     assert bus.events[1][1] is None
     assert "activity.invalidated" in bus.events[1][2]
+
+
+@pytest.mark.parametrize(
+    ("scope", "broadcast", "audience"),
+    [
+        ("assignee", False, {"usr_alice", "usr_bob", "usr_carmen"}),
+        ("group", False, {None}),
+        ("workflow_reviewers", False, {None}),
+        ("assignee", True, {None}),
+    ],
+)
+def test_batch_reconciles_once_per_recipient_without_sending_item_data(scope, broadcast, audience):
+    ctx = TenantContext(tenant_id="ten_1", principal_id="usr_alice", role=TenantRole.MEMBER)
+    item = _blocking_input()
+    changes = [
+        replace(item, id="private_a", assignee_id="usr_bob", eligible_principal_ids=("usr_bob", "usr_carmen")),
+        replace(item, id="private_b", assignee_id="usr_bob", eligible_principal_ids=()),
+        replace(item, id="own", assignee_id=None, eligible_principal_ids=(), visibility_scope=scope),
+    ]
+    bus = _SpyBus()
+    svc = AttentionService(repo=_StubRepo(changes), event_bus=bus)
+    svc.notify_blocking_change(ctx, broadcast_tenant=broadcast)
+    assert len(bus.events) == len(audience)
+    assert {recipient for _, recipient, _ in bus.events} == audience
+    for tenant, _, message in bus.events:
+        assert tenant == ctx.tenant_id
+        data = json.loads(message)
+        assert data["event_type"] == "attention.reconcile"
+        assert set(data) == {"event_type", "tenant_id", "timestamp"}
+
+
+def test_sse_reconciles_batch_in_order_and_stops_after_revocation():
+    import asyncio
+    from types import SimpleNamespace
+
+    from apps.api.routers.attention import stream_attention_events
+
+    ctx = TenantContext(tenant_id="ten_1", principal_id="usr_alice", role=TenantRole.MEMBER)
+    stable = _blocking_input()
+    gone = replace(stable, id="old")
+    changed = replace(stable, version=2)
+    new = replace(stable, id="new")
+    snapshots = iter([[stable, gone], [changed, new], [changed, replace(new, version=2)], [new]])
+
+    def lookup(user, tenant):
+        assert (user, tenant) == (ctx.principal_id, ctx.tenant_id)
+        if revoked:
+            raise AuthorizationError("membership ended")
+        return ctx
+
+    revoked = False
+
+    async def notices(*args, **kwargs):
+        nonlocal revoked
+        yield "[]"  # A malformed hint cannot terminate the stream or supply any row.
+        yield '{"event_type":"attention.transferred"}'
+        yield None
+        yield None
+        revoked = True
+        yield '{"event_type":"attention.reconcile"}'
+
+    container = SimpleNamespace(
+        identity_service=SimpleNamespace(worker_context=lookup),
+        attention_service=SimpleNamespace(list_items=lambda current: next(snapshots)),
+        event_bus=SimpleNamespace(subscribe_attention=notices),
+    )
+
+    async def collect():
+        response = stream_attention_events(ctx, container)
+        return [chunk async for chunk in response.body_iterator]
+
+    initial, batch, transfer, ping, pong, refreshed = asyncio.run(collect())
+    assert ping == pong == ": keepalive\n\n"
+    assert initial.startswith("event: attention.snapshot\n")
+    assert transfer.startswith("event: attention.transferred\n")
+    assert refreshed.startswith("event: attention.snapshot\n")
+    lines = [json.loads(line[6:]) for line in batch.splitlines() if line.startswith("data: ")]
+    assert [e["event_type"] for e in lines] == ["attention.resolved", "attention.updated", "attention.created"]
+    assert lines[0]["item_id"] == "old"
+    assert [e["item"]["id"] for e in lines[1:]] == [stable.id, new.id]
 
 
 def test_serialization_preserves_legacy_keys_and_structured_metadata():

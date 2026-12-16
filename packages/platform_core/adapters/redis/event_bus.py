@@ -63,41 +63,28 @@ class RedisRunEventBus:
         except redis.RedisError as exc:
             raise ConnectionError("Attention notification unavailable") from exc
 
-    async def subscribe_attention(
+    def subscribe_attention(
         self, tenant_id: str, principal_id: str, *, poll_timeout: float = 15.0,
     ) -> AsyncGenerator[str | None]:
-        """Subscribe to user-targeted & tenant-shared attention notifications without blocking API threads."""
-        user_ch = self._attention_user_channel(tenant_id, principal_id)
-        tenant_ch = self._attention_tenant_channel(tenant_id)
-        client = aioredis.Redis(connection_pool=self._get_async_pool())
-        try:
-            while True:
-                try:
-                    async with client.pubsub(ignore_subscribe_messages=True) as sub:
-                        await sub.subscribe(user_ch, tenant_ch)
-                        while True:
-                            msg = await sub.get_message(timeout=poll_timeout)
-                            if msg is None:
-                                yield None
-                            elif msg["type"] == "message" and isinstance(msg["data"], str):
-                                yield msg["data"]
-                except redis.RedisError:
-                    await asyncio.sleep(poll_timeout)
-                    yield None
-        finally:
-            await client.aclose()
+        return self._subscribe(
+            self._attention_user_channel(tenant_id, principal_id),
+            self._attention_tenant_channel(tenant_id),
+            poll_timeout=poll_timeout,
+        )
 
-    async def subscribe_run(
+    def subscribe_run(
         self, tenant_id: str, run_id: str, *, poll_timeout: float = 1.0,
     ) -> AsyncGenerator[str | None]:
+        return self._subscribe(self._channel(tenant_id, run_id), poll_timeout=poll_timeout)
+
+    async def _subscribe(self, *channels: str, poll_timeout: float) -> AsyncGenerator[str | None]:
         """Waiting for PubSub must never occupy the API's synchronous worker pool."""
-        channel = self._channel(tenant_id, run_id)
         client = aioredis.Redis(connection_pool=self._get_async_pool())
         try:
             while True:
                 try:
                     async with client.pubsub(ignore_subscribe_messages=True) as sub:
-                        await sub.subscribe(channel)
+                        await sub.subscribe(*channels)
                         while True:
                             msg = await sub.get_message(timeout=poll_timeout)
                             if msg is None:
@@ -105,7 +92,7 @@ class RedisRunEventBus:
                             elif msg["type"] == "message" and isinstance(msg["data"], str):
                                 yield msg["data"]
                 except redis.RedisError:
-                    # Committed run events remain available in PostgreSQL. Keep ticking during outages.
+                    # Committed state remains available in PostgreSQL. Keep ticking during outages.
                     await asyncio.sleep(poll_timeout)
                     yield None
         finally:
