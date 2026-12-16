@@ -6,7 +6,10 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from packages.contracts.runtime import RuntimeScope
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
@@ -82,18 +85,154 @@ class _MemGroupRepo:
             joined_at=now,
         )
         self.agents = {a.agent_id: a for a in agents}
+        self.members: dict[str, GroupMemberRecord] = {"usr_alice": self.member}
         self.tasks: dict[str, GroupTaskRecord] = {}
         self.meta: dict[str, GroupMessageMeta] = {}
         self.messages: list[Any] = []
+        self.custom_roles: dict[str, Any] = {}
+        self.custom_teams: dict[str, Any] = {}
+        self.invites: dict[str, Any] = {}
+        self.deleted = False
 
     def get_group(self, _ctx: TenantContext, group_id: str) -> GroupRecord | None:
-        return self.group if group_id == self.group.group_id else None
+        return None if self.deleted else (self.group if group_id == self.group.group_id else None)
+
+    def update_group(self, _ctx: TenantContext, group_id: str, **fields: Any) -> GroupRecord:
+        from dataclasses import replace
+
+        allowed = {k: v for k, v in fields.items() if hasattr(self.group, k) and v is not None}
+        self.group = replace(self.group, **allowed)
+        return self.group
+
+    def delete_group(self, _ctx: TenantContext, group_id: str) -> bool:
+        if group_id != self.group.group_id or self.deleted:
+            return False
+        self.deleted = True
+        return True
 
     def get_member(self, _ctx: TenantContext, group_id: str, principal_id: str) -> GroupMemberRecord | None:
-        return self.member if group_id == self.group.group_id and principal_id == "usr_alice" else None
+        return self.members.get(principal_id) if group_id == self.group.group_id and not self.deleted else None
 
     def list_members(self, _ctx: TenantContext, _group_id: str) -> list[GroupMemberRecord]:
-        return [self.member]
+        return list(self.members.values())
+
+    def add_member(self, _ctx: TenantContext, member: GroupMemberRecord) -> GroupMemberRecord:
+        self.members[member.principal_id] = member
+        return member
+
+    def remove_member(self, _ctx: TenantContext, _group_id: str, principal_id: str) -> bool:
+        return self.members.pop(principal_id, None) is not None
+
+    def create_agent(self, _ctx: TenantContext, agent: GroupAgentRecord) -> GroupAgentRecord:
+        self.agents[agent.agent_id] = agent
+        return agent
+
+    def update_agent(self, _ctx: TenantContext, agent_id: str, **fields: Any) -> GroupAgentRecord:
+        from dataclasses import replace
+
+        cur = self.agents[agent_id]
+        allowed = {k: v for k, v in fields.items() if hasattr(cur, k) and v is not None}
+        nxt = replace(cur, **allowed)
+        self.agents[agent_id] = nxt
+        return nxt
+
+    def clear_default_agents(self, _ctx: TenantContext, _group_id: str, *, except_agent_id: str | None = None) -> None:
+        from dataclasses import replace
+
+        for aid, a in list(self.agents.items()):
+            if aid != except_agent_id and a.is_default:
+                self.agents[aid] = replace(a, is_default=False)
+
+    def cancel_active_tasks(self, _ctx: TenantContext, _group_id: str) -> list[GroupTaskRecord]:
+        return []
+
+    def create_custom_role(self, _ctx: TenantContext, role: Any) -> Any:
+        self.custom_roles[role.role_id] = role
+        return role
+
+    def list_custom_roles(self, _ctx: TenantContext) -> list[Any]:
+        return list(self.custom_roles.values())
+
+    def get_custom_role(self, _ctx: TenantContext, role_id: str) -> Any:
+        return self.custom_roles.get(role_id)
+
+    def update_custom_role(self, _ctx: TenantContext, role_id: str, **fields: Any) -> Any:
+        from dataclasses import replace
+
+        cur = self.custom_roles[role_id]
+        allowed = {k: v for k, v in fields.items() if hasattr(cur, k) and v is not None}
+        nxt = replace(cur, **allowed)
+        self.custom_roles[role_id] = nxt
+        return nxt
+
+    def delete_custom_role(self, _ctx: TenantContext, role_id: str) -> bool:
+        return self.custom_roles.pop(role_id, None) is not None
+
+    def create_custom_team(self, _ctx: TenantContext, team: Any) -> Any:
+        self.custom_teams[team.team_id] = team
+        return team
+
+    def list_custom_teams(self, _ctx: TenantContext) -> list[Any]:
+        return list(self.custom_teams.values())
+
+    def get_custom_team(self, _ctx: TenantContext, team_id: str) -> Any:
+        return self.custom_teams.get(team_id)
+
+    def update_custom_team(self, _ctx: TenantContext, team_id: str, **fields: Any) -> Any:
+        from dataclasses import replace
+
+        cur = self.custom_teams[team_id]
+        allowed = {k: v for k, v in fields.items() if hasattr(cur, k) and v is not None}
+        nxt = replace(cur, **allowed)
+        self.custom_teams[team_id] = nxt
+        return nxt
+
+    def delete_custom_team(self, _ctx: TenantContext, team_id: str) -> bool:
+        return self.custom_teams.pop(team_id, None) is not None
+
+    def create_invite(self, _ctx: TenantContext, invite: Any) -> Any:
+        self.invites[invite.invite_id] = invite
+        return invite
+
+    def list_invites(self, _ctx: TenantContext, group_id: str) -> list[Any]:
+        return [i for i in self.invites.values() if i.group_id == group_id and i.revoked_at is None]
+
+    def revoke_invite(self, _ctx: TenantContext, group_id: str, invite_id: str) -> bool:
+        from dataclasses import replace
+
+        inv = self.invites.get(invite_id)
+        if not inv or inv.group_id != group_id or inv.revoked_at is not None:
+            return False
+        self.invites[invite_id] = replace(inv, revoked_at=datetime.now(UTC))
+        return True
+
+    def lookup_invite_by_token(self, token: str) -> dict[str, Any] | None:
+        inv = next((i for i in self.invites.values() if i.token == token), None)
+        if not inv or self.deleted:
+            return None
+        return {
+            "invite": inv,
+            "group": self.group,
+            "tenant_name": "ACME 组织",
+            "is_personal_tenant": False,
+            "inviter_name": "Alice",
+            "inviter_tenant_role": "org_owner",
+            "member_count": len(self.members),
+            "agent_count": len(self.agents),
+            "member_principal_ids": list(self.members.keys()),
+        }
+
+    def consume_invite(self, _ctx: TenantContext, invite_id: str) -> Any:
+        from dataclasses import replace
+
+        inv = self.invites.get(invite_id)
+        if not inv or inv.revoked_at is not None or inv.expires_at <= datetime.now(UTC):
+            return None
+        if inv.max_uses is not None and inv.use_count >= inv.max_uses:
+            return None
+        nxt = replace(inv, use_count=inv.use_count + 1)
+        self.invites[invite_id] = nxt
+        return nxt
 
     def list_agents(self, _ctx: TenantContext, _group_id: str) -> list[GroupAgentRecord]:
         return list(self.agents.values())
@@ -408,3 +547,108 @@ def test_workflow_capability_provider_summaries_intervention_and_workspace_isola
     res_resp = json.loads(tools["resume_workflow_run"].invoke({"workflow_run_id": "wfr_1", "retry_failed": True}))
     assert res_resp["status"] == "RUNNING"
     assert wf_svc.resumed == ["wfr_1"]
+
+
+def test_custom_roles_custom_teams_apply_and_crud() -> None:
+    repo = _MemGroupRepo([])
+    svc = GroupService(
+        repo=repo,  # type: ignore[arg-type]
+        tenancy=SimpleNamespace(),
+        agent_runs=_StubRuns(),
+        turn=lambda **_kw: ("", "run_1", [], "th_1", None),
+        audits=SimpleNamespace(append=lambda *_a, **_k: None),
+    )
+    ctx = _ctx()
+
+    # 1. Create a reusable custom role
+    custom_role = svc.create_custom_role(ctx, name="法务顾问", role_description="审查合同条款与合规风险")
+    assert custom_role.name == "法务顾问"
+
+    # 2. Create a custom team combining self-built custom role + public preset roles
+    team = svc.create_custom_team(
+        ctx,
+        name="法务合规专班",
+        goal="合同与合规联合审查",
+        member_roles=[
+            {"source": "custom", "role_id": custom_role.role_id},
+            {"source": "public", "role_id": "researcher"},
+            {"source": "public", "role_id": "reviewer"},
+        ],
+        default_role_id=custom_role.role_id,
+    )
+    presets = svc.list_presets(ctx)
+    assert len(presets["custom_roles"]) == 1
+    assert len(presets["custom_teams"]) == 1
+    assert presets["custom_teams"][0]["role_names"] == ["法务顾问", "研究员", "审查员"]
+
+    # 3. Apply custom team to group -> creates all 3 agents and sets default responder
+    applied = svc.apply_team_preset(ctx, "grp_1", team.team_id)
+    assert {a.name for a in applied} == {"法务顾问", "研究员", "审查员"}
+    default_agent = next(a for a in applied if a.is_default)
+    assert default_agent.name == "法务顾问"
+
+    # 4. Update & delete custom team
+    updated = svc.update_custom_team(
+        ctx,
+        team.team_id,
+        name="法务快审组",
+        member_roles=[
+            {"source": "custom", "role_id": custom_role.role_id},
+            {"source": "public", "role_id": "reviewer"},
+        ],
+    )
+    assert updated.name == "法务快审组"
+    assert len(updated.member_roles) == 2
+    assert svc.delete_custom_team(ctx, team.team_id) is True
+    assert svc.list_custom_teams(ctx) == []
+
+
+def test_group_invite_link_kick_and_creator_only_dissolve() -> None:
+    from packages.platform_core.domain.identity import AuthorizationError, Principal
+    from packages.platform_core.domain.tenancy import Membership
+
+    repo = _MemGroupRepo([])
+    bob_membership = Membership(tenant_id="ten_1", principal_id="usr_bob", role=TenantRole.MEMBER)
+    tenancy = SimpleNamespace(
+        _tenants=SimpleNamespace(
+            get_membership=lambda tid, pid: bob_membership if (tid == "ten_1" and pid == "usr_bob") else None
+        )
+    )
+    svc = GroupService(
+        repo=repo,  # type: ignore[arg-type]
+        tenancy=tenancy,
+        agent_runs=_StubRuns(),
+        turn=lambda **_kw: ("", "run_1", [], "th_1", None),
+        audits=SimpleNamespace(append=lambda *_a, **_k: None),
+    )
+    alice_ctx = _ctx()
+    bob_principal = Principal(principal_id="usr_bob", email="bob@example.com", display_name="Bob", oidc_subject="sub_bob")
+
+    # 1. Creator generates shareable invite link
+    inv = svc.create_invite(alice_ctx, "grp_1")
+    # Calling again reuses active invite
+    inv_reused = svc.create_invite(alice_ctx, "grp_1")
+    assert inv_reused.invite_id == inv.invite_id
+
+    # 2. Bob previews & accepts invite -> becomes a group member
+    preview = svc.preview_invite(bob_principal, inv.token)
+    assert preview["can_join"] is True
+    assert preview["already_member"] is False
+    accepted = svc.accept_invite(bob_principal, inv.token)
+    assert accepted["joined"] is True
+    assert "usr_bob" in repo.members
+
+    # 3. Non-creator (Bob) CANNOT dissolve the group
+    bob_ctx = TenantContext(tenant_id="ten_1", principal_id="usr_bob", role=TenantRole.MEMBER)
+    with pytest.raises(AuthorizationError):
+        svc.dissolve_group(bob_ctx, "grp_1")
+
+    # 4. Creator CANNOT be kicked via remove_member, but CAN kick Bob
+    with pytest.raises(ValueError):
+        svc.remove_member(alice_ctx, "grp_1", "usr_alice")
+    assert svc.remove_member(alice_ctx, "grp_1", "usr_bob") is True
+    assert "usr_bob" not in repo.members
+
+    # 5. Creator CAN dissolve the group
+    assert svc.dissolve_group(alice_ctx, "grp_1") is True
+    assert repo.deleted is True

@@ -208,6 +208,18 @@ class WorkflowService:
         self._quotas = quota_service
         self._policy_service = policy_service
         self._resource_links = resource_links
+        self._attention_notifier: Any = None
+
+    def set_attention_notifier(self, notifier: Any) -> None:
+        self._attention_notifier = notifier
+
+    def _notify_attention(self, ctx: TenantContext, *, activity: bool = True) -> None:
+        notifier = self._attention_notifier
+        if notifier is None:
+            return
+        notifier.notify_blocking_change(ctx, broadcast_tenant=True)
+        if activity:
+            notifier.notify_activity_changed(ctx)
 
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
@@ -713,7 +725,10 @@ class WorkflowService:
                 **projects.describe(wf.workflow_id, wf.project_id),
                 "definition_status": "archived" if wf.archived else "published" if wf.published_version_id else "draft",
                 "node_count": len(nodes) if isinstance(nodes, list) else 0,
+                "schedule_id": item.schedule_id,
                 "schedule_status": item.schedule_status,
+                "schedule_timezone": item.schedule_timezone,
+                "schedule_last_run_at": item.schedule_last_run_at.isoformat() if item.schedule_last_run_at else None,
                 "trigger_type": "schedule" if item.schedule_status != "none" else "manual",
                 "latest_trigger_type": item.latest_trigger_type,
                 "cron_expr": item.cron_expr,
@@ -815,7 +830,7 @@ class WorkflowService:
         self._authorize_workflow_write(ctx, wf)
         return self._repo.set_workflow_archived(ctx, workflow_id, archived=archived)
 
-    def publish_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowVersionRecord:
+    def publish_workflow(self, ctx: TenantContext, workflow_id: str, *, name: str = "") -> WorkflowVersionRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
         parsed, report = self.validate_dsl(
@@ -853,6 +868,7 @@ class WorkflowService:
             meta["pinned_skill_versions"] = pinned_skills
             dsl_snapshot["metadata"] = meta
 
+        clean_name = (name or "").strip()[:120]
         version = WorkflowVersionRecord(
             version_id=f"wfv_{uuid.uuid4().hex[:20]}",
             tenant_id=ctx.tenant_id,
@@ -862,13 +878,35 @@ class WorkflowService:
             dsl_hash=parsed.canonical_hash(),
             created_by=ctx.principal_id,
             created_at=datetime.now(UTC),
+            name=clean_name,
         )
         published = self._repo.publish_version(ctx, workflow_id, version)
         audit(
             self._audits, ctx, "workflow.publish", "workflow_version", published.version_id,
-            metadata={"version_num": published.version_num, "pinned_skill_count": len(pinned_skills)},
+            metadata={"version_num": published.version_num, "name": published.name, "pinned_skill_count": len(pinned_skills)},
         )
         return published
+
+    def rename_version(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        version_id: str,
+        *,
+        name: str,
+    ) -> WorkflowVersionRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        ver = self._repo.get_version(ctx, version_id)
+        if ver is None or ver.workflow_id != workflow_id:
+            raise ResourceNotFoundError(f"Workflow version '{version_id}' not found")
+        clean_name = (name or "").strip()[:120]
+        updated = self._repo.update_version_name(ctx, version_id, name=clean_name)
+        audit(
+            self._audits, ctx, "workflow.version.rename", "workflow_version", version_id,
+            metadata={"workflow_id": workflow_id, "version_num": updated.version_num, "name": clean_name},
+        )
+        return updated
 
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
         self.get_workflow(ctx, workflow_id)
@@ -1179,6 +1217,7 @@ class WorkflowService:
                 return progress.run
             progress.cancel(datetime.now(UTC))
         audit(self._audits, ctx, "workflow.run.cancel", "workflow_run", workflow_run_id)
+        self._notify_attention(ctx)
         return progress.run
 
     def fail_run(
@@ -1200,6 +1239,7 @@ class WorkflowService:
                     )
             progress.update(status=WorkflowRunStatus.FAILED, error_message=msg, completed_at=now)
         audit(self._audits, ctx, "workflow.run.fail", "workflow_run", workflow_run_id, metadata={"error": msg[:300]})
+        self._notify_attention(ctx)
         return progress.run
 
     def _authorize_human_review_decision_maker(
@@ -1304,8 +1344,11 @@ class WorkflowService:
             },
         )
         if progress.run.status != WorkflowRunStatus.RUNNING:
+            self._notify_attention(ctx)
             return progress.run
-        return self._dispatch_run(actor, progress.run, execute_inline)
+        resumed = self._dispatch_run(actor, progress.run, execute_inline)
+        self._notify_attention(ctx)
+        return resumed
 
     def resume_run(
         self, ctx: TenantContext, workflow_run_id: str, *, retry_failed: bool = True, execute_inline: bool = False,
@@ -1329,7 +1372,9 @@ class WorkflowService:
                 status=WorkflowRunStatus.RUNNING, error_message=None, completed_at=None,
                 fencing_token=progress.run.fencing_token + 1,
             )
-        return self._dispatch_run(actor, progress.run, execute_inline)
+        resumed = self._dispatch_run(actor, progress.run, execute_inline)
+        self._notify_attention(ctx)
+        return resumed
 
     def _active_workflow(self, ctx: TenantContext, rid: str) -> tuple[WorkflowRecord, bool]:
         wf, has_loops = self._repo.execution_scope(ctx, rid)
@@ -1377,7 +1422,16 @@ class WorkflowService:
                 attempts = [NodeAttempt(progress, dsl, spec) for spec in specs]
                 for attempt in attempts:
                     attempt.commit(progress, attempt.perform(ctx))
-            return {"action": action, "status": progress.run.status.value, "ready_nodes": ready}
+            result_wave = {"action": action, "status": progress.run.status.value, "ready_nodes": ready}
+        if result_wave["status"] in {
+            WorkflowRunStatus.WAITING_APPROVAL.value,
+            WorkflowRunStatus.WAITING_INPUT.value,
+            WorkflowRunStatus.COMPLETED.value,
+            WorkflowRunStatus.FAILED.value,
+            WorkflowRunStatus.CANCELLED.value,
+        }:
+            self._notify_attention(ctx)
+        return result_wave
 
     def execute_single_node(
         self, ctx: TenantContext, workflow_run_id: str, node_id: str, *, fencing_token: int | None = None,
@@ -1400,6 +1454,8 @@ class WorkflowService:
         result = attempt.perform(ctx, self._run_node_body)
         with self._repo.edit_run(ctx, workflow_run_id, node_id=node_id) as progress:
             committed = attempt.commit(progress, result)
+        if committed.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT, WorkflowRunStatus.FAILED}:
+            self._notify_attention(ctx)
         response = {"node_id": node_id, "status": committed.status.value}
         if committed.status == WorkflowRunStatus.FAILED:
             response["error"] = committed.error_message
@@ -2323,12 +2379,30 @@ class WorkflowService:
             self.get_workflow(ctx, workflow_id)
         return self._repo.list_schedules(ctx, workflow_id=workflow_id)
 
-    def update_schedule_status(
+    @staticmethod
+    def preview_schedule(
+        *,
+        cron_expr: str,
+        timezone: str = "Asia/Shanghai",
+        after: datetime | None = None,
+    ) -> datetime:
+        return next_schedule_time(
+            "cron",
+            (cron_expr or "").strip(),
+            (timezone or "Asia/Shanghai").strip(),
+            None,
+            after=after or datetime.now(UTC),
+        )
+
+    def update_schedule(
         self,
         ctx: TenantContext,
         schedule_id: str,
         *,
-        status: str,
+        status: str | None = None,
+        cron_expr: str | None = None,
+        timezone: str | None = None,
+        name: str | None = None,
     ) -> WorkflowScheduleRecord:
         sched = self._repo.get_schedule(ctx, schedule_id)
         if sched is None:
@@ -2338,22 +2412,72 @@ class WorkflowService:
             if wf.visibility != "project" or not wf.project_id:
                 raise AuthorizationError("Cannot modify another user's workflow schedule")
             self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
-        if status not in {"active", "paused", "cancelled"}:
-            raise ValueError(f"Unsupported schedule status: {status!r}")
-        if status == sched.status:
-            return sched
         if sched.status in {"revoked", "cancelled"}:
             raise RunConflictError("A cancelled or revoked schedule cannot be reactivated")
-        next_run = None
-        if status == "active":
+
+        next_status = status if status is not None else sched.status
+        if next_status not in {"active", "paused", "cancelled"}:
+            raise ValueError(f"Unsupported schedule status: {next_status!r}")
+
+        next_cron = cron_expr.strip() if cron_expr is not None else sched.cron_expr
+        next_tz = (timezone.strip() or "Asia/Shanghai") if timezone is not None else sched.timezone
+        next_name = (name.strip() or sched.name) if name is not None else sched.name
+
+        updates: dict[str, Any] = {}
+        if name is not None and next_name != sched.name:
+            updates["name"] = next_name
+        if cron_expr is not None and next_cron != sched.cron_expr:
+            updates["cron_expr"] = next_cron
+        if timezone is not None and next_tz != sched.timezone:
+            updates["timezone"] = next_tz
+        if next_status != sched.status:
+            updates["status"] = next_status
+            updates["paused_reason"] = None
+
+        if not updates:
+            return sched
+
+        if next_status == "active":
             if wf.archived:
                 raise AuthorizationError("Workflow is archived")
             next_run = next_schedule_time(
-                sched.schedule_type, sched.cron_expr, sched.timezone, sched.run_at, after=datetime.now(UTC)
+                sched.schedule_type, next_cron, next_tz, sched.run_at, after=datetime.now(UTC)
             )
-        updated = self._repo.update_schedule(ctx, schedule_id, status=status, next_run_at=next_run, paused_reason=None)
-        audit(self._audits, ctx, f"workflow.schedule.{status}", "workflow_schedule", schedule_id)
+            updates["next_run_at"] = next_run
+            updates["paused_reason"] = None
+        else:
+            if cron_expr is not None or timezone is not None:
+                # Validate cron/timezone syntax even when saving while paused.
+                next_schedule_time(
+                    sched.schedule_type, next_cron, next_tz, sched.run_at, after=datetime.now(UTC)
+                )
+            if next_status in {"paused", "cancelled"}:
+                updates["next_run_at"] = None
+
+        updated = self._repo.update_schedule(ctx, schedule_id, **updates)
+        audit(
+            self._audits,
+            ctx,
+            f"workflow.schedule.{next_status}" if "status" in updates else "workflow.schedule.update",
+            "workflow_schedule",
+            schedule_id,
+            metadata={
+                "workflow_id": sched.workflow_id,
+                "cron_expr": updated.cron_expr,
+                "timezone": updated.timezone,
+                "next_run_at": updated.next_run_at.isoformat() if updated.next_run_at else None,
+            },
+        )
         return updated
+
+    def update_schedule_status(
+        self,
+        ctx: TenantContext,
+        schedule_id: str,
+        *,
+        status: str,
+    ) -> WorkflowScheduleRecord:
+        return self.update_schedule(ctx, schedule_id, status=status)
 
     def _schedule_context(self, plan: WorkflowScheduleRecord) -> TenantContext:
         if not self._resolve_context:

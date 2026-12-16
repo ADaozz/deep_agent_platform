@@ -80,6 +80,7 @@ export type PromptBoxProps = Omit<React.ComponentProps<'div'>, 'onSubmit' | 'chi
     defaultValue?: string
     onValueChange?: (value: string) => void
     onSubmit?: (prompt: string, effort: PromptEffort) => void
+    onSteer?: (prompt: string) => void
     status?: PromptBoxStatus
     onStop?: () => void
     efforts?: PromptEffort[]
@@ -105,6 +106,7 @@ function PromptBox({
     defaultValue = '',
     onValueChange,
     onSubmit,
+    onSteer,
     status = 'idle',
     onStop,
     efforts: effortsProp = DEFAULT_EFFORTS,
@@ -130,6 +132,7 @@ function PromptBox({
     const [inner, setInner] = useState(defaultValue)
     const value = valueProp ?? inner
     const streaming = status === 'streaming'
+    const canSteer = !disabled && streaming && Boolean(onSteer) && value.trim().length > 0
     const canSend = !disabled && !streaming && (value.trim().length > 0 || allowEmpty)
 
     const rootRef = useRef<HTMLDivElement>(null)
@@ -289,7 +292,12 @@ function PromptBox({
 
     const submit = (effort: PromptEffort) => {
         const prompt = value.trim()
-        if (!prompt || disabled || streaming) {
+        if (canSteer) {
+            setValue('')
+            onSteer?.(prompt)
+            return
+        }
+        if ((!prompt && !allowEmpty) || disabled || streaming) {
             return
         }
         if (!reduced) {
@@ -367,6 +375,10 @@ function PromptBox({
             return
         }
         event.preventDefault()
+        if (canSteer) {
+            submit(efforts[0])
+            return
+        }
         if (!event.repeat) {
             begin('key')
         }
@@ -377,7 +389,7 @@ function PromptBox({
     const tokens = ghost?.text.split(/(\s+)/) ?? []
     const flyWords = tokens.filter((token) => token.trim()).length <= MAX_WORDS
     const effort = efforts[Math.min(level, top)]
-    const ready = canSend || streaming
+    const ready = canSend || streaming || canSteer
 
     return (
         <div
@@ -638,7 +650,7 @@ function PromptBox({
                         type="button"
                         data-slot="prompt-box-button"
                         disabled={!ready}
-                        aria-label={streaming ? '停止' : '发送，长按选择思考深度'}
+                        aria-label={canSteer ? '发送补充指令' : streaming ? '停止' : '发送，长按选择思考深度'}
                         style={{ scale: squeeze }}
                         // keeps focus in the textarea, so a press doesn't blur it and drop the charge
                         onMouseDown={(event) => event.preventDefault()}
@@ -648,7 +660,7 @@ function PromptBox({
                                 return
                             }
                             pointered.current = true
-                            stopPress.current = streaming
+                            stopPress.current = streaming && !canSteer
                             if (streaming) {
                                 return
                             }
@@ -679,6 +691,10 @@ function PromptBox({
                         onClick={() => {
                             const fromPointer = pointered.current
                             pointered.current = false
+                            if (canSteer) {
+                                submit(efforts[0])
+                                return
+                            }
                             // keyboard, screen readers and synthetic clicks arrive without a pointer press
                             if (!fromPointer) {
                                 if (streaming) {
@@ -724,7 +740,7 @@ function PromptBox({
                             {/* both icons share one cell; popLayout mismeasures svgs and drops the square low */}
                             <AnimatePresence initial={false}>
                                 <motion.svg
-                                    key={streaming ? 'stop' : 'send'}
+                                    key={streaming && !canSteer ? 'stop' : 'send'}
                                     viewBox="0 0 24 24"
                                     width={18}
                                     height={18}
@@ -735,7 +751,7 @@ function PromptBox({
                                     exit="exit"
                                     transition={reduced ? INSTANT : SWAP}
                                 >
-                                    {streaming ? (
+                                    {streaming && !canSteer ? (
                                         <motion.rect
                                             x={7}
                                             y={7}

@@ -195,7 +195,10 @@ export interface WorkflowItem {
   // Summary fields returned by GET /workflows (strictly separating definition, schedule, and run states)
   definition_status?: "draft" | "published" | "archived";
   node_count?: number;
+  schedule_id?: string | null;
   schedule_status?: "active" | "paused" | "none";
+  schedule_timezone?: string | null;
+  schedule_last_run_at?: string | null;
   trigger_type?: "manual" | "schedule";
   latest_trigger_type?: "manual" | "test" | "schedule" | null;
   cron_expr?: string | null;
@@ -211,6 +214,7 @@ export interface WorkflowVersionItem {
   version_id: string;
   workflow_id: string;
   version_num: number;
+  name?: string;
   dsl: WorkflowDSL;
   dsl_hash: string;
   created_by: string;
@@ -332,8 +336,14 @@ export function workflowsApi(session: AuthSession) {
     updateDraft: (workflowId: string, dsl: WorkflowDSL) => http.put<WorkflowItem>(`/workflows/${segment(workflowId)}/draft`, { dsl }),
     patchDraft: (workflowId: string, operations: Array<Record<string, unknown>>) =>
       http.patch<WorkflowItem>(`/workflows/${segment(workflowId)}/draft`, { operations }),
-    publish: (workflowId: string) => http.post<WorkflowVersionItem>(`/workflows/${segment(workflowId)}/publish`),
+    publish: (workflowId: string, body?: { name?: string }) =>
+      http.post<WorkflowVersionItem>(`/workflows/${segment(workflowId)}/publish`, body ?? {}),
     listVersions: (workflowId: string) => http.get<WorkflowVersionItem[]>(`/workflows/${segment(workflowId)}/versions`),
+    renameVersion: (workflowId: string, versionId: string, name: string) =>
+      http.patch<WorkflowVersionItem>(
+        `/workflows/${segment(workflowId)}/versions/${segment(versionId)}`,
+        { name },
+      ),
     archive: (workflowId: string, archived = true) =>
       http.post<WorkflowItem>(`/workflows/${segment(workflowId)}/archive?archived=${archived ? "true" : "false"}`, { archived }),
     ensureConversation: (workflowId: string) =>
@@ -376,8 +386,15 @@ export function workflowsApi(session: AuthSession) {
       },
     ) =>
       http.post<WorkflowScheduleItem>(`/workflows/${segment(workflowId)}/schedules`, body),
-    updateSchedule: (scheduleId: string, body: { status?: "active" | "paused"; cron_expr?: string; timezone?: string; name?: string }) =>
-      http.patch<WorkflowScheduleItem>(`/workflow-schedules/${segment(scheduleId)}`, body),
+    previewSchedule: (body: { cron_expr: string; timezone?: string }) =>
+      http.post<{ valid: boolean; next_run_at: string | null; error?: string }>(
+        "/workflow-schedules/preview",
+        body,
+      ),
+    updateSchedule: (
+      scheduleId: string,
+      body: { status?: "active" | "paused" | "cancelled"; cron_expr?: string; timezone?: string; name?: string },
+    ) => http.patch<WorkflowScheduleItem>(`/workflow-schedules/${segment(scheduleId)}`, body),
     deleteSchedule: (scheduleId: string) => http.delete<void>(`/workflow-schedules/${segment(scheduleId)}`),
   };
 }

@@ -59,13 +59,16 @@ export function CreateGroupModal({
   };
 
   const { data: presets } = useQuery({
-    queryKey: ["group-presets", session?.tenantId],
+    queryKey: ["group-presets", session?.tenantId, session?.principalId],
     queryFn: () => groupsApi(session!).presets(),
     enabled: !!session,
-    staleTime: 300_000,
+    staleTime: 60_000,
   });
 
-  const teams = presets?.teams ?? FALLBACK_GROUP_TEAMS;
+  const teams = [
+    ...(presets?.custom_teams ?? []),
+    ...(presets?.teams ?? FALLBACK_GROUP_TEAMS),
+  ];
 
   const handleSelectTeam = (teamId: string | null) => {
     setSelectedTeamId(teamId);
@@ -144,8 +147,15 @@ export function CreateGroupModal({
                 }`}
               >
                 <div className="flex w-full items-center justify-between gap-1">
-                  <span className="text-xs font-medium text-foreground">{team.name}</span>
-                  {active && <Check className="size-3.5 text-indigo-500" />}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-xs font-medium text-foreground">{team.name}</span>
+                    {team.source === "custom" && (
+                      <span className="shrink-0 rounded bg-indigo-500/12 px-1 py-0.25 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                        自建
+                      </span>
+                    )}
+                  </div>
+                  {active && <Check className="size-3.5 shrink-0 text-indigo-500" />}
                 </div>
                 <span className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
                   {team.role_names.join(" · ")}

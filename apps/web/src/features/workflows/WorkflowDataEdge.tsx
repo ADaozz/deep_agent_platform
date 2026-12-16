@@ -1,10 +1,10 @@
 "use client";
 
-import { BaseEdge, EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, useStore, type Edge, type EdgeProps } from "@xyflow/react";
 import { Plus, Repeat, X } from "lucide-react";
 import { useContext } from "react";
-import { WorkflowHighlightContext } from "./WorkflowNodeCard";
-import { branchLabels, type Branch } from "./workflowGraph";
+import { WORKFLOW_OVERVIEW_ZOOM_THRESHOLD, WorkflowHighlightContext } from "./WorkflowNodeCard";
+import { branchLabels, type Branch, type WorkflowEdgePathRole } from "./workflowGraph";
 import { type WorkflowEdgeKind } from "@/lib/api";
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -12,6 +12,7 @@ export interface FlowEdgeData extends Record<string, unknown> {
   branch?: Branch;
   branchLabel?: string;
   edgeKind?: WorkflowEdgeKind;
+  pathRole?: WorkflowEdgePathRole;
   maxIterations?: number;
   loopCondition?: string | null;
   flowState?: "idle" | "running" | "waiting" | "completed" | "failed" | "skipped" | "loop_back";
@@ -26,7 +27,11 @@ export interface FlowEdgeData extends Record<string, unknown> {
 export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   const edgeData = props.data;
   const highlightSet = useContext(WorkflowHighlightContext);
+  const isOverview = useStore((s) => (s.transform[2] || 1) < WORKFLOW_OVERVIEW_ZOOM_THRESHOLD);
   const isLoopBack = edgeData?.edgeKind === "loop_back";
+  const pathRole: WorkflowEdgePathRole = edgeData?.pathRole ?? (isLoopBack ? "loop_back" : "trunk");
+  const isTrunk = pathRole === "trunk";
+  const isFallback = pathRole === "fallback";
   const [bezierPath, bezierX, bezierY] = getBezierPath({
     sourceX: props.sourceX,
     sourceY: props.sourceY,
@@ -54,12 +59,75 @@ export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
   );
   const isHighlighted = Boolean(edgeHighlighted || props.selected);
   const flowState = edgeData?.flowState ?? (isLoopBack ? "loop_back" : "idle");
+
+  // Adaptive stroke contrast & width hierarchy: trunk dominates cleanly, branches & loops remain distinct.
+  const baseStroke =
+    isHighlighted
+      ? "#6366f1"
+      : isLoopBack
+        ? "#8b5cf6"
+        : flowState === "running"
+          ? "#6366f1"
+          : flowState === "waiting"
+            ? "#f59e0b"
+            : flowState === "failed"
+              ? "#ef4444"
+              : flowState === "completed"
+                ? "#10b981"
+                : flowState === "skipped"
+                  ? "#a3a3a3"
+                  : isTrunk
+                    ? "var(--wf-edge-trunk)"
+                    : isFallback
+                      ? "var(--wf-edge-fallback)"
+                      : "var(--wf-edge-branch)";
+
+  const baseWidth = isOverview
+    ? isHighlighted || flowState === "running"
+      ? 4.0
+      : isTrunk
+        ? 3.4
+        : isLoopBack
+          ? 2.25
+          : isFallback
+            ? 2.1
+            : 2.3
+    : isHighlighted || flowState === "running"
+      ? 2.65
+      : isTrunk
+        ? 2.35
+        : isLoopBack
+          ? 1.7
+          : isFallback
+            ? 1.55
+            : 1.7;
+
+  const dashArray = isLoopBack
+    ? isOverview
+      ? "8 5"
+      : "6 4"
+    : flowState === "skipped"
+      ? "4 4"
+      : isFallback
+        ? isOverview
+          ? "7 5"
+          : "5 4"
+        : undefined;
+
   const edgeStyle = {
     ...props.style,
-    ...(isHighlighted ? { stroke: "#6366f1", strokeWidth: 2.25 } : {}),
+    stroke: baseStroke,
+    strokeWidth: baseWidth,
+    strokeDasharray: dashArray,
     ...(edgeDimmed ? { opacity: 0.2 } : {}),
   };
-  const showFlowOverlay = !edgeDimmed && flowState !== "skipped";
+
+  // In overview mode, keep calm flow animation focused on the main trunk / active / loop paths so secondary lines stay quiet.
+  const showFlowOverlay =
+    !edgeDimmed &&
+    flowState !== "skipped" &&
+    (!isOverview || isTrunk || isHighlighted || isLoopBack || flowState !== "idle");
+
   const flowStroke = isHighlighted
     ? "#818cf8"
     : isLoopBack
@@ -93,26 +161,38 @@ export function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
 
   return (
     <>
-      <BaseEdge
-        id={props.id}
-        path={edgePath}
-        style={edgeStyle}
-        markerEnd={props.markerEnd}
-        interactionWidth={22}
-      />
-      {showFlowOverlay && (
-        <path
-          d={edgePath}
-          fill="none"
-          data-testid={`wf-edge-flow-${edgeData?.edgeIndex ?? props.id}`}
-          className={`wf-edge-flow-overlay ${flowSpeedClass}`}
-          style={{
-            stroke: flowStroke,
-            strokeWidth: isHighlighted || flowState === "running" ? 2.5 : 2,
-            pointerEvents: "none",
-          }}
+      <g data-path-role={pathRole} data-zoom-lod={isOverview ? "overview" : "detail"}>
+        <BaseEdge
+          id={props.id}
+          path={edgePath}
+          style={edgeStyle}
+          markerEnd={props.markerEnd}
+          interactionWidth={22}
         />
-      )}
+        {showFlowOverlay && (
+          <path
+            d={edgePath}
+            fill="none"
+            data-testid={`wf-edge-flow-${edgeData?.edgeIndex ?? props.id}`}
+            className={`wf-edge-flow-overlay ${flowSpeedClass}`}
+            style={{
+              stroke: flowStroke,
+              strokeWidth: isOverview
+                ? isHighlighted || flowState === "running"
+                  ? 3.6
+                  : isTrunk
+                    ? 3.0
+                    : 2.1
+                : isHighlighted || flowState === "running"
+                  ? 2.5
+                  : isTrunk
+                    ? 2.2
+                    : 1.75,
+              pointerEvents: "none",
+            }}
+          />
+        )}
+      </g>
       <EdgeLabelRenderer>
         <div
           style={{

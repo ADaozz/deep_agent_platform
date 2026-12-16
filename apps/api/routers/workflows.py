@@ -58,6 +58,14 @@ class ResumeWorkflowRunRequest(BaseModel):
     execute_inline: bool = False
 
 
+class PublishWorkflowRequest(BaseModel):
+    name: str = ""
+
+
+class UpdateWorkflowVersionRequest(BaseModel):
+    name: str = ""
+
+
 class CreateScheduleRequest(BaseModel):
     name: str = ""
     schedule_type: WorkflowScheduleType = "cron"
@@ -69,7 +77,15 @@ class CreateScheduleRequest(BaseModel):
 
 
 class UpdateScheduleRequest(BaseModel):
-    status: str
+    status: str | None = None
+    cron_expr: str | None = None
+    timezone: str | None = None
+    name: str | None = None
+
+
+class PreviewScheduleRequest(BaseModel):
+    cron_expr: str
+    timezone: str = "Asia/Shanghai"
 
 
 class ArchiveWorkflowRequest(BaseModel):
@@ -86,7 +102,7 @@ def _ser_workflow(wf: Any) -> dict[str, Any]:
 
 
 def _ser_version(ver: Any) -> dict[str, Any]:
-    return public_fields(ver, "version_id workflow_id version_num dsl dsl_hash created_by created_at")
+    return public_fields(ver, "version_id workflow_id version_num name dsl dsl_hash created_by created_at")
 
 
 def _ser_run(run: Any) -> dict[str, Any]:
@@ -389,8 +405,30 @@ def validate_workflow(workflow_id: str, body: ValidateWorkflowRequest, ctx: Tena
 
 
 @router.post("/workflows/{workflow_id}/publish", status_code=201)
-def publish_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    ver = container.workflow_service.publish_workflow(ctx, workflow_id)
+def publish_workflow(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    body: PublishWorkflowRequest | None = None,
+) -> dict[str, Any]:
+    ver = container.workflow_service.publish_workflow(ctx, workflow_id, name=body.name if body else "")
+    return _ser_version(ver)
+
+
+@router.get("/workflows/{workflow_id}/versions")
+def list_workflow_versions(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_ser_version(v) for v in container.workflow_service.list_versions(ctx, workflow_id)]
+
+
+@router.patch("/workflows/{workflow_id}/versions/{version_id}")
+def rename_workflow_version(
+    workflow_id: str,
+    version_id: str,
+    body: UpdateWorkflowVersionRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    ver = container.workflow_service.rename_version(ctx, workflow_id, version_id, name=body.name)
     return _ser_version(ver)
 
 
@@ -483,9 +521,30 @@ def list_workflow_schedules(ctx: TenantCtxDep, container: ContainerDep, workflow
     return [_ser_schedule(s) for s in container.workflow_service.list_schedules(ctx, workflow_id=workflow_id)]
 
 
+@router.post("/workflow-schedules/preview")
+def preview_workflow_schedule(
+    body: PreviewScheduleRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    _ = ctx
+    try:
+        next_at = container.workflow_service.preview_schedule(cron_expr=body.cron_expr, timezone=body.timezone)
+        return {"valid": True, "next_run_at": next_at.isoformat()}
+    except ValueError as exc:
+        return {"valid": False, "next_run_at": None, "error": str(exc)}
+
+
 @router.patch("/workflow-schedules/{schedule_id}")
 def update_workflow_schedule(schedule_id: str, body: UpdateScheduleRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    sc = container.workflow_service.update_schedule_status(ctx, schedule_id, status=body.status)
+    sc = container.workflow_service.update_schedule(
+        ctx,
+        schedule_id,
+        status=body.status,
+        cron_expr=body.cron_expr,
+        timezone=body.timezone,
+        name=body.name,
+    )
     return _ser_schedule(sc)
 
 

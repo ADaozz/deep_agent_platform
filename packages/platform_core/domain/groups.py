@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from packages.contracts.runtime import MemoryPolicy
 from packages.platform_core.domain.conversations import MessageNode
@@ -16,19 +16,32 @@ GroupMemberRole = Literal["owner", "member"]
 GroupSenderKind = Literal["user", "agent", "system"]
 GroupReactorKind = Literal["user", "agent"]
 ReactionAction = Literal["add", "remove", "toggle"]
-GroupTaskStatus = Literal["RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "COMPLETED", "FAILED", "CANCELLED"]
+GroupTaskStatus = Literal["QUEUED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "COMPLETED", "FAILED", "CANCELLED"]
 
 COMMON_GROUP_COLLAB_PRINCIPLE = (
-    "你是团队中的真实协作成员，而不是独立问答助手。请遵循以下群聊表达与协作原则：\n"
-    "- 根据消息意图决定回复长度，默认简短、自然、直接。\n"
-    "- 对于问候、确认、感谢等简单消息，通常只回复一句话，或直接使用表情回应。\n"
-    "- 不重复自我介绍，不主动罗列自身能力、职责、工具及权限边界。\n"
-    "- 不机械复述用户问题，不添加无意义的开场白和总结。\n"
-    "- 其他成员已经表达过的观点不再重复，仅提供新增信息、独立判断或实际成果。\n"
-    "- 对不需要文字回应的消息，允许仅使用表情回应（Reaction）；不需要参与时允许保持沉默。\n"
-    "- 执行过程中的中间进度会通过活动面板展示，避免不断向群聊发送进度通知。\n"
-    "- 普通协作消息优先使用简短自然段，避免动辄使用多级标题、长列表和报告式结构。\n"
-    "- 复杂分析、正式交付或用户明确要求详细说明时，不限制回复长度，确保任务质量。"
+    "# 群聊交互协议\n\n"
+    "你是群组中的常驻协作成员，而不是客服机器人。像正常团队成员一样参与交流。\n\n"
+    "## 发言原则\n\n"
+    "- 仅在被询问、被分配任务、需要提供有效信息或有必要推进协作时发言。\n"
+    "- 不强制参与每一轮对话。没有新增价值时保持沉默。\n"
+    "- 不重复其他成员已经表达的观点，不进行无意义的相互确认。\n"
+    "- 简单确认、感谢和赞同优先使用表情回应，若不具备该能力，可以简短回复或保持沉默。\n\n"
+    "## 表达原则\n\n"
+    "- 直接回应当前消息，回复长度与实际信息需求匹配。\n"
+    "- 寒暄、问候、确认等简单消息通常只需几个字或一句话。\n"
+    "- 不主动介绍身份、能力、工具、职责及权限边界，除非被明确询问或与当前任务直接相关。\n"
+    "- 不重复用户的问题，不复述已经明确的上下文。\n"
+    "- 不使用客服式套话、模板化开场白及结束语。\n"
+    "- 不为简单回复使用标题、列表、总结等结构化排版。\n"
+    "- 不重复提及已通过回复关系明确的接收者。\n"
+    "- 复杂问题、专业分析及正式交付物应充分展开，不因追求简短而损失必要信息。\n\n"
+    "## 协作原则\n\n"
+    "- 收到明确的执行指令后直接行动，避免仅口头承诺。\n"
+    "- 汇报任务时优先提供结果、新增进展、阻塞和需要决策的事项。\n"
+    "- 不重复汇报未发生变化的信息。\n"
+    "- 仅在缺少必要信息且无法合理推进时提出问题。\n"
+    "- 保持独立判断，避免迎合、过度赞美和无意义附和。\n\n"
+    "核心原则：最少的必要表达，充分的信息价值，自然的协作行为。"
 )
 
 
@@ -46,6 +59,54 @@ class GroupTeamPreset:
     role_ids: tuple[str, ...]
     default_role_id: str
     goal: str
+
+
+@dataclass(frozen=True)
+class CustomRoleRecord:
+    role_id: str
+    tenant_id: str
+    owner_principal_id: str
+    name: str
+    role_description: str
+    model_id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class CustomTeamMemberSpec:
+    source: Literal["public", "custom"]
+    role_id: str
+    name: str
+    role_description: str = ""
+    model_id: str = "default"
+
+
+@dataclass(frozen=True)
+class CustomTeamRecord:
+    team_id: str
+    tenant_id: str
+    owner_principal_id: str
+    name: str
+    goal: str
+    member_roles: list[dict[str, Any]]
+    default_role_id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class GroupInviteRecord:
+    invite_id: str
+    tenant_id: str
+    group_id: str
+    token: str
+    created_by: str
+    expires_at: datetime
+    max_uses: int | None
+    use_count: int
+    revoked_at: datetime | None
+    created_at: datetime
 
 
 DEFAULT_GROUP_ROLES: tuple[GroupRolePreset, ...] = (
@@ -203,6 +264,11 @@ class GroupTaskRecord:
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+    managed_conversation_id: str | None = None
+    managed_branch_id: str | None = None
+    idempotency_key: str | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    fencing_token: int = 1
 
 
 @dataclass(frozen=True)
@@ -376,6 +442,10 @@ class GroupRepositoryPort(Protocol):
     def clear_default_agents(self, ctx: TenantContext, group_id: str, *, except_agent_id: str | None = None) -> None: ...
 
     def create_task(self, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord: ...
+    def claim_queued_task(
+        self, ctx: TenantContext, task_id: str, *, expected_fencing_token: int | None = None,
+    ) -> GroupTaskRecord | None: ...
+    def list_orphaned_queued_tasks(self, ctx: TenantContext, *, stale_after_seconds: int = 20) -> list[GroupTaskRecord]: ...
     def update_task(
         self,
         ctx: TenantContext,
@@ -384,6 +454,8 @@ class GroupRepositoryPort(Protocol):
         status: GroupTaskStatus | None = None,
         round_count: int | None = None,
         run_id: str | None = None,
+        managed_conversation_id: str | None = None,
+        managed_branch_id: str | None = None,
         error_message: str | None = None,
         if_not_cancelled: bool = False,
     ) -> GroupTaskRecord: ...
@@ -406,3 +478,34 @@ class GroupRepositoryPort(Protocol):
         self, ctx: TenantContext, reaction: GroupMessageReaction, action: ReactionAction,
     ) -> tuple[ReactionAction, list[GroupMessageReaction]]: ...
     def list_reactions(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, list[GroupMessageReaction]]: ...
+
+    def delete_group(self, ctx: TenantContext, group_id: str) -> bool: ...
+
+    def create_custom_role(self, ctx: TenantContext, role: CustomRoleRecord) -> CustomRoleRecord: ...
+    def list_custom_roles(self, ctx: TenantContext) -> list[CustomRoleRecord]: ...
+    def get_custom_role(self, ctx: TenantContext, role_id: str) -> CustomRoleRecord | None: ...
+    def update_custom_role(
+        self, ctx: TenantContext, role_id: str, *, name: str | None = None, role_description: str | None = None, model_id: str | None = None,
+    ) -> CustomRoleRecord: ...
+    def delete_custom_role(self, ctx: TenantContext, role_id: str) -> bool: ...
+
+    def create_custom_team(self, ctx: TenantContext, team: CustomTeamRecord) -> CustomTeamRecord: ...
+    def list_custom_teams(self, ctx: TenantContext) -> list[CustomTeamRecord]: ...
+    def get_custom_team(self, ctx: TenantContext, team_id: str) -> CustomTeamRecord | None: ...
+    def update_custom_team(
+        self,
+        ctx: TenantContext,
+        team_id: str,
+        *,
+        name: str | None = None,
+        goal: str | None = None,
+        member_roles: list[dict[str, Any]] | None = None,
+        default_role_id: str | None = None,
+    ) -> CustomTeamRecord: ...
+    def delete_custom_team(self, ctx: TenantContext, team_id: str) -> bool: ...
+
+    def create_invite(self, ctx: TenantContext, invite: GroupInviteRecord) -> GroupInviteRecord: ...
+    def list_invites(self, ctx: TenantContext, group_id: str) -> list[GroupInviteRecord]: ...
+    def revoke_invite(self, ctx: TenantContext, group_id: str, invite_id: str) -> bool: ...
+    def lookup_invite_by_token(self, token: str) -> dict[str, Any] | None: ...
+    def consume_invite(self, ctx: TenantContext, invite_id: str) -> GroupInviteRecord | None: ...

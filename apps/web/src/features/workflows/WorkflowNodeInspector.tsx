@@ -253,11 +253,11 @@ export function WorkflowNodeInspector(props: InspectorProps) {
                       if (b.sourceNodeId) onSelectNode(b.sourceNodeId);
                     }}
                     title={b.sourceNodeId ? `定位到「${b.sourceNodeTitle}」` : b.path}
-                    className={`inline-flex max-w-full items-center gap-1 rounded-md border border-border/75 bg-muted/45 px-2 py-1 text-[10.5px] transition-colors ${
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/75 bg-muted/45 px-2 py-1 text-[10.5px] transition-colors ${
                       b.sourceNodeId ? "cursor-pointer hover:border-indigo-500/50 hover:bg-muted" : "cursor-default"
                     }`}
                   >
-                    {b.paramName && <span className="font-mono text-muted-foreground">{b.paramName} ←</span>}
+                    {b.paramName && <span className="font-mono text-muted-foreground">{b.paramName}</span>}
                     <span className="truncate font-medium text-foreground">{b.displaySource}</span>
                   </button>
                 ))}

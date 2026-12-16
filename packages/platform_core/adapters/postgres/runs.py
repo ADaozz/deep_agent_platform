@@ -175,6 +175,14 @@ class PostgresRunRepository(PostgresRepository):
         )
         return [self._to_run(r) for r in rows]
 
+    def count_runs_for_conversation(self, ctx: TenantContext, conversation_id: str) -> int:
+        val = self._db.scalar(
+            ctx,
+            "SELECT COUNT(*) FROM runtime.runs WHERE conversation_id = :cid",
+            cid=conversation_id,
+        )
+        return int(val or 0)
+
     def update_run_state(
         self,
         ctx: TenantContext,

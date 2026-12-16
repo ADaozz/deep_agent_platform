@@ -3,12 +3,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
+  ArrowUpRight,
   BookOpen,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Ellipsis,
+  Link2,
+  MessageSquarePlus,
   Pencil,
   Plus,
   ShieldCheck,
@@ -26,24 +29,27 @@ import { AddGroupAgentModal, EditGroupAgentModal } from "@/features/groups/Group
 import {
   type AuthSession,
   type GroupAgentItem,
+  type ManagedSessionItem,
   fetchTenantMembers,
   groupsApi,
   knowledgeApi,
 } from "@/lib/api";
 
 import { useDismiss } from "@/components/ui/useDismiss";
-import { useGroupDetail } from "./groupFeed";
+import { groupKeys, useGroupDetail } from "./groupFeed";
 
 export function GroupDrawer({
   session,
   groupId,
   onClose,
   onGroupArchived,
+  onOpenManagedSession,
 }: {
   session: AuthSession;
   groupId: string;
   onClose: () => void;
   onGroupArchived: () => void;
+  onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
 }) {
   const modal = useModalHost();
   const queryClient = useQueryClient();
@@ -63,9 +69,52 @@ export function GroupDrawer({
   const [depthDraft, setDepthDraft] = useState(2);
 
   const [busy, setBusy] = useState(false);
+  const [inviteCopying, setInviteCopying] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [creatingSessionAgentId, setCreatingSessionAgentId] = useState<string | null>(null);
+  const [sessionTitleDraft, setSessionTitleDraft] = useState("");
+  const [sessionPromptDraft, setSessionPromptDraft] = useState("");
 
   const { data: detail, refetch } = useGroupDetail(session, groupId);
+  const { data: managedSessions = [], refetch: refetchManagedSessions } = useQuery<ManagedSessionItem[]>({
+    queryKey: groupKeys(session, groupId).sessions,
+    queryFn: () => groupsApi(session).sessions(groupId),
+  });
+  const sessionsByAgent = React.useMemo(() => {
+    const map = new Map<string, ManagedSessionItem[]>();
+    for (const s of managedSessions) {
+      if (!s.manager_agent_id) continue;
+      const list = map.get(s.manager_agent_id) ?? [];
+      list.push(s);
+      map.set(s.manager_agent_id, list);
+    }
+    return map;
+  }, [managedSessions]);
+
+  const handleCreateManagedSession = async (e: React.FormEvent, agentId: string) => {
+    e.preventDefault();
+    const title = sessionTitleDraft.trim();
+    if (!title || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await groupsApi(session).createManagedSession(groupId, agentId, {
+        title,
+        initial_instruction: sessionPromptDraft.trim(),
+      });
+      setCreatingSessionAgentId(null);
+      setSessionTitleDraft("");
+      setSessionPromptDraft("");
+      await refetchManagedSessions();
+      onClose();
+      onOpenManagedSession?.(created.conversation_id, created.branch_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "创建托管会话失败");
+    } finally {
+      setBusy(false);
+    }
+  };
   const { data: tenantMembers = [] } = useQuery({
     queryKey: ["tenant-members", session.tenantId, session.principalId],
     queryFn: () => fetchTenantMembers(session),
@@ -86,6 +135,14 @@ export function GroupDrawer({
     : 0;
   const memberIds = new Set(members.map((m) => m.principal_id));
   const invitableMembers = tenantMembers.filter((m) => !memberIds.has(m.principal_id));
+  const isCreator = Boolean(group && group.created_by === session.principalId);
+  const myMemberRole = members.find((m) => m.principal_id === session.principalId)?.role;
+  const canCreateInvite =
+    isCreator ||
+    myMemberRole === "owner" ||
+    myMemberRole === "admin" ||
+    session.role === "org_owner" ||
+    session.role === "org_admin";
 
   useEffect(() => {
     if (!group) return;
@@ -228,10 +285,73 @@ export function GroupDrawer({
     try {
       await groupsApi(session).update(groupId, { archived: true });
       void queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId, session.principalId] });
+      void queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId] });
       onGroupArchived();
       onClose();
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleDissolve = async () => {
+    setHeaderMenuOpen(false);
+    if (!isCreator || busy) return;
+    const confirmed = await modal.confirm({
+      title: "解散群聊",
+      description: `确认解散「${group?.name ?? "当前群聊"}」？解散后所有成员将被移出，群聊不可恢复。`,
+      action: "确认解散",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await groupsApi(session).dissolve(groupId);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["groups", session.tenantId] }),
+        queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId] }),
+      ]);
+      onGroupArchived();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "解散群聊失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (inviteCopying) return;
+    setInviteCopying(true);
+    setError(null);
+    try {
+      const inv = await groupsApi(session).createInvite(groupId);
+      const url = `${window.location.origin}/groups/join/${inv.token}`;
+      let copied = false;
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(url);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied && typeof document !== "undefined") {
+        const ta = document.createElement("textarea");
+        ta.value = url;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setInviteCopied(true);
+      window.setTimeout(() => setInviteCopied(false), 2400);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "生成邀请链接失败");
+    } finally {
+      setInviteCopying(false);
     }
   };
 
@@ -314,6 +434,18 @@ export function GroupDrawer({
                   <Archive className="size-3.5" />
                   归档群组
                 </button>
+                {isCreator && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="drawer-dissolve-group-btn"
+                    onClick={() => void handleDissolve()}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-destructive hover:bg-destructive/10"
+                  >
+                    <Trash2 className="size-3.5" />
+                    解散群聊
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -359,9 +491,11 @@ export function GroupDrawer({
             </button>
           ) : (
             <div className="space-y-0.5">
-              {agents.map((a) => (
+              {agents.map((a) => {
+                const roleSessions = sessionsByAgent.get(a.agent_id) ?? [];
+                return (
+                <div key={a.agent_id} className="space-y-1">
                 <div
-                  key={a.agent_id}
                   data-testid={`drawer-agent-${a.agent_id}`}
                   className="group/row relative flex items-center gap-2.5 rounded-xl px-2 py-2 transition-colors hover:bg-muted/50"
                 >
@@ -378,6 +512,11 @@ export function GroupDrawer({
                       {a.is_default && (
                         <span className="shrink-0 rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-400">
                           默认
+                        </span>
+                      )}
+                      {roleSessions.length > 0 && (
+                        <span className="shrink-0 text-[10px] text-muted-foreground/80">
+                          · {roleSessions.length} 会话
                         </span>
                       )}
                     </div>
@@ -405,6 +544,22 @@ export function GroupDrawer({
                         role="menu"
                         className="absolute right-0 top-full z-30 mt-1 min-w-36 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
                       >
+                        {a.enabled && onOpenManagedSession && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAgentMenuId(null);
+                              setCreatingSessionAgentId(a.agent_id);
+                              setSessionTitleDraft("");
+                              setSessionPromptDraft("");
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-muted"
+                          >
+                            <MessageSquarePlus className="size-3.5 text-muted-foreground" />
+                            发起托管会话
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="menuitem"
@@ -438,27 +593,122 @@ export function GroupDrawer({
                     )}
                   </div>
                 </div>
-              ))}
+
+                {creatingSessionAgentId === a.agent_id && (
+                  <form
+                    onSubmit={(e) => void handleCreateManagedSession(e, a.agent_id)}
+                    className="ml-9 space-y-1.5 rounded-xl border border-border/70 bg-muted/30 p-2.5"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={sessionTitleDraft}
+                      onChange={(e) => setSessionTitleDraft(e.target.value)}
+                      placeholder="任务主题（如：Q3 竞品调研）"
+                      className="w-full rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:border-foreground/40"
+                    />
+                    <textarea
+                      rows={2}
+                      value={sessionPromptDraft}
+                      onChange={(e) => setSessionPromptDraft(e.target.value)}
+                      placeholder="初始任务指令（可选，留空为待命）"
+                      className="w-full resize-none rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:border-foreground/40"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCreatingSessionAgentId(null)}
+                        className="rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={busy || !sessionTitleDraft.trim()}
+                        className="rounded-lg bg-neutral-900 px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-40 dark:bg-neutral-100 dark:text-neutral-900"
+                      >
+                        创建并启动
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {roleSessions.length > 0 && onOpenManagedSession && (
+                  <div className="ml-9 space-y-0.5 pb-1">
+                    {roleSessions.slice(0, 4).map((sess) => {
+                      const dotClass =
+                        sess.session_status === "running"
+                          ? "bg-sky-500 animate-pulse"
+                          : sess.session_status === "waiting"
+                            ? "bg-violet-500"
+                            : sess.session_status === "paused"
+                              ? "bg-amber-500"
+                              : sess.session_status === "failed"
+                                ? "bg-rose-500"
+                                : "bg-emerald-500/70";
+                      return (
+                        <button
+                          key={sess.conversation_id}
+                          type="button"
+                          data-testid={`drawer-managed-session-${sess.conversation_id}`}
+                          onClick={() => {
+                            onClose();
+                            onOpenManagedSession(sess.conversation_id, sess.branch_id);
+                          }}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                        >
+                          <span className={`size-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                          {sess.control_owner === "user" && (
+                            <span className="shrink-0 text-[10px] text-foreground/70">已接管</span>
+                          )}
+                          <ArrowUpRight className="size-3 shrink-0 opacity-50" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                </div>
+                );
+              })}
             </div>
           )}
         </section>
 
         {/* 2. Human Members */}
         <section className="space-y-1.5">
-          <div className="flex items-center justify-between px-1.5">
+          <div className="flex items-center justify-between gap-1 px-1.5">
             <span className="text-[11px] font-medium text-muted-foreground">
               成员 ({members.length})
             </span>
-            {invitableMembers.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setInviteOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              >
-                <UserPlus className="size-3" />
-                邀请
-              </button>
-            )}
+            <div className="flex items-center gap-0.5">
+              {canCreateInvite && (
+                <button
+                  type="button"
+                  data-testid="copy-group-invite-link"
+                  disabled={inviteCopying}
+                  onClick={() => void handleCopyInviteLink()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-45"
+                >
+                  {inviteCopied ? (
+                    <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Link2 className="size-3" />
+                  )}
+                  {inviteCopied ? "已复制" : "复制邀请链接"}
+                </button>
+              )}
+              {invitableMembers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setInviteOpen((prev) => !prev)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <UserPlus className="size-3" />
+                  邀请
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="space-y-0.5">
@@ -477,7 +727,7 @@ export function GroupDrawer({
                   <div className="truncate font-medium text-foreground">{m.display_name || m.email}</div>
                   {m.email && <div className="truncate text-[11px] text-muted-foreground">{m.email}</div>}
                 </div>
-                {m.principal_id !== session.principalId && (
+                {m.principal_id !== session.principalId && m.principal_id !== group?.created_by && (
                   <button
                     type="button"
                     aria-label={`移出成员 ${m.display_name || m.email}`}

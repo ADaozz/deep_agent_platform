@@ -44,6 +44,7 @@ class _InMemoryWorkflowRepo:
         self.versions: dict[str, WorkflowVersionRecord] = {}
         self.runs: dict[str, WorkflowRunRecord] = {}
         self.node_runs: dict[tuple[str, str], NodeRunRecord] = {}
+        self.schedules: dict[str, Any] = {}
 
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord:
         self.workflows[wf.workflow_id] = wf
@@ -74,6 +75,12 @@ class _InMemoryWorkflowRepo:
             **{**cur.__dict__, "latest_version_num": version.version_num, "published_version_id": version.version_id}
         )
         return version
+
+    def update_version_name(self, ctx: TenantContext, version_id: str, *, name: str) -> WorkflowVersionRecord:
+        cur = self.versions[version_id]
+        nxt = WorkflowVersionRecord(**{**cur.__dict__, "name": name})
+        self.versions[version_id] = nxt
+        return nxt
 
     def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None:
         return self.versions.get(version_id)
@@ -127,16 +134,26 @@ class _InMemoryWorkflowRepo:
         return [nr for (rid, _), nr in self.node_runs.items() if rid == workflow_run_id]
 
     def create_schedule(self, ctx: TenantContext, sched: Any) -> Any:
+        self.schedules[sched.schedule_id] = sched
         return sched
 
     def get_schedule(self, ctx: TenantContext, schedule_id: str) -> Any:
-        return None
+        return self.schedules.get(schedule_id)
 
     def list_schedules(self, ctx: TenantContext, *, workflow_id: str | None = None) -> list[Any]:
-        return []
+        items = [s for s in self.schedules.values() if s.status != "cancelled"]
+        if workflow_id is not None:
+            items = [s for s in items if s.workflow_id == workflow_id]
+        return items
 
     def update_schedule(self, ctx: TenantContext, schedule_id: str, **fields: Any) -> Any:
-        return None
+        from dataclasses import replace
+
+        cur = self.schedules[schedule_id]
+        allowed = {k: v for k, v in fields.items() if hasattr(cur, k)}
+        nxt = replace(cur, updated_at=datetime.now(UTC), **allowed)
+        self.schedules[schedule_id] = nxt
+        return nxt
 
     def list_due_schedules(self, now: datetime, *, limit: int = 10) -> list[Any]:
         return []
@@ -528,3 +545,92 @@ def test_node_execution_persists_structured_logs_including_code_stdout() -> None
     assert "_stdout_logs" not in run.outputs["nodes"]["calc"]["data"]
     assert len(by_nid["inp"]["logs"]) >= 2
     assert len(by_nid["out"]["logs"]) >= 2
+
+
+def test_publish_creates_incremental_versions_and_rename_version() -> None:
+    from apps.api.routers.workflows import _ser_version
+
+    svc, _, _ = _make_service(lambda kw: ("ok", {}, "wfl_1"))
+    dsl = {
+        "schema_version": "1.0",
+        "name": "versioned-flow",
+        "nodes": [
+            {"id": "inp", "type": "input", "title": "输入"},
+            {"id": "out", "type": "output", "title": "输出", "instruction": "done"},
+        ],
+        "edges": [{"source": "inp", "target": "out"}],
+    }
+    wf, _ = svc.create_workflow(_ctx(), workspace_id="ws_1", dsl=dsl)
+    v1 = svc.publish_workflow(_ctx(), wf.workflow_id, name="首发基线")
+    v2 = svc.publish_workflow(_ctx(), wf.workflow_id)
+    assert v1.version_num == 1
+    assert v1.name == "首发基线"
+    assert v2.version_num == 2
+    assert v2.name == ""
+
+    renamed = svc.rename_version(_ctx(), wf.workflow_id, v2.version_id, name="  生产稳定版  ")
+    assert renamed.name == "生产稳定版"
+    assert _ser_version(renamed)["name"] == "生产稳定版"
+
+    # Cross-workflow version rename must fail
+    from packages.platform_core.domain.identity import ResourceNotFoundError
+
+    wf2, _ = svc.create_workflow(_ctx(), workspace_id="ws_1", dsl={**dsl, "name": "other-flow"})
+    with pytest.raises(ResourceNotFoundError):
+        svc.rename_version(_ctx(), wf2.workflow_id, v2.version_id, name="stolen")
+
+
+def test_schedule_update_cron_timezone_and_preview() -> None:
+    svc, _, _ = _make_service(lambda kw: ("ok", {}, "wfl_1"))
+    dsl = {
+        "schema_version": "1.0",
+        "name": "scheduled-flow",
+        "nodes": [
+            {"id": "inp", "type": "input", "title": "输入"},
+            {"id": "out", "type": "output", "title": "输出", "instruction": "done"},
+        ],
+        "edges": [{"source": "inp", "target": "out"}],
+    }
+    wf, _ = svc.create_workflow(_ctx(), workspace_id="ws_1", dsl=dsl)
+    sched = svc.create_schedule(
+        _ctx(),
+        wf.workflow_id,
+        name="每日巡检",
+        schedule_type="cron",
+        cron_expr="0 9 * * *",
+        timezone="Asia/Shanghai",
+    )
+    assert sched.status == "active"
+    assert sched.next_run_at is not None
+
+    # Update cron + timezone recomputes next_run_at
+    updated = svc.update_schedule(
+        _ctx(),
+        sched.schedule_id,
+        cron_expr="30 17 * * 5",
+        timezone="UTC",
+    )
+    assert updated.cron_expr == "30 17 * * 5"
+    assert updated.timezone == "UTC"
+    assert updated.status == "active"
+    assert updated.next_run_at is not None
+    assert updated.next_run_at.hour == 17 and updated.next_run_at.minute == 30
+
+    # Invalid cron expression is rejected
+    with pytest.raises(ValueError):
+        svc.update_schedule(_ctx(), sched.schedule_id, cron_expr="invalid cron")
+
+    # Preview validates cron accurately
+    preview = svc.preview_schedule(cron_expr="0 17 * * 5", timezone="Asia/Shanghai")
+    assert preview.tzinfo is not None
+    with pytest.raises(ValueError):
+        svc.preview_schedule(cron_expr="99 * * * *", timezone="Asia/Shanghai")
+
+    # Pause clears next_run_at, then reactivating with new cron restores it
+    paused = svc.update_schedule(_ctx(), sched.schedule_id, status="paused")
+    assert paused.status == "paused"
+    assert paused.next_run_at is None
+    resumed = svc.update_schedule(_ctx(), sched.schedule_id, status="active", cron_expr="0 8 * * 1-5")
+    assert resumed.status == "active"
+    assert resumed.cron_expr == "0 8 * * 1-5"
+    assert resumed.next_run_at is not None

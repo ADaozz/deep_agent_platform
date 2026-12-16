@@ -10,9 +10,17 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from apps.api.dependencies import ContainerDep, TenantCtxDep
+from apps.api.dependencies import ContainerDep, PrincipalDep, TenantCtxDep
 from apps.api.views import public_fields
-from packages.platform_core.domain.groups import GroupAgentRecord, GroupMemberRecord, GroupRecord, GroupTaskRecord
+from packages.platform_core.domain.groups import (
+    CustomRoleRecord,
+    CustomTeamRecord,
+    GroupAgentRecord,
+    GroupInviteRecord,
+    GroupMemberRecord,
+    GroupRecord,
+    GroupTaskRecord,
+)
 from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, ResourceNotFoundError
 
 router = APIRouter(prefix="/api/v1/groups", tags=["groups"])
@@ -44,6 +52,32 @@ def _task_dto(t: GroupTaskRecord) -> dict[str, Any]:
         t,
         "task_id group_id trigger_message_id initiator_principal_id owner_agent_id parent_task_id status "
         "round_count delegation_depth max_rounds max_depth run_id error_message created_at updated_at",
+    )
+
+
+def _custom_role_dto(r: CustomRoleRecord) -> dict[str, Any]:
+    return {
+        **public_fields(r, "role_id name role_description model_id created_at updated_at"),
+        "source": "custom",
+    }
+
+
+def _custom_team_dto(t: CustomTeamRecord) -> dict[str, Any]:
+    members = list(t.member_roles or [])
+    default_member = next((m for m in members if m.get("role_id") == t.default_role_id), members[0] if members else None)
+    return {
+        **public_fields(t, "team_id name goal member_roles default_role_id created_at updated_at"),
+        "source": "custom",
+        "role_ids": [str(m.get("role_id") or "") for m in members],
+        "role_names": [str(m.get("name") or "") for m in members],
+        "default_role_name": str(default_member.get("name") or "") if default_member else "",
+    }
+
+
+def _invite_dto(inv: GroupInviteRecord) -> dict[str, Any]:
+    return public_fields(
+        inv,
+        "invite_id group_id token created_by expires_at max_uses use_count revoked_at created_at",
     )
 
 
@@ -111,6 +145,26 @@ class PostGroupMessageBody(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list)
     trigger_agents: bool = True
     idempotency_key: str | None = Field(default=None, max_length=128)
+    execute_inline: bool | None = None
+
+
+class CreateManagedSessionBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    initial_instruction: str = ""
+    model_id: str | None = None
+    max_runs: int = Field(default=12, ge=1, le=50)
+    notify_group_on_milestone: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class InstructManagedSessionBody(BaseModel):
+    instruction: str = Field(min_length=1, max_length=16000)
+    mode: Literal["auto", "steer", "follow_up"] = "auto"
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class ControlManagedSessionBody(BaseModel):
+    action: Literal["pause", "resume", "cancel"]
 
 
 class DelegateGroupBody(BaseModel):
@@ -124,10 +178,126 @@ class ReactionBody(BaseModel):
     action: Literal["add", "remove", "toggle"] = "toggle"
 
 
+class CreateCustomRoleBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    role_description: str = ""
+    model_id: str = "default"
+
+
+class UpdateCustomRoleBody(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    role_description: str | None = None
+    model_id: str | None = None
+
+
+class CustomTeamMemberBody(BaseModel):
+    source: Literal["public", "custom"] = "public"
+    role_id: str = ""
+    name: str = ""
+    role_description: str = ""
+    model_id: str = "default"
+
+
+class CreateCustomTeamBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    goal: str = ""
+    member_roles: list[CustomTeamMemberBody] = Field(min_length=1, max_length=12)
+    default_role_id: str = ""
+
+
+class UpdateCustomTeamBody(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    goal: str | None = None
+    member_roles: list[CustomTeamMemberBody] | None = Field(default=None, min_length=1, max_length=12)
+    default_role_id: str | None = None
+
+
+class CreateGroupInviteBody(BaseModel):
+    expires_hours: int = Field(default=168, ge=1, le=720)
+    max_uses: int | None = Field(default=None, ge=1, le=1000)
+    regenerate: bool = False
+
+
 @router.get("/presets")
 def list_group_presets(ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    del ctx
-    return container.group_service.list_presets()
+    return container.group_service.list_presets(ctx)
+
+
+@router.get("/custom-roles")
+def list_custom_roles(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_custom_role_dto(r) for r in container.group_service.list_custom_roles(ctx)]
+
+
+@router.post("/custom-roles", status_code=201)
+def create_custom_role(body: CreateCustomRoleBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    rec = container.group_service.create_custom_role(ctx, **body.model_dump())
+    return _custom_role_dto(rec)
+
+
+@router.patch("/custom-roles/{role_id}")
+def update_custom_role(
+    role_id: str,
+    body: UpdateCustomRoleBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    rec = container.group_service.update_custom_role(ctx, role_id, **body.model_dump(exclude_unset=True))
+    return _custom_role_dto(rec)
+
+
+@router.delete("/custom-roles/{role_id}")
+def delete_custom_role(role_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    if not container.group_service.delete_custom_role(ctx, role_id):
+        raise HTTPException(status_code=404, detail="Custom role not found")
+    return {"role_id": role_id, "deleted": True}
+
+
+@router.get("/custom-teams")
+def list_custom_teams(ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return container.group_service.list_custom_teams(ctx)
+
+
+@router.post("/custom-teams", status_code=201)
+def create_custom_team(body: CreateCustomTeamBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    rec = container.group_service.create_custom_team(
+        ctx,
+        name=body.name,
+        goal=body.goal,
+        member_roles=[m.model_dump() for m in body.member_roles],
+        default_role_id=body.default_role_id,
+    )
+    return _custom_team_dto(rec)
+
+
+@router.patch("/custom-teams/{team_id}")
+def update_custom_team(
+    team_id: str,
+    body: UpdateCustomTeamBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    raw = body.model_dump(exclude_unset=True)
+    if "member_roles" in raw and body.member_roles is not None:
+        raw["member_roles"] = [m.model_dump() for m in body.member_roles]
+    rec = container.group_service.update_custom_team(ctx, team_id, **raw)
+    return _custom_team_dto(rec)
+
+
+@router.delete("/custom-teams/{team_id}")
+def delete_custom_team(team_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    if not container.group_service.delete_custom_team(ctx, team_id):
+        raise HTTPException(status_code=404, detail="Custom team not found")
+    return {"team_id": team_id, "deleted": True}
+
+
+@router.get("/invites/{token}")
+def preview_group_invite(token: str, principal: PrincipalDep, container: ContainerDep) -> dict[str, Any]:
+    return container.group_service.preview_invite(principal, token)
+
+
+@router.post("/invites/{token}/accept")
+def accept_group_invite(token: str, principal: PrincipalDep, container: ContainerDep) -> dict[str, Any]:
+    return container.group_service.accept_invite(principal, token)
 
 
 @router.get("")
@@ -167,6 +337,37 @@ def get_group(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict
 def update_group(group_id: str, body: UpdateGroupBody, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     g = container.group_service.update_group(ctx, group_id, **body.model_dump(exclude_unset=True))
     return _group_dto(g)
+
+
+@router.delete("/{group_id}")
+def dissolve_group(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    if not container.group_service.dissolve_group(ctx, group_id):
+        raise HTTPException(status_code=404, detail="Group not found")
+    return {"group_id": group_id, "dissolved": True}
+
+
+@router.post("/{group_id}/invites", status_code=201)
+def create_group_invite(
+    group_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    body: CreateGroupInviteBody | None = None,
+) -> dict[str, Any]:
+    params = body.model_dump() if body is not None else {}
+    inv = container.group_service.create_invite(ctx, group_id, **params)
+    return _invite_dto(inv)
+
+
+@router.get("/{group_id}/invites")
+def list_group_invites(group_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_invite_dto(i) for i in container.group_service.list_invites(ctx, group_id)]
+
+
+@router.delete("/{group_id}/invites/{invite_id}")
+def revoke_group_invite(group_id: str, invite_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    if not container.group_service.revoke_invite(ctx, group_id, invite_id):
+        raise HTTPException(status_code=404, detail="Invite not found")
+    return {"invite_id": invite_id, "revoked": True}
 
 
 @router.post("/{group_id}/members", status_code=201)
@@ -317,6 +518,80 @@ def get_group_task_trace(
     container: ContainerDep,
 ) -> dict[str, Any]:
     return container.group_service.get_task_trace(ctx, group_id, task_id)
+
+
+@router.get("/{group_id}/sessions")
+def list_group_managed_sessions(
+    group_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    agent_id: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    return container.group_service.list_managed_sessions(
+        ctx, group_id, agent_id=agent_id, limit=min(100, max(1, limit)),
+    )
+
+
+@router.post("/{group_id}/agents/{agent_id}/sessions", status_code=201)
+def create_group_managed_session(
+    group_id: str,
+    agent_id: str,
+    body: CreateManagedSessionBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.create_managed_session(
+        ctx,
+        group_id,
+        agent_id=agent_id,
+        trigger_source="user",
+        **body.model_dump(),
+    )
+
+
+@router.get("/{group_id}/sessions/{conversation_id}")
+def inspect_group_managed_session(
+    group_id: str,
+    conversation_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.inspect_managed_session(ctx, group_id, conversation_id)
+
+
+@router.post("/{group_id}/sessions/{conversation_id}/instruct", status_code=202)
+def instruct_group_managed_session(
+    group_id: str,
+    conversation_id: str,
+    body: InstructManagedSessionBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.instruct_managed_session(
+        ctx,
+        group_id,
+        conversation_id,
+        as_agent=False,
+        **body.model_dump(),
+    )
+
+
+@router.post("/{group_id}/sessions/{conversation_id}/control", status_code=202)
+def control_group_managed_session(
+    group_id: str,
+    conversation_id: str,
+    body: ControlManagedSessionBody,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.group_service.control_managed_session(
+        ctx,
+        group_id,
+        conversation_id,
+        as_agent=False,
+        **body.model_dump(),
+    )
 
 
 @router.post("/{group_id}/tasks/stop")

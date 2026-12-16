@@ -150,6 +150,10 @@ describe("Workspace route parsing & URL serialization", () => {
     });
     expect(parseWorkspaceRoute("/library", "")).toEqual({ kind: "library" });
     expect(parseWorkspaceRoute("/groups", "")).toEqual({ kind: "groups" });
+    expect(parseWorkspaceRoute("/groups/join/inv_tok_99", "")).toEqual({
+      kind: "group-join",
+      token: "inv_tok_99",
+    });
     expect(parseWorkspaceRoute("/groups/grp_42", "")).toEqual({ kind: "group", groupId: "grp_42" });
     expect(parseWorkspaceRoute("/workflows", "")).toEqual({ kind: "workflows" });
     expect(parseWorkspaceRoute("/workflows/wf_99", "run=wfr_1")).toEqual({
@@ -167,6 +171,7 @@ describe("Workspace route parsing & URL serialization", () => {
     });
 
     expect(workspaceRouteToUrl({ kind: "groups" })).toBe("/groups");
+    expect(workspaceRouteToUrl({ kind: "group-join", token: "inv_tok_99" })).toBe("/groups/join/inv_tok_99");
     expect(workspaceRouteToUrl({ kind: "group", groupId: "grp_42" })).toBe("/groups/grp_42");
     expect(workspaceRouteToUrl({ kind: "workflows" })).toBe("/workflows");
     expect(workspaceRouteToUrl({ kind: "workflow", workflowId: "wf_99", runId: "wfr_1" })).toBe(
@@ -212,7 +217,7 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     const row = screen.getByTestId("group-list-item-grp_1");
     expect(row).toHaveTextContent("核心研发群");
     expect(row).toHaveTextContent("3 Agent · 2 成员");
-    expect(row).toHaveTextContent("2 个 Agent 执行中");
+    expect(row).not.toHaveTextContent("2 个 Agent 执行中");
     expect(row).toHaveTextContent("架构师：已完成接口方案对齐");
 
     // Archived group hidden under "全部" tab until switched to "已归档"
@@ -228,6 +233,7 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     expect(menu).toHaveTextContent("取消置顶");
     expect(menu).toHaveTextContent("重命名");
     expect(menu).toHaveTextContent("归档");
+    expect(menu).toHaveTextContent("管理群聊");
     fireEvent.keyDown(document, { key: "Escape" });
     const groupsPagination = screen.getByTestId("groups-pagination");
     expect(groupsPagination).toHaveTextContent("共 1 项");
@@ -245,6 +251,48 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: /已归档/ }));
     expect(screen.getByTestId("group-list-item-grp_arch")).toBeInTheDocument();
+  });
+
+  it("shows 管理群聊 in GroupsHomeView more menu strictly for group creator and hides it for non-creators", async () => {
+    const otherGroup: GroupItem = {
+      ...GROUPS_FIXTURE[0],
+      group_id: "grp_other",
+      name: "他人的协作群",
+      created_by: "usr_bob",
+    };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify([GROUPS_FIXTURE[0], otherGroup]), { status: 200 }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupsHomeView
+          session={{ ...SESSION, tenantId: "ten_creator_check" }}
+          pinnedGroupIds={[]}
+          onTogglePin={vi.fn()}
+          onSelectGroup={vi.fn()}
+          onCreateGroup={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("group-list-item-grp_other")).toBeInTheDocument();
+    });
+
+    // Non-creator row more menu does NOT show 管理群聊
+    const otherActions = screen.getByTestId("list-row-actions-grp_other");
+    const otherMoreBtn = otherActions.querySelector('button[aria-label="更多群聊操作"]') as HTMLButtonElement;
+    fireEvent.click(otherMoreBtn);
+    expect(screen.getByTestId("list-row-menu-grp_other")).not.toHaveTextContent("管理群聊");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Creator row more menu DOES show 管理群聊
+    const ownActions = screen.getByTestId("list-row-actions-grp_1");
+    const ownMoreBtn = ownActions.querySelector('button[aria-label="更多群聊操作"]') as HTMLButtonElement;
+    fireEvent.click(ownMoreBtn);
+    expect(screen.getByTestId("list-row-menu-grp_1")).toHaveTextContent("管理群聊");
   });
 
   it("renders WorkflowsHomeView separating definition, schedule, and run states plus filters", async () => {
@@ -273,14 +321,15 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     expect(wf1).toHaveAttribute("data-definition-status", "published");
     expect(wf1).toHaveAttribute("data-schedule-status", "active");
     expect(wf1).toHaveAttribute("data-latest-run-status", "WAITING_APPROVAL");
-    expect(wf1).toHaveTextContent("已发布 v2");
+    expect(screen.getByTestId("workflow-status-badge-wf_1")).toHaveTextContent("已发布");
+    expect(screen.getByTestId("workflow-version-badge-wf_1")).toHaveTextContent("v2");
     expect(wf1).toHaveTextContent("4 个节点");
     expect(wf1).toHaveTextContent("等待人工处理");
 
     const wf2 = screen.getByTestId("workflow-list-item-wf_2");
     expect(wf2).toHaveAttribute("data-definition-status", "draft");
     expect(wf2).toHaveAttribute("data-schedule-status", "none");
-    expect(wf2).toHaveTextContent("草稿");
+    expect(screen.getByTestId("workflow-status-badge-wf_2")).toHaveTextContent("草稿");
     expect(wf2).toHaveTextContent("手动触发");
 
     // Filter to "进行中" -> shows only wf_1
@@ -291,13 +340,14 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     fireEvent.click(wf1);
     expect(onSelectWorkflow).toHaveBeenCalledWith("wf_1");
 
-    // Unified Pin + More (...) menu and pagination footer on Workflows list
+    // Unified Pin + More (...) menu includes 执行设置 and pagination footer on Workflows list
     const wfMoreBtn = screen.getByRole("button", { name: "更多工作流操作" });
     fireEvent.click(wfMoreBtn);
     const wfMenu = screen.getByRole("menu", { name: "工作流操作菜单" });
     expect(wfMenu).toHaveTextContent("置顶");
     expect(wfMenu).toHaveTextContent("重命名");
     expect(wfMenu).toHaveTextContent("归档");
+    expect(wfMenu).toHaveTextContent("执行设置");
     const wfPagination = screen.getByTestId("workflows-pagination");
     expect(wfPagination).toHaveTextContent("共 1 项");
 

@@ -7,16 +7,26 @@ import { createPortal } from "react-dom";
 const MENU_WIDTH = 192;
 const MENU_ESTIMATED_HEIGHT = 156;
 
+export interface ListRowCustomAction {
+  id: string;
+  label: string;
+  icon: React.ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+}
+
 export interface ListRowActionMenuProps {
   itemId: string;
   itemName: string;
   itemLabel: string;
-  isPinned: boolean;
-  isArchived: boolean;
+  isPinned?: boolean;
+  isArchived?: boolean;
   disabled?: boolean;
   onTogglePin?: () => void;
   onStartRename?: () => void;
   onToggleArchive?: () => void;
+  customActions?: ListRowCustomAction[];
   onMenuOpenChange?: (open: boolean) => void;
 }
 
@@ -28,12 +38,13 @@ export function ListRowActionMenu({
   itemId,
   itemName,
   itemLabel,
-  isPinned,
-  isArchived,
+  isPinned = false,
+  isArchived = false,
   disabled = false,
   onTogglePin,
   onStartRename,
   onToggleArchive,
+  customActions,
   onMenuOpenChange,
 }: ListRowActionMenuProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -59,11 +70,12 @@ export function ListRowActionMenu({
     if (left + MENU_WIDTH > vw - 8) left = vw - MENU_WIDTH - 8;
     if (left < 8) left = 8;
     let top = rect.bottom + 6;
-    if (top + MENU_ESTIMATED_HEIGHT > vh - 8) {
-      top = Math.max(8, rect.top - MENU_ESTIMATED_HEIGHT - 6);
+    const estHeight = MENU_ESTIMATED_HEIGHT + (customActions?.length ?? 0) * 40;
+    if (top + estHeight > vh - 8) {
+      top = Math.max(8, rect.top - estHeight - 6);
     }
     setMenuPos({ top, left });
-  }, []);
+  }, [customActions?.length]);
 
   useLayoutEffect(() => {
     if (!menuOpen) return;
@@ -135,7 +147,7 @@ export function ListRowActionMenu({
               ? "w-6 opacity-80 text-foreground/80"
               : menuOpen
                 ? "w-6 opacity-100"
-                : "w-0 overflow-hidden opacity-0 group-hover/row:w-6 group-hover/row:opacity-100 group-focus-within/row:w-6 group-focus-within/row:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
+                : "w-0 overflow-hidden opacity-0 group-hover/row:w-6 group-hover/row:opacity-100 focus-visible:w-6 focus-visible:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
           }`}
         >
           <Pin className={`size-3.5 ${isPinned ? "fill-current" : ""}`} />
@@ -162,7 +174,7 @@ export function ListRowActionMenu({
         className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-all hover:bg-neutral-300/60 hover:text-foreground disabled:opacity-40 dark:hover:bg-neutral-700/70 ${
           menuOpen
             ? "w-6 opacity-100 text-foreground"
-            : "w-0 overflow-hidden opacity-0 group-hover/row:w-6 group-hover/row:opacity-100 group-focus-within/row:w-6 group-focus-within/row:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
+            : "w-0 overflow-hidden opacity-0 group-hover/row:w-6 group-hover/row:opacity-100 focus-visible:w-6 focus-visible:opacity-100 [@media(hover:none)]:w-6 [@media(hover:none)]:opacity-80"
         }`}
       >
         <MoreHorizontal className="size-3.5" />
@@ -186,6 +198,7 @@ export function ListRowActionMenu({
                 role="menuitem"
                 onClick={() => {
                   setOpen(false);
+                  moreBtnRef.current?.blur();
                   onTogglePin();
                 }}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
@@ -202,6 +215,7 @@ export function ListRowActionMenu({
                 role="menuitem"
                 onClick={() => {
                   setOpen(false);
+                  moreBtnRef.current?.blur();
                   onStartRename();
                 }}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
@@ -218,6 +232,7 @@ export function ListRowActionMenu({
                 role="menuitem"
                 onClick={() => {
                   setOpen(false);
+                  moreBtnRef.current?.blur();
                   onToggleArchive();
                 }}
                 className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
@@ -231,6 +246,28 @@ export function ListRowActionMenu({
                 <span className="text-xs text-muted-foreground">A</span>
               </button>
             )}
+
+            {customActions?.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                role="menuitem"
+                disabled={act.disabled}
+                onClick={() => {
+                  setOpen(false);
+                  moreBtnRef.current?.blur();
+                  act.onSelect();
+                }}
+                className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                  act.danger
+                    ? "text-destructive hover:bg-destructive/10"
+                    : "hover:bg-accent hover:text-accent-foreground"
+                }`}
+              >
+                <span className="shrink-0">{act.icon}</span>
+                <span className="flex-1">{act.label}</span>
+              </button>
+            ))}
           </div>,
           document.body,
         )}

@@ -150,12 +150,28 @@ class AgentRunService:
         self._quota_check = quota_check
         self._workflow_service: Any = None
         self._skill_builder_service: Any = None
+        self._group_service: Any = None
+        self._attention_notifier: Any = None
 
     def set_workflow_service(self, service: Any) -> None:
         self._workflow_service = service
 
     def set_skill_builder_service(self, service: Any) -> None:
         self._skill_builder_service = service
+
+    def set_group_service(self, service: Any) -> None:
+        self._group_service = service
+
+    def set_attention_notifier(self, notifier: Any) -> None:
+        self._attention_notifier = notifier
+
+    def _notify_attention(self, ctx: TenantContext, *, broadcast_tenant: bool = False, activity: bool = False) -> None:
+        notifier = self._attention_notifier
+        if notifier is None:
+            return
+        notifier.notify_blocking_change(ctx, broadcast_tenant=broadcast_tenant)
+        if activity:
+            notifier.notify_activity_changed(ctx)
 
     @staticmethod
     def _ref(run: RunRecord, command: str = "") -> dict[str, str]:
@@ -230,6 +246,65 @@ class AgentRunService:
         audit(self._audits, ctx, "conversation.create", "conversation", created_conv.conversation_id)
         return created_conv, created_branch
 
+    def create_managed_conversation(
+        self,
+        ctx: TenantContext,
+        *,
+        group_id: str,
+        agent_id: str,
+        workspace_id: str,
+        project_id: str | None,
+        title: str,
+        model_id: str = "default",
+        trigger_source: str = "group_agent",
+        execution_policy: Mapping[str, Any] | None = None,
+    ) -> tuple[Conversation, Branch]:
+        from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY
+
+        conv_id = f"conv_{uuid.uuid4().hex[:20]}"
+        branch_id = f"br_{uuid.uuid4().hex[:20]}"
+        thread_id = f"mth_{conv_id}"
+        conv = Conversation(
+            conversation_id=conv_id,
+            tenant_id=ctx.tenant_id,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            owner_principal_id=ctx.principal_id,
+            title=title.strip()[:120] or "角色托管会话",
+            default_branch_id=branch_id,
+            model_id=model_id or "default",
+            permission_mode="allow",
+            memory_policy=GROUP_SAFE_MEMORY_POLICY,
+            manager_kind="group_agent",
+            manager_group_id=group_id,
+            manager_agent_id=agent_id,
+            control_owner="agent",
+            control_principal_id=None,
+            trigger_source=trigger_source,  # type: ignore[arg-type]
+            execution_policy=dict(execution_policy or {}),
+            session_status="idle",
+            last_summary="",
+            control_version=1,
+        )
+        branch = Branch(
+            branch_id=branch_id,
+            conversation_id=conv_id,
+            tenant_id=ctx.tenant_id,
+            name="main",
+            runtime_thread_id=thread_id,
+            is_default=True,
+        )
+        created_conv, created_branch = self._conversations.create_conversation(ctx, conv, branch)
+        audit(
+            self._audits,
+            ctx,
+            "conversation.create_managed",
+            "conversation",
+            created_conv.conversation_id,
+            metadata={"group_id": group_id, "agent_id": agent_id, "trigger_source": trigger_source},
+        )
+        return created_conv, created_branch
+
     def list_conversations(
         self,
         ctx: TenantContext,
@@ -238,6 +313,7 @@ class AgentRunService:
         limit: int = 50,
         include_archived: bool = False,
         include_internal: bool = False,
+        include_managed: bool = False,
     ) -> list[ConversationSummary]:
         if workspace_id is not None:
             ws = self._workspaces.get_workspace(ctx, workspace_id)
@@ -250,7 +326,31 @@ class AgentRunService:
             limit=limit,
             include_archived=include_archived,
             include_internal=include_internal,
+            include_managed=include_managed,
         )
+
+    def _authorize_conversation_actor(
+        self, ctx: TenantContext, conv: Conversation, *, write: bool = False,
+    ) -> tuple[Any | None, Any | None]:
+        if conv.manager_kind == "group_agent":
+            if self._group_service is None or not conv.manager_group_id:
+                raise AuthorizationError("Managed session group context unavailable")
+            group, _member = self._group_service.require_group_member(ctx, conv.manager_group_id)
+            if write and group.archived:
+                raise RunConflictError("Group is archived")
+            agent = (
+                self._group_service._repo.get_agent(ctx, conv.manager_agent_id)
+                if conv.manager_agent_id
+                else None
+            )
+            return group, agent
+        ws = self._workspaces.get_workspace(ctx, conv.workspace_id)
+        if ws is None:
+            raise ResourceNotFoundError(f"Workspace '{conv.workspace_id}' not found")
+        authorize_workspace_access(ctx, ws, write=write)
+        if conv.project_id is not None and self._tenancy.get_project(ctx, conv.project_id).workspace_id != ws.workspace_id:
+            raise AuthorizationError("Project does not belong to this workspace")
+        return None, None
 
     def get_conversation(self, ctx: TenantContext, conversation_id: str) -> tuple[Conversation, list[Branch]]:
         return self._require_conversation(ctx, conversation_id), self._conversations.list_branches(ctx, conversation_id)
@@ -259,13 +359,70 @@ class AgentRunService:
         conv = self._conversations.get_conversation(ctx, conversation_id)
         if conv is None:
             raise ResourceNotFoundError(f"Conversation '{conversation_id}' not found")
-        ws = self._workspaces.get_workspace(ctx, conv.workspace_id)
-        if ws is None:
-            raise ResourceNotFoundError(f"Workspace '{conv.workspace_id}' not found")
-        authorize_workspace_access(ctx, ws, write=False)
-        if conv.project_id is not None and self._tenancy.get_project(ctx, conv.project_id).workspace_id != ws.workspace_id:
-            raise AuthorizationError("Project does not belong to this workspace")
+        self._authorize_conversation_actor(ctx, conv, write=False)
         return conv
+
+    def takeover_conversation(
+        self, ctx: TenantContext, conversation_id: str, *, expected_version: int | None = None,
+    ) -> Conversation:
+        conv = self._require_conversation(ctx, conversation_id)
+        if conv.manager_kind != "group_agent":
+            raise ValueError("Only role-managed sessions support takeover")
+        self._authorize_conversation_actor(ctx, conv, write=True)
+        if conv.control_owner == "user" and conv.control_principal_id == ctx.principal_id:
+            if expected_version is not None and conv.control_version != expected_version:
+                raise RunConflictError("Session control state changed concurrently")
+            return conv
+        updated = self._conversations.update_managed_control(
+            ctx,
+            conv.conversation_id,
+            control_owner="user",
+            control_principal_id=ctx.principal_id,
+            expected_version=expected_version if expected_version is not None else conv.control_version,
+        )
+        audit(
+            self._audits,
+            ctx,
+            "conversation.takeover",
+            "conversation",
+            conv.conversation_id,
+            metadata={"group_id": conv.manager_group_id, "agent_id": conv.manager_agent_id, "control_version": updated.control_version},
+        )
+        if self._group_service is not None:
+            self._group_service.notify_managed_session_updated(ctx, updated)
+        return updated
+
+    def redelegate_conversation(
+        self, ctx: TenantContext, conversation_id: str, *, expected_version: int | None = None,
+    ) -> Conversation:
+        conv = self._require_conversation(ctx, conversation_id)
+        if conv.manager_kind != "group_agent":
+            raise ValueError("Only role-managed sessions support re-delegation")
+        _group, agent = self._authorize_conversation_actor(ctx, conv, write=True)
+        if agent is None or not agent.enabled:
+            raise RunConflictError("Managing role is disabled or removed")
+        if conv.control_owner == "agent":
+            if expected_version is not None and conv.control_version != expected_version:
+                raise RunConflictError("Session control state changed concurrently")
+            return conv
+        updated = self._conversations.update_managed_control(
+            ctx,
+            conv.conversation_id,
+            control_owner="agent",
+            control_principal_id=None,
+            expected_version=expected_version if expected_version is not None else conv.control_version,
+        )
+        audit(
+            self._audits,
+            ctx,
+            "conversation.redelegate",
+            "conversation",
+            conv.conversation_id,
+            metadata={"group_id": conv.manager_group_id, "agent_id": conv.manager_agent_id, "control_version": updated.control_version},
+        )
+        if self._group_service is not None:
+            self._group_service.notify_managed_session_updated(ctx, updated)
+        return updated
 
     def update_conversation_memory_policy(
         self,
@@ -274,6 +431,8 @@ class AgentRunService:
         policy: MemoryPolicy,
     ) -> Conversation:
         conv, _ = self.get_conversation(ctx, conversation_id)
+        if conv.manager_kind == "group_agent":
+            raise AuthorizationError("Role-managed sessions enforce strict group privacy isolation")
         if conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Only the conversation owner can update memory policy")
         updated = self._conversations.update_conversation_memory_policy(ctx, conv.conversation_id, policy)
@@ -299,7 +458,11 @@ class AgentRunService:
         status: str | None = None,
     ) -> Conversation:
         conv, _ = self.get_conversation(ctx, conversation_id)
-        if conv.owner_principal_id != ctx.principal_id:
+        if conv.manager_kind == "group_agent":
+            self._authorize_conversation_actor(ctx, conv, write=True)
+            if update_project_id:
+                raise AuthorizationError("Cannot reassign project on a group-managed session")
+        elif conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Only the conversation owner can update this conversation")
         clean_title: str | None = None
         if title is not None:
@@ -335,7 +498,9 @@ class AgentRunService:
 
     def delete_conversation(self, ctx: TenantContext, conversation_id: str) -> None:
         conv, _ = self.get_conversation(ctx, conversation_id)
-        if conv.owner_principal_id != ctx.principal_id:
+        if conv.manager_kind == "group_agent":
+            self._authorize_conversation_actor(ctx, conv, write=True)
+        elif conv.owner_principal_id != ctx.principal_id:
             raise AuthorizationError("Only the conversation owner can delete this conversation")
         self._conversations.delete_conversation(ctx, conv.conversation_id)
         audit(self._audits, ctx, "conversation.delete", "conversation", conv.conversation_id)
@@ -651,6 +816,24 @@ class AgentRunService:
         if not self._knowledge:
             return ()
         conv, _ = self.get_conversation(ctx, run.conversation_id)
+        if conv.manager_kind == "group_agent":
+            if self._group_service is None or not conv.manager_group_id:
+                return ()
+            try:
+                group, agent = self._authorize_conversation_actor(ctx, conv, write=False)
+                if group is None:
+                    return ()
+                raw_spaces = list(dict.fromkeys([*group.knowledge_space_ids, *(agent.knowledge_space_ids if agent else [])]))
+                live = self._group_service._resolve_live_group_spaces(ctx, raw_spaces, project_id=group.project_id)
+                pol_spaces = (conv.execution_policy or {}).get("allowed_knowledge_space_ids")
+                if isinstance(pol_spaces, list):
+                    pol_set = set(pol_spaces)
+                    live = [s for s in live if s in pol_set]
+                if run.knowledge_space_id:
+                    return (run.knowledge_space_id,) if run.knowledge_space_id in live else ()
+                return tuple(live)
+            except (AuthorizationError, ResourceNotFoundError):
+                return ()
         memory_policy = (
             self._memory_policy_resolver(ctx, conv)
             if self._memory_policy_resolver
@@ -703,6 +886,70 @@ class AgentRunService:
         events = self._runs.trace_events(ctx, run.conversation_id, [run_id]).get(run_id, [])
         return self._visible_events(ctx, run, events)
 
+    @staticmethod
+    def _map_run_to_session_status(status: PlatformRunStatus) -> str:
+        if status in {
+            PlatformRunStatus.QUEUED,
+            PlatformRunStatus.PREPARING,
+            PlatformRunStatus.RUNNING,
+            PlatformRunStatus.RECOVERING,
+        }:
+            return "running"
+        if status in {PlatformRunStatus.WAITING_INPUT, PlatformRunStatus.WAITING_APPROVAL}:
+            return "waiting"
+        if status is PlatformRunStatus.PAUSED:
+            return "paused"
+        if status is PlatformRunStatus.COMPLETED:
+            return "completed"
+        if status is PlatformRunStatus.CANCELLED:
+            return "cancelled"
+        return "failed"
+
+    def _sync_managed_session_state(
+        self,
+        ctx: TenantContext,
+        conv: Conversation,
+        *,
+        status: PlatformRunStatus,
+        summary: str | None = None,
+        run_id: str | None = None,
+        notify_milestone: bool = False,
+        milestone_output: str = "",
+    ) -> None:
+        if conv.manager_kind != "group_agent":
+            return
+        sess_status = self._map_run_to_session_status(status)
+        try:
+            updated = self._conversations.update_managed_session_state(
+                ctx, conv.conversation_id, session_status=sess_status, last_summary=summary,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort state sync must never crash turn commit
+            logger.warning("managed_session.state_sync_failed", conversation_id=conv.conversation_id, error=str(exc))
+            return
+        if updated is not None and self._group_service is not None:
+            self._group_service.notify_managed_session_updated(ctx, updated, run_id=run_id)
+            if (
+                notify_milestone
+                and updated.control_owner == "agent"
+                and updated.manager_group_id
+                and updated.manager_agent_id
+                and bool((updated.execution_policy or {}).get("notify_group_on_milestone", True))
+                and status in {PlatformRunStatus.COMPLETED, PlatformRunStatus.WAITING_INPUT, PlatformRunStatus.FAILED}
+            ):
+                snippet = (milestone_output or summary or "").strip().splitlines()[0][:180] if (milestone_output or summary) else ""
+                if status is PlatformRunStatus.COMPLETED:
+                    note = f"托管会话「{updated.title}」已完成：{snippet}" if snippet else f"托管会话「{updated.title}」已完成。"
+                elif status is PlatformRunStatus.WAITING_INPUT:
+                    note = f"托管会话「{updated.title}」需要你补充输入，请前往会话处理。"
+                else:
+                    note = f"托管会话「{updated.title}」执行中断：{snippet or '请查看会话详情'}"
+                try:
+                    self._group_service.post_proactive_update(
+                        ctx, updated.manager_group_id, agent_id=updated.manager_agent_id, content=note,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("managed_session.milestone_notify_failed", conversation_id=conv.conversation_id, error=str(exc))
+
     def start_run(
         self,
         ctx: TenantContext,
@@ -715,6 +962,7 @@ class AgentRunService:
         reasoning_effort: str | None = None,
         knowledge_space_id: str | None = None,
         idempotency_key: str | None = None,
+        as_agent: bool = False,
     ) -> RunRecord:
         clean_prompt = prompt.strip()
         if not clean_prompt and not attachment_ids:
@@ -724,14 +972,65 @@ class AgentRunService:
             raise ResourceNotFoundError(f"Branch '{branch_id}' not found")
         conv, _branches = self.get_conversation(ctx, branch.conversation_id)
 
-        if ctx.principal_id != conv.owner_principal_id:
+        managed_group = None
+        managed_agent = None
+        if conv.manager_kind == "group_agent":
+            managed_group, managed_agent = self._authorize_conversation_actor(ctx, conv, write=True)
+            if as_agent and conv.control_owner != "agent":
+                raise RunConflictError("该会话已由用户接管，角色不可再驱动")
+            if not as_agent and conv.control_owner != "user":
+                # Once an agent-driven task finishes (completed/cancelled/failed) with no active run,
+                # takeover exits automatically so the user can resume chatting without a manual click.
+                if conv.session_status in {"completed", "cancelled", "failed"}:
+                    active_statuses = {
+                        PlatformRunStatus.QUEUED,
+                        PlatformRunStatus.PREPARING,
+                        PlatformRunStatus.RUNNING,
+                        PlatformRunStatus.RECOVERING,
+                        PlatformRunStatus.WAITING_INPUT,
+                        PlatformRunStatus.WAITING_APPROVAL,
+                        PlatformRunStatus.PAUSED,
+                    }
+                    branch_runs = self._runs.list_runs_for_branch(ctx, branch.branch_id)
+                    if any(r.status in active_statuses for r in branch_runs):
+                        raise RunConflictError("该会话当前由角色持续执行中，请先点击「接手会话」")
+                    conv = self._conversations.update_managed_control(
+                        ctx,
+                        conv.conversation_id,
+                        control_owner="user",
+                        control_principal_id=ctx.principal_id,
+                        expected_version=conv.control_version,
+                    )
+                    audit(
+                        self._audits,
+                        ctx,
+                        "conversation.auto_restore_user_control",
+                        "conversation",
+                        conv.conversation_id,
+                        metadata={
+                            "group_id": conv.manager_group_id,
+                            "agent_id": conv.manager_agent_id,
+                            "control_version": conv.control_version,
+                        },
+                    )
+                    if self._group_service is not None:
+                        self._group_service.notify_managed_session_updated(ctx, conv)
+                else:
+                    raise RunConflictError("该会话当前由角色托管，请先点击「接手会话」后再直接发起新轮次")
+            if as_agent:
+                max_runs = max(1, min(50, int((conv.execution_policy or {}).get("max_runs") or 12)))
+                if self._runs.count_runs_for_conversation(ctx, conv.conversation_id) >= max_runs:
+                    raise RunConflictError(f"托管会话已达到最大运行轮数上限 ({max_runs})")
+        elif ctx.principal_id != conv.owner_principal_id:
             raise AuthorizationError("Only the conversation owner can start a private run")
         clean_idem = (idempotency_key or "").strip()
         if clean_idem:
             run_id = f"run_{uuid.uuid5(uuid.NAMESPACE_URL, f'{ctx.tenant_id}:{branch.branch_id}:{clean_idem}').hex[:20]}"
             existing_run = self._runs.get_run(ctx, run_id)
             if existing_run is not None:
-                if existing_run.branch_id != branch.branch_id or existing_run.principal_id != ctx.principal_id:
+                if existing_run.branch_id != branch.branch_id or (
+                    conv.manager_kind == "user" and existing_run.principal_id != ctx.principal_id
+                ):
                     raise RunConflictError("Idempotency key already used for another branch or principal")
                 return existing_run
         else:
@@ -755,13 +1054,36 @@ class AgentRunService:
         if knowledge_space_id is not None:
             if not self._knowledge or not self._resolve_context:
                 raise ValueError("Knowledge access not configured")
-            if knowledge_space_id != "base":
+            if conv.manager_kind == "group_agent":
+                if knowledge_space_id == "base":
+                    raise AuthorizationError("Role-managed sessions cannot access personal base knowledge")
+                raw_spaces = list(
+                    dict.fromkeys(
+                        [
+                            *(managed_group.knowledge_space_ids if managed_group else []),
+                            *(managed_agent.knowledge_space_ids if managed_agent else []),
+                        ]
+                    )
+                )
+                live_spaces = self._group_service._resolve_live_group_spaces(
+                    ctx, raw_spaces, project_id=managed_group.project_id if managed_group else None
+                )
+                if knowledge_space_id not in live_spaces:
+                    raise AuthorizationError("Knowledge space is not authorized for this group session")
+            elif knowledge_space_id != "base":
                 self._knowledge.index.require_space(ctx, knowledge_space_id)
-        skill_versions = (
-            self._skill_service.resolve_active_skill_pins(ctx, project_id=conv.project_id)
-            if self._skill_service is not None
-            else {pin.skill_id: pin.version for pin in self._builtin_skills}
-        )
+
+        if conv.manager_kind == "group_agent" and self._skill_service is not None and managed_group is not None:
+            group_pins = self._skill_service.group_pins(
+                ctx, managed_group.project_id, managed_agent.skill_ids if managed_agent else ()
+            )
+            skill_versions = {pin.skill_id: pin.version for pin in group_pins}
+        else:
+            skill_versions = (
+                self._skill_service.resolve_active_skill_pins(ctx, project_id=conv.project_id)
+                if self._skill_service is not None
+                else {pin.skill_id: pin.version for pin in self._builtin_skills}
+            )
         run = RunRecord(
             run_id=run_id,
             tenant_id=ctx.tenant_id,
@@ -793,7 +1115,7 @@ class AgentRunService:
                 raise ResourceNotFoundError("Branch no longer available")
             sandbox_root = self._runtime.workspace(ctx.tenant_id, branch.branch_id)
             effective_attachment_ids = list(attachment_ids)
-            if conv.project_id:
+            if conv.project_id and conv.manager_kind == "user":
                 for pfid in self._files.list_project_file_ids(ctx, conv.project_id):
                     if pfid not in effective_attachment_ids:
                         effective_attachment_ids.append(pfid)
@@ -806,7 +1128,7 @@ class AgentRunService:
 
             # Auto-title new conversations and newly forked branches using Core's redacted fallback;
             # Core's session summary model call refines the title asynchronously during execution.
-            if conv.title in _DEFAULT_CONVERSATION_TITLES and clean_prompt:
+            if conv.manager_kind == "user" and conv.title in _DEFAULT_CONVERSATION_TITLES and clean_prompt:
                 initial_title = self._runtime.fallback_title(clean_prompt) or clean_prompt[:48]
                 self._conversations.update_conversation_title(ctx, conv.conversation_id, initial_title, expected=conv.title)
             if not branch.is_default and branch.name == "新分支" and clean_prompt:
@@ -830,11 +1152,15 @@ class AgentRunService:
             )
             self._conversations.append_message(ctx, user_msg)
 
+            self._sync_managed_session_state(
+                ctx, conv, status=PlatformRunStatus.QUEUED, summary=clean_prompt[:120], run_id=created_run.run_id,
+            )
             self._dispatch(self._ref(created_run))
         except Exception:
             self._runs.update_run_state(
                 ctx, run_id, status=PlatformRunStatus.FAILED, error_message=RUN_FAILURE_MESSAGE, completed=True, expected=created_run,
             )
+            self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.FAILED, run_id=created_run.run_id)
             raise
         return created_run
 
@@ -846,9 +1172,15 @@ class AgentRunService:
         command_type: RunCommandType,
         idempotency_key: str,
         payload: Mapping[str, Any] | None = None,
+        as_agent: bool = False,
     ) -> RunCommand:
         run = self.get_run(ctx, run_id)
-        if run.principal_id != ctx.principal_id:
+        conv = self._require_conversation(ctx, run.conversation_id)
+        if conv.manager_kind == "group_agent":
+            self._authorize_conversation_actor(ctx, conv, write=True)
+            if as_agent and conv.control_owner != "agent":
+                raise RunConflictError("该会话已由用户接管，角色不可再控制")
+        elif run.principal_id != ctx.principal_id:
             raise AuthorizationError("Only the run owner can control this run")
 
         # Only persist structured control data. Form submissions use the non-persisted channel.
@@ -904,6 +1236,8 @@ class AgentRunService:
                     ctx, run.run_id, status=PlatformRunStatus.CANCELLED, completed=True, expected=run,
                 ) is None:
                     conflict()
+                self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.CANCELLED, run_id=run.run_id)
+                self._notify_attention(ctx, broadcast_tenant=(conv.manager_kind == "group_agent"), activity=True)
             else:
                 conflict()
             self._runs.mark_command_processed(ctx, stored.command_id)
@@ -922,6 +1256,7 @@ class AgentRunService:
 
         # Resume command (continue)
         self._queue_resume(ctx=ctx, run=run, command_id=stored.command_id)
+        self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.RECOVERING, run_id=run.run_id)
         return stored
 
     def _queue_resume(
@@ -962,7 +1297,10 @@ class AgentRunService:
         to run_commands, chat messages, audit metadata, or the ordinary run event stream.
         """
         run = self.get_run(ctx, run_id)
-        if run.principal_id != ctx.principal_id:
+        conv = self._require_conversation(ctx, run.conversation_id)
+        if conv.manager_kind == "group_agent":
+            self._authorize_conversation_actor(ctx, conv, write=True)
+        elif run.principal_id != ctx.principal_id:
             raise AuthorizationError("Only the run owner can submit input for this run")
         if run.status is not PlatformRunStatus.WAITING_INPUT:
             raise ValueError("Run is not waiting for human input")
@@ -981,6 +1319,8 @@ class AgentRunService:
             run=run,
             form={"values": dict(values), "secrets": secret_map},
         )
+        self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.RECOVERING, run_id=run.run_id)
+        self._notify_attention(ctx, broadcast_tenant=(conv.manager_kind == "group_agent"), activity=True)
         audit(
             self._audits, ctx, "run.human_input", "run", run.run_id,
             metadata={"secret_fields": sorted(secret_map)},
@@ -1019,6 +1359,19 @@ class AgentRunService:
             return
         command_id = ref["command"] or None
         initial_seq = self._runs.get_last_sequence(ctx, run.run_id)
+        conv_holder: list[Conversation] = []
+        last_activity_summary: list[str] = [""]
+
+        def _on_managed_activity(evt: PresentationEvent) -> None:
+            if not conv_holder or conv_holder[0].manager_kind != "group_agent":
+                return
+            summary = str((evt.payload or {}).get("summary") or "").strip()
+            if summary:
+                last_activity_summary[0] = summary
+                self._sync_managed_session_state(
+                    ctx, conv_holder[0], status=PlatformRunStatus.RUNNING, summary=summary, run_id=run.run_id,
+                )
+
         sink = CoalescingRunEventSink(
             ctx=ctx,
             run_id=run.run_id,
@@ -1027,6 +1380,7 @@ class AgentRunService:
             runs=self._runs,
             event_bus=self._bus,
             initial_sequence=initial_seq,
+            on_activity=_on_managed_activity,
         )
         runner: AgentHandle | None = None
         connector_providers: list[ConnectorCapabilityProvider] = []
@@ -1038,11 +1392,22 @@ class AgentRunService:
             ) is None:
                 return
             conv, branches = self.get_conversation(ctx, run.conversation_id)
+            conv_holder.append(conv)
             branch = next(b for b in branches if b.branch_id == run.branch_id)
-            ws = self._tenancy.get_workspace(ctx, conv.workspace_id)
-            authorize_workspace_access(ctx, ws, write=True)
-            if conv.owner_principal_id != ctx.principal_id or branch.runtime_thread_id != run.runtime_thread_id:
-                raise AuthorizationError("Invalid execution scope")
+            is_managed = conv.manager_kind == "group_agent"
+            managed_group = None
+            managed_agent = None
+            if is_managed:
+                managed_group, managed_agent = self._authorize_conversation_actor(ctx, conv, write=True)
+                if managed_group is None or managed_agent is None or not managed_agent.enabled:
+                    raise AuthorizationError("Managing group role is disabled or unavailable")
+                if branch.runtime_thread_id != run.runtime_thread_id:
+                    raise AuthorizationError("Invalid execution scope")
+            else:
+                ws = self._tenancy.get_workspace(ctx, conv.workspace_id)
+                authorize_workspace_access(ctx, ws, write=True)
+                if conv.owner_principal_id != ctx.principal_id or branch.runtime_thread_id != run.runtime_thread_id:
+                    raise AuthorizationError("Invalid execution scope")
             sandbox_root = self._runtime.workspace(ctx.tenant_id, branch.branch_id)
             if self._skill_service is not None:
                 pins = self._skill_service.materialize_pinned_skills(ctx, run.skill_versions)
@@ -1074,9 +1439,8 @@ class AgentRunService:
                     raise ValueError("Missing form")
                 human_input_secret_path = path
                 action = lambda r: r.submit_human_input(form["values"], secrets=form["secrets"] or None)
-            memory_policy = (
-                self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
-            )
+
+            from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY
             from packages.platform_core.domain.rbac import AuthorizationResolver
             from packages.platform_core.domain.scope import (
                 ExecutionAuthContext,
@@ -1084,79 +1448,319 @@ class AgentRunService:
                 ResourceScope,
             )
 
-            proj_member = None
-            if conv.project_id:
-                proj_member = self._tenancy.get_project_member(ctx, conv.project_id, ctx.principal_id)
-                if proj_member is None:
-                    raise AuthorizationError("Project membership revoked; cannot execute run in this project")
-                res_scope = ResourceScope.project(ctx.tenant_id, conv.project_id, owner_principal_id=conv.owner_principal_id)
-            else:
-                res_scope = ResourceScope.personal(ctx.tenant_id, conv.owner_principal_id)
-            org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
-            proj_pol = (
-                self._policy_service.get_project_policy(ctx, conv.project_id)
-                if (self._policy_service is not None and conv.project_id)
-                else None
-            )
-            exec_auth = ExecutionAuthContext(
-                tenant_id=ctx.tenant_id,
-                initiator_principal_id=ctx.principal_id,
-                executor_principal_id=ctx.principal_id,
-                resource_scope=res_scope,
-                execution_source=ExecutionSource.CHAT,
-                conversation_id=conv.conversation_id,
-                permission_mode="allow",
-            )
-            envelope = AuthorizationResolver.resolve_effective_envelope(
-                ctx,
-                execution_ctx=exec_auth,
-                project_membership=proj_member,
-                org_policy=org_pol,
-                project_policy=proj_pol,
-            )
-            scope = RuntimeScope(
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                workspace_id=conv.workspace_id,
-                conversation_id=conv.conversation_id,
-                branch_id=branch.branch_id,
-                runtime_thread_id=branch.runtime_thread_id,
-                run_id=run.run_id,
-                workspace_root=sandbox_root,
-                sandbox_mode="restricted",
-                permission_mode="allow",
-                skill_pins=pins,
-                memory_policy=memory_policy,
-                scope_type=res_scope.scope_type.value,
-                project_id=conv.project_id,
-                execution_source=ExecutionSource.CHAT.value,
-                initiator_principal_id=ctx.principal_id,
-                blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
-                allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
-            )
-            model = resolve_model(
-                self._models, run.model_id, ctx=ctx, project_id=scope.project_id, session_id=scope.runtime_thread_id,
-                reasoning_effort=run.reasoning_effort, allowed=scope.allowed_model_ids,
-            )
-
-            if run.knowledge_space_id:
-                if not self._knowledge or not self._resolve_context:
-                    raise AuthorizationError("Knowledge access unavailable")
-                if run.knowledge_space_id != "base":
-                    self._knowledge.index.require_space(ctx, run.knowledge_space_id)
-
-            providers: list[DynamicToolCapabilityProvider] = []
-            if self._knowledge and self._resolve_context:
-                providers.append(
-                    KnowledgeRagCapabilityProvider(
-                        service=self._knowledge,
-                        run=run,
-                        resolve_context=self._resolve_context,
-                        project_id=conv.project_id,
-                        project_space_resolver=self._project_space_resolver,
-                    )
+            if is_managed and managed_group is not None and managed_agent is not None:
+                memory_policy = GROUP_SAFE_MEMORY_POLICY
+                proj_member = None
+                if managed_group.scope == "project" or managed_group.project_id:
+                    if not managed_group.project_id:
+                        raise AuthorizationError("Project group execution missing project_id")
+                    proj_member = self._tenancy.get_project_member(ctx, managed_group.project_id, ctx.principal_id)
+                    if proj_member is None:
+                        raise AuthorizationError("Project membership revoked; cannot execute managed session")
+                    res_scope = ResourceScope.project(ctx.tenant_id, managed_group.project_id)
+                elif managed_group.scope == "personal":
+                    res_scope = ResourceScope.personal(ctx.tenant_id, ctx.principal_id)
+                else:
+                    res_scope = ResourceScope.organization(ctx.tenant_id)
+                raw_spaces = list(dict.fromkeys([*managed_group.knowledge_space_ids, *managed_agent.knowledge_space_ids]))
+                raw_conns = list(dict.fromkeys([*managed_group.connector_ids, *managed_agent.connector_ids]))
+                live_group_spaces = self._group_service._resolve_live_group_spaces(
+                    ctx, raw_spaces, project_id=managed_group.project_id
                 )
+                live_group_conns = self._group_service._resolve_live_group_connectors(
+                    ctx, raw_conns, project_id=managed_group.project_id
+                )
+                pol_spaces = (conv.execution_policy or {}).get("allowed_knowledge_space_ids")
+                if isinstance(pol_spaces, list):
+                    pol_space_set = set(pol_spaces)
+                    live_group_spaces = [s for s in live_group_spaces if s in pol_space_set]
+                pol_conns = (conv.execution_policy or {}).get("allowed_connector_ids")
+                if isinstance(pol_conns, list):
+                    pol_conn_set = set(pol_conns)
+                    live_group_conns = [c for c in live_group_conns if c in pol_conn_set]
+                org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
+                proj_pol = (
+                    self._policy_service.get_project_policy(ctx, managed_group.project_id)
+                    if (self._policy_service is not None and managed_group.project_id)
+                    else None
+                )
+                exec_auth = ExecutionAuthContext(
+                    tenant_id=ctx.tenant_id,
+                    initiator_principal_id=ctx.principal_id,
+                    executor_principal_id=ctx.principal_id,
+                    resource_scope=res_scope,
+                    execution_source=ExecutionSource.GROUP,
+                    agent_id=managed_agent.agent_id,
+                    conversation_id=conv.conversation_id,
+                    group_id=managed_group.group_id,
+                    permission_mode="allow",
+                )
+                envelope = AuthorizationResolver.resolve_effective_envelope(
+                    ctx,
+                    execution_ctx=exec_auth,
+                    project_membership=proj_member,
+                    org_policy=org_pol,
+                    project_policy=proj_pol,
+                    allowed_knowledge_space_ids=live_group_spaces,
+                    allowed_connector_ids=live_group_conns,
+                )
+                effective_spaces = tuple(
+                    s for s in live_group_spaces
+                    if envelope.allowed_knowledge_space_ids is None or s in envelope.allowed_knowledge_space_ids
+                )
+                effective_conns = {
+                    c for c in live_group_conns
+                    if envelope.allowed_connector_ids is None or c in envelope.allowed_connector_ids
+                }
+                scope = RuntimeScope(
+                    tenant_id=ctx.tenant_id,
+                    principal_id=ctx.principal_id,
+                    workspace_id=conv.workspace_id,
+                    conversation_id=conv.conversation_id,
+                    branch_id=branch.branch_id,
+                    runtime_thread_id=branch.runtime_thread_id,
+                    run_id=run.run_id,
+                    workspace_root=sandbox_root,
+                    sandbox_mode="restricted",
+                    permission_mode="allow",
+                    skill_pins=pins,
+                    memory_policy=memory_policy,
+                    scope_type=res_scope.scope_type.value,
+                    project_id=managed_group.project_id,
+                    execution_source=ExecutionSource.GROUP.value,
+                    initiator_principal_id=ctx.principal_id,
+                    agent_id=managed_agent.agent_id,
+                    blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
+                    allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
+                )
+                model = resolve_model(
+                    self._models, run.model_id, ctx=ctx, project_id=scope.project_id, session_id=scope.runtime_thread_id,
+                    reasoning_effort=run.reasoning_effort, allowed=scope.allowed_model_ids,
+                )
+                providers = []
+                if self._knowledge and self._resolve_context and effective_spaces:
+                    providers.append(
+                        KnowledgeRagCapabilityProvider(
+                            service=self._knowledge,
+                            run=run,
+                            resolve_context=self._resolve_context,
+                            project_id="__group__" if len(effective_spaces) > 1 else None,
+                            project_space_resolver=lambda _c, _p, _sp=effective_spaces: _sp,
+                        )
+                    )
+                if self._web_search_api_key_resolver and self._resolve_context:
+                    providers.append(
+                        WebSearchCapabilityProvider(
+                            resolve_context=self._resolve_context,
+                            api_key_resolver=self._web_search_api_key_resolver,
+                            trust_env=self._web_search_trust_env,
+                        )
+                    )
+                if self._connector_service and self._resolve_context and effective_conns:
+                    connector_providers = build_connector_providers(
+                        service=self._connector_service,
+                        ctx=ctx,
+                        project_id=managed_group.project_id,
+                        resolve_context=self._resolve_context,
+                        runs=self._runs,
+                        audits=self._audits,
+                        allowed_ids=effective_conns,
+                    )
+                    providers.extend(connector_providers)
+                if self._workflow_service and self._resolve_context:
+                    providers.append(
+                        WorkflowCapabilityProvider(
+                            workflow_service=self._workflow_service,
+                            workspace_id=managed_group.workspace_id,
+                            project_id=managed_group.project_id,
+                            conversation_id=conv.conversation_id,
+                            branch_id=branch.branch_id,
+                            resolve_context=self._resolve_context,
+                            restrict_to_workspace=True,
+                            attach_source_conversation=False,
+                            allowed_knowledge_space_ids=effective_spaces,
+                            allowed_connector_ids=tuple(sorted(effective_conns)),
+                        )
+                    )
+                if self._extra_capability_providers is not None:
+                    providers.extend(self._extra_capability_providers(ctx, run, scope))
+                role_desc = f"角色职责：{managed_agent.role_description}\n" if managed_agent.role_description else ""
+                managed_instructions = (
+                    f"你是群组「{managed_group.name}」的协作成员「{managed_agent.name}」，"
+                    f"正在执行独立托管会话「{conv.title}」。\n"
+                    f"{role_desc}"
+                    "请聚焦本会话的独立任务目标，直接推进工作并产出可验证结果；"
+                    "严禁访问、推测或引用任何成员的个人长期记忆、个人私有资料或个人凭证。"
+                )
+            else:
+                managed_instructions = ""
+                memory_policy = (
+                    self._memory_policy_resolver(ctx, conv) if self._memory_policy_resolver else conv.memory_policy
+                )
+                proj_member = None
+                if conv.project_id:
+                    proj_member = self._tenancy.get_project_member(ctx, conv.project_id, ctx.principal_id)
+                    if proj_member is None:
+                        raise AuthorizationError("Project membership revoked; cannot execute run in this project")
+                    res_scope = ResourceScope.project(ctx.tenant_id, conv.project_id, owner_principal_id=conv.owner_principal_id)
+                else:
+                    res_scope = ResourceScope.personal(ctx.tenant_id, conv.owner_principal_id)
+                org_pol = self._policy_service.get_org_policy(ctx) if self._policy_service is not None else None
+                proj_pol = (
+                    self._policy_service.get_project_policy(ctx, conv.project_id)
+                    if (self._policy_service is not None and conv.project_id)
+                    else None
+                )
+                exec_auth = ExecutionAuthContext(
+                    tenant_id=ctx.tenant_id,
+                    initiator_principal_id=ctx.principal_id,
+                    executor_principal_id=ctx.principal_id,
+                    resource_scope=res_scope,
+                    execution_source=ExecutionSource.CHAT,
+                    conversation_id=conv.conversation_id,
+                    permission_mode="allow",
+                )
+                envelope = AuthorizationResolver.resolve_effective_envelope(
+                    ctx,
+                    execution_ctx=exec_auth,
+                    project_membership=proj_member,
+                    org_policy=org_pol,
+                    project_policy=proj_pol,
+                )
+                scope = RuntimeScope(
+                    tenant_id=ctx.tenant_id,
+                    principal_id=ctx.principal_id,
+                    workspace_id=conv.workspace_id,
+                    conversation_id=conv.conversation_id,
+                    branch_id=branch.branch_id,
+                    runtime_thread_id=branch.runtime_thread_id,
+                    run_id=run.run_id,
+                    workspace_root=sandbox_root,
+                    sandbox_mode="restricted",
+                    permission_mode="allow",
+                    skill_pins=pins,
+                    memory_policy=memory_policy,
+                    scope_type=res_scope.scope_type.value,
+                    project_id=conv.project_id,
+                    execution_source=ExecutionSource.CHAT.value,
+                    initiator_principal_id=ctx.principal_id,
+                    blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
+                    allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
+                )
+                model = resolve_model(
+                    self._models, run.model_id, ctx=ctx, project_id=scope.project_id, session_id=scope.runtime_thread_id,
+                    reasoning_effort=run.reasoning_effort, allowed=scope.allowed_model_ids,
+                )
+
+                if run.knowledge_space_id:
+                    if not self._knowledge or not self._resolve_context:
+                        raise AuthorizationError("Knowledge access unavailable")
+                    if run.knowledge_space_id != "base":
+                        self._knowledge.index.require_space(ctx, run.knowledge_space_id)
+
+                providers = []
+                if self._knowledge and self._resolve_context:
+                    providers.append(
+                        KnowledgeRagCapabilityProvider(
+                            service=self._knowledge,
+                            run=run,
+                            resolve_context=self._resolve_context,
+                            project_id=conv.project_id,
+                            project_space_resolver=self._project_space_resolver,
+                        )
+                    )
+                if self._memory and self._resolve_context:
+                    def _resolve_live_memory_policy_chat(live_ctx: TenantContext) -> tuple[MemoryPolicy, str | None]:
+                        live_conv = self._conversations.get_conversation(live_ctx, conv.conversation_id)
+                        if live_conv is None:
+                            return (
+                                MemoryPolicy(
+                                    global_read=False,
+                                    global_write=False,
+                                    archive_recall=False,
+                                    project_memory=False,
+                                ),
+                                None,
+                            )
+                        eff = (
+                            self._memory_policy_resolver(live_ctx, live_conv)
+                            if self._memory_policy_resolver
+                            else live_conv.memory_policy
+                        )
+                        return eff, live_conv.project_id
+
+                    providers.append(
+                        MemoryCapabilityProvider(
+                            memory_service=self._memory,
+                            resolve_context=self._resolve_context,
+                            resolve_live_policy=_resolve_live_memory_policy_chat,
+                        )
+                    )
+                if self._web_search_api_key_resolver and self._resolve_context:
+                    providers.append(
+                        WebSearchCapabilityProvider(
+                            resolve_context=self._resolve_context,
+                            api_key_resolver=self._web_search_api_key_resolver,
+                            trust_env=self._web_search_trust_env,
+                        )
+                    )
+                if self._connector_service and self._resolve_context:
+                    connector_providers = build_connector_providers(
+                        service=self._connector_service,
+                        ctx=ctx,
+                        project_id=conv.project_id,
+                        resolve_context=self._resolve_context,
+                        runs=self._runs,
+                        audits=self._audits,
+                    )
+                    providers.extend(connector_providers)
+                if self._resolve_context and len([b for b in branches if not b.archived]) > 1:
+                    providers.append(
+                        BranchConvergenceCapabilityProvider(
+                            run_service=self,
+                            conversation_id=conv.conversation_id,
+                            target_branch_id=branch.branch_id,
+                            resolve_context=self._resolve_context,
+                        )
+                    )
+                if self._workflow_service and self._resolve_context:
+                    chat_allowed_spaces = (
+                        self.resolve_run_knowledge_spaces(ctx, run)
+                        if self._knowledge is not None
+                        else None
+                    )
+                    chat_allowed_conns = (
+                        tuple(getattr(cp, "installation_id", "") for cp in connector_providers if getattr(cp, "installation_id", ""))
+                        if self._connector_service is not None
+                        else None
+                    )
+                    providers.append(
+                        WorkflowCapabilityProvider(
+                            workflow_service=self._workflow_service,
+                            workspace_id=conv.workspace_id,
+                            project_id=conv.project_id,
+                            conversation_id=conv.conversation_id,
+                            branch_id=branch.branch_id,
+                            resolve_context=self._resolve_context,
+                            allowed_knowledge_space_ids=chat_allowed_spaces,
+                            allowed_connector_ids=chat_allowed_conns,
+                        )
+                    )
+                if self._skill_builder_service and self._resolve_context:
+                    providers.append(
+                        SkillBuilderCapabilityProvider(
+                            skill_builder_service=self._skill_builder_service,
+                            conversation_id=conv.conversation_id,
+                            branch_id=branch.branch_id,
+                            resolve_context=self._resolve_context,
+                        )
+                    )
+                if self._extra_capability_providers is not None:
+                    providers.extend(self._extra_capability_providers(ctx, run, scope))
+
             def _resolve_live_memory_policy(live_ctx: TenantContext) -> tuple[MemoryPolicy, str | None]:
+                if is_managed:
+                    return GROUP_SAFE_MEMORY_POLICY, None
                 live_conv = self._conversations.get_conversation(live_ctx, conv.conversation_id)
                 if live_conv is None:
                     return (
@@ -1175,78 +1779,8 @@ class AgentRunService:
                 )
                 return eff, live_conv.project_id
 
-            if self._memory and self._resolve_context:
-                providers.append(
-                    MemoryCapabilityProvider(
-                        memory_service=self._memory,
-                        resolve_context=self._resolve_context,
-                        resolve_live_policy=_resolve_live_memory_policy,
-                    )
-                )
-            if self._web_search_api_key_resolver and self._resolve_context:
-                providers.append(
-                    WebSearchCapabilityProvider(
-                        resolve_context=self._resolve_context,
-                        api_key_resolver=self._web_search_api_key_resolver,
-                        trust_env=self._web_search_trust_env,
-                    )
-                )
-            if self._connector_service and self._resolve_context:
-                connector_providers = build_connector_providers(
-                    service=self._connector_service,
-                    ctx=ctx,
-                    project_id=conv.project_id,
-                    resolve_context=self._resolve_context,
-                    runs=self._runs,
-                    audits=self._audits,
-                )
-                providers.extend(connector_providers)
-            if self._resolve_context and len([b for b in branches if not b.archived]) > 1:
-                providers.append(
-                    BranchConvergenceCapabilityProvider(
-                        run_service=self,
-                        conversation_id=conv.conversation_id,
-                        target_branch_id=branch.branch_id,
-                        resolve_context=self._resolve_context,
-                    )
-                )
-            if self._workflow_service and self._resolve_context:
-                chat_allowed_spaces = (
-                    self.resolve_run_knowledge_spaces(ctx, run)
-                    if self._knowledge is not None
-                    else None
-                )
-                chat_allowed_conns = (
-                    tuple(getattr(cp, "installation_id", "") for cp in connector_providers if getattr(cp, "installation_id", ""))
-                    if self._connector_service is not None
-                    else None
-                )
-                providers.append(
-                    WorkflowCapabilityProvider(
-                        workflow_service=self._workflow_service,
-                        workspace_id=conv.workspace_id,
-                        project_id=conv.project_id,
-                        conversation_id=conv.conversation_id,
-                        branch_id=branch.branch_id,
-                        resolve_context=self._resolve_context,
-                        allowed_knowledge_space_ids=chat_allowed_spaces,
-                        allowed_connector_ids=chat_allowed_conns,
-                    )
-                )
-            if self._skill_builder_service and self._resolve_context:
-                providers.append(
-                    SkillBuilderCapabilityProvider(
-                        skill_builder_service=self._skill_builder_service,
-                        conversation_id=conv.conversation_id,
-                        branch_id=branch.branch_id,
-                        resolve_context=self._resolve_context,
-                    )
-                )
-            if self._extra_capability_providers is not None:
-                providers.extend(self._extra_capability_providers(ctx, run, scope))
-
             def on_archive(record: ContextArchiveRecord) -> None:
-                if self._memory is not None:
+                if self._memory is not None and not is_managed:
                     live_policy, project = _resolve_live_memory_policy(ctx)
                     self._memory.extract_from_archive(ctx, record=record, policy=live_policy, project_id=project)
 
@@ -1255,7 +1789,8 @@ class AgentRunService:
             expected_summary_title = conv.title
             needs_core_summary = False
             if (
-                first_turn_prompt
+                not is_managed
+                and first_turn_prompt
                 and not (conv.title or "").startswith(("群组 · ", "工作流 · "))
                 and self._runtime.can_summarize(model)
             ):
@@ -1289,7 +1824,13 @@ class AgentRunService:
                 ).start()
 
             runner = self._runtime.create_runner(
-                ctx, scope, model, providers=providers, event_sink=sink, on_archive=on_archive,
+                ctx,
+                scope,
+                model,
+                providers=providers,
+                event_sink=sink,
+                instructions=managed_instructions,
+                on_archive=None if is_managed else on_archive,
                 on_summary=_dispatch_core_summary if needs_core_summary else None,
             )
             if branch.fork_from_node_id and run.status is PlatformRunStatus.QUEUED and not runner.has_checkpoint():
@@ -1422,6 +1963,28 @@ class AgentRunService:
 
             if command_id is not None:
                 self._runs.mark_command_processed(ctx, command_id, status="processed")
+            if is_managed:
+                final_summary = (
+                    (result.output or "").strip().splitlines()[0][:240]
+                    if final_status is PlatformRunStatus.COMPLETED and (result.output or "").strip()
+                    else (last_activity_summary[0] or (RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else ""))
+                )
+                self._sync_managed_session_state(
+                    ctx,
+                    conv,
+                    status=final_status,
+                    summary=final_summary or None,
+                    run_id=run.run_id,
+                    notify_milestone=True,
+                    milestone_output=result.output or "",
+                )
+            if final_status in {
+                PlatformRunStatus.WAITING_INPUT,
+                PlatformRunStatus.FAILED,
+                PlatformRunStatus.COMPLETED,
+                PlatformRunStatus.CANCELLED,
+            }:
+                self._notify_attention(ctx, broadcast_tenant=is_managed, activity=True)
         except Exception as exc:  # noqa: BLE001 - sanitize all worker failures at this boundary
             logger.error("agent_run.failed", run_id=run.run_id, error_type=type(exc).__name__)
             updated_fail = None
@@ -1445,6 +2008,20 @@ class AgentRunService:
                     )
                 except Exception as emit_exc:  # noqa: BLE001
                     logger.warning("agent_run.fail_event_emit_error", run_id=run.run_id, error=str(emit_exc))
+                if conv_holder and conv_holder[0].manager_kind == "group_agent":
+                    self._sync_managed_session_state(
+                        ctx,
+                        conv_holder[0],
+                        status=PlatformRunStatus.FAILED,
+                        summary=RUN_FAILURE_MESSAGE,
+                        run_id=run.run_id,
+                        notify_milestone=True,
+                    )
+                self._notify_attention(
+                    ctx,
+                    broadcast_tenant=bool(conv_holder and conv_holder[0].manager_kind == "group_agent"),
+                    activity=True,
+                )
             if command_id is not None:
                 try:
                     self._runs.mark_command_processed(ctx, command_id, status="failed")

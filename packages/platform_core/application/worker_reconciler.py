@@ -27,6 +27,7 @@ def reconcile_tenant_runs(
     dispatch: Callable[[dict[str, str]], None],
     stale_after_seconds: int = 20,
     group_repo: object | None = None,
+    dispatch_group: Callable[[dict[str, str]], None] | None = None,
 ) -> ReconciliationReport:
     """Reconcile orphaned QUEUED/RECOVERING runs, expired-lease active runs, and orphaned group tasks."""
     redispatched = 0
@@ -57,8 +58,27 @@ def reconcile_tenant_runs(
             quarantined += 1
 
     group_reconciled = 0
-    if group_repo is not None and hasattr(group_repo, "reconcile_orphaned_tasks"):
-        group_reconciled = int(group_repo.reconcile_orphaned_tasks(ctx) or 0)
+    if group_repo is not None:
+        if dispatch_group is not None and hasattr(group_repo, "list_orphaned_queued_tasks"):
+            for task in group_repo.list_orphaned_queued_tasks(ctx, stale_after_seconds=stale_after_seconds):
+                ref = {
+                    "tenant": str(task.tenant_id),
+                    "principal": str(task.initiator_principal_id),
+                    "group_id": str(task.group_id),
+                    "task_id": str(task.task_id),
+                    "fencing_token": str(task.fencing_token),
+                }
+                try:
+                    dispatch_group(ref)
+                    group_reconciled += 1
+                except Exception as exc:  # noqa: BLE001 - duplicate workflow ID or transient outage
+                    logger.debug(
+                        "reconciler.group_redispatch_skipped task_id=%s error=%s",
+                        task.task_id,
+                        type(exc).__name__,
+                    )
+        if hasattr(group_repo, "reconcile_orphaned_tasks"):
+            group_reconciled += int(group_repo.reconcile_orphaned_tasks(ctx) or 0)
 
     return ReconciliationReport(
         redispatched=redispatched,
@@ -78,6 +98,7 @@ def reconcile_all_active_tenants(
     runs = getattr(container, "runs", None)
     dispatch = getattr(container, "dispatch", None)
     groups = getattr(container, "groups", None)
+    dispatch_group = getattr(container, "dispatch_group", None)
     if not all((identity, runs, dispatch)):
         return ReconciliationReport()
 
@@ -95,6 +116,7 @@ def reconcile_all_active_tenants(
                     dispatch=dispatch,
                     stale_after_seconds=stale_after_seconds,
                     group_repo=groups,
+                    dispatch_group=dispatch_group,
                 )
                 total_redisp += rep.redispatched
                 total_quar += rep.quarantined

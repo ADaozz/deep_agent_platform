@@ -98,6 +98,15 @@ def branch_messages(db: PostgresDatabase, ctx: TenantContext, branch_id: str, li
 
 
 class PostgresConversationRepository(PostgresRepository):
+    _CONV_COLS = (
+        "conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, "
+        "title, default_branch_id, model_id, permission_mode, status, "
+        "memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, "
+        "manager_kind, manager_group_id, manager_agent_id, control_owner, control_principal_id, "
+        "trigger_source, execution_policy, session_status, last_summary, control_version, "
+        "created_at, updated_at"
+    )
+
     def create_conversation(
         self,
         ctx: TenantContext,
@@ -107,18 +116,19 @@ class PostgresConversationRepository(PostgresRepository):
         with self._db.tenant_transaction(ctx) as conn:
             crow = conn.execute(
                 text(
-                    """
+                    f"""
                     INSERT INTO conversation.conversations (
                         conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,
                         title, default_branch_id, model_id, permission_mode, status,
-                        memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled
+                        memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled,
+                        manager_kind, manager_group_id, manager_agent_id, control_owner, control_principal_id,
+                        trigger_source, execution_policy, session_status, last_summary, control_version
                     )
                     VALUES (:cid, :tid, :wid, :pid, :owner, :title, :dbid, :mid, :pmode, :status,
-                            :mg_read, :mg_write, :m_arch, :m_proj)
-                    RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,
-                              title, default_branch_id, model_id, permission_mode, status,
-                              memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled,
-                              created_at, updated_at
+                            :mg_read, :mg_write, :m_arch, :m_proj,
+                            :mgr_kind, :mgr_gid, :mgr_aid, :ctrl_owner, :ctrl_pid,
+                            :trig_src, CAST(:exec_pol AS jsonb), :sess_st, :last_sum, :ctrl_ver)
+                    RETURNING {self._CONV_COLS}
                     """
                 ),
                 {
@@ -136,6 +146,16 @@ class PostgresConversationRepository(PostgresRepository):
                     "mg_write": conversation.memory_policy.global_write,
                     "m_arch": conversation.memory_policy.archive_recall,
                     "m_proj": conversation.memory_policy.project_memory,
+                    "mgr_kind": conversation.manager_kind,
+                    "mgr_gid": conversation.manager_group_id,
+                    "mgr_aid": conversation.manager_agent_id,
+                    "ctrl_owner": conversation.control_owner,
+                    "ctrl_pid": conversation.control_principal_id,
+                    "trig_src": conversation.trigger_source,
+                    "exec_pol": json.dumps(dict(conversation.execution_policy or {}), ensure_ascii=False),
+                    "sess_st": conversation.session_status,
+                    "last_sum": conversation.last_summary or "",
+                    "ctrl_ver": conversation.control_version,
                 },
             ).mappings().one()
             brow = self._insert_branch(conn, default_branch)
@@ -186,11 +206,13 @@ class PostgresConversationRepository(PostgresRepository):
         """), vars(branch)).mappings().one_or_none()
 
     def get_conversation(self, ctx: TenantContext, conversation_id: str) -> Conversation | None:
-        row = self._db.row(ctx, """
-            SELECT conversation_id, tenant_id, workspace_id, project_id, owner_principal_id, title, default_branch_id, model_id, permission_mode, status, memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled, created_at, updated_at
+        row = self._db.row(
+            ctx,
+            f"""
+            SELECT {self._CONV_COLS}
             FROM conversation.conversations
             WHERE conversation_id = :cid AND status != 'deleted'
-        """,
+            """,
             cid=conversation_id,
         )
         return self._to_conv(row) if row else None
@@ -203,12 +225,15 @@ class PostgresConversationRepository(PostgresRepository):
         limit: int = 50,
         include_archived: bool = False,
         include_internal: bool = False,
+        include_managed: bool = False,
     ) -> list[ConversationSummary]:
         clauses = ["c.status != 'deleted'" if include_archived else "c.status = 'active'"]
         params: dict[str, Any] = {"lim": limit}
         if workspace_id is not None:
             clauses.append("c.workspace_id = :wid")
             params["wid"] = workspace_id
+        if not include_managed:
+            clauses.append("c.manager_kind = 'user'")
         if not include_internal:
             clauses.extend((
                 "c.title NOT LIKE '群组 · %' AND c.title NOT LIKE '工作流 · %'",
@@ -226,7 +251,118 @@ class PostgresConversationRepository(PostgresRepository):
                 FROM conversation.conversations c WHERE {" AND ".join(clauses)}
                 ORDER BY c.updated_at DESC, c.conversation_id LIMIT :lim
             """), params).mappings()
-            return [record(ConversationSummary, r, memory_policy=self._memory_policy(r)) for r in rows]
+            return [
+                record(
+                    ConversationSummary,
+                    r,
+                    memory_policy=self._memory_policy(r),
+                    execution_policy=dict(r["execution_policy"] or {}),
+                )
+                for r in rows
+            ]
+
+    def list_managed_sessions(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        agent_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ConversationSummary]:
+        clauses = [
+            "c.manager_kind = 'group_agent'",
+            "c.manager_group_id = :gid",
+            "c.status != 'deleted'",
+        ]
+        params: dict[str, Any] = {"gid": group_id, "lim": max(1, min(100, int(limit)))}
+        if agent_id is not None:
+            clauses.append("c.manager_agent_id = :aid")
+            params["aid"] = agent_id
+        with self._db.tenant_transaction(ctx, reuse_plan=True) as conn:
+            rows = conn.execute(text(f"""
+                SELECT c.*, EXISTS (
+                    SELECT 1 FROM conversation.branches b WHERE b.tenant_id=c.tenant_id
+                    AND b.conversation_id=c.conversation_id AND b.head_node_id IS NOT NULL
+                ) AS has_messages
+                FROM conversation.conversations c
+                WHERE {" AND ".join(clauses)}
+                ORDER BY
+                    CASE WHEN c.session_status IN ('running', 'waiting', 'paused') THEN 0 ELSE 1 END,
+                    c.updated_at DESC,
+                    c.conversation_id
+                LIMIT :lim
+            """), params).mappings()
+            return [
+                record(
+                    ConversationSummary,
+                    r,
+                    memory_policy=self._memory_policy(r),
+                    execution_policy=dict(r["execution_policy"] or {}),
+                )
+                for r in rows
+            ]
+
+    def update_managed_control(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        control_owner: str,
+        control_principal_id: str | None,
+        expected_version: int | None = None,
+    ) -> Conversation:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    f"""
+                    UPDATE conversation.conversations
+                    SET control_owner = :ctrl_owner,
+                        control_principal_id = :ctrl_pid,
+                        control_version = control_version + 1,
+                        updated_at = NOW()
+                    WHERE conversation_id = :cid
+                      AND manager_kind = 'group_agent'
+                      AND status != 'deleted'
+                      AND (CAST(:exp_ver AS integer) IS NULL OR control_version = :exp_ver)
+                    RETURNING {self._CONV_COLS}
+                    """
+                ),
+                {
+                    "cid": conversation_id,
+                    "ctrl_owner": control_owner,
+                    "ctrl_pid": control_principal_id,
+                    "exp_ver": expected_version,
+                },
+            ).mappings().first()
+            if row is None:
+                raise RunConflictError("Session control state changed concurrently; please refresh and retry")
+            return self._to_conv(row)
+
+    def update_managed_session_state(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        session_status: str,
+        last_summary: str | None = None,
+    ) -> Conversation | None:
+        row = self._db.row(
+            ctx,
+            f"""
+            UPDATE conversation.conversations
+            SET session_status = :sess_st,
+                last_summary = CASE WHEN CAST(:last_sum AS text) IS NOT NULL THEN :last_sum ELSE last_summary END,
+                updated_at = NOW()
+            WHERE conversation_id = :cid
+              AND manager_kind = 'group_agent'
+              AND status != 'deleted'
+            RETURNING {self._CONV_COLS}
+            """,
+            cid=conversation_id,
+            sess_st=session_status,
+            last_sum=last_summary[:500] if last_summary is not None else None,
+        )
+        return self._to_conv(row) if row else None
 
     def update_conversation_title(
         self, ctx: TenantContext, conversation_id: str, title: str, *, expected: str | None = None,
@@ -264,7 +400,7 @@ class PostgresConversationRepository(PostgresRepository):
             UPDATE conversation.conversations
             SET {', '.join(sets)}
             WHERE conversation_id = :cid AND status != 'deleted'
-            RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,           title, default_branch_id, model_id, permission_mode, status,           memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled,           created_at, updated_at
+            RETURNING {self._CONV_COLS}
         """,
             **params,
         )
@@ -280,11 +416,13 @@ class PostgresConversationRepository(PostgresRepository):
     def update_conversation_memory_policy(
         self, ctx: TenantContext, conversation_id: str, policy: MemoryPolicy
     ) -> Conversation:
-        row = self._db.required_row(ctx, """
+        row = self._db.required_row(ctx, f"""
             UPDATE conversation.conversations
-            SET memory_global_read = :mg_read, memory_global_write = :mg_write,     memory_archive_recall = :m_arch, memory_project_enabled = :m_proj,     updated_at = NOW()
+            SET memory_global_read = :mg_read, memory_global_write = :mg_write,
+                memory_archive_recall = :m_arch, memory_project_enabled = :m_proj,
+                updated_at = NOW()
             WHERE conversation_id = :cid
-            RETURNING conversation_id, tenant_id, workspace_id, project_id, owner_principal_id,           title, default_branch_id, model_id, permission_mode, status,           memory_global_read, memory_global_write, memory_archive_recall, memory_project_enabled,           created_at, updated_at
+            RETURNING {self._CONV_COLS}
         """,
             cid=conversation_id,
             mg_read=policy.global_read,
@@ -389,16 +527,22 @@ class PostgresConversationRepository(PostgresRepository):
 
     @staticmethod
     def _to_conv(r: Any) -> Conversation:
-        return record(Conversation, r, memory_policy=PostgresConversationRepository._memory_policy(r))
+        return record(
+            Conversation,
+            r,
+            memory_policy=PostgresConversationRepository._memory_policy(r),
+            execution_policy=dict(r["execution_policy"] or {}),
+        )
 
     @staticmethod
     def _memory_policy(r: Any) -> MemoryPolicy:
+        is_managed = r.get("manager_kind") == "group_agent"
         return MemoryPolicy(
-            global_read=r["memory_global_read"],
-            global_write=r["memory_global_write"],
-            archive_recall=r["memory_archive_recall"],
-            project_memory=r["memory_project_enabled"],
-            base_library_search=True,
+            global_read=False if is_managed else r["memory_global_read"],
+            global_write=False if is_managed else r["memory_global_write"],
+            archive_recall=False if is_managed else r["memory_archive_recall"],
+            project_memory=False if is_managed else r["memory_project_enabled"],
+            base_library_search=not is_managed,
         )
 
     @staticmethod

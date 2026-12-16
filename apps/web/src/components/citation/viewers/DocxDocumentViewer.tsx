@@ -78,12 +78,14 @@ export function DocxDocumentViewer({
   highlightText,
   location,
   jumpNonce = 0,
+  zoom = 1,
 }: {
   blob: Blob;
   filename: string;
   highlightText?: string;
   location?: string;
   jumpNonce?: number;
+  zoom?: number;
 }) {
   const scrollWrapRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -379,7 +381,11 @@ export function DocxDocumentViewer({
             无法渲染此 Word 文档，请下载原件查看。
           </div>
         )}
-        <div ref={hostRef} className={loading || error ? "hidden" : "min-h-full"} />
+        <div
+          ref={hostRef}
+          style={zoom !== 1 ? { zoom } : undefined}
+          className={loading || error ? "hidden" : "min-h-full"}
+        />
       </div>
     </div>
   );

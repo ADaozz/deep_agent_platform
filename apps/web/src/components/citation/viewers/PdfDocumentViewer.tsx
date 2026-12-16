@@ -63,6 +63,7 @@ function PdfPageCanvas({
   pageWidth,
   pageHeight,
   containerWidth,
+  zoom = 1,
   highlights,
   isTarget,
   registerRef,
@@ -72,6 +73,7 @@ function PdfPageCanvas({
   pageWidth: number;
   pageHeight: number;
   containerWidth: number;
+  zoom?: number;
   highlights: HighlightRect[];
   isTarget: boolean;
   registerRef: (el: HTMLDivElement | null) => void;
@@ -80,7 +82,8 @@ function PdfPageCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(isTarget);
 
-  const cssWidth = Math.max(280, Math.min(containerWidth - 24, 760));
+  const baseWidth = Math.max(280, Math.min(containerWidth - 24, 820));
+  const cssWidth = Math.round(baseWidth * zoom);
   const cssHeight = Math.round(cssWidth * (pageHeight / pageWidth));
 
   useEffect(() => {
@@ -179,12 +182,14 @@ export function PdfDocumentViewer({
   highlightText,
   location,
   jumpNonce = 0,
+  zoom = 1,
 }: {
   data: ArrayBuffer;
   filename: string;
   highlightText?: string;
   location?: string;
   jumpNonce?: number;
+  zoom?: number;
 }) {
   const scrollWrapRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -431,6 +436,7 @@ export function PdfDocumentViewer({
             pageWidth={info.width}
             pageHeight={info.height}
             containerWidth={containerWidth}
+            zoom={zoom}
             highlights={highlightsByPage.get(info.pageNumber) ?? []}
             isTarget={info.pageNumber === targetPage}
             registerRef={(el) => {

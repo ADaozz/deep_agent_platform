@@ -16,6 +16,7 @@ from packages.contracts.runtime import RUN_FAILURE_MESSAGE, PlatformRunStatus, P
 from packages.platform_core.application.agent_connectors import build_connector_providers
 from packages.platform_core.application.agent_groups import GroupCapabilityProvider
 from packages.platform_core.application.agent_knowledge import KnowledgeRagCapabilityProvider
+from packages.platform_core.application.agent_managed_sessions import ManagedSessionCapabilityProvider
 from packages.platform_core.application.agent_runtime import AgentHandle, AgentRuntime
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.connector_service import ConnectorService
@@ -53,12 +54,16 @@ def _monitor(runner: AgentHandle, active: Callable[[], bool]):
     cancelled = Event()
 
     def watch():
+        ticks = 0
         while not finished.wait(0.25):
+            ticks += 1
             try:
+                if ticks % 20 == 0 and getattr(runner, "lease", None) is not None and not runner.lease.heartbeat():
+                    raise RuntimeError("Group lease expired")
                 if active():
                     continue
-            except Exception:  # noqa: BLE001 - loss of authority stops execution
-                logger.warning("Group task state unavailable")
+            except Exception:  # noqa: BLE001 - loss of authority or lease stops execution
+                logger.warning("Group task state or lease unavailable")
             if not finished.is_set():
                 cancelled.set()
                 runner.request_cancel()
@@ -149,7 +154,7 @@ class GroupTurnExecutor:
         scope = RuntimeScope(
             tenant_id=ctx.tenant_id, principal_id=ctx.principal_id, workspace_id=group.workspace_id,
             conversation_id=group.conversation_id, branch_id=branch.branch_id,
-            runtime_thread_id=f"{branch.runtime_thread_id}_{uuid4().hex[:10]}", run_id=f"grun_{uuid4().hex[:20]}",
+            runtime_thread_id=branch.runtime_thread_id, run_id=f"grun_{uuid4().hex[:20]}",
             workspace_root=root, skill_pins=self.skills.group_pins(ctx, group.project_id, agent.skill_ids),
             memory_policy=GROUP_SAFE_MEMORY_POLICY, scope_type=group.scope, project_id=group.project_id,
             execution_source=ExecutionSource.GROUP.value, initiator_principal_id=initiator_principal_id,
@@ -193,6 +198,10 @@ class GroupTurnExecutor:
                     group_service=group_service, group_id=group.group_id, current_agent_id=agent.agent_id,
                     parent_task_id=parent_task_id, resolve_context=self.resolve_context,
                 ))
+                providers.append(ManagedSessionCapabilityProvider(
+                    group_service=group_service, group_id=group.group_id, agent_id=agent.agent_id,
+                    resolve_context=self.resolve_context,
+                ))
                 providers.append(WorkflowCapabilityProvider(
                     workflow_service=self.workflows, workspace_id=group.workspace_id, project_id=group.project_id,
                     conversation_id=group.conversation_id, branch_id=group.default_branch_id,
@@ -203,12 +212,18 @@ class GroupTurnExecutor:
                     ctx, scope, model, providers=providers, event_sink=sink, instructions=agent_instructions,
                 )
                 cleanup.callback(runner.close)
+                fencing_token = int(getattr(getattr(runner, "lease", None), "fencing_token", 0) or 0) or None
+                if fencing_token is not None:
+                    self.runs.update_run_state(
+                        ctx, run.run_id, status=PlatformRunStatus.RUNNING, claim_fencing_token=fencing_token,
+                    )
                 status, output, artifacts = self._invoke(ctx, scope, runner, prompt, active)
                 error = RUN_FAILURE_MESSAGE if status is PlatformRunStatus.FAILED else None
                 sink.flush_terminal()
                 self.runs.update_run_state(
                     ctx, run.run_id, status=status, output_text=output, error_message=error,
                     completed=status not in {PlatformRunStatus.WAITING_APPROVAL, PlatformRunStatus.WAITING_INPUT},
+                    fencing_token=fencing_token,
                 )
                 return output, run.run_id, artifacts, status.value, error
         except Exception:

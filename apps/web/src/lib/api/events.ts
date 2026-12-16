@@ -24,7 +24,7 @@ export interface PresentationEventEnvelope {
 }
 
 /** Feed only completed SSE data fields to the consumer. A partial frame is retried on reconnect. */
-async function* eventData(session: AuthSession, path: string, signal: AbortSignal, after = 0) {
+export async function* eventData(session: AuthSession, path: string, signal: AbortSignal, after = 0) {
   const response = await request(API_BASE + path, {
     headers: {
       ...authHeaders(session),
@@ -69,7 +69,7 @@ async function* eventData(session: AuthSession, path: string, signal: AbortSigna
   }
 }
 
-function backoff(signal: AbortSignal, ms: number) {
+export function backoff(signal: AbortSignal, ms: number) {
   return new Promise<void>((resolve) => {
     function finish() {
       signal.removeEventListener("abort", finish);

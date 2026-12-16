@@ -18,18 +18,20 @@ Strictly enforces:
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import structlog
 
+from packages.contracts.runtime import PlatformRunStatus
 from packages.platform_core.application.audit import audit
 from packages.platform_core.application.group_messages import GroupMessages
 from packages.platform_core.application.project_references import ProjectReferences, visible_links
-from packages.platform_core.domain.conversations import RunConflictError
+from packages.platform_core.domain.conversations import RunCommandType, RunConflictError
 from packages.platform_core.domain.groups import (
     COMMON_GROUP_COLLAB_PRINCIPLE,
     DEFAULT_GROUP_ROLES,
@@ -37,18 +39,21 @@ from packages.platform_core.domain.groups import (
     DEFAULT_GROUP_TEAMS,
     DEFAULT_GROUP_TEAMS_BY_ID,
     GROUP_SAFE_MEMORY_POLICY,
+    CustomRoleRecord,
+    CustomTeamRecord,
     GroupAgentRecord,
+    GroupInviteRecord,
     GroupMemberRecord,
     GroupRecord,
     GroupRepositoryPort,
     GroupTaskRecord,
     resolve_group_routing,
 )
-from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, Principal, ResourceNotFoundError
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.run_trace import project_run_trace
 from packages.platform_core.domain.scope import ResourceType
-from packages.platform_core.domain.tenancy import TenantContext, WorkspaceKind
+from packages.platform_core.domain.tenancy import TenantContext, TenantRole, WorkspaceKind
 
 logger = structlog.get_logger(__name__)
 
@@ -68,6 +73,7 @@ class GroupService:
         event_bus: Any = None,
         quota_check: Callable[[TenantContext, str], None] | None = None,
         resource_links: Any = None,
+        dispatch_group: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
         self._repo = repo
         self._tenancy = tenancy
@@ -80,9 +86,19 @@ class GroupService:
         self._event_bus = event_bus
         self._quota_check = quota_check
         self._resource_links = resource_links
+        self._dispatch_group = dispatch_group
         self._turn_lock = threading.Lock()
         self._turn_handled_agents: dict[str, set[str]] = {}
         self._task_turn_token: dict[str, str] = {}
+        self._attention_notifier: Any = None
+
+    def set_attention_notifier(self, notifier: Any) -> None:
+        self._attention_notifier = notifier
+
+    def _notify_activity_changed(self, ctx: TenantContext) -> None:
+        notifier = self._attention_notifier
+        if notifier is not None:
+            notifier.notify_activity_changed(ctx)
 
     def _publish_group_event(self, tenant_id: str, group_id: str, event_type: str, payload: dict[str, Any]) -> None:
         if self._event_bus is None:
@@ -96,14 +112,53 @@ class GroupService:
         except Exception as exc:  # noqa: BLE001
             logger.debug("group.event_publish_failed", group_id=group_id, event_type=event_type, error=str(exc))
 
-    @staticmethod
-    def list_presets() -> dict[str, Any]:
+    def list_presets(self, ctx: TenantContext | None = None) -> dict[str, Any]:
+        custom_roles_payload: list[dict[str, Any]] = []
+        custom_teams_payload: list[dict[str, Any]] = []
+        if ctx is not None and hasattr(self._repo, "list_custom_roles"):
+            custom_roles = self._repo.list_custom_roles(ctx)
+            custom_by_id = {r.role_id: r for r in custom_roles}
+            custom_roles_payload = [
+                {
+                    "role_id": r.role_id,
+                    "name": r.name,
+                    "role_description": r.role_description,
+                    "model_id": r.model_id,
+                    "source": "custom",
+                    "created_at": r.created_at.isoformat(),
+                    "updated_at": r.updated_at.isoformat(),
+                }
+                for r in custom_roles
+            ]
+            if hasattr(self._repo, "list_custom_teams"):
+                for t in self._repo.list_custom_teams(ctx):
+                    resolved_members = self._hydrate_team_members(t.member_roles, custom_by_id)
+                    default_member = next(
+                        (m for m in resolved_members if m["role_id"] == t.default_role_id),
+                        resolved_members[0] if resolved_members else None,
+                    )
+                    custom_teams_payload.append(
+                        {
+                            "team_id": t.team_id,
+                            "name": t.name,
+                            "source": "custom",
+                            "goal": t.goal,
+                            "role_ids": [m["role_id"] for m in resolved_members],
+                            "role_names": [m["name"] for m in resolved_members],
+                            "member_roles": resolved_members,
+                            "default_role_id": default_member["role_id"] if default_member else "",
+                            "default_role_name": default_member["name"] if default_member else "",
+                            "created_at": t.created_at.isoformat(),
+                            "updated_at": t.updated_at.isoformat(),
+                        }
+                    )
         return {
             "roles": [
                 {
                     "role_id": r.role_id,
                     "name": r.name,
                     "role_description": r.role_description,
+                    "source": "public",
                 }
                 for r in DEFAULT_GROUP_ROLES
             ],
@@ -111,6 +166,7 @@ class GroupService:
                 {
                     "team_id": t.team_id,
                     "name": t.name,
+                    "source": "public",
                     "role_ids": list(t.role_ids),
                     "role_names": [DEFAULT_GROUP_ROLES_BY_ID[rid].name for rid in t.role_ids],
                     "default_role_id": t.default_role_id,
@@ -119,7 +175,246 @@ class GroupService:
                 }
                 for t in DEFAULT_GROUP_TEAMS
             ],
+            "custom_roles": custom_roles_payload,
+            "custom_teams": custom_teams_payload,
         }
+
+    @staticmethod
+    def _hydrate_team_members(
+        raw_members: Sequence[dict[str, Any]],
+        custom_by_id: dict[str, CustomRoleRecord],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in raw_members:
+            source = str(item.get("source") or "public")
+            role_id = str(item.get("role_id") or "").strip()
+            if source == "public" and role_id in DEFAULT_GROUP_ROLES_BY_ID:
+                pub = DEFAULT_GROUP_ROLES_BY_ID[role_id]
+                out.append(
+                    {
+                        "source": "public",
+                        "role_id": pub.role_id,
+                        "name": pub.name,
+                        "role_description": pub.role_description,
+                        "model_id": "default",
+                    }
+                )
+            elif source == "custom" and role_id in custom_by_id:
+                cr = custom_by_id[role_id]
+                out.append(
+                    {
+                        "source": "custom",
+                        "role_id": cr.role_id,
+                        "name": cr.name,
+                        "role_description": cr.role_description,
+                        "model_id": cr.model_id,
+                    }
+                )
+            else:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                out.append(
+                    {
+                        "source": "custom" if source == "custom" else "public",
+                        "role_id": role_id or f"inline_{name}",
+                        "name": name,
+                        "role_description": str(item.get("role_description") or "").strip(),
+                        "model_id": str(item.get("model_id") or "default").strip() or "default",
+                    }
+                )
+        return out
+
+    def _normalize_custom_team_members(
+        self,
+        ctx: TenantContext,
+        member_roles: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        custom_by_id = {r.role_id: r for r in self._repo.list_custom_roles(ctx)}
+        cleaned: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for raw in member_roles:
+            source = str(raw.get("source") or "public").strip().lower()
+            role_id = str(raw.get("role_id") or "").strip()
+            if source == "public":
+                preset = DEFAULT_GROUP_ROLES_BY_ID.get(role_id)
+                if preset is None:
+                    raise ValueError(f"Unknown public role '{role_id}'")
+                entry = {
+                    "source": "public",
+                    "role_id": preset.role_id,
+                    "name": preset.name,
+                    "role_description": preset.role_description,
+                    "model_id": "default",
+                }
+            elif source == "custom":
+                cr = custom_by_id.get(role_id)
+                if cr is not None:
+                    entry = {
+                        "source": "custom",
+                        "role_id": cr.role_id,
+                        "name": cr.name,
+                        "role_description": cr.role_description,
+                        "model_id": cr.model_id,
+                    }
+                else:
+                    fallback_name = str(raw.get("name") or "").strip()
+                    if not fallback_name:
+                        raise ResourceNotFoundError(f"Custom role '{role_id}' not found")
+                    entry = {
+                        "source": "custom",
+                        "role_id": role_id or f"cr_{uuid.uuid4().hex[:12]}",
+                        "name": fallback_name[:60],
+                        "role_description": str(raw.get("role_description") or "").strip()[:1000],
+                        "model_id": str(raw.get("model_id") or "default").strip() or "default",
+                    }
+            else:
+                raise ValueError(f"Unsupported role source: {source!r}")
+            name_key = entry["name"].casefold()
+            if name_key in seen_names:
+                continue
+            seen_names.add(name_key)
+            cleaned.append(entry)
+            if len(cleaned) >= 12:
+                break
+        if not cleaned:
+            raise ValueError("团队至少需要包含 1 个角色成员")
+        return cleaned
+
+    def list_custom_roles(self, ctx: TenantContext) -> list[CustomRoleRecord]:
+        return self._repo.list_custom_roles(ctx)
+
+    def create_custom_role(
+        self,
+        ctx: TenantContext,
+        *,
+        name: str,
+        role_description: str = "",
+        model_id: str = "default",
+    ) -> CustomRoleRecord:
+        clean_name = name.strip()[:60]
+        if not clean_name:
+            raise ValueError("角色名称不能为空")
+        now = datetime.now(UTC)
+        rec = CustomRoleRecord(
+            role_id=f"cr_{uuid.uuid4().hex[:18]}",
+            tenant_id=ctx.tenant_id,
+            owner_principal_id=ctx.principal_id,
+            name=clean_name,
+            role_description=role_description.strip()[:1000],
+            model_id=model_id.strip() or "default",
+            created_at=now,
+            updated_at=now,
+        )
+        created = self._repo.create_custom_role(ctx, rec)
+        audit(self._audits, ctx, "group.custom_role.create", "custom_role", created.role_id, metadata={"name": clean_name})
+        return created
+
+    def update_custom_role(
+        self,
+        ctx: TenantContext,
+        role_id: str,
+        *,
+        name: str | None = None,
+        role_description: str | None = None,
+        model_id: str | None = None,
+    ) -> CustomRoleRecord:
+        clean_name = name.strip()[:60] if isinstance(name, str) else None
+        if clean_name == "":
+            raise ValueError("角色名称不能为空")
+        clean_desc = role_description.strip()[:1000] if isinstance(role_description, str) else None
+        clean_mid = (model_id.strip() or "default") if isinstance(model_id, str) else None
+        updated = self._repo.update_custom_role(
+            ctx, role_id, name=clean_name, role_description=clean_desc, model_id=clean_mid
+        )
+        audit(self._audits, ctx, "group.custom_role.update", "custom_role", role_id)
+        return updated
+
+    def delete_custom_role(self, ctx: TenantContext, role_id: str) -> bool:
+        deleted = self._repo.delete_custom_role(ctx, role_id)
+        if deleted:
+            audit(self._audits, ctx, "group.custom_role.delete", "custom_role", role_id)
+        return deleted
+
+    def list_custom_teams(self, ctx: TenantContext) -> list[dict[str, Any]]:
+        return self.list_presets(ctx)["custom_teams"]
+
+    def create_custom_team(
+        self,
+        ctx: TenantContext,
+        *,
+        name: str,
+        goal: str = "",
+        member_roles: Sequence[dict[str, Any]],
+        default_role_id: str = "",
+    ) -> CustomTeamRecord:
+        clean_name = name.strip()[:60]
+        if not clean_name:
+            raise ValueError("团队名称不能为空")
+        normalized = self._normalize_custom_team_members(ctx, member_roles)
+        valid_ids = {m["role_id"] for m in normalized}
+        resolved_default = default_role_id.strip() if default_role_id and default_role_id.strip() in valid_ids else normalized[0]["role_id"]
+        now = datetime.now(UTC)
+        rec = CustomTeamRecord(
+            team_id=f"ct_{uuid.uuid4().hex[:18]}",
+            tenant_id=ctx.tenant_id,
+            owner_principal_id=ctx.principal_id,
+            name=clean_name,
+            goal=goal.strip()[:300],
+            member_roles=normalized,
+            default_role_id=resolved_default,
+            created_at=now,
+            updated_at=now,
+        )
+        created = self._repo.create_custom_team(ctx, rec)
+        audit(
+            self._audits, ctx, "group.custom_team.create", "custom_team", created.team_id,
+            metadata={"name": clean_name, "member_count": len(normalized)},
+        )
+        return created
+
+    def update_custom_team(
+        self,
+        ctx: TenantContext,
+        team_id: str,
+        *,
+        name: str | None = None,
+        goal: str | None = None,
+        member_roles: Sequence[dict[str, Any]] | None = None,
+        default_role_id: str | None = None,
+    ) -> CustomTeamRecord:
+        existing = self._repo.get_custom_team(ctx, team_id)
+        if existing is None:
+            raise ResourceNotFoundError(f"Custom team '{team_id}' not found")
+        clean_name = name.strip()[:60] if isinstance(name, str) else None
+        if clean_name == "":
+            raise ValueError("团队名称不能为空")
+        clean_goal = goal.strip()[:300] if isinstance(goal, str) else None
+        normalized = self._normalize_custom_team_members(ctx, member_roles) if member_roles is not None else None
+        effective_members = normalized if normalized is not None else existing.member_roles
+        valid_ids = {str(m.get("role_id") or "") for m in effective_members}
+        resolved_default: str | None = None
+        if default_role_id is not None:
+            d = default_role_id.strip()
+            resolved_default = d if d in valid_ids else (str(effective_members[0].get("role_id") or "") if effective_members else "")
+        elif normalized is not None and existing.default_role_id not in valid_ids:
+            resolved_default = str(effective_members[0].get("role_id") or "") if effective_members else ""
+        updated = self._repo.update_custom_team(
+            ctx,
+            team_id,
+            name=clean_name,
+            goal=clean_goal,
+            member_roles=normalized,
+            default_role_id=resolved_default,
+        )
+        audit(self._audits, ctx, "group.custom_team.update", "custom_team", team_id)
+        return updated
+
+    def delete_custom_team(self, ctx: TenantContext, team_id: str) -> bool:
+        deleted = self._repo.delete_custom_team(ctx, team_id)
+        if deleted:
+            audit(self._audits, ctx, "group.custom_team.delete", "custom_team", team_id)
+        return deleted
 
 
     def require_group_member(
@@ -545,9 +840,11 @@ class GroupService:
 
     def remove_member(self, ctx: TenantContext, group_id: str, principal_id: str) -> bool:
         if principal_id != ctx.principal_id:
-            self.require_group_member(ctx, group_id, require_owner_or_admin=True)
+            group, _ = self.require_group_member(ctx, group_id, require_owner_or_admin=True)
         else:
-            self.require_group_member(ctx, group_id)
+            group, _ = self.require_group_member(ctx, group_id)
+        if principal_id == group.created_by:
+            raise ValueError("群聊创建者不可移出，请使用解散群聊")
         removed = self._repo.remove_member(ctx, group_id, principal_id)
         if removed:
             audit(
@@ -555,6 +852,248 @@ class GroupService:
                 metadata={"principal_id": principal_id},
             )
         return removed
+
+    def dissolve_group(self, ctx: TenantContext, group_id: str) -> bool:
+        """Permanently dissolve a group. Strictly restricted to the group's creator."""
+        group, _ = self.require_group_member(ctx, group_id)
+        if group.created_by != ctx.principal_id:
+            raise AuthorizationError("仅群聊创建者可解散群聊")
+        if hasattr(self._repo, "cancel_active_tasks"):
+            self._repo.cancel_active_tasks(ctx, group_id)
+        deleted = self._repo.delete_group(ctx, group_id)
+        if deleted:
+            audit(
+                self._audits, ctx, "group.dissolve", "group", group_id,
+                metadata={"name": group.name, "scope": group.scope},
+            )
+            self._publish_group_event(ctx.tenant_id, group_id, "group.dissolved", {"group_id": group_id})
+        return deleted
+
+    # ------------------------------------------------------------------
+    # Shareable Group Invite Links
+    # ------------------------------------------------------------------
+
+    def create_invite(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        expires_hours: int = 168,
+        max_uses: int | None = None,
+        regenerate: bool = False,
+    ) -> GroupInviteRecord:
+        group, _ = self.require_group_member(ctx, group_id, require_owner_or_admin=True)
+        if group.archived:
+            raise ValueError("已归档群聊无法生成邀请链接")
+        now = datetime.now(UTC)
+        if not regenerate:
+            for existing in self._repo.list_invites(ctx, group_id):
+                if (
+                    existing.revoked_at is None
+                    and existing.expires_at > now
+                    and (existing.max_uses is None or existing.use_count < existing.max_uses)
+                ):
+                    return existing
+        ttl_hours = max(1, min(24 * 30, int(expires_hours)))
+        invite = GroupInviteRecord(
+            invite_id=f"ginv_{uuid.uuid4().hex[:18]}",
+            tenant_id=ctx.tenant_id,
+            group_id=group_id,
+            token=secrets.token_urlsafe(24),
+            created_by=ctx.principal_id,
+            expires_at=now + timedelta(hours=ttl_hours),
+            max_uses=max(1, int(max_uses)) if max_uses is not None else None,
+            use_count=0,
+            revoked_at=None,
+            created_at=now,
+        )
+        created = self._repo.create_invite(ctx, invite)
+        audit(
+            self._audits, ctx, "group.invite.create", "group_invite", created.invite_id,
+            metadata={"group_id": group_id, "expires_at": created.expires_at.isoformat()},
+        )
+        return created
+
+    def list_invites(self, ctx: TenantContext, group_id: str) -> list[GroupInviteRecord]:
+        self.require_group_member(ctx, group_id, require_owner_or_admin=True)
+        return self._repo.list_invites(ctx, group_id)
+
+    def revoke_invite(self, ctx: TenantContext, group_id: str, invite_id: str) -> bool:
+        self.require_group_member(ctx, group_id, require_owner_or_admin=True)
+        revoked = self._repo.revoke_invite(ctx, group_id, invite_id)
+        if revoked:
+            audit(
+                self._audits, ctx, "group.invite.revoke", "group_invite", invite_id,
+                metadata={"group_id": group_id},
+            )
+        return revoked
+
+    def _evaluate_invite_access(self, principal: Principal, token: str) -> tuple[dict[str, Any], bool, str | None, bool, bool]:
+        bundle = self._repo.lookup_invite_by_token(token)
+        if bundle is None:
+            raise ResourceNotFoundError("邀请链接不存在或已失效")
+        invite: GroupInviteRecord = bundle["invite"]
+        group: GroupRecord = bundle["group"]
+        now = datetime.now(UTC)
+        if invite.revoked_at is not None:
+            raise ValueError("该邀请链接已被撤销")
+        if invite.expires_at <= now:
+            raise ValueError("该邀请链接已过期")
+        if invite.max_uses is not None and invite.use_count >= invite.max_uses:
+            raise ValueError("该邀请链接已达到使用上限")
+        if group.archived:
+            raise ValueError("该群聊已归档，无法加入")
+
+        already_member = principal.principal_id in set(bundle.get("member_principal_ids") or ())
+        membership = None
+        tenants_repo = getattr(self._tenancy, "_tenants", None)
+        if tenants_repo is not None and hasattr(tenants_repo, "get_membership"):
+            membership = tenants_repo.get_membership(invite.tenant_id, principal.principal_id)
+        has_tenant_membership = membership is not None
+
+        is_personal_tenant = bool(bundle.get("is_personal_tenant", False))
+        inviter_role = str(bundle.get("inviter_tenant_role") or "")
+        tenant_name = str(bundle.get("tenant_name") or "")
+
+        if already_member:
+            return bundle, True, None, True, has_tenant_membership
+
+        if not has_tenant_membership:
+            if is_personal_tenant:
+                return (
+                    bundle,
+                    False,
+                    "这是个人空间内的群聊，仅支持空间成员加入；如需跨成员协作请在组织空间创建群聊",
+                    False,
+                    False,
+                )
+            if inviter_role not in {TenantRole.ORG_OWNER.value, TenantRole.ORG_ADMIN.value}:
+                return (
+                    bundle,
+                    False,
+                    f"请先加入「{tenant_name or '目标组织'}」后再通过邀请链接加入此群聊",
+                    False,
+                    False,
+                )
+            return bundle, True, None, False, False
+
+        if group.scope == "project" and group.project_id:
+            joiner_ctx = TenantContext(
+                tenant_id=invite.tenant_id,
+                principal_id=principal.principal_id,
+                role=membership.role,
+            )
+            pm = self._tenancy.get_project_member(joiner_ctx, group.project_id, principal.principal_id)
+            if pm is None:
+                return (
+                    bundle,
+                    False,
+                    "该群聊属于特定项目，请联系项目管理员先将你加入对应项目",
+                    False,
+                    True,
+                )
+        return bundle, True, None, False, True
+
+    def preview_invite(self, principal: Principal, token: str) -> dict[str, Any]:
+        bundle, can_join, reason, already_member, _ = self._evaluate_invite_access(principal, token)
+        invite: GroupInviteRecord = bundle["invite"]
+        group: GroupRecord = bundle["group"]
+        return {
+            "invite_id": invite.invite_id,
+            "token": invite.token,
+            "group_id": group.group_id,
+            "group_name": group.name,
+            "group_description": group.description,
+            "scope": group.scope,
+            "tenant_id": invite.tenant_id,
+            "tenant_name": bundle.get("tenant_name") or "",
+            "inviter_name": bundle.get("inviter_name") or "",
+            "member_count": bundle.get("member_count") or 0,
+            "agent_count": bundle.get("agent_count") or 0,
+            "expires_at": invite.expires_at.isoformat(),
+            "already_member": already_member,
+            "can_join": can_join,
+            "reason": reason,
+        }
+
+    def accept_invite(self, principal: Principal, token: str) -> dict[str, Any]:
+        bundle, can_join, reason, already_member, has_tenant_membership = self._evaluate_invite_access(principal, token)
+        invite: GroupInviteRecord = bundle["invite"]
+        group: GroupRecord = bundle["group"]
+        if not can_join:
+            raise AuthorizationError(reason or "无权通过该邀请链接加入群聊")
+
+        if already_member:
+            return {
+                "group_id": group.group_id,
+                "tenant_id": invite.tenant_id,
+                "workspace_id": group.workspace_id,
+                "group_name": group.name,
+                "already_member": True,
+                "joined": False,
+            }
+
+        role_for_ctx = TenantRole.MEMBER
+        if not has_tenant_membership:
+            inviter_role = TenantRole(str(bundle["inviter_tenant_role"]))
+            inviter_ctx = TenantContext(
+                tenant_id=invite.tenant_id,
+                principal_id=invite.created_by,
+                role=inviter_role,
+            )
+            membership, _ = self._tenancy.add_member(
+                inviter_ctx,
+                target_principal_id=principal.principal_id,
+                role=TenantRole.MEMBER,
+            )
+            role_for_ctx = membership.role
+        else:
+            tenants_repo = getattr(self._tenancy, "_tenants", None)
+            mem = tenants_repo.get_membership(invite.tenant_id, principal.principal_id) if tenants_repo else None
+            if mem is not None:
+                role_for_ctx = mem.role
+
+        joiner_ctx = TenantContext(
+            tenant_id=invite.tenant_id,
+            principal_id=principal.principal_id,
+            role=role_for_ctx,
+        )
+        consumed = self._repo.consume_invite(joiner_ctx, invite.invite_id)
+        if consumed is None:
+            raise ValueError("该邀请链接已失效或达到使用上限")
+
+        self._repo.add_member(
+            joiner_ctx,
+            GroupMemberRecord(
+                group_id=group.group_id,
+                tenant_id=invite.tenant_id,
+                principal_id=principal.principal_id,
+                role="member",
+                joined_at=datetime.now(UTC),
+            ),
+        )
+        audit(
+            self._audits,
+            joiner_ctx,
+            "group.invite.accept",
+            "group",
+            group.group_id,
+            metadata={"invite_id": invite.invite_id, "invited_by": invite.created_by},
+        )
+        self._publish_group_event(
+            invite.tenant_id,
+            group.group_id,
+            "group.member.joined",
+            {"principal_id": principal.principal_id, "display_name": principal.display_name or principal.email},
+        )
+        return {
+            "group_id": group.group_id,
+            "tenant_id": invite.tenant_id,
+            "workspace_id": group.workspace_id,
+            "group_name": group.name,
+            "already_member": False,
+            "joined": True,
+        }
 
     # ------------------------------------------------------------------
     # Persistent Group Agents (config profiles over unified Core!)
@@ -613,25 +1152,46 @@ class GroupService:
         return agent
 
     def apply_team_preset(self, ctx: TenantContext, group_id: str, team_id: str) -> list[GroupAgentRecord]:
-        """Batch-add persistent Agent members from a built-in team preset.
+        """Batch-add persistent Agent members from a built-in OR user custom team.
 
         Deduplicates existing members by name and preserves any existing default responder.
         Only assigns the team's default role as responder when the group has no default yet.
         """
         group, _ = self.require_group_member(ctx, group_id, require_owner_or_admin=True)
         team = DEFAULT_GROUP_TEAMS_BY_ID.get(team_id)
-        if team is None:
-            raise ResourceNotFoundError(f"Unknown team preset '{team_id}'")
+        role_entries: list[dict[str, Any]] = []
+        default_role_id = ""
+        if team is not None:
+            for rid in team.role_ids:
+                preset = DEFAULT_GROUP_ROLES_BY_ID[rid]
+                role_entries.append(
+                    {
+                        "role_id": preset.role_id,
+                        "name": preset.name,
+                        "role_description": preset.role_description,
+                        "model_id": "default",
+                    }
+                )
+            default_role_id = team.default_role_id
+        else:
+            custom_team = self._repo.get_custom_team(ctx, team_id) if hasattr(self._repo, "get_custom_team") else None
+            if custom_team is None:
+                raise ResourceNotFoundError(f"Unknown team preset '{team_id}'")
+            custom_by_id = {r.role_id: r for r in self._repo.list_custom_roles(ctx)}
+            role_entries = self._hydrate_team_members(custom_team.member_roles, custom_by_id)
+            default_role_id = custom_team.default_role_id or (role_entries[0]["role_id"] if role_entries else "")
 
         existing = self._repo.list_agents(ctx, group_id)
         existing_by_name = {a.name.strip().casefold(): a for a in existing}
         has_existing_default = bool(group.default_agent_id) or any(a.is_default for a in existing)
         chosen_default: GroupAgentRecord | None = None
 
-        for role_id in team.role_ids:
-            preset = DEFAULT_GROUP_ROLES_BY_ID[role_id]
-            want_default = (not has_existing_default) and (role_id == team.default_role_id)
-            found = existing_by_name.get(preset.name.casefold())
+        for entry in role_entries:
+            role_name = str(entry["name"]).strip()
+            if not role_name:
+                continue
+            want_default = (not has_existing_default) and (entry["role_id"] == default_role_id)
+            found = existing_by_name.get(role_name.casefold())
             if found is not None:
                 if want_default:
                     chosen_default = self.update_agent(ctx, group_id, found.agent_id, is_default=True, enabled=True)
@@ -639,11 +1199,12 @@ class GroupService:
             created = self.add_agent(
                 ctx,
                 group_id,
-                name=preset.name,
-                role_description=preset.role_description,
+                name=role_name,
+                role_description=str(entry.get("role_description") or ""),
+                model_id=str(entry.get("model_id") or "default"),
                 is_default=want_default,
             )
-            existing_by_name[preset.name.casefold()] = created
+            existing_by_name[role_name.casefold()] = created
             if want_default:
                 chosen_default = created
 
@@ -777,7 +1338,7 @@ class GroupService:
         """List active + paginated historical tasks enriched with real Level-1 execution summaries."""
         group, _ = self.require_group_member(ctx, group_id)
         tasks, has_more = self._repo.list_tasks_page(ctx, group_id, limit=limit, offset=offset)
-        active_statuses = {"RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
+        active_statuses = {"QUEUED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
         run_ids = [task.run_id for task in tasks if task.run_id]
         traces = self._agent_runs.group_run_summaries(
             ctx, run_ids, expected_conversation_id=group.conversation_id
@@ -802,6 +1363,8 @@ class GroupService:
                     "max_rounds": t.max_rounds,
                     "max_depth": t.max_depth,
                     "run_id": t.run_id,
+                    "managed_conversation_id": t.managed_conversation_id,
+                    "managed_branch_id": t.managed_branch_id,
                     "error_message": t.error_message,
                     "latest_summary": latest_summary,
                     "has_trace": has_trace,
@@ -862,8 +1425,9 @@ class GroupService:
         attachment_ids: Sequence[str] = (),
         trigger_agents: bool = True,
         idempotency_key: str | None = None,
+        execute_inline: bool | None = None,
     ) -> dict[str, Any]:
-        """Post a human message into the group's shared Conversation, then run controlled Agent routing."""
+        """Post a human message into the group's shared Conversation, then dispatch controlled Agent routing."""
         group, member = self.require_group_member(ctx, group_id)
         if group.archived:
             raise RunConflictError("Group is archived")
@@ -927,7 +1491,40 @@ class GroupService:
         max_turn_agents = min(6, max(1, group.max_collab_rounds, group.max_concurrency))
         selected_agents = routing.target_agents[:max_turn_agents] if (trigger_agents and routing.target_agents) else []
 
-        if selected_agents:
+        use_async = self._dispatch_group is not None and execute_inline is not True
+        if selected_agents and use_async:
+            turn_order_names = [a.name for a in selected_agents]
+            first_agent = selected_agents[0]
+            remaining_ids = [a.agent_id for a in selected_agents[1:]]
+            task = self._enqueue_agent_task(
+                ctx,
+                group=group,
+                agent=first_agent,
+                trigger_message_id=user_node.node_id,
+                prompt=clean_text,
+                reply_to_node_id=user_node.node_id,
+                quoted_node_id=reply_to_node_id,
+                parent_task_id=None,
+                round_count=1,
+                delegation_depth=0,
+                proactive=False,
+                turn_order_names=turn_order_names,
+                turn_index=1,
+                remaining_agent_ids=remaining_ids,
+                idempotency_key=f"msg:{user_node.node_id}:ag:{first_agent.agent_id}",
+            )
+            triggered_tasks.append(
+                {
+                    "task_id": task.task_id,
+                    "owner_agent_id": task.owner_agent_id,
+                    "status": task.status,
+                    "round_count": task.round_count,
+                    "delegation_depth": task.delegation_depth,
+                    "run_id": task.run_id,
+                    "error_message": task.error_message,
+                }
+            )
+        elif selected_agents:
             turn_order_names = [a.name for a in selected_agents]
             turn_token = user_node.node_id
             with self._turn_lock:
@@ -977,6 +1574,7 @@ class GroupService:
                     for tid in stale_task_ids:
                         self._task_turn_token.pop(tid, None)
 
+        self._notify_activity_changed(ctx)
         return {
             "message": {
                 "node_id": user_node.node_id,
@@ -994,6 +1592,466 @@ class GroupService:
             "triggered_agent_ids": [a.agent_id for a in selected_agents],
             "tasks": triggered_tasks,
             "replies": agent_replies,
+        }
+
+    def _enqueue_agent_task(
+        self,
+        ctx: TenantContext,
+        *,
+        group: GroupRecord,
+        agent: GroupAgentRecord,
+        trigger_message_id: str | None,
+        prompt: str,
+        reply_to_node_id: str | None,
+        quoted_node_id: str | None,
+        parent_task_id: str | None,
+        round_count: int,
+        delegation_depth: int,
+        proactive: bool,
+        turn_order_names: Sequence[str] = (),
+        turn_index: int = 0,
+        remaining_agent_ids: Sequence[str] = (),
+        idempotency_key: str | None = None,
+    ) -> GroupTaskRecord:
+        if self._quota_check is not None:
+            self._quota_check(ctx, "group_concurrency")
+        now = datetime.now(UTC)
+        payload = {
+            "prompt": prompt,
+            "reply_to_node_id": reply_to_node_id,
+            "quoted_node_id": quoted_node_id,
+            "proactive": proactive,
+            "turn_order_names": list(turn_order_names),
+            "turn_index": turn_index,
+            "remaining_agent_ids": list(remaining_agent_ids),
+        }
+        task = self._repo.create_task(
+            ctx,
+            GroupTaskRecord(
+                task_id=f"gtk_{uuid.uuid4().hex[:20]}",
+                tenant_id=ctx.tenant_id,
+                group_id=group.group_id,
+                trigger_message_id=trigger_message_id,
+                initiator_principal_id=ctx.principal_id,
+                owner_agent_id=agent.agent_id,
+                parent_task_id=parent_task_id,
+                status="QUEUED",
+                round_count=round_count,
+                delegation_depth=delegation_depth,
+                max_rounds=group.max_collab_rounds,
+                max_depth=group.max_delegation_depth,
+                run_id=None,
+                error_message=None,
+                created_at=now,
+                updated_at=now,
+                idempotency_key=idempotency_key,
+                payload=payload,
+                fencing_token=1,
+            ),
+        )
+        self._notify_task(task)
+        if self._dispatch_group is not None and task.status == "QUEUED":
+            try:
+                self._dispatch_group(
+                    {
+                        "tenant": ctx.tenant_id,
+                        "principal": ctx.principal_id,
+                        "group_id": group.group_id,
+                        "task_id": task.task_id,
+                        "fencing_token": str(task.fencing_token),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - Reconciler will retry orphaned QUEUED tasks
+                logger.warning("group.async_dispatch_failed", task_id=task.task_id, error=type(exc).__name__)
+        return task
+
+    def execute_queued_task(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        task_id: str,
+        *,
+        fencing_token: int | None = None,
+    ) -> GroupTaskRecord | None:
+        """Execute a durably queued GroupTask inside the Temporal worker, independent of HTTP requests."""
+        group, _member = self.require_group_member(ctx, group_id)
+        if group.archived:
+            cancelled = self._repo.update_task(ctx, task_id, status="CANCELLED", if_not_cancelled=True)
+            self._notify_task(cancelled)
+            return cancelled
+        claimed = self._repo.claim_queued_task(ctx, task_id, expected_fencing_token=fencing_token)
+        if claimed is None:
+            return None
+        self._notify_task(claimed)
+        agent = self._repo.get_agent(ctx, claimed.owner_agent_id) if claimed.owner_agent_id else None
+        if agent is None or not agent.enabled or agent.group_id != group_id:
+            cancelled = self._repo.update_task(ctx, claimed.task_id, status="CANCELLED", if_not_cancelled=True)
+            self._notify_task(cancelled)
+            return cancelled
+
+        payload = dict(claimed.payload or {})
+        turn_token = claimed.trigger_message_id or claimed.task_id
+        with self._turn_lock:
+            handled = self._turn_handled_agents.setdefault(turn_token, set())
+            handled.add(agent.agent_id)
+        try:
+            finished, _reply = self._run_claimed_task(
+                ctx,
+                group=group,
+                agent=agent,
+                task=claimed,
+                prompt=str(payload.get("prompt") or ""),
+                reply_to_node_id=payload.get("reply_to_node_id"),
+                quoted_node_id=payload.get("quoted_node_id"),
+                proactive=bool(payload.get("proactive", False)),
+                turn_order_names=list(payload.get("turn_order_names") or []),
+                turn_index=int(payload.get("turn_index") or 0),
+                turn_token=turn_token,
+            )
+            remaining = list(payload.get("remaining_agent_ids") or [])
+            if finished.status != "CANCELLED" and remaining:
+                with self._turn_lock:
+                    already = set(self._turn_handled_agents.get(turn_token, set()))
+                next_ids = [aid for aid in remaining if aid not in already]
+                if next_ids:
+                    next_agent = self._repo.get_agent(ctx, next_ids[0])
+                    if next_agent is not None and next_agent.enabled and next_agent.group_id == group_id:
+                        self._enqueue_agent_task(
+                            ctx,
+                            group=group,
+                            agent=next_agent,
+                            trigger_message_id=claimed.trigger_message_id,
+                            prompt=str(payload.get("prompt") or ""),
+                            reply_to_node_id=payload.get("reply_to_node_id"),
+                            quoted_node_id=payload.get("quoted_node_id"),
+                            parent_task_id=None,
+                            round_count=claimed.round_count,
+                            delegation_depth=claimed.delegation_depth,
+                            proactive=bool(payload.get("proactive", False)),
+                            turn_order_names=list(payload.get("turn_order_names") or []),
+                            turn_index=int(payload.get("turn_index") or 1) + 1,
+                            remaining_agent_ids=next_ids[1:],
+                            idempotency_key=(
+                                f"msg:{claimed.trigger_message_id}:ag:{next_agent.agent_id}"
+                                if claimed.trigger_message_id
+                                else None
+                            ),
+                        )
+            return finished
+        finally:
+            with self._turn_lock:
+                self._turn_handled_agents.pop(turn_token, None)
+                stale = [tid for tid, tok in self._task_turn_token.items() if tok == turn_token]
+                for tid in stale:
+                    self._task_turn_token.pop(tid, None)
+
+    def fail_queued_task(self, ctx: TenantContext, group_id: str, task_id: str, error_message: str) -> None:
+        try:
+            self.require_group_member(ctx, group_id)
+            failed = self._repo.update_task(
+                ctx, task_id, status="FAILED", error_message=(error_message or "执行失败")[:400], if_not_cancelled=True,
+            )
+            self._notify_task(failed)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("group.fail_queued_task_error", task_id=task_id, error=str(exc))
+
+    # ------------------------------------------------------------------
+    # Role-Managed Sessions (reuses Conversation / Branch / Run / Temporal)
+    # ------------------------------------------------------------------
+
+    def notify_managed_session_updated(self, ctx: TenantContext, conv: Any, *, run_id: str | None = None) -> None:
+        if not getattr(conv, "manager_group_id", None):
+            return
+        self._publish_group_event(
+            ctx.tenant_id,
+            conv.manager_group_id,
+            "managed_session_updated",
+            {
+                "conversation_id": conv.conversation_id,
+                "branch_id": conv.default_branch_id,
+                "agent_id": conv.manager_agent_id,
+                "title": conv.title,
+                "session_status": conv.session_status,
+                "control_owner": conv.control_owner,
+                "control_principal_id": conv.control_principal_id,
+                "control_version": conv.control_version,
+                "last_summary": conv.last_summary,
+                "run_id": run_id,
+                "updated_at": conv.updated_at.isoformat(),
+            },
+        )
+        self._notify_activity_changed(ctx)
+
+    def _serialize_managed_session(
+        self,
+        ctx: TenantContext,
+        conv: Any,
+        *,
+        group: GroupRecord,
+        agents_by_id: dict[str, GroupAgentRecord],
+    ) -> dict[str, Any]:
+        agent = agents_by_id.get(conv.manager_agent_id or "")
+        latest_run = None
+        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
+        if runs:
+            latest_run = runs[0]
+        return {
+            "conversation_id": conv.conversation_id,
+            "branch_id": conv.default_branch_id,
+            "title": conv.title,
+            "manager_kind": conv.manager_kind,
+            "manager_group_id": conv.manager_group_id,
+            "group_name": group.name,
+            "manager_agent_id": conv.manager_agent_id,
+            "agent_name": agent.name if agent else "已移除角色",
+            "agent_avatar": agent.avatar if agent else "bot",
+            "control_owner": conv.control_owner,
+            "control_principal_id": conv.control_principal_id,
+            "control_version": conv.control_version,
+            "trigger_source": conv.trigger_source,
+            "session_status": conv.session_status,
+            "last_summary": conv.last_summary,
+            "execution_policy": dict(conv.execution_policy or {}),
+            "model_id": conv.model_id,
+            "latest_run_id": latest_run.run_id if latest_run else None,
+            "latest_run_status": latest_run.status.value if latest_run else None,
+            "has_messages": bool(getattr(conv, "has_messages", False)),
+            "created_at": conv.created_at.isoformat(),
+            "updated_at": conv.updated_at.isoformat(),
+        }
+
+    def create_managed_session(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        agent_id: str,
+        title: str,
+        initial_instruction: str = "",
+        trigger_source: str = "user",
+        model_id: str | None = None,
+        max_runs: int = 12,
+        notify_group_on_milestone: bool = True,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        group, _member = self.require_group_member(ctx, group_id)
+        if group.archived:
+            raise RunConflictError("Group is archived")
+        agent = self._repo.get_agent(ctx, agent_id)
+        if agent is None or agent.group_id != group_id or not agent.enabled:
+            raise ResourceNotFoundError(f"Enabled agent '{agent_id}' not found in group '{group_id}'")
+        clean_title = title.strip()[:120]
+        if not clean_title:
+            raise ValueError("Managed session title is required")
+        clean_idem = (idempotency_key or "").strip() or None
+        if clean_idem:
+            existing_list = self._agent_runs._conversations.list_managed_sessions(
+                ctx, group_id, agent_id=agent_id, limit=100,
+            )
+            for ex in existing_list:
+                if (ex.execution_policy or {}).get("create_idempotency_key") == clean_idem:
+                    return self._serialize_managed_session(
+                        ctx, ex, group=group, agents_by_id={agent.agent_id: agent},
+                    )
+        clamped_max_runs = max(1, min(50, int(max_runs or 12)))
+        policy: dict[str, Any] = {
+            "max_runs": clamped_max_runs,
+            "notify_group_on_milestone": bool(notify_group_on_milestone),
+        }
+        if clean_idem:
+            policy["create_idempotency_key"] = clean_idem
+        conv, branch = self._agent_runs.create_managed_conversation(
+            ctx,
+            group_id=group.group_id,
+            agent_id=agent.agent_id,
+            workspace_id=group.workspace_id,
+            project_id=group.project_id,
+            title=clean_title,
+            model_id=model_id or agent.model_id or "default",
+            trigger_source=trigger_source if trigger_source in {"user", "group_message", "group_agent", "schedule", "workflow"} else "group_agent",
+            execution_policy=policy,
+        )
+        run = None
+        if initial_instruction and initial_instruction.strip():
+            run = self._agent_runs.start_run(
+                ctx,
+                branch_id=branch.branch_id,
+                prompt=initial_instruction.strip(),
+                model_id=model_id or agent.model_id or None,
+                idempotency_key=f"init:{clean_idem}" if clean_idem else None,
+                as_agent=True,
+            )
+            conv = self._agent_runs._conversations.get_conversation(ctx, conv.conversation_id) or conv
+        self.notify_managed_session_updated(ctx, conv, run_id=run.run_id if run else None)
+        dto = self._serialize_managed_session(ctx, conv, group=group, agents_by_id={agent.agent_id: agent})
+        if run is not None:
+            dto["run_id"] = run.run_id
+        return dto
+
+    def list_managed_sessions(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        agent_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        group, _member = self.require_group_member(ctx, group_id)
+        agents = self._repo.list_agents(ctx, group_id)
+        agents_by_id = {a.agent_id: a for a in agents}
+        sessions = self._agent_runs._conversations.list_managed_sessions(
+            ctx, group_id, agent_id=agent_id, limit=limit,
+        )
+        return [self._serialize_managed_session(ctx, c, group=group, agents_by_id=agents_by_id) for c in sessions]
+
+    def inspect_managed_session(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        conversation_id: str,
+        *,
+        expected_agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        group, _member = self.require_group_member(ctx, group_id)
+        conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
+        if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
+            raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
+        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
+            raise AuthorizationError("Cannot inspect a session managed by another role")
+        agents = {a.agent_id: a for a in self._repo.list_agents(ctx, group_id)}
+        dto = self._serialize_managed_session(ctx, conv, group=group, agents_by_id=agents)
+        messages = self._agent_runs.list_messages(ctx, conv.default_branch_id)
+        dto["recent_messages"] = [
+            {"node_id": m.node_id, "role": m.role, "content": m.content[:800], "created_at": m.created_at.isoformat()}
+            for m in messages[-8:]
+        ]
+        return dto
+
+    def instruct_managed_session(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        conversation_id: str,
+        *,
+        instruction: str,
+        expected_agent_id: str | None = None,
+        mode: str = "auto",
+        idempotency_key: str | None = None,
+        as_agent: bool = True,
+    ) -> dict[str, Any]:
+        group, _member = self.require_group_member(ctx, group_id)
+        if group.archived:
+            raise RunConflictError("Group is archived")
+        conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
+        if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
+            raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
+        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
+            raise AuthorizationError("Cannot instruct a session managed by another role")
+        if as_agent and conv.control_owner != "agent":
+            raise RunConflictError("该会话已由用户接管，角色不可再发送指令")
+        clean_inst = instruction.strip()
+        if not clean_inst:
+            raise ValueError("Instruction cannot be empty")
+        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
+        latest = runs[0] if runs else None
+        if latest is not None and latest.status is PlatformRunStatus.RUNNING and mode in {"auto", "steer", "follow_up"}:
+            cmd_type = RunCommandType.FOLLOW_UP if mode == "follow_up" else RunCommandType.STEER
+            cmd = self._agent_runs.submit_command(
+                ctx,
+                run_id=latest.run_id,
+                command_type=cmd_type,
+                idempotency_key=(idempotency_key or f"inst-{uuid.uuid4().hex[:12]}"),
+                payload={"text": clean_inst},
+                as_agent=as_agent,
+            )
+            return {
+                "conversation_id": conv.conversation_id,
+                "run_id": latest.run_id,
+                "action": cmd_type.value,
+                "command_id": cmd.command_id,
+                "status": latest.status.value,
+            }
+        if latest is not None and latest.status is PlatformRunStatus.PAUSED:
+            self._agent_runs.submit_command(
+                ctx,
+                run_id=latest.run_id,
+                command_type=RunCommandType.CONTINUE,
+                idempotency_key=f"resume-{(idempotency_key or uuid.uuid4().hex[:10])}",
+                as_agent=as_agent,
+            )
+            return {
+                "conversation_id": conv.conversation_id,
+                "run_id": latest.run_id,
+                "action": "resumed",
+                "status": "RECOVERING",
+                "note": "已恢复暂停中的运行，待其进入运行或完成后可继续发送下一条指导。",
+            }
+        if latest is not None and latest.status not in {
+            PlatformRunStatus.COMPLETED,
+            PlatformRunStatus.FAILED,
+            PlatformRunStatus.CANCELLED,
+        }:
+            raise RunConflictError(f"托管会话当前处于 {latest.status.value} 状态，暂无法发起新轮次")
+        run = self._agent_runs.start_run(
+            ctx,
+            branch_id=conv.default_branch_id,
+            prompt=clean_inst,
+            idempotency_key=idempotency_key,
+            as_agent=as_agent,
+        )
+        return {
+            "conversation_id": conv.conversation_id,
+            "run_id": run.run_id,
+            "action": "started",
+            "status": run.status.value,
+        }
+
+    def control_managed_session(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        conversation_id: str,
+        *,
+        action: str,
+        expected_agent_id: str | None = None,
+        as_agent: bool = True,
+    ) -> dict[str, Any]:
+        group, _member = self.require_group_member(ctx, group_id)
+        if group.archived:
+            raise RunConflictError("Group is archived")
+        conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
+        if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
+            raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
+        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
+            raise AuthorizationError("Cannot control a session managed by another role")
+        if as_agent and conv.control_owner != "agent":
+            raise RunConflictError("该会话已由用户接管，角色不可再控制")
+        act = action.strip().lower()
+        mapping = {
+            "pause": RunCommandType.PAUSE,
+            "resume": RunCommandType.CONTINUE,
+            "continue": RunCommandType.CONTINUE,
+            "cancel": RunCommandType.CANCEL,
+        }
+        if act not in mapping:
+            raise ValueError("action must be one of pause, resume, cancel")
+        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
+        if not runs:
+            raise RunConflictError("托管会话暂无可控制的运行记录")
+        latest = runs[0]
+        cmd = self._agent_runs.submit_command(
+            ctx,
+            run_id=latest.run_id,
+            command_type=mapping[act],
+            idempotency_key=f"ctrl-{act}-{uuid.uuid4().hex[:12]}",
+            as_agent=as_agent,
+        )
+        return {
+            "conversation_id": conv.conversation_id,
+            "run_id": latest.run_id,
+            "action": act,
+            "command_id": cmd.command_id,
+            "status": cmd.status,
         }
 
     def delegate_to_agent(
@@ -1150,10 +2208,47 @@ class GroupService:
                 updated_at=now,
             ),
         )
+        self._notify_task(task)
+        return self._run_claimed_task(
+            ctx,
+            group=group,
+            agent=agent,
+            task=task,
+            prompt=prompt,
+            reply_to_node_id=reply_to_node_id,
+            quoted_node_id=quoted_node_id,
+            proactive=proactive,
+            turn_order_names=turn_order_names,
+            turn_index=turn_index,
+            turn_token=turn_token,
+            parent_run_id=parent_run_id,
+            initiator_principal_id=initiator_principal_id,
+            parent_allowed_space_ids=parent_allowed_space_ids,
+            parent_allowed_connector_ids=parent_allowed_connector_ids,
+        )
+
+    def _run_claimed_task(
+        self,
+        ctx: TenantContext,
+        *,
+        group: GroupRecord,
+        agent: GroupAgentRecord,
+        task: GroupTaskRecord,
+        prompt: str,
+        reply_to_node_id: str | None,
+        proactive: bool,
+        quoted_node_id: str | None = None,
+        turn_order_names: Sequence[str] = (),
+        turn_index: int = 0,
+        turn_token: str | None = None,
+        parent_run_id: str | None = None,
+        initiator_principal_id: str | None = None,
+        parent_allowed_space_ids: Sequence[str] | None = None,
+        parent_allowed_connector_ids: Sequence[str] | None = None,
+    ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
         if turn_token:
             with self._turn_lock:
                 self._task_turn_token[task.task_id] = turn_token
-        self._notify_task(task)
 
         try:
             # Build strictly group-scoped conversation history (ONLY messages visible inside this group!)
@@ -1218,15 +2313,15 @@ class GroupService:
 
             role_section = f"角色职责：{agent.role_description}\n" if agent.role_description else ""
             system_persona = (
-                f"你是群组「{group.name}」中的协作成员「{agent.name}」。\n"
+                f"{COMMON_GROUP_COLLAB_PRINCIPLE}\n\n"
+                f"当前所在群组：「{group.name}」\n"
+                f"你的成员名称：「{agent.name}」\n"
                 f"{role_section}"
                 f"{roster_section}"
                 f"{turn_section}"
-                f"群聊公共行为原则：\n{COMMON_GROUP_COLLAB_PRINCIPLE}\n"
-                "若仅需通过表情回应或无需文字补充，直接输出 [NO_REPLY]，系统不会发送多余文本气泡。\n"
+                "若判断无需文字回复（或仅需表情回应），请直接输出 [NO_REPLY]，系统不会发送多余文本消息。\n"
                 "隐私约束：仅依据本群组对话、同工作空间工作流及群组明确授权的组织共享资料作答，"
-                "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证；"
-                "群组共享范围内未找到依据时直接说明即可，无需主动展开权限边界。"
+                "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证。"
             )
             full_prompt = (
                 "以下是本群组最近的对话上下文：\n"

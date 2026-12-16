@@ -642,8 +642,8 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     }
   });
 
-  it("hides all avatars, placeholders, and sender names in 1-on-1 chat while keeping top Dot header", async () => {
-    const oneOnOneDetail = {
+  it("keeps avatars, sender headers, and multi-party styling when group has only 2 participants", async () => {
+    const twoPartyDetail = {
       ...DETAIL,
       members: [DETAIL.members[0]],
       agents: [DETAIL.agents[0]],
@@ -652,7 +652,7 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/groups/grp_1")) {
-        return new Response(JSON.stringify(oneOnOneDetail), { status: 200 });
+        return new Response(JSON.stringify(twoPartyDetail), { status: 200 });
       }
       if (url.endsWith("/groups/grp_1/messages")) {
         return new Response(JSON.stringify(MESSAGES), { status: 200 });
@@ -673,15 +673,19 @@ describe("GroupChatView (Dots-style IM layout)", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("group-chat-view")).toHaveAttribute("data-chat-mode", "one-on-one");
+      expect(screen.getByTestId("group-chat-view")).toHaveAttribute("data-chat-mode", "multi");
     });
 
     // Top Dot title trigger remains visible
     expect(screen.getByTestId("group-title-activity-trigger")).toBeInTheDocument();
-    // Message stream hides all avatars, placeholders, and sender names
-    expect(screen.queryByTestId("group-msg-avatar-col-m2")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("group-msg-sender-header-m2")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("group-msg-avatar-m2")).not.toBeInTheDocument();
+    // Message stream keeps the same avatar column, avatar, and sender header as multi-party groups
+    expect(screen.getByTestId("group-msg-avatar-col-m2")).toBeInTheDocument();
+    expect(screen.getByTestId("group-msg-avatar-m2")).toBeInTheDocument();
+    expect(screen.getByTestId("group-msg-sender-header-m2")).toHaveTextContent("架构师");
+    // Consecutive message m3 keeps avatar alignment column without duplicate avatar/header
+    expect(screen.getByTestId("group-msg-avatar-col-m3")).toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-avatar-m3")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("group-msg-sender-header-m3")).not.toBeInTheDocument();
   });
 
   it("in multi-party mode omits Agent badge, groups consecutive messages, and opens member popover on avatar/name click", async () => {

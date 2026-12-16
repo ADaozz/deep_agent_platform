@@ -7,7 +7,7 @@ export interface KnowledgeSpace {
   project_id?: string | null;
 }
 
-interface IndexedDocument {
+export interface IndexedDocument {
   file_id: string;
   filename: string;
   indexed: boolean;

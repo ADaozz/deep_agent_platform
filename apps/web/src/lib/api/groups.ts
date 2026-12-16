@@ -39,7 +39,7 @@ export interface GroupItem {
 export interface GroupMemberItem {
   group_id: string;
   principal_id: string;
-  role: "owner" | "member";
+  role: "owner" | "admin" | "member";
   display_name: string;
   email: string;
   joined_at: string;
@@ -79,13 +79,25 @@ export interface GroupRolePreset {
   role_id: string;
   name: string;
   role_description: string;
+  source?: "public" | "custom";
+  model_id?: string;
+}
+
+export interface CustomTeamMemberSpec {
+  source: "public" | "custom";
+  role_id: string;
+  name: string;
+  role_description?: string;
+  model_id?: string;
 }
 
 export interface GroupTeamPreset {
   team_id: string;
   name: string;
+  source?: "public" | "custom";
   role_ids: string[];
   role_names: string[];
+  member_roles?: CustomTeamMemberSpec[];
   default_role_id: string;
   default_role_name: string;
   goal: string;
@@ -94,6 +106,47 @@ export interface GroupTeamPreset {
 export interface GroupPresetsResponse {
   roles: GroupRolePreset[];
   teams: GroupTeamPreset[];
+  custom_roles?: GroupRolePreset[];
+  custom_teams?: GroupTeamPreset[];
+}
+
+export interface GroupInviteItem {
+  invite_id: string;
+  group_id: string;
+  token: string;
+  created_by: string;
+  expires_at: string;
+  max_uses: number | null;
+  use_count: number;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface GroupInvitePreview {
+  invite_id: string;
+  token: string;
+  group_id: string;
+  group_name: string;
+  group_description: string;
+  scope: string;
+  tenant_id: string;
+  tenant_name: string;
+  inviter_name: string;
+  member_count: number;
+  agent_count: number;
+  expires_at: string;
+  already_member: boolean;
+  can_join: boolean;
+  reason: string | null;
+}
+
+export interface GroupInviteAcceptResult {
+  group_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  group_name: string;
+  already_member: boolean;
+  joined: boolean;
 }
 
 export interface GroupMessageItem {
@@ -115,12 +168,47 @@ export interface GroupMessageItem {
 }
 
 export type GroupTaskStatus =
+  | "QUEUED"
   | "RUNNING"
   | "WAITING_APPROVAL"
   | "WAITING_INPUT"
   | "COMPLETED"
   | "FAILED"
   | "CANCELLED";
+
+export type ManagedSessionStatus =
+  | "idle"
+  | "running"
+  | "waiting"
+  | "paused"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface ManagedSessionItem {
+  conversation_id: string;
+  branch_id: string;
+  title: string;
+  manager_kind: "group_agent";
+  manager_group_id: string;
+  group_name: string;
+  manager_agent_id: string | null;
+  agent_name: string;
+  agent_avatar: string;
+  control_owner: "user" | "agent";
+  control_principal_id: string | null;
+  control_version: number;
+  trigger_source: string;
+  session_status: ManagedSessionStatus;
+  last_summary: string;
+  execution_policy: Record<string, unknown>;
+  model_id: string;
+  latest_run_id: string | null;
+  latest_run_status: string | null;
+  has_messages: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface GroupTaskItem {
   task_id: string;
@@ -186,8 +274,49 @@ export function groupsApi(session: AuthSession) {
       });
     },
     presets: () => http.get<GroupPresetsResponse>("/groups/presets"),
+    listCustomRoles: () => http.get<GroupRolePreset[]>("/groups/custom-roles"),
+    createCustomRole: (body: { name: string; role_description?: string; model_id?: string }) =>
+      http.post<GroupRolePreset>("/groups/custom-roles", body),
+    updateCustomRole: (roleId: string, body: Partial<{ name: string; role_description: string; model_id: string }>) =>
+      http.patch<GroupRolePreset>(`/groups/custom-roles/${segment(roleId)}`, body),
+    deleteCustomRole: (roleId: string) =>
+      http.delete<{ role_id: string; deleted: boolean }>(`/groups/custom-roles/${segment(roleId)}`),
+    listCustomTeams: () => http.get<GroupTeamPreset[]>("/groups/custom-teams"),
+    createCustomTeam: (body: {
+      name: string;
+      goal?: string;
+      member_roles: CustomTeamMemberSpec[];
+      default_role_id?: string;
+    }) => http.post<GroupTeamPreset>("/groups/custom-teams", body),
+    updateCustomTeam: (
+      teamId: string,
+      body: Partial<{
+        name: string;
+        goal: string;
+        member_roles: CustomTeamMemberSpec[];
+        default_role_id: string;
+      }>,
+    ) => http.patch<GroupTeamPreset>(`/groups/custom-teams/${segment(teamId)}`, body),
+    deleteCustomTeam: (teamId: string) =>
+      http.delete<{ team_id: string; deleted: boolean }>(`/groups/custom-teams/${segment(teamId)}`),
     applyTeamPreset: (groupId: string, teamId: string) =>
       http.post<GroupAgentItem[]>(`/groups/${segment(groupId)}/presets/${segment(teamId)}`),
+    dissolve: (groupId: string) =>
+      http.delete<{ group_id: string; dissolved: boolean }>(`/groups/${segment(groupId)}`),
+    createInvite: (
+      groupId: string,
+      body?: { expires_hours?: number; max_uses?: number | null; regenerate?: boolean },
+    ) => http.post<GroupInviteItem>(`/groups/${segment(groupId)}/invites`, body ?? {}),
+    listInvites: (groupId: string) =>
+      http.get<GroupInviteItem[]>(`/groups/${segment(groupId)}/invites`),
+    revokeInvite: (groupId: string, inviteId: string) =>
+      http.delete<{ invite_id: string; revoked: boolean }>(
+        `/groups/${segment(groupId)}/invites/${segment(inviteId)}`,
+      ),
+    previewInvite: (token: string) =>
+      http.get<GroupInvitePreview>(`/groups/invites/${segment(token)}`),
+    acceptInvite: (token: string) =>
+      http.post<GroupInviteAcceptResult>(`/groups/invites/${segment(token)}/accept`),
     create: (body: {
       name: string;
       description?: string;
@@ -243,6 +372,31 @@ export function groupsApi(session: AuthSession) {
     taskTrace: (groupId: string, taskId: string) =>
       http.get<GroupTaskTraceDetail>(`/groups/${segment(groupId)}/tasks/${segment(taskId)}/trace`),
     stopTasks: (groupId: string) => http.post<GroupTaskItem[]>(`/groups/${segment(groupId)}/tasks/stop`),
+    sessions: (groupId: string, agentId?: string, signal?: AbortSignal) =>
+      http.get<ManagedSessionItem[]>(
+        `/groups/${segment(groupId)}/sessions`,
+        agentId ? { agent_id: agentId } : undefined,
+        signal,
+      ),
+    createManagedSession: (
+      groupId: string,
+      agentId: string,
+      body: {
+        title: string;
+        initial_instruction?: string;
+        model_id?: string;
+        max_runs?: number;
+        notify_group_on_milestone?: boolean;
+        idempotency_key?: string;
+      },
+    ) => http.post<ManagedSessionItem>(`/groups/${segment(groupId)}/agents/${segment(agentId)}/sessions`, body),
+    instructManagedSession: (
+      groupId: string,
+      conversationId: string,
+      body: { instruction: string; mode?: "auto" | "steer" | "follow_up"; idempotency_key?: string },
+    ) => http.post<Record<string, unknown>>(`/groups/${segment(groupId)}/sessions/${segment(conversationId)}/instruct`, body),
+    controlManagedSession: (groupId: string, conversationId: string, action: "pause" | "resume" | "cancel") =>
+      http.post<Record<string, unknown>>(`/groups/${segment(groupId)}/sessions/${segment(conversationId)}/control`, { action }),
     reactMessage: (
       groupId: string,
       nodeId: string,

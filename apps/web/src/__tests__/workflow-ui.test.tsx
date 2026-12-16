@@ -481,6 +481,144 @@ describe("Workflow detail workspace", () => {
     const ultrawide = computeAdaptiveNodeFocusViewport(node, 2560, 1440, { left: 0, right: 0 });
     expect(ultrawide.zoom).toBe(ADAPTIVE_FOCUS_MAX_ZOOM);
   });
+
+  it("classifies workflow edges into main trunk, secondary branch, fallback, and loop-back roles", async () => {
+    const { buildWorkflowGraph, computeEdgePathRoles } = await import("@/features/workflows/workflowGraph");
+    const dsl = {
+      schema_version: "1.0",
+      name: "trunk-classification",
+      nodes: [
+        { id: "inp", type: "input" as const, title: "输入" },
+        { id: "parse", type: "file_parse" as const, title: "解析" },
+        {
+          id: "gate",
+          type: "condition" as const,
+          title: "规则校验",
+          cases: [
+            { id: "case_ok", label: "校验通过", expression: "nodes.parse.valid == true" },
+            { id: "case_fix", label: "需要修复", expression: "nodes.parse.valid == false" },
+          ],
+        },
+        { id: "compile", type: "code" as const, title: "编译 HTML" },
+        { id: "fix", type: "llm" as const, title: "定向修复" },
+        { id: "out", type: "output" as const, title: "输出" },
+      ],
+      edges: [
+        { source: "inp", target: "parse" }, // 0: trunk
+        { source: "parse", target: "gate" }, // 1: trunk
+        { source: "gate", target: "compile", condition_label: "case_ok" }, // 2: trunk
+        { source: "compile", target: "out" }, // 3: trunk
+        { source: "gate", target: "fix", condition_label: "case_fix" }, // 4: fallback
+        { source: "fix", target: "gate", edge_kind: "loop_back" as const, max_iterations: 3 }, // 5: loop_back
+      ],
+    };
+    const graph = buildWorkflowGraph(dsl);
+    const roles = computeEdgePathRoles(dsl, graph);
+    expect(roles.get(0)).toBe("trunk");
+    expect(roles.get(1)).toBe("trunk");
+    expect(roles.get(2)).toBe("trunk");
+    expect(roles.get(3)).toBe("trunk");
+    expect(roles.get(4)).toBe("fallback");
+    expect(roles.get(5)).toBe("loop_back");
+  });
+
+  it("places version switcher left of publish, supports inline version renaming, and switches snapshots", async () => {
+    const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
+    const { ModalHostProvider } = await import("@/components/modal/ModalHost");
+    const { ThemeProvider } = await import("@/lib/theme");
+
+    let currentVersions = [
+      {
+        version_id: "wfv_2",
+        workflow_id: SAMPLE_WORKFLOW.workflow_id,
+        version_num: 2,
+        name: "",
+        dsl: SAMPLE_WORKFLOW.draft_dsl,
+        dsl_hash: "h2",
+        created_by: "u1",
+        created_at: "2026-12-16T04:00:00Z",
+      },
+      {
+        version_id: "wfv_1",
+        workflow_id: SAMPLE_WORKFLOW.workflow_id,
+        version_num: 1,
+        name: "初始基线",
+        dsl: SAMPLE_WORKFLOW.draft_dsl,
+        dsl_hash: "h1",
+        created_by: "u1",
+        created_at: "2026-12-15T04:00:00Z",
+      },
+    ];
+    let renamePayload: { name?: string } | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c", branch_id: "b" });
+      if (url.includes("/versions/wfv_2") && method === "PATCH") {
+        renamePayload = JSON.parse(String(init?.body ?? "{}"));
+        currentVersions = currentVersions.map((v) =>
+          v.version_id === "wfv_2" ? { ...v, name: renamePayload?.name ?? "" } : v,
+        );
+        return Response.json(currentVersions[0]);
+      }
+      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) {
+        return Response.json({
+          ...SAMPLE_WORKFLOW,
+          latest_version_num: 2,
+          published_version_id: "wfv_2",
+          versions: currentVersions,
+        });
+      }
+      return Response.json([]);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <ModalHostProvider>
+            <WorkflowDetailView
+              session={SESSION}
+              workflowId={SAMPLE_WORKFLOW.workflow_id}
+              isPinned={false}
+              onTogglePin={vi.fn()}
+              onBackToList={vi.fn()}
+              onSelectCitation={vi.fn()}
+            />
+          </ModalHostProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    const switcher = await screen.findByTestId("workflow-version-switcher");
+    const publishBtn = screen.getByRole("button", { name: "发布" });
+    // Version switcher sits immediately before (to the left of) Publish inside header
+    expect(switcher.compareDocumentPosition(publishBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByTestId("workflow-detail-status-badge")).toHaveTextContent("已发布");
+    expect(screen.getByTestId("workflow-detail-version-badge")).toHaveTextContent("v2");
+
+    // Open dropdown, rename v2 inline, verify PATCH and updated label
+    fireEvent.click(switcher);
+    const menu = await screen.findByTestId("workflow-version-menu");
+    expect(menu).toHaveTextContent("当前草稿");
+    expect(menu).toHaveTextContent("初始基线");
+
+    fireEvent.click(screen.getByTestId("rename-version-btn-wfv_2"));
+    const input = await screen.findByTestId("version-name-input-wfv_2");
+    fireEvent.change(input, { target: { value: "生产稳定版" } });
+    fireEvent.click(screen.getByTestId("save-version-name-wfv_2"));
+
+    await waitFor(() => expect(renamePayload).toEqual({ name: "生产稳定版" }));
+    await waitFor(() => expect(screen.getByTestId("workflow-version-menu")).toHaveTextContent("生产稳定版"));
+
+    // Select v1 snapshot -> shows read-only preview banner -> return to draft
+    fireEvent.click(screen.getByText("初始基线"));
+    await screen.findByTestId("workflow-version-preview-banner");
+    expect(screen.getByTestId("workflow-version-switcher")).toHaveTextContent("v1 · 初始基线");
+    fireEvent.click(screen.getByTestId("workflow-back-to-draft-btn"));
+    expect(screen.queryByTestId("workflow-version-preview-banner")).toBeNull();
+  });
 });
 
 it("does not reuse the previous principal's card, history, or schedules in the same tenant", async () => {

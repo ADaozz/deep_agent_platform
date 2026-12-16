@@ -249,7 +249,7 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
 
     // Node card uses unified neutral theme card surface and displays an alert icon badge
     const llmCard = await screen.findByTestId("wf-node-llm1");
-    expect(llmCard.className).toContain("bg-card");
+    expect(llmCard.className).toContain("bg-[var(--wf-node-bg)]");
     expect(screen.getByTestId("wf-node-issue-llm1")).toBeInTheDocument();
     // Raw English backend message must never be dumped in the UI
     expect(screen.queryByText(/LLM node requires non-empty instruction/)).toBeNull();

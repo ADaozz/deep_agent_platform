@@ -48,7 +48,7 @@ it("recovers from a failed attachment when the file changes", async () => {
   expect(screen.getByTestId("image-loading-other")).toBeInTheDocument();
 });
 
-it("renders image thumbnail + lightbox preview and document preview callback in LibraryFileRow", async () => {
+it("renders image thumbnail and unified preview + action menu in LibraryFileRow", async () => {
   vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Blob(["png"]), { status: 200 }));
   const create = vi.fn(() => "blob:lib-img");
   const release = vi.fn();
@@ -84,16 +84,17 @@ it("renders image thumbnail + lightbox preview and document preview callback in 
       </>,
     );
     expect(await screen.findByTestId("library-file-thumb-fil_img")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "预览 chart.png" }));
-    expect(screen.getByTestId("library-image-lightbox-fil_img")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "关闭图片预览" }));
+    fireEvent.click(screen.getByTestId("library-file-row-fil_img"));
+    expect(onPreviewDoc).toHaveBeenCalledWith(imgFile);
 
-    fireEvent.click(screen.getByText("spec.pdf"));
+    fireEvent.click(screen.getByTestId("library-file-row-fil_pdf"));
     expect(onPreviewDoc).toHaveBeenCalledWith(pdfFile);
 
-    fireEvent.click(screen.getByRole("button", { name: "删除 spec.pdf" }));
+    const moreButtons = screen.getAllByRole("button", { name: "更多文件操作" });
+    fireEvent.click(moreButtons[1]!);
+    fireEvent.click(screen.getByRole("menuitem", { name: /删除/ }));
     expect(onDelete).toHaveBeenCalledWith(pdfFile);
-    expect(onPreviewDoc).toHaveBeenCalledTimes(1);
+    expect(onPreviewDoc).toHaveBeenCalledTimes(2);
     unmount();
   } finally {
     Reflect.deleteProperty(URL, "createObjectURL");

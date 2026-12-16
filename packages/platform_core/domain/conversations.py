@@ -6,10 +6,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from packages.contracts.runtime import MemoryPolicy, PlatformRunStatus
 from packages.platform_core.domain.identity import ResourceConflictError
+
+ManagerKind = Literal["user", "group_agent"]
+ControlOwner = Literal["user", "agent"]
+SessionStatus = Literal["idle", "running", "waiting", "paused", "completed", "cancelled", "failed"]
+TriggerSource = Literal["user", "group_message", "group_agent", "schedule", "workflow"]
 
 
 class RunConflictError(ResourceConflictError):
@@ -54,6 +59,16 @@ class Conversation:
     project_id: str | None = None
     memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
     status: str = "active"
+    manager_kind: ManagerKind = "user"
+    manager_group_id: str | None = None
+    manager_agent_id: str | None = None
+    control_owner: ControlOwner = "user"
+    control_principal_id: str | None = None
+    trigger_source: TriggerSource = "user"
+    execution_policy: Mapping[str, Any] = field(default_factory=dict)
+    session_status: SessionStatus = "idle"
+    last_summary: str = ""
+    control_version: int = 1
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 

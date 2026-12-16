@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpRight,
   Ban,
   Bot,
   Check,
@@ -15,10 +16,12 @@ import {
   HelpCircle,
   ListFilter,
   Loader2,
+  PauseCircle,
   ShieldAlert,
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
+import { useDismiss } from "@/components/ui/useDismiss";
 import { type AgentAvatarTone, getAgentAvatarTone } from "@/features/groups/agentAvatar";
 import { ReplyActionIcon } from "@/features/groups/GroupReplyQuote";
 import {
@@ -28,6 +31,8 @@ import {
   type GroupTaskItem,
   type GroupTaskStatus,
   type GroupTaskTraceDetail,
+  type ManagedSessionItem,
+  type ManagedSessionStatus,
   groupsApi,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -38,6 +43,11 @@ const STATUS_META: Record<
   GroupTaskStatus,
   { label: string; textClass: string; icon: React.ComponentType<{ className?: string }> }
 > = {
+  QUEUED: {
+    label: "排队中",
+    textClass: "text-sky-600 dark:text-sky-400",
+    icon: Loader2,
+  },
   RUNNING: {
     label: "执行中",
     textClass: "text-sky-600 dark:text-sky-400",
@@ -68,6 +78,19 @@ const STATUS_META: Record<
     textClass: "text-muted-foreground",
     icon: Ban,
   },
+};
+
+const SESSION_STATUS_META: Record<
+  ManagedSessionStatus,
+  { label: string; textClass: string; icon: React.ComponentType<{ className?: string }>; spin?: boolean }
+> = {
+  idle: { label: "待命", textClass: "text-muted-foreground", icon: Clock },
+  running: { label: "执行中", textClass: "text-sky-600 dark:text-sky-400", icon: Loader2, spin: true },
+  waiting: { label: "等待处理", textClass: "text-violet-600 dark:text-violet-400", icon: HelpCircle },
+  paused: { label: "已暂停", textClass: "text-amber-600 dark:text-amber-400", icon: PauseCircle },
+  completed: { label: "已完成", textClass: "text-emerald-600 dark:text-emerald-400", icon: CheckCircle2 },
+  cancelled: { label: "已取消", textClass: "text-muted-foreground", icon: Ban },
+  failed: { label: "失败", textClass: "text-rose-600 dark:text-rose-400", icon: AlertCircle },
 };
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
@@ -159,6 +182,7 @@ export interface GroupActivityPanelProps {
   session: AuthSession;
   groupId: string;
   tasks: GroupTaskItem[];
+  managedSessions?: ManagedSessionItem[];
   hasMore?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
@@ -168,12 +192,14 @@ export interface GroupActivityPanelProps {
   onJumpToMessage: (nodeId: string) => void;
   onReplyToMessage: (msg: GroupMessageItem) => void;
   onInspectRun?: (runId: string) => void;
+  onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
 }
 
 export function GroupActivityPanel({
   session,
   groupId,
   tasks,
+  managedSessions = [],
   hasMore = false,
   loadingMore = false,
   onLoadMore,
@@ -183,6 +209,7 @@ export function GroupActivityPanel({
   onJumpToMessage,
   onReplyToMessage,
   onInspectRun,
+  onOpenManagedSession,
 }: GroupActivityPanelProps) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedAgentKey, setSelectedAgentKey] = useState<string>("all");
@@ -192,6 +219,8 @@ export function GroupActivityPanel({
 
   const listScrollRef = useRef<HTMLDivElement>(null);
   const savedScrollTopRef = useRef(0);
+
+  useDismiss(detailMoreOpen, "[data-activity-detail-menu]", () => setDetailMoreOpen(false));
 
   // Reset detail selection when switching groups.
   useEffect(() => {
@@ -327,6 +356,27 @@ export function GroupActivityPanel({
     return groups;
   }, [filtered]);
 
+  const filteredManagedSessions = useMemo(() => {
+    return managedSessions.filter((s) => {
+      if (selectedAgentKey !== "all" && (s.manager_agent_id || "__removed__") !== selectedAgentKey) {
+        return false;
+      }
+      if (selectedStatus !== "all") {
+        const statusMatch: Record<GroupTaskStatus, ManagedSessionStatus[]> = {
+          QUEUED: ["running"],
+          RUNNING: ["running"],
+          WAITING_APPROVAL: ["waiting"],
+          WAITING_INPUT: ["waiting"],
+          COMPLETED: ["completed", "idle"],
+          FAILED: ["failed"],
+          CANCELLED: ["cancelled"],
+        };
+        if (!statusMatch[selectedStatus]?.includes(s.session_status)) return false;
+      }
+      return true;
+    });
+  }, [managedSessions, selectedAgentKey, selectedStatus]);
+
   const hasActiveFilter = selectedAgentKey !== "all" || selectedStatus !== "all";
 
   const handleOpenDetail = (taskId: string) => {
@@ -422,7 +472,7 @@ export function GroupActivityPanel({
             <span>活动</span>
           </button>
 
-          <div className="relative flex items-center gap-1">
+          <div className="relative flex items-center gap-1" data-activity-detail-menu>
             {selectedActivity.targetMessage && (
               <button
                 type="button"
@@ -680,13 +730,77 @@ export function GroupActivityPanel({
 
       {/* Scrollable Activity List */}
       <div ref={listScrollRef} className="min-h-0 flex-1 overflow-y-auto pb-2">
-        {activeItems.length === 0 && historyGroups.length === 0 ? (
+        {filteredManagedSessions.length === 0 && activeItems.length === 0 && historyGroups.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12 text-center text-xs text-muted-foreground">
             <Clock className="mb-2 size-6 opacity-35" />
             <p>{hasActiveFilter ? "没有符合筛选条件的活动" : "暂无 Agent 执行活动"}</p>
           </div>
         ) : (
           <div>
+            {filteredManagedSessions.length > 0 && (
+              <section aria-label="角色托管会话" data-testid="group-activity-managed-sessions">
+                <div className="px-4 pt-2 pb-1 text-[11px] font-medium text-muted-foreground">
+                  托管会话（{filteredManagedSessions.length}）
+                </div>
+                <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                  {filteredManagedSessions.map((sess) => {
+                    const sm = SESSION_STATUS_META[sess.session_status] ?? SESSION_STATUS_META.idle;
+                    const SIcon = sm.icon;
+                    const tone = sess.manager_agent_id ? getAgentAvatarTone(sess.manager_agent_id, agentToneMap) : null;
+                    const timeStr = formatActivityTime(sess.updated_at || sess.created_at);
+                    return (
+                      <button
+                        key={sess.conversation_id}
+                        type="button"
+                        data-testid={`group-managed-session-${sess.conversation_id}`}
+                        onClick={() => onOpenManagedSession?.(sess.conversation_id, sess.branch_id)}
+                        className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-black/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 dark:hover:bg-white/[0.05]"
+                      >
+                        <span
+                          className={cn(
+                            "mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl",
+                            tone
+                              ? tone.avatarClass
+                              : "bg-neutral-200/80 text-neutral-500 dark:bg-neutral-700/70 dark:text-neutral-300",
+                          )}
+                        >
+                          <Bot className="size-4" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[13px] font-medium text-foreground">{sess.title}</span>
+                            <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] tabular-nums text-muted-foreground/70">
+                              {timeStr}
+                              <ArrowUpRight className="size-3 opacity-60" />
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span className="truncate">{sess.agent_name}</span>
+                            <span className="opacity-40">·</span>
+                            <span className={cn("inline-flex shrink-0 items-center gap-1 font-medium", sm.textClass)}>
+                              <SIcon className={cn("size-3", sm.spin && "animate-spin")} />
+                              {sm.label}
+                            </span>
+                            {sess.control_owner === "user" && (
+                              <>
+                                <span className="opacity-40">·</span>
+                                <span className="font-medium text-foreground/80">已接管</span>
+                              </>
+                            )}
+                          </div>
+                          {sess.last_summary && (
+                            <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground/90">
+                              {sess.last_summary}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {activeItems.length > 0 && (
               <section aria-label="正在执行">
                 <div className="px-4 pt-2 pb-1 text-[11px] font-medium text-muted-foreground">

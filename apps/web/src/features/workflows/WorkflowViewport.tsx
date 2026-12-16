@@ -336,7 +336,11 @@ export function WorkflowOverview({
           const source = byId.get(edge.source);
           const target = byId.get(edge.target);
           if (!source || !target) return null;
-          const isLoopBack = (edge.data as { edgeKind?: string } | undefined)?.edgeKind === "loop_back";
+          const edgeMeta = edge.data as { edgeKind?: string; pathRole?: string } | undefined;
+          const isLoopBack = edgeMeta?.edgeKind === "loop_back";
+          const pathRole = edgeMeta?.pathRole ?? (isLoopBack ? "loop_back" : "trunk");
+          const isTrunk = pathRole === "trunk";
+          const isFallback = pathRole === "fallback";
           const sw = source.measured?.width ?? 264;
           const sh = source.measured?.height ?? 108;
           const th = target.measured?.height ?? 108;
@@ -357,11 +361,18 @@ export function WorkflowOverview({
               key={edge.id}
               d={path}
               fill="none"
-              stroke={isLoopBack ? "#8b5cf6" : "currentColor"}
-              strokeWidth={4}
+              vectorEffect="non-scaling-stroke"
+              stroke={
+                isLoopBack
+                  ? "#8b5cf6"
+                  : isTrunk
+                    ? "var(--wf-edge-trunk)"
+                    : "var(--wf-edge-branch)"
+              }
+              strokeWidth={isTrunk ? 2.2 : isLoopBack ? 1.7 : 1.5}
               strokeLinecap="round"
-              strokeDasharray={isLoopBack ? "14 10" : undefined}
-              className={isLoopBack ? "opacity-75" : "text-muted-foreground/55"}
+              strokeDasharray={isLoopBack ? "4 3" : isFallback ? "3 2.5" : undefined}
+              opacity={isTrunk ? 0.96 : isLoopBack ? 0.92 : 0.85}
             />
           );
         })}

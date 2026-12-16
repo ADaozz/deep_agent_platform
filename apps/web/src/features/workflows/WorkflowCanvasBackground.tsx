@@ -19,9 +19,10 @@ export const WorkflowCanvasBackground = memo(function WorkflowCanvasBackground({
   const rawId = useId();
   const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
   const zoom = useStore((state) => Math.round((state.transform[2] || 1) * 20) / 20);
-  // Keep rendered dot radius >= 0.65px and step grid spacing cleanly on wide zoom-out so dots stay discrete
+  // Soften dot matrix cleanly in overview/far-view so background never competes with nodes or edges.
   const effectiveGap = zoom < 0.45 ? 24 : 12;
-  const effectiveSize = zoom < 1 ? Math.min(3.2, 1.3 / Math.max(zoom, 0.4)) : 1.3;
+  const effectiveSize = zoom < 1 ? Math.min(2.6, 1.15 / Math.max(zoom, 0.45)) : 1.15;
+  const baseOpacity = zoom < 0.45 ? 0.35 : zoom < 0.62 ? 0.55 : 1;
   const rafRef = useRef<number | null>(null);
   const pendingRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
 
@@ -121,7 +122,7 @@ export const WorkflowCanvasBackground = memo(function WorkflowCanvasBackground({
         bgColor="transparent"
         color="var(--wf-canvas-dot-base)"
         className="workflow-grid-base"
-        style={{ pointerEvents: "none" }}
+        style={{ pointerEvents: "none", opacity: baseOpacity }}
       />
       <Background
         id={`${safeId}-highlight`}

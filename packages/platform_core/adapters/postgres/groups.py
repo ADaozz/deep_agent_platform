@@ -14,8 +14,11 @@ from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.adapters.postgres.records import record
 from packages.platform_core.domain.conversations import MessageNode, RunConflictError
 from packages.platform_core.domain.groups import (
+    CustomRoleRecord,
+    CustomTeamRecord,
     GroupActivity,
     GroupAgentRecord,
+    GroupInviteRecord,
     GroupMemberRecord,
     GroupMessageMeta,
     GroupMessageReaction,
@@ -59,7 +62,11 @@ def _to_agent(row: Any) -> GroupAgentRecord:
 
 
 def _to_task(row: Any) -> GroupTaskRecord:
-    return record(GroupTaskRecord, row)
+    return record(
+        GroupTaskRecord,
+        row,
+        payload=dict(row.get("payload") or {}),
+    )
 
 
 def _to_meta(row: Any) -> GroupMessageMeta:
@@ -72,6 +79,35 @@ def _to_meta(row: Any) -> GroupMessageMeta:
 
 def _to_reaction(row: Any) -> GroupMessageReaction:
     return record(GroupMessageReaction, row)
+
+
+def _to_custom_role(row: Any) -> CustomRoleRecord:
+    return record(
+        CustomRoleRecord,
+        row,
+        role_description=row["role_description"] or "",
+        model_id=row["model_id"] or "default",
+    )
+
+
+def _to_custom_team(row: Any) -> CustomTeamRecord:
+    raw_members = row["member_roles"]
+    return record(
+        CustomTeamRecord,
+        row,
+        goal=row["goal"] or "",
+        member_roles=list(raw_members) if isinstance(raw_members, list) else [],
+        default_role_id=row["default_role_id"] or "",
+    )
+
+
+def _to_invite(row: Any) -> GroupInviteRecord:
+    return record(
+        GroupInviteRecord,
+        row,
+        use_count=int(row["use_count"] or 0),
+        max_uses=int(row["max_uses"]) if row["max_uses"] is not None else None,
+    )
 
 
 def _lock_tasks(conn: Any, ctx: TenantContext, group_id: str) -> None:
@@ -181,11 +217,23 @@ class PostgresGroupRepository(PostgresRepository):
                     WHERE a.tenant_id=g.tenant_id AND a.group_id=g.group_id AND a.enabled
                 ) agents
                 CROSS JOIN LATERAL (
-                    SELECT count(*) AS running_agent_count,
-                           count(*) FILTER (WHERE status IN ('WAITING_APPROVAL','WAITING_INPUT'))
-                               AS waiting_action_count
-                    FROM collab.group_tasks t WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
-                      AND status IN ('RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                    SELECT
+                        (SELECT count(*) FROM collab.group_tasks t
+                         WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
+                           AND t.status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT'))
+                        + (SELECT count(*) FROM conversation.conversations mc
+                           WHERE mc.tenant_id=g.tenant_id AND mc.manager_kind='group_agent'
+                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted'
+                             AND mc.session_status IN ('running','waiting'))
+                            AS running_agent_count,
+                        (SELECT count(*) FROM collab.group_tasks t
+                         WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
+                           AND t.status IN ('WAITING_APPROVAL','WAITING_INPUT'))
+                        + (SELECT count(*) FROM conversation.conversations mc
+                           WHERE mc.tenant_id=g.tenant_id AND mc.manager_kind='group_agent'
+                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted'
+                             AND mc.session_status = 'waiting')
+                            AS waiting_action_count
                 ) tasks
                 LEFT JOIN LATERAL (
                     SELECT updated_at,status FROM collab.group_tasks t
@@ -470,11 +518,25 @@ class PostgresGroupRepository(PostgresRepository):
             return res.rowcount > 0
 
     def create_task(self, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord:
-        params = {**vars(task), "tenant_id": ctx.tenant_id}
+        params = {
+            **vars(task),
+            "tenant_id": ctx.tenant_id,
+            "payload_json": json.dumps(dict(task.payload or {}), ensure_ascii=False),
+        }
         with self._db.tenant_transaction(ctx) as conn:
             # A member can start a task without the group UPDATE privilege required by FOR UPDATE.
             # Read after the lock in a new READ COMMITTED statement so waiters see prior reservations.
             _lock_tasks(conn, ctx, task.group_id)
+            if task.idempotency_key:
+                existing = conn.execute(
+                    text(
+                        "SELECT * FROM collab.group_tasks "
+                        "WHERE group_id = :group_id AND idempotency_key = :idem"
+                    ),
+                    {"group_id": task.group_id, "idem": task.idempotency_key},
+                ).mappings().first()
+                if existing is not None:
+                    return _to_task(existing)
             limit = conn.execute(text("""
                 SELECT g.max_concurrency FROM collab.groups g
                 JOIN collab.group_members m ON m.group_id=g.group_id AND m.principal_id=:principal
@@ -527,7 +589,7 @@ class PostgresGroupRepository(PostgresRepository):
                     JOIN ancestors a ON t.task_id=a.parent_task_id WHERE t.group_id=:group_id
                 )
                 SELECT count(*) FROM collab.group_tasks t WHERE group_id=:group_id
-                  AND status IN ('RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                  AND status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT')
                   AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.task_id=t.task_id)
             """), params).scalar_one()
             if active >= limit:
@@ -536,14 +598,53 @@ class PostgresGroupRepository(PostgresRepository):
                 INSERT INTO collab.group_tasks (
                     task_id, tenant_id, group_id, trigger_message_id, initiator_principal_id,
                     owner_agent_id, parent_task_id, status, round_count, delegation_depth,
-                    max_rounds, max_depth, run_id, error_message
+                    max_rounds, max_depth, run_id, managed_conversation_id, managed_branch_id,
+                    idempotency_key, payload, fencing_token, error_message
                 ) VALUES (
                     :task_id, :tenant_id, :group_id, :trigger_message_id, :initiator_principal_id,
                     :owner_agent_id, :parent_task_id, :status, :round_count, :delegation_depth,
-                    :max_rounds, :max_depth, :run_id, :error_message
+                    :max_rounds, :max_depth, :run_id, :managed_conversation_id, :managed_branch_id,
+                    :idempotency_key, CAST(:payload_json AS jsonb), :fencing_token, :error_message
                 ) RETURNING *
             """), params).mappings().one()
             return _to_task(row)
+
+    def claim_queued_task(
+        self, ctx: TenantContext, task_id: str, *, expected_fencing_token: int | None = None,
+    ) -> GroupTaskRecord | None:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    UPDATE collab.group_tasks
+                    SET status = 'RUNNING',
+                        fencing_token = fencing_token + 1,
+                        updated_at = NOW()
+                    WHERE task_id = :tid
+                      AND status = 'QUEUED'
+                      AND (CAST(:ftok AS integer) IS NULL OR fencing_token = :ftok)
+                    RETURNING *
+                    """
+                ),
+                {"tid": task_id, "ftok": expected_fencing_token},
+            ).mappings().first()
+            return _to_task(row) if row is not None else None
+
+    def list_orphaned_queued_tasks(self, ctx: TenantContext, *, stale_after_seconds: int = 20) -> list[GroupTaskRecord]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT * FROM collab.group_tasks
+                    WHERE status = 'QUEUED'
+                      AND updated_at <= NOW() - make_interval(secs => :stale)
+                    ORDER BY updated_at ASC
+                    LIMIT 20
+                    """
+                ),
+                {"stale": max(5, int(stale_after_seconds))},
+            ).mappings().all()
+            return [_to_task(r) for r in rows]
 
     def task_active(self, ctx: TenantContext, task_id: str) -> bool:
         return bool(self._db.scalar(ctx, """
@@ -552,7 +653,7 @@ class PostgresGroupRepository(PostgresRepository):
                 JOIN collab.groups g ON g.group_id=t.group_id AND NOT g.archived
                 JOIN collab.group_agents a ON a.agent_id=t.owner_agent_id AND a.group_id=t.group_id AND a.enabled
                 JOIN collab.group_members m ON m.group_id=t.group_id AND m.principal_id=:principal
-                WHERE t.task_id=:tid AND t.status='RUNNING'
+                WHERE t.task_id=:tid AND t.status IN ('QUEUED', 'RUNNING')
             )
         """, principal=ctx.principal_id, tid=task_id))
 
@@ -564,6 +665,8 @@ class PostgresGroupRepository(PostgresRepository):
         status: GroupTaskStatus | None = None,
         round_count: int | None = None,
         run_id: str | None = None,
+        managed_conversation_id: str | None = None,
+        managed_branch_id: str | None = None,
         error_message: str | None = None,
         if_not_cancelled: bool = False,
     ) -> GroupTaskRecord:
@@ -578,12 +681,18 @@ class PostgresGroupRepository(PostgresRepository):
         if run_id is not None:
             sets.append("run_id = :rid")
             params["rid"] = run_id
+        if managed_conversation_id is not None:
+            sets.append("managed_conversation_id = :mcid")
+            params["mcid"] = managed_conversation_id
+        if managed_branch_id is not None:
+            sets.append("managed_branch_id = :mbid")
+            params["mbid"] = managed_branch_id
         if error_message is not None:
             sets.append("error_message = :err")
             params["err"] = error_message
         where_clause = "WHERE task_id = :tkid"
         if if_not_cancelled:
-            where_clause += " AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
+            where_clause += " AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
                 text(f"UPDATE collab.group_tasks SET {', '.join(sets)} {where_clause} RETURNING *"),
@@ -658,7 +767,7 @@ class PostgresGroupRepository(PostgresRepository):
                 conn.execute(
                     text(
                         "SELECT * FROM collab.group_tasks "
-                        "WHERE group_id = :gid AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "WHERE group_id = :gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
                         "ORDER BY updated_at DESC"
                     ),
                     {"gid": group_id},
@@ -672,7 +781,7 @@ class PostgresGroupRepository(PostgresRepository):
                 conn.execute(
                     text(
                         "SELECT * FROM collab.group_tasks "
-                        "WHERE group_id = :gid AND status NOT IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "WHERE group_id = :gid AND status NOT IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
                         "ORDER BY updated_at DESC, created_at DESC LIMIT :lim OFFSET :off"
                     ),
                     {"gid": group_id, "lim": safe_limit + 1, "off": safe_offset},
@@ -688,7 +797,7 @@ class PostgresGroupRepository(PostgresRepository):
         with self._db.tenant_transaction(ctx) as conn:
             val = conn.execute(
                 text(
-                    "SELECT COUNT(*) FROM collab.group_tasks WHERE group_id = :gid AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
+                    "SELECT COUNT(*) FROM collab.group_tasks WHERE group_id = :gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
                 ),
                 {"gid": group_id},
             ).scalar_one()
@@ -700,13 +809,13 @@ class PostgresGroupRepository(PostgresRepository):
             rows = conn.execute(text("""
                 WITH stopped AS (
                     UPDATE collab.group_tasks SET status='CANCELLED', updated_at=NOW()
-                    WHERE group_id=:gid AND status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
+                    WHERE group_id=:gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
                     RETURNING *
                 ), cancelled_runs AS (
                     UPDATE runtime.runs r SET status='CANCELLED', completed_at=NOW(), updated_at=NOW(), pending_interaction=NULL
                     FROM stopped s JOIN collab.groups g ON g.group_id=s.group_id
                     WHERE r.run_id=s.run_id AND r.conversation_id=g.conversation_id AND r.completed_at IS NULL
-                      AND r.status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
+                      AND r.status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
                 )
                 SELECT * FROM stopped ORDER BY created_at DESC
             """), {"gid": group_id}).mappings().all()
@@ -830,3 +939,336 @@ class PostgresGroupRepository(PostgresRepository):
                 item = _to_reaction(r)
                 grouped.setdefault(item.node_id, []).append(item)
             return grouped
+
+    def delete_group(self, ctx: TenantContext, group_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text("SELECT conversation_id FROM collab.groups WHERE group_id = :gid FOR UPDATE"),
+                {"gid": group_id},
+            ).mappings().first()
+            if row is None:
+                return False
+            conv_id = row["conversation_id"]
+            if conv_id:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE conversation.conversations
+                        SET status = 'deleted', updated_at = now()
+                        WHERE conversation_id = :cid
+                        """
+                    ),
+                    {"cid": conv_id},
+                )
+            res = conn.execute(
+                text("DELETE FROM collab.groups WHERE group_id = :gid"),
+                {"gid": group_id},
+            )
+            return res.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # User Self-Built Custom Roles & Custom Teams
+    # ------------------------------------------------------------------
+
+    def create_custom_role(self, ctx: TenantContext, role: CustomRoleRecord) -> CustomRoleRecord:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    INSERT INTO collab.custom_roles (
+                        role_id, tenant_id, owner_principal_id, name, role_description, model_id
+                    ) VALUES (:rid, :tid, :owner, :name, :desc, :mid)
+                    RETURNING *
+                    """
+                ),
+                {
+                    "rid": role.role_id,
+                    "tid": ctx.tenant_id,
+                    "owner": ctx.principal_id,
+                    "name": role.name,
+                    "desc": role.role_description,
+                    "mid": role.model_id,
+                },
+            ).mappings().one()
+            return _to_custom_role(row)
+
+    def list_custom_roles(self, ctx: TenantContext) -> list[CustomRoleRecord]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT * FROM collab.custom_roles
+                    WHERE owner_principal_id = :owner
+                    ORDER BY updated_at DESC, created_at DESC
+                    """
+                ),
+                {"owner": ctx.principal_id},
+            ).mappings().all()
+            return [_to_custom_role(r) for r in rows]
+
+    def get_custom_role(self, ctx: TenantContext, role_id: str) -> CustomRoleRecord | None:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text("SELECT * FROM collab.custom_roles WHERE role_id = :rid"),
+                {"rid": role_id},
+            ).mappings().first()
+            return _to_custom_role(row) if row else None
+
+    def update_custom_role(
+        self,
+        ctx: TenantContext,
+        role_id: str,
+        *,
+        name: str | None = None,
+        role_description: str | None = None,
+        model_id: str | None = None,
+    ) -> CustomRoleRecord:
+        sets = ["updated_at = NOW()"]
+        params: dict[str, Any] = {"rid": role_id}
+        if name is not None:
+            sets.append("name = :name")
+            params["name"] = name
+        if role_description is not None:
+            sets.append("role_description = :desc")
+            params["desc"] = role_description
+        if model_id is not None:
+            sets.append("model_id = :mid")
+            params["mid"] = model_id
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(f"UPDATE collab.custom_roles SET {', '.join(sets)} WHERE role_id = :rid RETURNING *"),
+                params,
+            ).mappings().first()
+            if row is None:
+                raise ResourceNotFoundError(f"Custom role '{role_id}' not found")
+            return _to_custom_role(row)
+
+    def delete_custom_role(self, ctx: TenantContext, role_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text("DELETE FROM collab.custom_roles WHERE role_id = :rid"),
+                {"rid": role_id},
+            )
+            return res.rowcount > 0
+
+    def create_custom_team(self, ctx: TenantContext, team: CustomTeamRecord) -> CustomTeamRecord:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    INSERT INTO collab.custom_teams (
+                        team_id, tenant_id, owner_principal_id, name, goal, member_roles, default_role_id
+                    ) VALUES (:tid_team, :tid, :owner, :name, :goal, CAST(:members AS jsonb), :drid)
+                    RETURNING *
+                    """
+                ),
+                {
+                    "tid_team": team.team_id,
+                    "tid": ctx.tenant_id,
+                    "owner": ctx.principal_id,
+                    "name": team.name,
+                    "goal": team.goal,
+                    "members": json.dumps(team.member_roles, ensure_ascii=False),
+                    "drid": team.default_role_id,
+                },
+            ).mappings().one()
+            return _to_custom_team(row)
+
+    def list_custom_teams(self, ctx: TenantContext) -> list[CustomTeamRecord]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT * FROM collab.custom_teams
+                    WHERE owner_principal_id = :owner
+                    ORDER BY updated_at DESC, created_at DESC
+                    """
+                ),
+                {"owner": ctx.principal_id},
+            ).mappings().all()
+            return [_to_custom_team(r) for r in rows]
+
+    def get_custom_team(self, ctx: TenantContext, team_id: str) -> CustomTeamRecord | None:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text("SELECT * FROM collab.custom_teams WHERE team_id = :tid_team"),
+                {"tid_team": team_id},
+            ).mappings().first()
+            return _to_custom_team(row) if row else None
+
+    def update_custom_team(
+        self,
+        ctx: TenantContext,
+        team_id: str,
+        *,
+        name: str | None = None,
+        goal: str | None = None,
+        member_roles: list[dict[str, Any]] | None = None,
+        default_role_id: str | None = None,
+    ) -> CustomTeamRecord:
+        sets = ["updated_at = NOW()"]
+        params: dict[str, Any] = {"tid_team": team_id}
+        if name is not None:
+            sets.append("name = :name")
+            params["name"] = name
+        if goal is not None:
+            sets.append("goal = :goal")
+            params["goal"] = goal
+        if member_roles is not None:
+            sets.append("member_roles = CAST(:members AS jsonb)")
+            params["members"] = json.dumps(member_roles, ensure_ascii=False)
+        if default_role_id is not None:
+            sets.append("default_role_id = :drid")
+            params["drid"] = default_role_id
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(f"UPDATE collab.custom_teams SET {', '.join(sets)} WHERE team_id = :tid_team RETURNING *"),
+                params,
+            ).mappings().first()
+            if row is None:
+                raise ResourceNotFoundError(f"Custom team '{team_id}' not found")
+            return _to_custom_team(row)
+
+    def delete_custom_team(self, ctx: TenantContext, team_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text("DELETE FROM collab.custom_teams WHERE team_id = :tid_team"),
+                {"tid_team": team_id},
+            )
+            return res.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Shareable Group Invite Links
+    # ------------------------------------------------------------------
+
+    def create_invite(self, ctx: TenantContext, invite: GroupInviteRecord) -> GroupInviteRecord:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    INSERT INTO collab.group_invites (
+                        invite_id, tenant_id, group_id, token, created_by, expires_at, max_uses
+                    ) VALUES (:iid, :tid, :gid, :tok, :cb, :exp, :maxu)
+                    RETURNING *
+                    """
+                ),
+                {
+                    "iid": invite.invite_id,
+                    "tid": ctx.tenant_id,
+                    "gid": invite.group_id,
+                    "tok": invite.token,
+                    "cb": ctx.principal_id,
+                    "exp": invite.expires_at,
+                    "maxu": invite.max_uses,
+                },
+            ).mappings().one()
+            return _to_invite(row)
+
+    def list_invites(self, ctx: TenantContext, group_id: str) -> list[GroupInviteRecord]:
+        with self._db.tenant_transaction(ctx) as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT * FROM collab.group_invites
+                    WHERE group_id = :gid AND revoked_at IS NULL
+                    ORDER BY created_at DESC
+                    """
+                ),
+                {"gid": group_id},
+            ).mappings().all()
+            return [_to_invite(r) for r in rows]
+
+    def revoke_invite(self, ctx: TenantContext, group_id: str, invite_id: str) -> bool:
+        with self._db.tenant_transaction(ctx) as conn:
+            res = conn.execute(
+                text(
+                    """
+                    UPDATE collab.group_invites
+                    SET revoked_at = NOW()
+                    WHERE group_id = :gid AND invite_id = :iid AND revoked_at IS NULL
+                    """
+                ),
+                {"gid": group_id, "iid": invite_id},
+            )
+            return res.rowcount > 0
+
+    def lookup_invite_by_token(self, token: str) -> dict[str, Any] | None:
+        clean = (token or "").strip()
+        if not clean:
+            return None
+        with self._db.unscoped_transaction() as conn:
+            conn.execute(text("SELECT set_config('app.invite_lookup', 'on', true)"))
+            inv_row = conn.execute(
+                text("SELECT * FROM collab.group_invites WHERE token = :tok"),
+                {"tok": clean},
+            ).mappings().first()
+            if inv_row is None:
+                return None
+            invite = _to_invite(inv_row)
+            conn.execute(text("SELECT set_config('app.tenant_id', :tid, true)"), {"tid": invite.tenant_id})
+            conn.execute(text("SELECT set_config('app.principal_id', :pid, true)"), {"pid": invite.created_by})
+            grp_row = conn.execute(
+                text("SELECT * FROM collab.groups WHERE group_id = :gid"),
+                {"gid": invite.group_id},
+            ).mappings().first()
+            if grp_row is None:
+                return None
+            group = _to_group(grp_row)
+            tenant_row = conn.execute(
+                text("SELECT tenant_id, name, slug, is_personal FROM identity.tenants WHERE tenant_id = :tid"),
+                {"tid": invite.tenant_id},
+            ).mappings().first()
+            inviter_row = conn.execute(
+                text("SELECT display_name, email FROM identity.users WHERE principal_id = :pid"),
+                {"pid": invite.created_by},
+            ).mappings().first()
+            inviter_mem = conn.execute(
+                text("SELECT role FROM identity.memberships WHERE tenant_id = :tid AND principal_id = :pid"),
+                {"tid": invite.tenant_id, "pid": invite.created_by},
+            ).mappings().first()
+            counts = conn.execute(
+                text(
+                    """
+                    SELECT
+                        (SELECT count(*) FROM collab.group_members WHERE group_id = :gid) AS member_count,
+                        (SELECT count(*) FROM collab.group_agents WHERE group_id = :gid AND enabled) AS agent_count
+                    """
+                ),
+                {"gid": invite.group_id},
+            ).mappings().one()
+            member_pids = [
+                str(r[0])
+                for r in conn.execute(
+                    text("SELECT principal_id FROM collab.group_members WHERE group_id = :gid"),
+                    {"gid": invite.group_id},
+                ).all()
+            ]
+            return {
+                "invite": invite,
+                "group": group,
+                "tenant_name": str(tenant_row["name"]) if tenant_row else "",
+                "is_personal_tenant": bool(tenant_row["is_personal"]) if tenant_row else False,
+                "inviter_name": str(inviter_row["display_name"] or inviter_row["email"]) if inviter_row else "",
+                "inviter_tenant_role": str(inviter_mem["role"]) if inviter_mem else "",
+                "member_count": int(counts["member_count"] or 0),
+                "agent_count": int(counts["agent_count"] or 0),
+                "member_principal_ids": member_pids,
+            }
+
+    def consume_invite(self, ctx: TenantContext, invite_id: str) -> GroupInviteRecord | None:
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(
+                text(
+                    """
+                    UPDATE collab.group_invites
+                    SET use_count = use_count + 1
+                    WHERE invite_id = :iid
+                      AND revoked_at IS NULL
+                      AND expires_at > NOW()
+                      AND (max_uses IS NULL OR use_count < max_uses)
+                    RETURNING *
+                    """
+                ),
+                {"iid": invite_id},
+            ).mappings().first()
+            return _to_invite(row) if row else None

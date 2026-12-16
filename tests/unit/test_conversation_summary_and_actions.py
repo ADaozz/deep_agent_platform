@@ -107,8 +107,11 @@ class _InMemoryConvRepo:
         limit: int = 50,
         include_archived: bool = False,
         include_internal: bool = False,
+        include_managed: bool = False,
     ) -> list[Conversation]:
         items = [c for c in self.convs.values() if c.status != "deleted"]
+        if not include_managed:
+            items = [c for c in items if c.manager_kind == "user"]
         if not include_archived:
             items = [c for c in items if c.status == "active"]
         return items[:limit]

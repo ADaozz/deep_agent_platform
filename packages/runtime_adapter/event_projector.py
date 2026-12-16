@@ -103,6 +103,12 @@ _GROUP_COLLAB_TOOLS = frozenset(
         "list_group_agents",
         "delegate_to_group_agent",
         "post_proactive_group_update",
+        "react_to_group_message",
+        "create_managed_session",
+        "list_managed_sessions",
+        "inspect_managed_session",
+        "instruct_managed_session",
+        "control_managed_session",
     }
 )
 _CORE_MCP_MGMT_TOOLS = frozenset({"mcp_list", "mcp_add", "mcp_remove"})
@@ -512,6 +518,12 @@ def approval_summary(call: Mapping[str, Any]) -> str:
             "list_group_agents": "查看群组协作 Agent",
             "delegate_to_group_agent": "委派任务给群组协作 Agent",
             "post_proactive_group_update": "发送群组进展汇报",
+            "react_to_group_message": "回应群组消息表情",
+            "create_managed_session": "创建角色托管会话",
+            "list_managed_sessions": "查看角色托管会话",
+            "inspect_managed_session": "查看托管会话进展",
+            "instruct_managed_session": "向托管会话发送指导",
+            "control_managed_session": "调整托管会话运行状态",
         }
         return grp_labels.get(name, "群组协作处理")
     if name == "start_task":

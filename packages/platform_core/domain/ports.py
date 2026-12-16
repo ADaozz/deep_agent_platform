@@ -189,7 +189,33 @@ class ConversationRepository(Protocol):
         limit: int = 50,
         include_archived: bool = False,
         include_internal: bool = False,
+        include_managed: bool = False,
     ) -> list[ConversationSummary]: ...
+    def list_managed_sessions(
+        self,
+        ctx: TenantContext,
+        group_id: str,
+        *,
+        agent_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ConversationSummary]: ...
+    def update_managed_control(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        control_owner: str,
+        control_principal_id: str | None,
+        expected_version: int | None = None,
+    ) -> Conversation: ...
+    def update_managed_session_state(
+        self,
+        ctx: TenantContext,
+        conversation_id: str,
+        *,
+        session_status: str,
+        last_summary: str | None = None,
+    ) -> Conversation | None: ...
     def update_conversation_title(
         self, ctx: TenantContext, conversation_id: str, title: str, *, expected: str | None = None,
     ) -> bool: ...
@@ -232,6 +258,7 @@ class RunRepository(Protocol):
     def create_run(self, ctx: TenantContext, run: RunRecord) -> RunRecord: ...
     def get_run(self, ctx: TenantContext, run_id: str) -> RunRecord | None: ...
     def list_runs_for_branch(self, ctx: TenantContext, branch_id: str, *, limit: int = 50) -> list[RunRecord]: ...
+    def count_runs_for_conversation(self, ctx: TenantContext, conversation_id: str) -> int: ...
     def update_run_state(
         self,
         ctx: TenantContext,
@@ -309,6 +336,10 @@ class ArtifactRepository(Protocol):
 class RunEventBusPort(Protocol):
     def publish_event(self, tenant_id: str, run_id: str, event_json: str) -> None: ...
     def subscribe_run(self, tenant_id: str, run_id: str, *, poll_timeout: float = 1.0) -> AsyncGenerator[str | None]: ...
+    def publish_attention_event(self, tenant_id: str, event_json: str, *, principal_id: str | None = None) -> None: ...
+    def subscribe_attention(
+        self, tenant_id: str, principal_id: str, *, poll_timeout: float = 15.0
+    ) -> AsyncGenerator[str | None]: ...
 
 
 @runtime_checkable

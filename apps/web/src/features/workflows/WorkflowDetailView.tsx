@@ -66,6 +66,7 @@ export function WorkflowDetailView({
   workflowId,
   pickerModels = [{ id: "default", name: "默认模型", provider: "Deep Agent" }],
   initialRunId = null,
+  initialNodeId = null,
   initialPrompt = null,
   onConsumeInitialPrompt,
   onBackToList,
@@ -77,6 +78,7 @@ export function WorkflowDetailView({
   workflowId: string;
   pickerModels?: PickerModel[];
   initialRunId?: string | null;
+  initialNodeId?: string | null;
   initialPrompt?: string | null;
   onConsumeInitialPrompt?: () => void;
   isPinned: boolean;
@@ -489,11 +491,7 @@ export function WorkflowDetailView({
     );
   }
 
-  const defStatusLabel = workflow.archived
-    ? "已归档"
-    : workflow.published_version_id
-      ? `已发布 v${workflow.latest_version_num}`
-      : "草稿";
+  const isPublishedDef = !workflow.archived && Boolean(workflow.published_version_id);
 
   return (
     <section data-testid="workflow-detail-view" className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -515,8 +513,30 @@ export function WorkflowDetailView({
             <Workflow className="size-4 shrink-0 text-indigo-500/80 dark:text-indigo-400" />
             <h1 className="truncate text-sm font-semibold text-foreground">{workflow.name}</h1>
           </div>
-          <div className="hidden items-center gap-2 pl-0.5 text-[11px] text-muted-foreground md:flex">
-            <span className="rounded-full bg-foreground/[0.06] px-2 py-0.5">{defStatusLabel}</span>
+          <div className="hidden items-center gap-1.5 pl-0.5 md:flex">
+            {isPublishedDef ? (
+              <>
+                <span
+                  data-testid="workflow-detail-status-badge"
+                  className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                >
+                  已发布
+                </span>
+                <span
+                  data-testid="workflow-detail-version-badge"
+                  className="rounded-md border border-border/75 bg-foreground/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-foreground/80"
+                >
+                  v{workflow.latest_version_num}
+                </span>
+              </>
+            ) : (
+              <span
+                data-testid="workflow-detail-status-badge"
+                className="rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground"
+              >
+                {workflow.archived ? "已归档" : "草稿"}
+              </span>
+            )}
           </div>
           <div
             ref={setStatusHost}
@@ -835,6 +855,7 @@ export function WorkflowDetailView({
             session={session}
             workflowId={workflowId}
             initialRunId={initialRunId}
+            initialNodeId={initialNodeId}
             embedded
             focusMode={isFocusMode}
             statusHost={statusHost}

@@ -1,15 +1,21 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { AtSign, Bot, Check, Copy, Ellipsis, Paperclip, SmilePlus, Users, X } from "lucide-react";
+import { AtSign, Bot, Check, Copy, Ellipsis, SmilePlus, Users, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
+import {
+  ChatAttachmentDeck,
+  messageAttachmentToDeckItem,
+  messageAttachmentToLibraryFile,
+} from "@/components/chat/ChatAttachmentDeck";
 import { messageAttachments, MessageMedia } from "@/components/chat/MediaAttachment";
 import type { CitationRef } from "@/components/citation/types";
 import { VoiceNoteGroup } from "@/components/ui/voice-note";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { type AgentAvatarTone, getAgentAvatarTone } from "@/features/groups/agentAvatar";
 import { GroupReplyQuote, ReplyActionIcon } from "@/features/groups/GroupReplyQuote";
+import { FilePreviewModal } from "@/features/knowledge/FilePreviewModal";
 import {
   type AuthSession,
   type GroupDetailResponse,
@@ -17,6 +23,7 @@ import {
   type GroupMemberItem,
   type GroupMessageItem,
   type GroupReactionSummary,
+  type LibraryFile,
   groupsApi,
 } from "@/lib/api";
 import { useDismiss } from "@/components/ui/useDismiss";
@@ -152,7 +159,6 @@ interface TimelineProps {
   messages: GroupMessageItem[];
   messagesLoading: boolean;
   agentToneMap: Map<string, AgentAvatarTone>;
-  isOneOnOne: boolean;
   msgRefs: React.RefObject<Map<string, HTMLDivElement>>;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   highlightedNodeId: string | null;
@@ -166,7 +172,7 @@ interface TimelineProps {
 }
 
 export const GroupTimeline = React.memo(function GroupTimeline({
-  session, groupId, detail, queryKey, messages, messagesLoading, agentToneMap, isOneOnOne,
+  session, groupId, detail, queryKey, messages, messagesLoading, agentToneMap,
   msgRefs, scrollContainerRef, highlightedNodeId, highlightSeq = 0, onReply, onMention, onSelectCitation,
   handleJumpToMessage, setError, onOpenDrawer,
 }: TimelineProps) {
@@ -180,6 +186,7 @@ export const GroupTimeline = React.memo(function GroupTimeline({
   const [copiedNodeId, setCopiedNodeId] = useState<string | null>(null);
   const [inspectedReactionKey, setInspectedReactionKey] = useState<string | null>(null);
   const [expandedReactionsNodeId, setExpandedReactionsNodeId] = useState<string | null>(null);
+  const [previewGroupFile, setPreviewGroupFile] = useState<LibraryFile | null>(null);
   const [inspectedMention, setInspectedMention] = useState<{
     nodeId: string;
     name: string;
@@ -413,14 +420,12 @@ export const GroupTimeline = React.memo(function GroupTimeline({
               data-testid={`group-msg-${msg.node_id}`}
               data-sender-grouped={sameSenderRecent ? "true" : "false"}
               data-highlighted={isHighlighted ? "true" : "false"}
-              className={`group/gmsg flex ${
-                isOneOnOne ? "gap-0" : "gap-2"
-              } ${
+              className={`group/gmsg flex gap-2.5 ${
                 isSelf ? "justify-end" : "justify-start"
               } ${sameSenderRecent ? "mt-0.5" : "mt-3.5"}`}
             >
-              {!isSelf && !isOneOnOne && (
-                <div className="w-[26px] shrink-0 pt-0.5" data-testid={`group-msg-avatar-col-${msg.node_id}`}>
+              {!isSelf && (
+                <div className="w-9 shrink-0 pt-0.5" data-testid={`group-msg-avatar-col-${msg.node_id}`}>
                   {!sameSenderRecent && memberTone && (
                     <button
                       type="button"
@@ -429,19 +434,19 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                       data-group-floating-popover
                       aria-label={`查看 ${msg.sender_name} 成员信息`}
                       onClick={() => handleInspectSender(msg)}
-                      className={`flex size-[26px] cursor-pointer items-center justify-center rounded-full text-[11px] font-medium transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                      className={`flex size-9 cursor-pointer items-center justify-center rounded-full text-xs font-medium transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                         isAgent ? memberTone.avatarClass : ""
                       }`}
                     >
                       {isAgent ? (
-                        <Bot className="size-3.5" />
+                        <Bot className="size-[18px]" />
                       ) : (
                         <UserAvatar
                           name={msg.sender_name}
                           principalId={msg.sender_id}
                           currentUserPrincipalId={session.principalId}
                           imageOverride={msg.sender_avatar || undefined}
-                          className="size-[26px] text-[10px]"
+                          className="size-9 text-xs"
                         />
                       )}
                     </button>
@@ -450,7 +455,7 @@ export const GroupTimeline = React.memo(function GroupTimeline({
               )}
 
               <div className={`flex max-w-[85%] flex-col ${isSelf ? "items-end" : "items-start"}`}>
-                {!isSelf && !isOneOnOne && !sameSenderRecent && memberTone && (
+                {!isSelf && !sameSenderRecent && memberTone && (
                   <div
                     data-testid={`group-msg-sender-header-${msg.node_id}`}
                     className="mb-1 flex items-center gap-1.5 px-1"
@@ -741,13 +746,18 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                   </div>
                   {(() => {
                     const media = messageAttachments(msg.attachments);
-                    const { files: otherAttachments, audio: audioAttachments, hasMedia } = media;
+                    const { images, videos, audio: audioAttachments, files: otherAttachments } = media;
+                    const nonAudioAttachments = [...images, ...videos, ...otherAttachments];
+                    const useDeck = otherAttachments.length > 0 || nonAudioAttachments.length >= 2;
+                    const inlineMedia = useDeck
+                      ? { images: [], videos: [], audio: audioAttachments, files: [], hasMedia: audioAttachments.length > 0 }
+                      : media;
                     const hasText = msg.content.trim().length > 0;
                     const isPureMedia =
                       !isAgent &&
-                      hasMedia &&
-                      !hasText &&
-                      otherAttachments.length === 0;
+                      !useDeck &&
+                      inlineMedia.hasMedia &&
+                      !hasText;
 
                     const spotlightClass = isHighlighted
                       ? highlightSeq % 2 === 0
@@ -769,68 +779,72 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                           }}
                           className={`flex flex-col gap-1.5 rounded-[20px] ${isSelf ? "items-end" : "items-start"} ${spotlightClass}`}
                         >
-                          <MessageMedia session={session} media={media} accent={isSelf ? "#129bf2" : undefined} />
+                          <MessageMedia session={session} media={inlineMedia} accent={isSelf ? "#129bf2" : undefined} />
                         </div>
                       );
                     }
 
-                    return (
-                      <div
-                        data-testid={`group-bubble-${msg.node_id}`}
-                        data-bubble-tone={isSelf ? "self" : "other"}
-                        data-spotlight={isHighlighted ? "true" : "false"}
-                        onClick={(e) => {
-                          if ((e.target as HTMLElement).closest("button, a, video, [role='slider']")) return;
-                          setActiveActionNodeId((cur) => (cur === msg.node_id ? null : msg.node_id));
+                    const renderedDeck = useDeck && (
+                      <ChatAttachmentDeck
+                        session={session}
+                        items={nonAudioAttachments.map(messageAttachmentToDeckItem)}
+                        align={isSelf ? "end" : "start"}
+                        onSelectItem={(item) => {
+                          const found = nonAudioAttachments.find((a) => a.file_id === item.id);
+                          if (found) {
+                            setPreviewGroupFile(messageAttachmentToLibraryFile(found, session.workspaceId));
+                          }
                         }}
-                        className={`rounded-[20px] px-4 py-2 text-sm leading-relaxed ${
-                          isSelf
-                            ? "bg-[#129bf2] text-white dark:bg-[#0ea5e9] dark:text-white"
-                            : "bg-[#f6f6f7] text-neutral-900 dark:bg-[#2c2c2e] dark:text-neutral-100"
-                        } ${spotlightClass}`}
-                      >
-                        {hasMedia && (
-                          <div className={hasText ? "mb-2 flex flex-col gap-1.5" : "flex flex-col gap-1.5"}>
-                            <MessageMedia session={session} media={media} compact accent={isSelf ? "#129bf2" : undefined} />
-                          </div>
-                        )}
+                      />
+                    );
 
-                        {isAgent ? (
-                          <AssistantMessageContent
-                            session={session}
-                            runId={msg.run_id}
-                            content={msg.content}
-                            onSelectCitation={onSelectCitation}
-                          />
-                        ) : (
-                          hasText && (
-                            <p className="whitespace-pre-wrap break-words">
-                              {renderTextWithMentions(msg.content, {
-                                onSkyBubble: isSelf,
-                                agents,
-                                members,
-                                toneMap: agentToneMap,
-                                groupName: group?.name,
-                                onSelectMention: (name) => handleInspectMention(msg.node_id, name),
-                              })}
-                            </p>
-                          )
-                        )}
-                        {otherAttachments.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {otherAttachments.map((att) => (
-                              <span
-                                key={att.file_id}
-                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs ${
-                                  isSelf
-                                    ? "bg-white/15 text-white"
-                                    : "bg-black/[0.06] text-foreground/90 dark:bg-white/10"
-                                }`}
-                              >
-                                <Paperclip className="size-3" />
-                                {att.filename}
-                              </span>
-                            ))}
+                    const showBubble = isAgent || hasText || inlineMedia.hasMedia;
+
+                    return (
+                      <div className={`flex flex-col gap-1.5 ${isSelf ? "items-end" : "items-start"}`}>
+                        {renderedDeck}
+                        {showBubble && (
+                          <div
+                            data-testid={`group-bubble-${msg.node_id}`}
+                            data-bubble-tone={isSelf ? "self" : "other"}
+                            data-spotlight={isHighlighted ? "true" : "false"}
+                            onClick={(e) => {
+                              if ((e.target as HTMLElement).closest("button, a, video, [role='slider']")) return;
+                              setActiveActionNodeId((cur) => (cur === msg.node_id ? null : msg.node_id));
+                            }}
+                            className={`rounded-[20px] px-4 py-2 text-sm leading-relaxed ${
+                              isSelf
+                                ? "bg-[#129bf2] text-white dark:bg-[#0ea5e9] dark:text-white"
+                                : "bg-[#f6f6f7] text-neutral-900 dark:bg-[#2c2c2e] dark:text-neutral-100"
+                            } ${spotlightClass}`}
+                          >
+                            {inlineMedia.hasMedia && (
+                              <div className={hasText ? "mb-2 flex flex-col gap-1.5" : "flex flex-col gap-1.5"}>
+                                <MessageMedia session={session} media={inlineMedia} compact accent={isSelf ? "#129bf2" : undefined} />
+                              </div>
+                            )}
+
+                            {isAgent ? (
+                              <AssistantMessageContent
+                                session={session}
+                                runId={msg.run_id}
+                                content={msg.content}
+                                onSelectCitation={onSelectCitation}
+                              />
+                            ) : (
+                              hasText && (
+                                <p className="whitespace-pre-wrap break-words">
+                                  {renderTextWithMentions(msg.content, {
+                                    onSkyBubble: isSelf,
+                                    agents,
+                                    members,
+                                    toneMap: agentToneMap,
+                                    groupName: group?.name,
+                                    onSelectMention: (name) => handleInspectMention(msg.node_id, name),
+                                  })}
+                                </p>
+                              )
+                            )}
                           </div>
                         )}
                       </div>
@@ -915,6 +929,11 @@ export const GroupTimeline = React.memo(function GroupTimeline({
       })}
 
     </div>
+    <FilePreviewModal
+      session={session}
+      file={previewGroupFile}
+      onClose={() => setPreviewGroupFile(null)}
+    />
     </VoiceNoteGroup>
   );
 });

@@ -37,7 +37,7 @@ def _to_workflow(row: Any) -> WorkflowRecord:
 
 
 def _to_version(row: Any) -> WorkflowVersionRecord:
-    return record(WorkflowVersionRecord, row, dsl=dict(row["dsl"] or {}))
+    return record(WorkflowVersionRecord, row, dsl=dict(row["dsl"] or {}), name=str(row.get("name") or ""))
 
 
 def _to_run(row: Any) -> WorkflowRunRecord:
@@ -142,7 +142,8 @@ class PostgresWorkflowRepository(PostgresRepository):
                        r.workflow_run_id AS latest_run_id, r.status AS latest_run_status,
                        coalesce(r.started_at,r.created_at) AS latest_run_at, r.trigger_type AS latest_trigger_type,
                        coalesce(s.status,'none') AS schedule_status, s.cron_expr,
-                       CASE WHEN s.status='active' THEN s.next_run_at END AS next_run_at
+                       CASE WHEN s.status='active' THEN s.next_run_at END AS next_run_at,
+                       s.schedule_id, s.timezone AS schedule_timezone, s.last_run_at AS schedule_last_run_at
                 FROM workflow.workflows w
                 CROSS JOIN LATERAL (
                     SELECT count(*) AS active_run_count,
@@ -157,7 +158,7 @@ class PostgresWorkflowRepository(PostgresRepository):
                     ORDER BY created_at DESC,workflow_run_id DESC LIMIT 1
                 ) r ON true
                 LEFT JOIN LATERAL (
-                    SELECT status,cron_expr,next_run_at FROM workflow.schedules
+                    SELECT schedule_id,status,cron_expr,timezone,last_run_at,next_run_at FROM workflow.schedules
                     WHERE tenant_id=w.tenant_id AND workflow_id=w.workflow_id AND status IN ('active','paused')
                     ORDER BY (status='active') DESC,created_at DESC,schedule_id DESC LIMIT 1
                 ) s ON true
@@ -228,9 +229,9 @@ class PostgresWorkflowRepository(PostgresRepository):
                 text(
                     """
                     INSERT INTO workflow.versions (
-                        version_id, tenant_id, workflow_id, version_num, dsl, dsl_hash, created_by
+                        version_id, tenant_id, workflow_id, version_num, name, dsl, dsl_hash, created_by
                     )
-                    VALUES (:vid, :tid, :wid, :vnum, CAST(:dsl AS jsonb), :h, :by)
+                    VALUES (:vid, :tid, :wid, :vnum, :name, CAST(:dsl AS jsonb), :h, :by)
                     RETURNING *
                     """
                 ),
@@ -239,6 +240,7 @@ class PostgresWorkflowRepository(PostgresRepository):
                     "tid": ctx.tenant_id,
                     "wid": workflow_id,
                     "vnum": next_num,
+                    "name": version.name or "",
                     "dsl": json.dumps(version.dsl, ensure_ascii=False),
                     "h": version.dsl_hash,
                     "by": ctx.principal_id,
@@ -255,6 +257,17 @@ class PostgresWorkflowRepository(PostgresRepository):
                 {"vnum": next_num, "vid": version.version_id, "wid": workflow_id},
             )
         return _to_version(v_row)
+
+    def update_version_name(self, ctx: TenantContext, version_id: str, *, name: str) -> WorkflowVersionRecord:
+        row = self._db.row(
+            ctx,
+            "UPDATE workflow.versions SET name = :name WHERE version_id = :vid RETURNING *",
+            vid=version_id,
+            name=name,
+        )
+        if row is None:
+            raise ResourceNotFoundError(f"Workflow version '{version_id}' not found")
+        return _to_version(row)
 
     def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None:
         row = self._db.row(ctx, "SELECT * FROM workflow.versions WHERE version_id = :vid", vid=version_id)

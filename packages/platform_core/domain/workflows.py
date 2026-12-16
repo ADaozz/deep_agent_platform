@@ -1036,6 +1036,7 @@ class WorkflowVersionRecord:
     dsl_hash: str
     created_by: str
     created_at: datetime
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -1158,6 +1159,9 @@ class WorkflowActivity:
     schedule_status: str
     cron_expr: str | None
     next_run_at: datetime | None
+    schedule_id: str | None = None
+    schedule_timezone: str | None = None
+    schedule_last_run_at: datetime | None = None
 
 
 class WorkflowRepositoryPort(Protocol):
@@ -1168,6 +1172,7 @@ class WorkflowRepositoryPort(Protocol):
     def update_workflow_draft(self, ctx: TenantContext, workflow_id: str, *, name: str, description: str, draft_dsl: dict[str, Any]) -> WorkflowRecord: ...
     def set_workflow_archived(self, ctx: TenantContext, workflow_id: str, *, archived: bool) -> WorkflowRecord: ...
     def publish_version(self, ctx: TenantContext, workflow_id: str, version: WorkflowVersionRecord) -> WorkflowVersionRecord: ...
+    def update_version_name(self, ctx: TenantContext, version_id: str, *, name: str) -> WorkflowVersionRecord: ...
     def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None: ...
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]: ...
     def create_run(

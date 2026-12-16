@@ -1,6 +1,7 @@
 "use client";
 
 import { WorkflowSchedulePanel } from "./WorkflowSchedulePanel";
+import { WorkflowVersionSwitcher } from "./WorkflowVersionSwitcher";
 import { workflowQueries, useWorkflowCatalog } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -56,12 +57,14 @@ import {
   buildWorkflowGraph,
   canDeleteNode,
   cloneNodeSpec,
+  computeEdgePathRoles,
   incomingNodes,
   canConnect,
   computeHoverHighlight,
   conditionBranchesOf,
   connectSteps,
   fallbackPosition,
+  NODE_ICON_TONES,
   nodeDescriptions,
   nodeLabels,
   removeEdge,
@@ -110,6 +113,7 @@ interface CanvasProps {
   session: AuthSession;
   workflowId: string;
   initialRunId?: string | null;
+  initialNodeId?: string | null;
   embedded?: boolean;
   /** Whether the workspace is currently in canvas focus mode (floating AI panel). */
   focusMode?: boolean;
@@ -135,6 +139,7 @@ function WorkflowCanvas({
   session,
   workflowId,
   initialRunId = null,
+  initialNodeId = null,
   embedded = false,
   focusMode = false,
   statusHost,
@@ -158,6 +163,7 @@ function WorkflowCanvas({
   const [rightOverlayInset, setRightOverlayInset] = useState(0);
 
   const [dsl, setDsl] = useState<WorkflowDSL | null>(null);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<WorkflowDSL[]>([]);
   const [redoStack, setRedoStack] = useState<WorkflowDSL[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -243,8 +249,16 @@ function WorkflowCanvas({
     },
   });
 
-  const hasLlmNodes = Boolean(dsl?.nodes.some((n) => n.type === "llm"));
-  const hasKnowledgeNodes = Boolean(dsl?.nodes.some((n) => n.type === "knowledge"));
+  const versions = useMemo(() => workflow?.versions ?? [], [workflow?.versions]);
+  const viewingVersion = useMemo(
+    () => (selectedVersionId ? (versions.find((v) => v.version_id === selectedVersionId) ?? null) : null),
+    [selectedVersionId, versions],
+  );
+  const isViewingVersion = Boolean(viewingVersion);
+  const activeDsl = viewingVersion ? viewingVersion.dsl : dsl;
+
+  const hasLlmNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "llm"));
+  const hasKnowledgeNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "knowledge"));
 
   const { models: catalogModels, knowledgeSpaces: catalogSpaces } = useWorkflowCatalog(
     session, hasLlmNodes, hasKnowledgeNodes,
@@ -261,10 +275,14 @@ function WorkflowCanvas({
     return map;
   }, [catalogSpaces]);
 
-  const graph = useMemo(() => dsl ? buildWorkflowGraph(dsl) : null, [dsl]);
+  const graph = useMemo(() => (activeDsl ? buildWorkflowGraph(activeDsl) : null), [activeDsl]);
+  const edgePathRoles = useMemo(
+    () => (activeDsl && graph ? computeEdgePathRoles(activeDsl, graph) : new Map()),
+    [activeDsl, graph],
+  );
   const highlightSet = useMemo(
-    () => (dsl && graph ? computeHoverHighlight(dsl, hoverFocus, graph) : null),
-    [dsl, hoverFocus, graph],
+    () => (activeDsl && graph ? computeHoverHighlight(activeDsl, hoverFocus, graph) : null),
+    [activeDsl, hoverFocus, graph],
   );
 
   const handleFocusNode = useCallback((nodeId: string) => {
@@ -299,23 +317,80 @@ function WorkflowCanvas({
     }
   }, [workflow, dirty]);
 
-  // Sync external initialRunId changes (e.g. clicking an Attention item)
+  // Sync external initialRunId / initialNodeId changes (e.g. clicking an Attention item)
   useEffect(() => {
     if (initialRunId) {
       setActiveRunId(initialRunId);
       setActiveTab("runs");
     }
-  }, [initialRunId]);
+    if (initialNodeId) {
+      setSelectedNodeId(initialNodeId);
+      setViewportMode("focus");
+      setFocusSeq((s) => s + 1);
+    }
+  }, [initialRunId, initialNodeId]);
 
   const commitDsl = useCallback(
     (next: WorkflowDSL) => {
-      if (agentBusy || workflow?.archived) return;
+      if (agentBusy || workflow?.archived || isViewingVersion) return;
       if (dsl) setUndoStack((u) => [...u.slice(-24), dsl]);
       setDsl(next);
       setRedoStack([]);
       setDirty(true);
     },
+    [agentBusy, workflow?.archived, isViewingVersion, dsl],
+  );
+
+  const handleSelectVersion = useCallback((versionId: string | null) => {
+    setSelectedVersionId(versionId);
+    setStepPicker(null);
+    setHoverFocus(null);
+    setViewportMode("fit");
+    setLayoutRevision((v) => v + 1);
+  }, []);
+
+  const handleRestoreVersionToDraft = useCallback(
+    (ver: { version_num: number; dsl: WorkflowDSL }) => {
+      if (agentBusy || workflow?.archived) return;
+      if (dsl) setUndoStack((u) => [...u.slice(-24), dsl]);
+      const cloned = JSON.parse(JSON.stringify(ver.dsl)) as WorkflowDSL;
+      setDsl(cloned);
+      setRedoStack([]);
+      setDirty(true);
+      setSelectedVersionId(null);
+      setViewportMode("fit");
+      setLayoutRevision((v) => v + 1);
+      setStatusMessage(`已将版本 v${ver.version_num} 恢复至当前草稿`);
+    },
     [agentBusy, workflow?.archived, dsl],
+  );
+
+  const handleRenameVersion = useCallback(
+    async (versionId: string, name: string) => {
+      try {
+        const updated = await workflowsApi(session).renameVersion(workflowId, versionId, name);
+        const key = workflowQueries(session, workflowId).detail.queryKey;
+        queryClient.setQueryData(key, (prev: typeof workflow) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            versions: (prev.versions ?? []).map((v) =>
+              v.version_id === versionId ? { ...v, name: updated.name ?? "" } : v,
+            ),
+          };
+        });
+        void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
+        setStatusMessage(
+          updated.name
+            ? `版本 v${updated.version_num} 已命名为「${updated.name}」`
+            : `已重置版本 v${updated.version_num} 名称`,
+        );
+      } catch (err) {
+        setStatusMessage(err instanceof Error ? err.message : "修改版本名称失败");
+        throw err;
+      }
+    },
+    [queryClient, session, workflowId],
   );
 
   const handleUndo = useCallback(() => {
@@ -378,13 +453,13 @@ function WorkflowCanvas({
   }, [runDetail]);
 
   // Generate display coordinates only. Opening an unpositioned branch must not write a draft.
-  const graphKey = JSON.stringify([dsl?.nodes.map((node) => node.id), dsl?.edges]);
+  const graphKey = JSON.stringify([activeDsl?.nodes.map((node) => node.id), activeDsl?.edges]);
   const [seed, setSeed] = useState<{ key: string; positions: Map<string, { x: number; y: number }> } | null>(null);
   useEffect(() => {
-    if (!dsl || seed?.key === graphKey || dsl.nodes.some((node) => node.position)) return;
-    if (new Set(dsl.edges.map((edge) => edge.source)).size === dsl.edges.length) return;
+    if (!activeDsl || seed?.key === graphKey || activeDsl.nodes.some((node) => node.position)) return;
+    if (new Set(activeDsl.edges.map((edge) => edge.source)).size === activeDsl.edges.length) return;
     let cancelled = false;
-    void runElkLayout(dsl)
+    void runElkLayout(activeDsl)
       .then((positions) => {
         if (!cancelled) setSeed({ key: graphKey, positions });
       })
@@ -394,13 +469,19 @@ function WorkflowCanvas({
     return () => {
       cancelled = true;
     };
-  }, [graphKey, dsl, seed]);
+  }, [graphKey, activeDsl, seed]);
 
-  const readOnly = agentBusy || !!workflow?.archived;
+  const readOnly = agentBusy || !!workflow?.archived || isViewingVersion;
 
   const validationSummary = useMemo(
-    () => buildWorkflowValidationSummary(dsl, workflow?.validation?.issues, dirty, graph),
-    [dsl, workflow?.validation?.issues, dirty, graph],
+    () =>
+      buildWorkflowValidationSummary(
+        activeDsl,
+        isViewingVersion ? undefined : workflow?.validation?.issues,
+        isViewingVersion ? false : dirty,
+        graph,
+      ),
+    [activeDsl, isViewingVersion, workflow?.validation?.issues, dirty, graph],
   );
   const hasValidationErrors = validationSummary.errorCount > 0;
 
@@ -415,13 +496,13 @@ function WorkflowCanvas({
 
   const handleQuickAdd = useCallback((location: StepLocation) => setStepPicker(location), []);
 
-  // Build React Flow nodes & edges whenever DSL or run overlay updates.
+  // Build React Flow nodes & edges whenever active DSL or run overlay updates.
   // Preserve existing React Flow node internals (measured, dragging) so updates NEVER flash/re-measure.
   useEffect(() => {
-    if (!dsl || !graph) return;
+    if (!activeDsl || !graph) return;
     setRfNodes((prevNodes) => {
       const prevById = new Map(prevNodes.map((n) => [n.id, n]));
-      return dsl.nodes.map((spec, idx) => {
+      return activeDsl.nodes.map((spec, idx) => {
         const prev = prevById.get(spec.id);
         const persisted =
           spec.position && typeof spec.position.x === "number" && typeof spec.position.y === "number"
@@ -442,7 +523,7 @@ function WorkflowCanvas({
           position,
           data: {
             spec,
-            dsl,
+            dsl: activeDsl,
             graph,
             nodeRun: nodeRunMap.get(spec.id),
             runStatus: runDetail?.status,
@@ -460,8 +541,7 @@ function WorkflowCanvas({
     });
 
     const nodeById = graph.byId;
-    const defaultEdgeStroke = theme === "dark" ? "#64748b" : "#94a3b8";
-    const nextEdges: Edge<FlowEdgeData>[] = dsl.edges.map((e, idx) => {
+    const nextEdges: Edge<FlowEdgeData>[] = activeDsl.edges.map((e, idx) => {
       const srcNode = nodeById.get(e.source);
       const srcStatus = nodeRunMap.get(e.source)?.status;
       const tgtStatus = nodeRunMap.get(e.target)?.status;
@@ -489,6 +569,7 @@ function WorkflowCanvas({
           ? (branchOf(e.condition_label) ?? conditionBranchesOf(srcNode)[0]?.id ?? "true")
           : undefined;
       const labelText = branch ? branchLabelFor(srcNode, branch) : (e.condition_label ?? undefined);
+      const pathRole = edgePathRoles.get(idx) ?? (isLoopBack ? "loop_back" : "trunk");
       return {
         id: e.id || `${e.source}->${e.target}#${idx}`,
         source: e.source,
@@ -502,6 +583,7 @@ function WorkflowCanvas({
           branch,
           branchLabel: labelText,
           edgeKind: e.edge_kind ?? "normal",
+          pathRole,
           maxIterations: e.max_iterations,
           loopCondition: e.loop_condition ?? null,
           flowState,
@@ -510,30 +592,14 @@ function WorkflowCanvas({
           onRemove: handleRemoveEdgeAt,
           onEditLoop: handleEditLoopEdge,
         },
-        style: {
-          stroke: isLoopBack
-            ? "#8b5cf6"
-            : activeFlow
-              ? "#6366f1"
-              : waitingFlow
-                ? "#f59e0b"
-                : failedFlow
-                  ? "#ef4444"
-                  : completedFlow
-                    ? "#10b981"
-                    : tgtStatus === "SKIPPED"
-                      ? "#a3a3a3"
-                      : defaultEdgeStroke,
-          strokeWidth: activeFlow ? 2.25 : waitingFlow || failedFlow ? 2 : completedFlow ? 1.9 : 1.75,
-          strokeDasharray: isLoopBack ? "6 4" : tgtStatus === "SKIPPED" ? "4 4" : undefined,
-        },
       };
     });
 
     setRfEdges(nextEdges);
   }, [
-    dsl,
+    activeDsl,
     graph,
+    edgePathRoles,
     seed,
     graphKey,
     selectedNodeId,
@@ -733,13 +799,24 @@ function WorkflowCanvas({
   }, [dirty, saving, onPendingChange]);
 
   const handlePublish = async () => {
+    if (isViewingVersion) return;
     setBusy("publish");
     setStatusMessage(null);
     try {
+      if (dirty) {
+        const flushed = await flush();
+        if (!flushed) {
+          setStatusMessage("草稿保存失败，无法发布");
+          return;
+        }
+      }
       const ver = await workflowsApi(session).publish(workflowId);
       setStatusMessage(`已发布版本 v${ver.version_num}`);
-      void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
-      void queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] }),
+        queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
+        queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] }),
+      ]);
       onWorkflowChanged?.();
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "发布失败");
@@ -748,10 +825,13 @@ function WorkflowCanvas({
     }
   };
 
-  const handleStartRun = async (triggerType: "test" | "manual", versionId = workflow?.published_version_id) => {
-    if (!dsl) return;
+  const handleStartRun = async (
+    triggerType: "test" | "manual",
+    versionId = viewingVersion?.version_id ?? workflow?.published_version_id,
+  ) => {
+    if (!activeDsl) return;
     const actionLabel = "运行";
-    const runInputs = await collectInputs(modal, session, dsl, actionLabel);
+    const runInputs = await collectInputs(modal, session, activeDsl, actionLabel);
     if (!runInputs) return;
     setBusy(triggerType);
     setStatusMessage(null);
@@ -764,6 +844,7 @@ function WorkflowCanvas({
       setActiveRunId(run.workflow_run_id);
       if (triggerType === "manual" && !versionId) {
         void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
+        void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
         onWorkflowChanged?.();
       }
       await refetchRuns();
@@ -857,7 +938,7 @@ function WorkflowCanvas({
     }
   };
 
-  const selectedSpec = dsl?.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedSpec = activeDsl?.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const selectedRunNode = selectedNodeId ? (nodeRunMap.get(selectedNodeId) ?? null) : null;
   useEffect(() => {
     if (selectedNodeId && !selectedSpec) setSelectedNodeId(null);
@@ -891,9 +972,8 @@ function WorkflowCanvas({
   const activeExecution = runs.find((run) =>
     ["PENDING", "READY", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "CANCELLING"].includes(run.status),
   );
-  const blocked = !!busy || !dsl || !!activeExecution || agentBusy || dirty || saving;
-  const published = workflow?.versions?.find((version) => version.version_id === workflow.published_version_id);
-  const unchanged = published && JSON.stringify(published.dsl) === JSON.stringify(workflow?.draft_dsl);
+  const blocked = !!busy || !activeDsl || !!activeExecution || agentBusy || (!isViewingVersion && (dirty || saving));
+  const publishDisabled = !!busy || !dsl || !!activeExecution || agentBusy || saving || hasValidationErrors || isViewingVersion;
   const showMap =
     mapOverride ??
     (rfNodes.length >= 8 || (rfNodes.length >= 5 && new Set(rfEdges.map((edge) => edge.source)).size < rfEdges.length));
@@ -1044,29 +1124,29 @@ function WorkflowCanvas({
     return () => ro.disconnect();
   }, [detailPanelOpen, activeTab]);
   const scopedVariables = useMemo(
-    () => (dsl && graph && selectedSpec ? variablesFor(dsl, selectedSpec.id, graph) : []),
-    [dsl, graph, selectedSpec],
+    () => (activeDsl && graph && selectedSpec ? variablesFor(activeDsl, selectedSpec.id, graph) : []),
+    [activeDsl, graph, selectedSpec],
   );
   const incomingSources = useMemo(
     () => (graph && selectedSpec ? incomingNodes(graph, selectedSpec.id, false) : []),
     [graph, selectedSpec],
   );
   const stepPickerContextLabel = useMemo(() => {
-    if (!stepPicker || !dsl) return null;
+    if (!stepPicker || !activeDsl) return null;
     if (stepPicker.edgeIndex !== undefined) {
-      const edge = dsl.edges[stepPicker.edgeIndex];
+      const edge = activeDsl.edges[stepPicker.edgeIndex];
       if (!edge) return "在连线上插入节点";
-      const src = dsl.nodes.find((n) => n.id === edge.source);
-      const tgt = dsl.nodes.find((n) => n.id === edge.target);
+      const src = activeDsl.nodes.find((n) => n.id === edge.source);
+      const tgt = activeDsl.nodes.find((n) => n.id === edge.target);
       const b = src?.type === "condition" ? branchOf(edge.condition_label) : undefined;
       return `插入到 ${src?.title || edge.source}${b ? ` (${branchLabels[b]})` : ""} → ${tgt?.title || edge.target}`;
     }
     if (stepPicker.source) {
-      const src = dsl.nodes.find((n) => n.id === stepPicker.source);
+      const src = activeDsl.nodes.find((n) => n.id === stepPicker.source);
       return `从「${src?.title || stepPicker.source}」${stepPicker.branch ? `（${branchLabels[stepPicker.branch]}）` : ""}添加下游节点`;
     }
     return null;
-  }, [dsl, stepPicker]);
+  }, [activeDsl, stepPicker]);
   const statusIndicators = (
     <>
       {saveError ? (
@@ -1126,12 +1206,23 @@ function WorkflowCanvas({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="truncate text-sm font-semibold text-foreground">
-              {dsl?.name || workflow?.name || "流程画布"}
+              {activeDsl?.name || workflow?.name || "流程画布"}
             </h2>
             {workflow && (
-              <span className="shrink-0 whitespace-nowrap rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                {workflow.published_version_id ? `已发布 v${workflow.latest_version_num}` : "草稿"}
-              </span>
+              workflow.published_version_id ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="whitespace-nowrap rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    已发布
+                  </span>
+                  <span className="whitespace-nowrap rounded-md border border-border/75 bg-foreground/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-foreground/80">
+                    v{workflow.latest_version_num}
+                  </span>
+                </div>
+              ) : (
+                <span className="shrink-0 whitespace-nowrap rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                  草稿
+                </span>
+              )
             )}
             {statusIndicators}
           </div>
@@ -1140,12 +1231,24 @@ function WorkflowCanvas({
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
         {embedded && !statusHost ? statusIndicators : null}
         {message}
+        {workflow && (
+          <WorkflowVersionSwitcher
+            versions={versions}
+            selectedVersionId={selectedVersionId}
+            publishedVersionId={workflow.published_version_id}
+            dirty={dirty}
+            disabled={busy !== null}
+            canRename={!workflow.archived}
+            onSelectVersion={handleSelectVersion}
+            onRenameVersion={handleRenameVersion}
+          />
+        )}
         {!workflow?.archived && (
           <>
             <button
               type="button"
-              title="将当前草稿固化为新的不可变发布版本"
-              disabled={blocked || hasValidationErrors || unchanged}
+              title={isViewingVersion ? "切回当前草稿后可发布新版本" : "将当前草稿固化为新的发布版本"}
+              disabled={publishDisabled}
               onClick={() => void handlePublish()}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -1154,9 +1257,11 @@ function WorkflowCanvas({
             <button
               type="button"
               title={
-                workflow?.published_version_id
-                  ? `按已发布版本 v${workflow.latest_version_num} 运行`
-                  : "发布当前草稿并运行"
+                viewingVersion
+                  ? `按版本 v${viewingVersion.version_num} 运行`
+                  : workflow?.published_version_id
+                    ? `按已发布版本 v${workflow.latest_version_num} 运行`
+                    : "发布当前草稿并运行"
               }
               disabled={blocked || hasValidationErrors}
               onClick={() => void handleStartRun("manual")}
@@ -1211,6 +1316,44 @@ function WorkflowCanvas({
         </>
       ) : (
         actions
+      )}
+
+      {viewingVersion && (
+        <div
+          data-testid="workflow-version-preview-banner"
+          data-wf-canvas-overlay="true"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/[0.06] px-4 py-1.5 text-xs"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-indigo-800 dark:text-indigo-200">
+            <span className="shrink-0 rounded-md border border-indigo-500/30 bg-background/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums">
+              v{viewingVersion.version_num}
+            </span>
+            <span className="truncate font-medium">
+              {viewingVersion.name?.trim() || `版本 v${viewingVersion.version_num}`}
+            </span>
+            <span className="shrink-0 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">只读快照</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!workflow?.archived && (
+              <button
+                type="button"
+                data-testid="workflow-restore-version-btn"
+                onClick={() => handleRestoreVersionToDraft(viewingVersion)}
+                className="cursor-pointer rounded-lg border border-indigo-500/35 bg-background px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-500/10 dark:text-indigo-300"
+              >
+                恢复为草稿
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="workflow-back-to-draft-btn"
+              onClick={() => handleSelectVersion(null)}
+              className="cursor-pointer rounded-lg bg-foreground px-2.5 py-1 text-[11px] font-medium text-background hover:opacity-90"
+            >
+              返回草稿
+            </button>
+          </div>
+        </div>
       )}
 
       {waitingNode && (() => {
@@ -1470,7 +1613,11 @@ function WorkflowCanvas({
                             }}
                             className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted"
                           >
-                            <Icon className="size-4 shrink-0 text-muted-foreground" />
+                            <span
+                              className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${NODE_ICON_TONES[t]}`}
+                            >
+                              <Icon className="size-3.5" />
+                            </span>
                             <span className="min-w-0 flex-1">
                               <span className="block font-medium text-foreground">{nodeLabels[t]}</span>
                               <span className="block truncate text-[10px] text-muted-foreground">
@@ -1546,7 +1693,7 @@ function WorkflowCanvas({
               ))}
             </div>
           </div>
-          {isLoading || !dsl ? (
+          {isLoading || !activeDsl ? (
             <div className="grid h-full place-items-center text-xs text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
             </div>
@@ -1633,19 +1780,19 @@ function WorkflowCanvas({
               </button>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs [overflow-wrap:anywhere]">
-              {activeTab === "state" && dsl && (
+              {activeTab === "state" && activeDsl && (
                 <div className="space-y-4" data-testid="workflow-state-panel">
                   <p className="rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
                     跨节点共享状态变量，各节点可通过{" "}
                     <code className="font-mono text-[10px]">{`{{state.字段名}}`}</code> 读写。
                   </p>
                   <div className="space-y-2">
-                    {Object.entries(dsl.state_schema ?? {}).length === 0 ? (
+                    {Object.entries(activeDsl.state_schema ?? {}).length === 0 ? (
                       <div className="rounded-xl border border-dashed border-border/80 px-3 py-4 text-center text-[11px] text-muted-foreground">
                         暂无共享状态字段
                       </div>
                     ) : (
-                      Object.entries(dsl.state_schema ?? {}).map(([key, fspec]) => (
+                      Object.entries(activeDsl.state_schema ?? {}).map(([key, fspec]) => (
                         <div
                           key={key}
                           className="flex items-center justify-between gap-2 rounded-xl border border-border/80 px-3 py-2"
@@ -1664,7 +1811,7 @@ function WorkflowCanvas({
                               <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{fspec.description}</div>
                             )}
                           </div>
-                          {!readOnly && (
+                          {!readOnly && dsl && (
                             <button
                               type="button"
                               aria-label={`删除状态字段 ${key}`}
@@ -1682,7 +1829,7 @@ function WorkflowCanvas({
                       ))
                     )}
                   </div>
-                  {!readOnly && (
+                  {!readOnly && dsl && (
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -1770,11 +1917,11 @@ function WorkflowCanvas({
                 </div>
               )}
 
-              {activeTab === "inspector" && selectedSpec && dsl && graph && (
+              {activeTab === "inspector" && selectedSpec && activeDsl && graph && (
                 <WorkflowNodeInspector
                   session={session}
                   workflowId={workflowId}
-                  dsl={dsl}
+                  dsl={activeDsl}
                   graph={graph}
                   spec={selectedSpec}
                   readOnly={readOnly}
@@ -1845,7 +1992,7 @@ function WorkflowCanvas({
                       </div>
                       <div className="space-y-1.5">
                         {(runDetail.nodes ?? []).map((nr) => {
-                          const nodeSpec = dsl?.nodes.find((n) => n.id === nr.node_id);
+                          const nodeSpec = activeDsl?.nodes.find((n) => n.id === nr.node_id);
                           const st = workflowStatusMeta(nr.status);
                           const lastLog = nr.logs && nr.logs.length > 0 ? nr.logs[nr.logs.length - 1] : null;
                           return (
@@ -1894,18 +2041,28 @@ function WorkflowCanvas({
                       尚未发布版本，点击右上角「发布」即可固化当前草稿。
                     </p>
                   ) : (
-                    workflow.versions.map((ver) => {
+                      workflow.versions.map((ver) => {
                       const isPublished = workflow.published_version_id === ver.version_id;
+                      const isViewing = selectedVersionId === ver.version_id;
                       return (
                         <div
                           key={ver.version_id}
-                          className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
-                            isPublished ? "border-emerald-500/40 bg-emerald-500/5" : "border-border"
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 ${
+                            isViewing
+                              ? "border-indigo-500/50 bg-indigo-500/5"
+                              : isPublished
+                                ? "border-emerald-500/40 bg-emerald-500/5"
+                                : "border-border"
                           }`}
                         >
-                          <div>
-                            <div className="flex items-center gap-2 font-medium text-foreground">
-                              <span>v{ver.version_num}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                              <span className="rounded-md border border-border/75 bg-foreground/[0.04] px-1.5 py-0.25 font-mono text-[10.5px] tabular-nums">
+                                v{ver.version_num}
+                              </span>
+                              {ver.name?.trim() && (
+                                <span className="truncate text-xs font-medium text-foreground">{ver.name.trim()}</span>
+                              )}
                               {isPublished && (
                                 <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                                   当前发布版
@@ -1917,17 +2074,26 @@ function WorkflowCanvas({
                               {new Date(ver.created_at).toLocaleString()}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            disabled={blocked || workflow.archived}
-                            onClick={() => {
-                              setActiveTab("runs");
-                              void handleStartRun("manual", ver.version_id);
-                            }}
-                            className="rounded-lg border border-border px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-40"
-                          >
-                            运行此版本
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectVersion(isViewing ? null : ver.version_id)}
+                              className="cursor-pointer rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                            >
+                              {isViewing ? "回草稿" : "查看"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={blocked || workflow.archived}
+                              onClick={() => {
+                                setActiveTab("runs");
+                                void handleStartRun("manual", ver.version_id);
+                              }}
+                              className="cursor-pointer rounded-lg border border-border px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-40"
+                            >
+                              运行
+                            </button>
+                          </div>
                         </div>
                       );
                     })

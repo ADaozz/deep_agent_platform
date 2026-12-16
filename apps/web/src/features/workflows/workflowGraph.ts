@@ -6,7 +6,8 @@ import type {
   WorkflowNodeType,
 } from "@/lib/api";
 
-import { canConnect, conditionBranchesOf, type Branch } from "./workflowTopology";
+import type { WorkflowGraph } from "./workflowBindings";
+import { branchLabelFor, branchOf, canConnect, conditionBranchesOf, type Branch } from "./workflowTopology";
 
 export * from "./workflowBindings";
 export * from "./workflowHighlight";
@@ -27,6 +28,23 @@ export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
   subworkflow: "bg-rose-500 text-white",
   output: "bg-teal-500 text-white",
 };
+
+export const NODE_TOP_BORDER_TONES: Record<WorkflowNodeType, string> = {
+  input: "border-t-sky-500",
+  file_parse: "border-t-orange-500",
+  llm: "border-t-indigo-500",
+  code: "border-t-cyan-600",
+  knowledge: "border-t-emerald-500",
+  tool: "border-t-blue-500",
+  condition: "border-t-violet-500",
+  parallel: "border-t-cyan-500",
+  merge: "border-t-purple-500",
+  human_review: "border-t-amber-500",
+  subworkflow: "border-t-rose-500",
+  output: "border-t-teal-500",
+};
+
+export type WorkflowEdgePathRole = "trunk" | "branch" | "fallback" | "loop_back";
 
 export const nodeLabels: Record<WorkflowNodeType, string> = {
   input: "输入",
@@ -300,4 +318,158 @@ export function cloneNodeSpec(
     dsl: { ...dsl, nodes: [...dsl.nodes, cloned] },
     clonedId,
   };
+}
+
+const FALLBACK_BRANCH_PATTERN = /拒绝|驳回|失败|异常|修复|兜底|降级|取消|不通过|\belse\b|\breject\b|\berror\b|\bfail\b|\bfallback\b/i;
+
+/**
+ * Classify each workflow edge into main trunk, secondary branch, fallback/exception, or loop-back
+ * so far-view / overview zoom emphasizes the primary execution spine without hiding branches.
+ */
+export function computeEdgePathRoles(
+  dsl: WorkflowDSL,
+  graph: WorkflowGraph,
+): Map<number, WorkflowEdgePathRole> {
+  const roles = new Map<number, WorkflowEdgePathRole>();
+  const normalOutgoing = new Map<string, Array<{ edgeIndex: number; target: string; isFallback: boolean }>>();
+  const normalInDegree = new Map<string, number>();
+
+  for (const node of dsl.nodes) {
+    normalOutgoing.set(node.id, []);
+    normalInDegree.set(node.id, 0);
+  }
+
+  dsl.edges.forEach((edge, idx) => {
+    if (edge.edge_kind === "loop_back") {
+      roles.set(idx, "loop_back");
+      return;
+    }
+    const src = graph.byId.get(edge.source);
+    let isFallback = false;
+    if (src?.type === "condition") {
+      const branch = branchOf(edge.condition_label) ?? conditionBranchesOf(src)[0]?.id;
+      const label = (branch ? branchLabelFor(src, branch) : edge.condition_label) ?? "";
+      isFallback =
+        branch === "else" ||
+        branch === "false" ||
+        FALLBACK_BRANCH_PATTERN.test(label);
+    } else if (edge.condition_label && FALLBACK_BRANCH_PATTERN.test(edge.condition_label)) {
+      isFallback = true;
+    }
+
+    const list = normalOutgoing.get(edge.source);
+    if (list) list.push({ edgeIndex: idx, target: edge.target, isFallback });
+    normalInDegree.set(edge.target, (normalInDegree.get(edge.target) ?? 0) + 1);
+  });
+
+  type NodeScore = {
+    reachesOutput: boolean;
+    cleanSteps: number;
+    depth: number;
+    bestEdgeIndex: number | null;
+    bestTarget: string | null;
+  };
+  const memo = new Map<string, NodeScore>();
+  const visiting = new Set<string>();
+
+  const scoreNode = (nodeId: string): NodeScore => {
+    const cached = memo.get(nodeId);
+    if (cached) return cached;
+    const node = graph.byId.get(nodeId);
+    const isOutput = node?.type === "output";
+    const outs = normalOutgoing.get(nodeId) ?? [];
+    if (outs.length === 0 || visiting.has(nodeId)) {
+      const leaf: NodeScore = {
+        reachesOutput: isOutput,
+        cleanSteps: 0,
+        depth: 0,
+        bestEdgeIndex: null,
+        bestTarget: null,
+      };
+      if (!visiting.has(nodeId)) memo.set(nodeId, leaf);
+      return leaf;
+    }
+
+    visiting.add(nodeId);
+    let best: NodeScore = {
+      reachesOutput: isOutput,
+      cleanSteps: 0,
+      depth: 0,
+      bestEdgeIndex: null,
+      bestTarget: null,
+    };
+
+    for (const edge of outs) {
+      if (visiting.has(edge.target)) continue;
+      const child = scoreNode(edge.target);
+      const cand: NodeScore = {
+        reachesOutput: child.reachesOutput || isOutput,
+        cleanSteps: child.cleanSteps + (edge.isFallback ? 0 : 1),
+        depth: child.depth + 1,
+        bestEdgeIndex: edge.edgeIndex,
+        bestTarget: edge.target,
+      };
+      const better =
+        best.bestEdgeIndex === null ||
+        (cand.reachesOutput !== best.reachesOutput
+          ? cand.reachesOutput
+          : cand.cleanSteps !== best.cleanSteps
+            ? cand.cleanSteps > best.cleanSteps
+            : cand.depth > best.depth);
+      if (better) best = cand;
+    }
+
+    visiting.delete(nodeId);
+    memo.set(nodeId, best);
+    return best;
+  };
+
+  // Start primary spine from the input node (or the highest-scoring root node).
+  const roots = dsl.nodes.filter((n) => n.type === "input");
+  const fallbackRoots = roots.length
+    ? roots
+    : dsl.nodes.filter((n) => (normalInDegree.get(n.id) ?? 0) === 0);
+  const startCandidates = fallbackRoots.length ? fallbackRoots : dsl.nodes.slice(0, 1);
+
+  let bestRootId: string | null = null;
+  let bestRootScore: NodeScore | null = null;
+  for (const r of startCandidates) {
+    const s = scoreNode(r.id);
+    if (
+      !bestRootScore ||
+      (s.reachesOutput !== bestRootScore.reachesOutput
+        ? s.reachesOutput
+        : s.cleanSteps !== bestRootScore.cleanSteps
+          ? s.cleanSteps > bestRootScore.cleanSteps
+          : s.depth > bestRootScore.depth)
+    ) {
+      bestRootId = r.id;
+      bestRootScore = s;
+    }
+  }
+
+  const trunkEdges = new Set<number>();
+  if (bestRootId) {
+    let cur: string | null = bestRootId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const sc = scoreNode(cur);
+      if (sc.bestEdgeIndex === null || !sc.bestTarget) break;
+      trunkEdges.add(sc.bestEdgeIndex);
+      cur = sc.bestTarget;
+    }
+  }
+
+  dsl.edges.forEach((edge, idx) => {
+    if (roles.has(idx)) return;
+    if (trunkEdges.has(idx)) {
+      roles.set(idx, "trunk");
+      return;
+    }
+    const out = normalOutgoing.get(edge.source)?.find((e) => e.edgeIndex === idx);
+    roles.set(idx, out?.isFallback ? "fallback" : "branch");
+  });
+
+  return roles;
 }

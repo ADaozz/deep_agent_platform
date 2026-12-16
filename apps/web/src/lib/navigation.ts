@@ -6,8 +6,9 @@ export type WorkspaceRoute =
   | { kind: "library" }
   | { kind: "groups" }
   | { kind: "group"; groupId: string }
+  | { kind: "group-join"; token: string }
   | { kind: "workflows" }
-  | { kind: "workflow"; workflowId: string; runId: string | null };
+  | { kind: "workflow"; workflowId: string; runId: string | null; nodeId?: string | null };
 
 export type PrimaryNavSection = "chat" | "library" | "groups" | "workflows";
 
@@ -44,6 +45,12 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
     return { kind: "groups" };
   }
 
+  if (cleanPath.startsWith("/groups/join/")) {
+    const token = decodeURIComponent(cleanPath.slice("/groups/join/".length));
+    if (token) return { kind: "group-join", token };
+    return { kind: "groups" };
+  }
+
   if (cleanPath.startsWith("/groups/")) {
     const groupId = decodeURIComponent(cleanPath.slice("/groups/".length));
     if (groupId) return { kind: "group", groupId };
@@ -56,7 +63,12 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
 
   if (cleanPath.startsWith("/workflows/")) {
     const workflowId = decodeURIComponent(cleanPath.slice("/workflows/".length));
-    if (workflowId) return { kind: "workflow", workflowId, runId: params.get("run") };
+    if (workflowId) {
+      const nodeId = params.get("node");
+      return nodeId
+        ? { kind: "workflow", workflowId, runId: params.get("run"), nodeId }
+        : { kind: "workflow", workflowId, runId: params.get("run") };
+    }
     return { kind: "workflows" };
   }
 
@@ -77,11 +89,16 @@ export function workspaceRouteToUrl(route: WorkspaceRoute): string {
       return "/groups";
     case "group":
       return `/groups/${encodeURIComponent(route.groupId)}`;
+    case "group-join":
+      return `/groups/join/${encodeURIComponent(route.token)}`;
     case "workflows":
       return "/workflows";
     case "workflow": {
-      const qs = route.runId ? `?run=${encodeURIComponent(route.runId)}` : "";
-      return `/workflows/${encodeURIComponent(route.workflowId)}${qs}`;
+      const sp = new URLSearchParams();
+      if (route.runId) sp.set("run", route.runId);
+      if (route.nodeId) sp.set("node", route.nodeId);
+      const qs = sp.toString();
+      return qs ? `/workflows/${encodeURIComponent(route.workflowId)}?${qs}` : `/workflows/${encodeURIComponent(route.workflowId)}`;
     }
   }
 }
@@ -92,6 +109,7 @@ export function getPrimaryNavSection(route: WorkspaceRoute): PrimaryNavSection {
       return "library";
     case "groups":
     case "group":
+    case "group-join":
       return "groups";
     case "workflows":
     case "workflow":
@@ -154,6 +172,9 @@ export interface ListViewMemory {
   query: string;
   filter: string;
   scrollTop: number;
+  sort?: string;
+  secondaryFilter?: string;
+  page?: number;
 }
 
 const listViewMemories = new Map<string, ListViewMemory>();

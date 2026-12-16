@@ -50,10 +50,15 @@ from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowR
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
 from packages.platform_core.adapters.s3.storage import S3ObjectStorageAdapter
-from packages.platform_core.adapters.temporal_dispatch import TemporalDispatch, TemporalWorkflowDispatch
+from packages.platform_core.adapters.temporal_dispatch import (
+    TemporalDispatch,
+    TemporalGroupDispatch,
+    TemporalWorkflowDispatch,
+)
 from packages.platform_core.adapters.workspace_files import WorkspaceFiles
 from packages.platform_core.application.agent_run_service import AgentRunService
 from packages.platform_core.application.artifact_service import ArtifactService
+from packages.platform_core.application.attention_service import AttentionService
 from packages.platform_core.application.browser_session_service import BrowserSessionService
 from packages.platform_core.application.cache_service import TenantCacheService
 from packages.platform_core.application.connector_service import ConnectorService
@@ -99,6 +104,7 @@ class PlatformContainer:
     db: PostgresDatabase
     runs: RunRepository
     attention: AttentionInbox
+    attention_service: AttentionService
     runtime: CoreRuntime
     checkpoint_pool: ConnectionPool
     redis: RedisCacheAdapter
@@ -130,6 +136,7 @@ class PlatformContainer:
     quota_service: QuotaService
     dispatch: Callable[[dict[str, str]], None]
     groups: PostgresGroupRepository
+    dispatch_group: Callable[[dict[str, str]], None] | None = None
     retrieval_client: QwenRetrieval | None = None
 
     def close(self) -> None:
@@ -205,8 +212,10 @@ def build_container(
     files = PostgresFileRepository(db)
     artifacts = PostgresArtifactRepository(db)
 
-    def _make_checkpointer(ctx: TenantContext) -> Any:
-        return TenantScopedCheckpointer(inner=raw_saver, registry=thread_registry, ctx=ctx)
+    def _make_checkpointer(ctx: TenantContext, *, visibility: str = "private") -> Any:
+        return TenantScopedCheckpointer(
+            inner=raw_saver, registry=thread_registry, ctx=ctx, visibility=visibility,
+        )
 
     def _make_lease_provider(ctx: TenantContext) -> PostgresExecutionLeaseProvider:
         return PostgresExecutionLeaseProvider(db, ctx, ttl_seconds=60)
@@ -364,6 +373,7 @@ def build_container(
     agent_run_service.set_workflow_service(workflow_service)
 
     groups_repo = PostgresGroupRepository(db)
+    group_dispatch = TemporalGroupDispatch(cfg.temporal_target, cfg.agent_queue)
     group_service = GroupService(
         repo=groups_repo,
         tenancy=tenancy,
@@ -381,18 +391,27 @@ def build_container(
         event_bus=event_bus,
         quota_check=quota_service.enforce,
         resource_links=resource_link_service,
+        dispatch_group=group_dispatch,
     )
+    agent_run_service.set_group_service(group_service)
     skill_builder_service = SkillBuilderService(
         skill_service=skill_service,
         agent_runs=agent_run_service,
         audits=audits,
     )
     agent_run_service.set_skill_builder_service(skill_builder_service)
+    attention_repo = PostgresAttentionInbox(db)
+    attention_service = AttentionService(repo=attention_repo, event_bus=event_bus, audits=audits)
+    agent_run_service.set_attention_notifier(attention_service)
+    workflow_service.set_attention_notifier(attention_service)
+    connector_service.set_attention_notifier(attention_service)
+    group_service.set_attention_notifier(attention_service)
 
     return PlatformContainer(
         spreadsheet_preview=documents.spreadsheet_preview,
         previewer=previewer,
-        attention=PostgresAttentionInbox(db),
+        attention=attention_repo,
+        attention_service=attention_service,
         runtime=runtime,
         runs=runs,
         settings=cfg,
@@ -424,6 +443,7 @@ def build_container(
         skill_builder_service=skill_builder_service,
         quota_service=quota_service,
         dispatch=agent_dispatch,
+        dispatch_group=group_dispatch,
         groups=groups_repo,
         retrieval_client=retrieval_client,
     )

@@ -20,6 +20,7 @@ export function SelectMenu({
   disabled = false,
   ariaLabel,
   placeholder = "请选择",
+  variant = "default",
   className,
 }: {
   options: SelectMenuOption[];
@@ -28,6 +29,7 @@ export function SelectMenu({
   disabled?: boolean;
   ariaLabel: string;
   placeholder?: string;
+  variant?: "default" | "pill";
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -104,7 +106,9 @@ export function SelectMenu({
         disabled={disabled}
         onClick={() => !disabled && setOpen((v) => !v)}
         className={cn(
-          "inline-flex h-8 max-w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.1] dark:bg-neutral-900/90 dark:hover:bg-neutral-800/90",
+          variant === "pill"
+            ? "inline-flex h-9 max-w-full cursor-pointer items-center justify-between gap-2 rounded-full border border-border/80 bg-background/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted/70 focus-visible:border-foreground/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            : "inline-flex h-8 max-w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.1] dark:bg-neutral-900/90 dark:hover:bg-neutral-800/90",
           className,
         )}
       >

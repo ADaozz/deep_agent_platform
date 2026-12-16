@@ -3,6 +3,7 @@ import { type AuthSession, apiClient, authHeaders, request, segment } from "./tr
 export interface LibraryFile {
   file_id: string;
   workspace_id: string;
+  project_id?: string | null;
   filename: string;
   content_type: string;
   size_bytes: number;
@@ -39,8 +40,8 @@ export async function uploadLibraryFile(session: AuthSession, file: File, signal
   return apiClient(session).post("/files/uploads", form, signal);
 }
 
-export function fetchLibraryFiles(session: AuthSession, query = ""): Promise<LibraryFile[]> {
-  return apiClient(session).get("/files", { workspace_id: session.workspaceId, q: query.trim() });
+export function fetchLibraryFiles(session: AuthSession, query = "", limit = 500): Promise<LibraryFile[]> {
+  return apiClient(session).get("/files", { workspace_id: session.workspaceId, q: query.trim(), limit });
 }
 
 export function deleteLibraryFile(session: AuthSession, fileId: string): Promise<void> {

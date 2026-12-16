@@ -5,7 +5,7 @@ import { groupsApi, subscribeGroupEvents, type AuthSession, type GroupTaskStatus
 import { HttpError } from "@/lib/api/transport";
 
 export const ACTIVE_TASK_STATUSES: ReadonlySet<GroupTaskStatus> = new Set([
-  "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT",
+  "QUEUED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT",
 ]);
 
 export function groupKeys(session: AuthSession, groupId: string) {
@@ -15,6 +15,7 @@ export function groupKeys(session: AuthSession, groupId: string) {
     messages: ["group-messages", ...scope],
     tasks: ["group-tasks", ...scope],
     trace: ["group-task-trace", ...scope],
+    sessions: ["group-managed-sessions", ...scope],
   };
 }
 
@@ -50,6 +51,11 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
       return page.hasMore && count ? offset + count : undefined;
     },
   });
+  const sessionsQuery = useQuery({
+    ...poll,
+    queryKey: keys.sessions,
+    queryFn: ({ signal }) => groupsApi(session).sessions(groupId, undefined, signal),
+  });
   const tasks = useMemo(() => {
     const seen = new Set<string>();
     return history.data?.pages.flatMap(page => page.items.filter(task => {
@@ -69,12 +75,14 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
   }, [denied, detail.error, refetchDetail]);
   const { refetch: refetchMessages } = messages;
   const { refetch: refetchTasks } = history;
+  const { refetch: refetchSessions } = sessionsQuery;
   useEffect(() => {
     if (denied) return;
     const ctrl = new AbortController();
     let timer: number | undefined;
     let refreshMessages = false;
     let refreshTasks = false;
+    let refreshSessions = false;
     function flush() {
       timer = undefined;
       if (refreshMessages) void refetchMessages();
@@ -82,15 +90,17 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
         void refetchTasks({ cancelRefetch: false });
         void client.invalidateQueries({ queryKey: keys.trace });
       }
-      refreshMessages = refreshTasks = false;
+      if (refreshSessions) void refetchSessions();
+      refreshMessages = refreshTasks = refreshSessions = false;
     }
     subscribeGroupEvents(session, groupId, ({ type }) => {
-      refreshMessages ||= type !== "task_activity" && type !== "task_updated";
-      refreshTasks ||= type !== "message_created" && type !== "reaction_updated";
+      refreshMessages ||= type !== "task_activity" && type !== "task_updated" && type !== "managed_session_updated";
+      refreshTasks ||= type !== "message_created" && type !== "reaction_updated" && type !== "managed_session_updated";
+      refreshSessions ||= type === "managed_session_updated" || type === "task_updated";
       timer ??= window.setTimeout(flush, 64);
     }, ctrl.signal);
     return () => { ctrl.abort(); window.clearTimeout(timer); };
-  }, [session, groupId, keys, denied, client, refetchMessages, refetchTasks]);
+  }, [session, groupId, keys, denied, client, refetchMessages, refetchTasks, refetchSessions]);
 
   return {
     detail: denied ? undefined : detail.data,
@@ -101,6 +111,8 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
     messages: messages.data ?? [],
     messagesLoading: messages.isLoading,
     refetchMessages, tasks: inaccessible(history.error) ? [] : tasks, refetchTasks,
+    managedSessions: inaccessible(sessionsQuery.error) ? [] : (sessionsQuery.data ?? []),
+    refetchSessions,
     hasMoreTasks: history.hasNextPage,
     loadingMoreTasks: history.isFetchingNextPage,
     handleLoadMoreTasks: () => history.fetchNextPage({ cancelRefetch: false }),

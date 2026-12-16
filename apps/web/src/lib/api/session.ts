@@ -72,6 +72,29 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
   };
 }
 
+export async function fetchMySpaces(token: string): Promise<TenantSpace[]> {
+  const me = await jsonRequest<{
+    memberships: Array<{
+      tenant_id: string;
+      role: string;
+      tenant_name?: string;
+      tenant_slug?: string;
+      is_personal?: boolean;
+      workspace_id?: string;
+    }>;
+  }>(`${API_BASE}/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return me.memberships.map((m) => ({
+    tenant_id: m.tenant_id,
+    role: m.role,
+    tenant_name: m.tenant_name || m.tenant_id,
+    tenant_slug: m.tenant_slug || "",
+    workspace_id: m.workspace_id || "",
+    is_personal: Boolean(m.is_personal),
+  }));
+}
+
 export async function createTenantSpace(session: AuthSession, name: string): Promise<TenantSpace> {
   const slug = `org-${Math.random().toString(36).slice(2, 10)}`;
   return createSpace(session.token, name.trim(), slug, false);

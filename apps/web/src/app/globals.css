@@ -45,12 +45,21 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: oklch(0.708 0 0);
-  --wf-canvas-bg: #F7F7F8;
-  --wf-canvas-dot-base: rgba(0, 0, 0, 0.16);
-  --wf-canvas-dot-highlight: rgba(0, 0, 0, 0.78);
+  --wf-canvas-bg: #F2F3F5;
+  --wf-canvas-dot-base: rgba(15, 23, 42, 0.10);
+  --wf-canvas-dot-highlight: rgba(15, 23, 42, 0.44);
+  --wf-node-bg: #FFFFFF;
+  --wf-node-border: rgba(15, 23, 42, 0.16);
+  --wf-node-border-hover: rgba(15, 23, 42, 0.32);
+  --wf-node-border-overview: rgba(15, 23, 42, 0.28);
+  --wf-node-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 2px 5px -1px rgba(15, 23, 42, 0.06);
+  --wf-node-shadow-overview: 0 1px 2px rgba(15, 23, 42, 0.13), 0 3px 6px -2px rgba(15, 23, 42, 0.10);
+  --wf-edge-trunk: #475569;
+  --wf-edge-branch: #94A3B8;
+  --wf-edge-fallback: #A1A1AA;
   --wf-floating-panel-bg: rgba(244, 245, 248, 0.72);
   --wf-floating-panel-border: rgba(0, 0, 0, 0.09);
-  --wf-edge-flow-idle: rgba(99, 102, 241, 0.58);
+  --wf-edge-flow-idle: rgba(71, 85, 105, 0.50);
   --scrollbar-thumb-idle: 0;
   --scrollbar-thumb-active: 0.18;
   --scrollbar-thumb-hover: 0.36;
@@ -95,12 +104,21 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
-  --wf-canvas-bg: #1E1F21;
-  --wf-canvas-dot-base: rgba(255, 255, 255, 0.18);
-  --wf-canvas-dot-highlight: rgba(255, 255, 255, 0.80);
+  --wf-canvas-bg: #191A1D;
+  --wf-canvas-dot-base: rgba(255, 255, 255, 0.10);
+  --wf-canvas-dot-highlight: rgba(255, 255, 255, 0.46);
+  --wf-node-bg: #24262B;
+  --wf-node-border: rgba(255, 255, 255, 0.16);
+  --wf-node-border-hover: rgba(255, 255, 255, 0.30);
+  --wf-node-border-overview: rgba(255, 255, 255, 0.26);
+  --wf-node-shadow: 0 1px 2px rgba(0, 0, 0, 0.42), 0 2px 5px -1px rgba(0, 0, 0, 0.30);
+  --wf-node-shadow-overview: 0 1px 3px rgba(0, 0, 0, 0.56), 0 4px 8px -2px rgba(0, 0, 0, 0.42);
+  --wf-edge-trunk: #CBD5E1;
+  --wf-edge-branch: #64748B;
+  --wf-edge-fallback: #71717A;
   --wf-floating-panel-bg: rgba(24, 25, 28, 0.68);
   --wf-floating-panel-border: rgba(255, 255, 255, 0.11);
-  --wf-edge-flow-idle: rgba(129, 140, 248, 0.72);
+  --wf-edge-flow-idle: rgba(203, 213, 225, 0.52);
   --scrollbar-thumb-idle: 0;
   --scrollbar-thumb-active: 0.22;
   --scrollbar-thumb-hover: 0.40;
@@ -315,6 +333,10 @@
   transform: translateZ(0);
 }
 
+.workflow-grid-base {
+  transition: opacity 180ms ease-out;
+}
+
 .workflow-grid-highlight {
   opacity: var(--wf-pointer-active, 0);
   -webkit-mask-image: radial-gradient(
@@ -475,5 +497,104 @@
   .scrollbar-none,
   .no-scrollbar {
     scrollbar-width: none;
+  }
+}
+
+/* Global Attention Center Trigger Motion Layers (outer shake, ring pulse, inner bell swing, badge pop)
+ * Paired -a / -b keyframes allow smooth re-triggering on consecutive bursts without remounting DOM nodes. */
+@keyframes dap-attention-shake-a {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  15% { transform: translate3d(-3px, 0, 0); }
+  30% { transform: translate3d(3px, 0, 0); }
+  45% { transform: translate3d(-2.2px, 0, 0); }
+  62% { transform: translate3d(1.8px, 0, 0); }
+  80% { transform: translate3d(-0.8px, 0, 0); }
+}
+
+@keyframes dap-attention-shake-b {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  15% { transform: translate3d(-3px, 0, 0); }
+  30% { transform: translate3d(3px, 0, 0); }
+  45% { transform: translate3d(-2.2px, 0, 0); }
+  62% { transform: translate3d(1.8px, 0, 0); }
+  80% { transform: translate3d(-0.8px, 0, 0); }
+}
+
+@keyframes dap-attention-bell-swing-a {
+  0%, 100% { transform: rotate(0deg); }
+  12% { transform: rotate(-24deg); }
+  28% { transform: rotate(21deg); }
+  46% { transform: rotate(-14deg); }
+  64% { transform: rotate(9deg); }
+  80% { transform: rotate(-4deg); }
+  92% { transform: rotate(2deg); }
+}
+
+@keyframes dap-attention-bell-swing-b {
+  0%, 100% { transform: rotate(0deg); }
+  12% { transform: rotate(-24deg); }
+  28% { transform: rotate(21deg); }
+  46% { transform: rotate(-14deg); }
+  64% { transform: rotate(9deg); }
+  80% { transform: rotate(-4deg); }
+  92% { transform: rotate(2deg); }
+}
+
+@keyframes dap-attention-ring-pulse {
+  0% { transform: scale(1); opacity: 0.72; }
+  100% { transform: scale(1.48); opacity: 0; }
+}
+
+@keyframes dap-attention-badge-pop-a {
+  0% { transform: scale(0.58); opacity: 0; }
+  65% { transform: scale(1.14); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes dap-attention-badge-pop-b {
+  0% { transform: scale(0.58); opacity: 0; }
+  65% { transform: scale(1.14); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.dap-attention-shake-a {
+  animation: dap-attention-shake-a 450ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dap-attention-shake-b {
+  animation: dap-attention-shake-b 450ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dap-attention-bell-swing-a {
+  transform-origin: 50% 15%;
+  animation: dap-attention-bell-swing-a 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dap-attention-bell-swing-b {
+  transform-origin: 50% 15%;
+  animation: dap-attention-bell-swing-b 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dap-attention-ring-pulse {
+  animation: dap-attention-ring-pulse 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dap-attention-badge-pop-a {
+  animation: dap-attention-badge-pop-a 270ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.dap-attention-badge-pop-b {
+  animation: dap-attention-badge-pop-b 270ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dap-attention-shake-a,
+  .dap-attention-shake-b,
+  .dap-attention-bell-swing-a,
+  .dap-attention-bell-swing-b,
+  .dap-attention-ring-pulse,
+  .dap-attention-badge-pop-a,
+  .dap-attention-badge-pop-b {
+    animation: none !important;
   }
 }

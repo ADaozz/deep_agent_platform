@@ -136,6 +136,31 @@ class WorkflowExecution:
             raise
 
 
+@workflow.defn
+class GroupTurn:
+    """Durable async execution of a GroupTask decoupled from HTTP message submission."""
+
+    @workflow.run
+    async def run(self, ref: dict[str, str]) -> None:
+        try:
+            await workflow.execute_activity(
+                "execute_group_task",
+                ref,
+                start_to_close_timeout=timedelta(hours=4),
+                heartbeat_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except ActivityError as exc:
+            detail = str(getattr(exc, "cause", None) or exc)[:600]
+            await workflow.execute_activity(
+                "fail_group_task",
+                {**ref, "error_message": detail},
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
+            raise
+
+
 class TemporalDispatch:
     def __init__(self, target: str, queue: str):
         self.target = target
@@ -176,6 +201,33 @@ class TemporalWorkflowDispatch:
                 id=f"wf-{digest}",
                 task_queue=self.queue,
                 id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+            )
+        except Exception as exc:
+            if type(exc).__name__ != "WorkflowAlreadyStartedError":
+                _CLIENTS.invalidate(self.target)
+            raise
+
+
+class TemporalGroupDispatch:
+    def __init__(self, target: str, queue: str):
+        self.target = target
+        self.queue = queue
+
+    def __call__(self, ref: dict[str, str]) -> None:
+        _CLIENTS.run(asyncio.wait_for(self.start(ref), timeout=15.0), timeout=16.0)
+
+    async def start(self, ref: dict[str, str]) -> None:
+        digest = hashlib.sha256(
+            f"{self.queue}/grp/{ref['task_id']}/{ref.get('fencing_token', '1')}".encode()
+        ).hexdigest()
+        try:
+            client = await _CLIENTS.get_client(self.target)
+            await client.start_workflow(
+                GroupTurn.run,
+                ref,
+                id=f"grp-{digest}",
+                task_queue=self.queue,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
             )
         except Exception as exc:
             if type(exc).__name__ != "WorkflowAlreadyStartedError":

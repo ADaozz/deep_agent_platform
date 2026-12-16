@@ -2,16 +2,27 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertCircle,
-  Loader2,
+  ArrowUpDown,
   Plus,
-  Search,
   ShieldAlert,
+  SlidersHorizontal,
   Users,
   X,
 } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { GroupManageModal } from "@/features/groups/GroupManageModal";
+
+import {
+  COLLECTION_PRIMARY_CTA_CLASS,
+  CollectionEmptyState,
+  CollectionErrorState,
+  CollectionList,
+  CollectionLoadingState,
+  CollectionPageHeader,
+  CollectionRow,
+  CollectionToolbar,
+} from "@/components/ui/collection-list";
 import { CollectionScrollArea } from "@/components/ui/collection-scroll-area";
 import { ListPagination } from "@/components/ui/list-pagination";
 import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
@@ -24,6 +35,7 @@ import {
 } from "@/lib/navigation";
 
 type GroupFilter = "all" | "pinned" | "archived";
+type GroupSort = "activity_desc" | "name_asc";
 
 function isForbiddenError(err: unknown): boolean {
   if (!err) return false;
@@ -59,13 +71,17 @@ export function GroupsHomeView({
       : "all",
   );
   const [scopeFilter, setScopeFilter] = useState<string>(
-    activeProjectId ? `project:${activeProjectId}` : "all",
+    activeProjectId ? `project:${activeProjectId}` : (initialMemory.secondaryFilter ?? "all"),
+  );
+  const [sortBy, setSortBy] = useState<GroupSort>(
+    initialMemory.sort === "name_asc" ? "name_asc" : "activity_desc",
   );
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
+  const [manageTarget, setManageTarget] = useState<GroupItem | null>(null);
+  const [page, setPage] = useState(initialMemory.page ?? 1);
   const [pageSize, setPageSize] = useState(10);
   const [actionError, setActionError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -110,14 +126,17 @@ export function GroupsHomeView({
     }
   }, [isLoading, initialMemory.scrollTop]);
 
-  // Persist search, filter & scroll state for seamless back navigation
+  // Persist search, filter, sort, page & scroll state for seamless back navigation
   useEffect(() => {
     setListViewMemory(memoryKey, {
       query,
       filter,
+      sort: sortBy,
+      secondaryFilter: scopeFilter,
+      page,
       scrollTop: scrollRef.current?.scrollTop ?? initialMemory.scrollTop,
     });
-  }, [memoryKey, query, filter, initialMemory.scrollTop]);
+  }, [memoryKey, query, filter, sortBy, scopeFilter, page, initialMemory.scrollTop]);
 
   const pinnedSet = useMemo(() => new Set(pinnedGroupIds), [pinnedGroupIds]);
 
@@ -142,11 +161,14 @@ export function GroupsHomeView({
         const bPin = pinnedSet.has(b.group_id) ? 1 : 0;
         if (aPin !== bPin) return bPin - aPin;
       }
+      if (sortBy === "name_asc") {
+        return a.name.localeCompare(b.name, "zh-CN");
+      }
       const aTime = new Date(a.last_activity_at || a.updated_at).getTime();
       const bTime = new Date(b.last_activity_at || b.updated_at).getTime();
       return bTime - aTime;
     });
-  }, [groups, filter, query, pinnedSet]);
+  }, [groups, filter, query, pinnedSet, sortBy]);
 
   const activeCount = useMemo(() => groups.filter((g) => !g.archived).length, [groups]);
   const pinnedCount = useMemo(
@@ -157,7 +179,7 @@ export function GroupsHomeView({
 
   useEffect(() => {
     setPage(1);
-  }, [query, filter, scopeFilter, pageSize]);
+  }, [query, filter, scopeFilter, sortBy, pageSize]);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -230,59 +252,39 @@ export function GroupsHomeView({
     >
       <div className="shrink-0 px-4 pt-6 sm:px-8 sm:pt-9">
         <div className="mx-auto flex w-full max-w-[900px] flex-col">
-          {/* Header: Title + Single Primary Action */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">群聊</h1>
-              <p className="mt-1 text-sm text-muted-foreground">
-                与团队成员和多位协作 Agent 在共享上下文中推进任务
-              </p>
-            </div>
-            <button
-              type="button"
-              data-testid="groups-home-create-btn"
-              onClick={() =>
-                onCreateGroup(
-                  selectedProjectFilterId
-                    ? { scope: "project", projectId: selectedProjectFilterId }
-                    : selectedScopeTypeFilter
-                      ? { scope: selectedScopeTypeFilter, projectId: null }
-                      : undefined,
-                )
-              }
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-neutral-900 px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 dark:bg-neutral-100 dark:text-neutral-900"
-            >
-              <Plus className="size-4" />
-              <span>新建群聊</span>
-            </button>
-          </div>
+          <CollectionPageHeader
+            title="群聊"
+            description="与团队成员和多位协作 Agent 在共享上下文中推进任务"
+            action={
+              <button
+                type="button"
+                data-testid="groups-home-create-btn"
+                onClick={() =>
+                  onCreateGroup(
+                    selectedProjectFilterId
+                      ? { scope: "project", projectId: selectedProjectFilterId }
+                      : selectedScopeTypeFilter
+                        ? { scope: selectedScopeTypeFilter, projectId: null }
+                        : undefined,
+                  )
+                }
+                className={COLLECTION_PRIMARY_CTA_CLASS}
+              >
+                <Plus className="size-4" />
+                <span>新建群聊</span>
+              </button>
+            }
+          />
 
-          {/* Search + Scope/Project Filter + Lightweight Status Filters */}
-          <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-1 flex-wrap items-center gap-2">
-              <div className="relative flex-1 sm:max-w-xs">
-                <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground/70" />
-                <input
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索群聊名称或最近消息…"
-                  aria-label="搜索群聊"
-                  className="h-9 w-full rounded-full border border-border/80 bg-background/80 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/30 focus:outline-none"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setQuery("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-                  >
-                    <X className="size-3.5" />
-                  </button>
-                )}
-              </div>
-              <div className="w-40 shrink-0" data-testid="groups-scope-filter">
+          <CollectionToolbar
+            searchValue={query}
+            onSearchChange={setQuery}
+            searchPlaceholder="搜索群聊名称或最近消息…"
+            searchAriaLabel="搜索群聊"
+            filters={
+              <div className="w-36 shrink-0 sm:w-40" data-testid="groups-scope-filter">
                 <SelectMenu
+                  variant="pill"
                   ariaLabel="按作用域或项目筛选群聊"
                   value={scopeFilter}
                   onChange={setScopeFilter}
@@ -292,35 +294,34 @@ export function GroupsHomeView({
                     { value: "personal", label: "个人群聊" },
                     ...projects.map((p) => ({ value: `project:${p.project_id}`, label: `项目 · ${p.name}` })),
                   ]}
+                  className="w-full"
                 />
               </div>
-            </div>
-
-            <div className="flex items-center gap-1 text-xs" role="tablist" aria-label="群聊筛选">
-              {(
-                [
-                  { id: "all", label: `全部${activeCount > 0 ? ` (${activeCount})` : ""}` },
-                  { id: "pinned", label: `已置顶${pinnedCount > 0 ? ` (${pinnedCount})` : ""}` },
-                  { id: "archived", label: `已归档${archivedCount > 0 ? ` (${archivedCount})` : ""}` },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === tab.id}
-                  onClick={() => setFilter(tab.id)}
-                  className={`cursor-pointer rounded-full px-3 py-1.5 font-medium transition-colors ${
-                    filter === tab.id
-                      ? "bg-foreground/10 text-foreground"
-                      : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
+            }
+            tabs={[
+              { id: "all" as const, label: "全部", count: activeCount },
+              { id: "pinned" as const, label: "已置顶", count: pinnedCount },
+              { id: "archived" as const, label: "已归档", count: archivedCount },
+            ]}
+            activeTab={filter}
+            onTabChange={setFilter}
+            tabListAriaLabel="群聊筛选"
+            sortControl={
+              <div className="w-32 shrink-0" data-testid="groups-sort-select">
+                <SelectMenu
+                  variant="pill"
+                  ariaLabel="排序群聊"
+                  value={sortBy}
+                  onChange={(v) => setSortBy(v as GroupSort)}
+                  options={[
+                    { value: "activity_desc", label: "最近活跃", icon: <ArrowUpDown className="size-3.5" /> },
+                    { value: "name_asc", label: "名称 A–Z", icon: <ArrowUpDown className="size-3.5" /> },
+                  ]}
+                  className="w-full"
+                />
+              </div>
+            }
+          />
 
           {actionError && (
             <div
@@ -336,7 +337,7 @@ export function GroupsHomeView({
         </div>
       </div>
 
-      {/* Scrollable List Body with Top Scroll-Edge Fade */}
+      {/* Scrollable Flat Resource List with Top Scroll-Edge Fade */}
       <CollectionScrollArea
         scrollRef={scrollRef}
         maskTestId="groups-scroll-fade-mask"
@@ -347,73 +348,57 @@ export function GroupsHomeView({
           setListViewMemory(memoryKey, {
             query,
             filter,
+            sort: sortBy,
+            secondaryFilter: scopeFilter,
+            page,
             scrollTop: e.currentTarget.scrollTop,
           });
         }}
       >
         {isLoading ? (
-          <div className="flex items-center justify-center gap-2 py-20 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" />
-            <span>正在加载群聊…</span>
-          </div>
+          <CollectionLoadingState label="正在加载群聊…" />
         ) : isError ? (
-          <div
-            role="alert"
-            className="flex flex-col items-center justify-center rounded-2xl border border-border/70 bg-background/60 px-6 py-16 text-center"
-          >
-            {isForbiddenError(error) ? (
-              <>
-                <ShieldAlert className="size-7 text-muted-foreground/70" />
-                <p className="mt-3 text-sm font-medium text-foreground">暂无权限查看群聊</p>
-                <p className="mt-1 text-xs text-muted-foreground">请联系空间管理员确认你的成员权限。</p>
-              </>
-            ) : (
-              <>
-                <AlertCircle className="size-7 text-rose-500/80" />
-                <p className="mt-3 text-sm font-medium text-foreground">无法加载群聊列表</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {error instanceof Error ? error.message : "请检查网络连接后重试"}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void refetch()}
-                  className="mt-4 rounded-full border border-border bg-background px-3.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-                >
-                  重试
-                </button>
-              </>
-            )}
-          </div>
+          isForbiddenError(error) ? (
+            <CollectionEmptyState
+              icon={<ShieldAlert className="size-7" />}
+              title="暂无权限查看群聊"
+              description="请联系空间管理员确认你的成员权限。"
+            />
+          ) : (
+            <CollectionErrorState
+              title="无法加载群聊列表"
+              detail={error instanceof Error ? error.message : "请检查网络连接后重试"}
+              onRetry={() => void refetch()}
+            />
+          )
         ) : filteredGroups.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border/80 bg-background/40 px-6 py-16 text-center">
-            <Users className="size-7 text-muted-foreground/50" />
-            <p className="mt-3 text-sm font-medium text-foreground">
-              {query.trim()
+          <CollectionEmptyState
+            icon={<Users className="size-7" />}
+            title={
+              query.trim()
                 ? "未找到匹配的群聊"
                 : filter === "pinned"
                   ? "还没有置顶群聊"
                   : filter === "archived"
                     ? "暂无已归档群聊"
-                    : "还没有群聊"}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {query.trim()
+                    : "还没有群聊"
+            }
+            description={
+              query.trim()
                 ? "换个关键词试试，或清空搜索条件。"
                 : filter === "all"
                   ? "创建一个群聊，邀请团队成员和协作 Agent 共同推进任务。"
-                  : "可以在群聊列表悬停操作中随时置顶或归档群聊。"}
-            </p>
-          </div>
+                  : "可以在群聊列表悬停操作中随时置顶或归档群聊。"
+            }
+          />
         ) : (
-          <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
+          <CollectionList testId="groups-flat-list">
             {pagedGroups.map((group) => {
               const isPinned = pinnedSet.has(group.group_id);
               const isRenaming = renamingId === group.group_id;
               const menuActive = openMenuId === group.group_id;
               const agentCount = group.agent_count ?? 0;
               const memberCount = group.member_count ?? 1;
-              const runningCount = group.running_agent_count ?? 0;
-              const waitingCount = group.waiting_action_count ?? 0;
               const activityLabel = formatRelativeActivity(group.last_activity_at || group.updated_at);
               const excerpt = group.last_message_preview
                 ? group.last_message_sender
@@ -422,11 +407,12 @@ export function GroupsHomeView({
                 : group.description || "暂无消息";
 
               return (
-                <div
+                <CollectionRow
                   key={group.group_id}
-                  data-testid={`group-list-item-${group.group_id}`}
+                  testId={`group-list-item-${group.group_id}`}
                   role="button"
                   tabIndex={0}
+                  active={menuActive}
                   onClick={() => {
                     if (!isRenaming) onSelectGroup(group.group_id);
                   }}
@@ -437,87 +423,16 @@ export function GroupsHomeView({
                       onSelectGroup(group.group_id);
                     }
                   }}
-                  className={`group/row flex cursor-pointer items-center gap-3.5 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl focus-visible:bg-foreground/[0.04] focus-visible:outline-none ${
-                    menuActive ? "bg-foreground/[0.04]" : "hover:bg-foreground/[0.03]"
-                  }`}
-                >
-                  <img
-                    src="/group-dot-avatar.png"
-                    alt=""
-                    aria-hidden="true"
-                    className="size-10 shrink-0 select-none object-contain"
-                  />
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      {isRenaming ? (
-                        <input
-                          ref={renameInputRef}
-                          type="text"
-                          aria-label="重命名群聊"
-                          value={draftName}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setDraftName(e.target.value)}
-                          onBlur={() => void commitRename(group)}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void commitRename(group);
-                            } else if (e.key === "Escape") {
-                              e.preventDefault();
-                              setRenamingId(null);
-                              setDraftName(group.name);
-                            }
-                          }}
-                          className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-0.5 text-[15px] font-medium text-foreground outline-none focus:border-foreground/40"
-                        />
-                      ) : (
-                        <span className="truncate text-[15px] font-medium text-foreground">
-                          {group.name}
-                        </span>
-                      )}
-                      <span
-                        data-testid={`group-scope-badge-${group.group_id}`}
-                        className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                      >
-                        {group.scope === "project"
-                          ? `项目 · ${group.project_name || "未命名项目"}`
-                          : group.scope === "organization"
-                            ? "组织"
-                            : "个人"}
-                      </span>
-                      {(group.linked_project_names?.length ?? 0) > 0 && (
-                        <span
-                          data-testid={`group-linked-badge-${group.group_id}`}
-                          className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
-                          title={`关联至项目：${group.linked_project_names!.join("、")}`}
-                        >
-                          关联 {group.linked_project_names!.slice(0, 2).join("、")}
-                          {group.linked_project_names!.length > 2
-                            ? ` +${group.linked_project_names!.length - 2}`
-                            : ""}
-                        </span>
-                      )}
-                      {runningCount > 0 && (
-                        <span className="inline-flex shrink-0 items-center gap-1 text-xs text-sky-600 dark:text-sky-400">
-                          <Loader2 className="size-3 animate-spin" />
-                          <span>
-                            {waitingCount > 0
-                              ? `${waitingCount} 项待确认`
-                              : `${runningCount} 个 Agent 执行中`}
-                          </span>
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                      {excerpt}
-                      {group.execution_source_summary ? ` · ${group.execution_source_summary}` : ""}
-                    </p>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-3">
-                    <div className="hidden text-right sm:block">
+                  leading={
+                    <img
+                      src="/group-dot-avatar.png"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-9 select-none object-contain"
+                    />
+                  }
+                  trailing={
+                    <div className="text-right">
                       <div className="text-xs text-muted-foreground">
                         {agentCount} Agent · {memberCount} 成员
                       </div>
@@ -527,8 +442,9 @@ export function GroupsHomeView({
                         </div>
                       )}
                     </div>
-
-                    {!isRenaming && (
+                  }
+                  actions={
+                    !isRenaming ? (
                       <ListRowActionMenu
                         itemId={group.group_id}
                         itemName={group.name}
@@ -542,14 +458,79 @@ export function GroupsHomeView({
                           setRenamingId(group.group_id);
                         }}
                         onToggleArchive={() => void handleToggleArchive(group)}
+                        customActions={
+                          group.created_by === session.principalId && !group.archived
+                            ? [
+                                {
+                                  id: "manage-group",
+                                  label: "管理群聊",
+                                  icon: <SlidersHorizontal className="size-4 shrink-0" />,
+                                  onSelect: () => setManageTarget(group),
+                                },
+                              ]
+                            : undefined
+                        }
                         onMenuOpenChange={(open) => setOpenMenuId(open ? group.group_id : null)}
                       />
+                    ) : undefined
+                  }
+                >
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    {isRenaming ? (
+                      <input
+                        ref={renameInputRef}
+                        type="text"
+                        aria-label="重命名群聊"
+                        value={draftName}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setDraftName(e.target.value)}
+                        onBlur={() => void commitRename(group)}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void commitRename(group);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setRenamingId(null);
+                            setDraftName(group.name);
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-0.5 text-[15px] font-medium text-foreground outline-none focus:border-foreground/40"
+                      />
+                    ) : (
+                      <span className="truncate text-[15px] font-medium text-foreground">
+                        {group.name}
+                      </span>
+                    )}
+                    <span
+                      data-testid={`group-scope-badge-${group.group_id}`}
+                      className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                    >
+                      {group.scope === "project"
+                        ? `项目 · ${group.project_name || "未命名项目"}`
+                        : group.scope === "organization"
+                          ? "组织"
+                          : "个人"}
+                    </span>
+                    {(group.linked_project_names?.length ?? 0) > 0 && (
+                      <span
+                        data-testid={`group-linked-badge-${group.group_id}`}
+                        className="shrink-0 rounded-md border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                        title={`关联至项目：${group.linked_project_names!.join("、")}`}
+                      >
+                        关联 {group.linked_project_names!.slice(0, 2).join("、")}
+                        {group.linked_project_names!.length > 2
+                          ? ` +${group.linked_project_names!.length - 2}`
+                          : ""}
+                      </span>
                     )}
                   </div>
-                </div>
+                  <p className="mt-0.5 truncate text-xs text-muted-foreground">{excerpt}</p>
+                </CollectionRow>
               );
             })}
-          </div>
+          </CollectionList>
         )}
       </CollectionScrollArea>
 
@@ -574,6 +555,16 @@ export function GroupsHomeView({
           </div>
         </div>
       )}
+
+      <GroupManageModal
+        session={session}
+        group={manageTarget}
+        onClose={() => setManageTarget(null)}
+        onDissolved={() => {
+          setManageTarget(null);
+          void refetch();
+        }}
+      />
     </section>
   );
 }

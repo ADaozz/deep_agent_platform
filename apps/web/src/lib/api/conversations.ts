@@ -12,6 +12,19 @@ export interface ConversationItem {
   permission_mode: string;
   has_messages?: boolean;
   memory_policy?: MemoryPolicyPayload;
+  manager_kind?: "user" | "group_agent";
+  manager_group_id?: string | null;
+  manager_agent_id?: string | null;
+  group_name?: string | null;
+  agent_name?: string | null;
+  agent_avatar?: string | null;
+  control_owner?: "user" | "agent";
+  control_principal_id?: string | null;
+  control_version?: number;
+  trigger_source?: "user" | "group_message" | "group_agent" | "schedule" | "workflow";
+  session_status?: "idle" | "running" | "waiting" | "paused" | "completed" | "cancelled" | "failed";
+  last_summary?: string;
+  execution_policy?: Record<string, unknown>;
   updated_at?: string;
 }
 
@@ -117,6 +130,32 @@ export interface RunItem {
 
 export function fetchConversations(session: AuthSession): Promise<ConversationItem[]> {
   return apiClient(session).get("/conversations", { workspace_id: session.workspaceId });
+}
+
+export function fetchConversation(session: AuthSession, conversationId: string): Promise<ConversationItem> {
+  return apiClient(session).get(`/conversations/${segment(conversationId)}`);
+}
+
+export function takeoverConversation(
+  session: AuthSession,
+  conversationId: string,
+  expectedVersion?: number,
+): Promise<ConversationItem> {
+  return apiClient(session).post(
+    `/conversations/${segment(conversationId)}/takeover`,
+    expectedVersion !== undefined ? { expected_version: expectedVersion } : {},
+  );
+}
+
+export function redelegateConversation(
+  session: AuthSession,
+  conversationId: string,
+  expectedVersion?: number,
+): Promise<ConversationItem> {
+  return apiClient(session).post(
+    `/conversations/${segment(conversationId)}/redelegate`,
+    expectedVersion !== undefined ? { expected_version: expectedVersion } : {},
+  );
 }
 
 export function createConversation(

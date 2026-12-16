@@ -3,6 +3,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowLeft,
+  Bot,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -20,6 +22,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Square,
   Trash2,
   Users,
   Workflow,
@@ -30,11 +33,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
 import { KnowledgePicker } from "@/features/knowledge/ChatKnowledge";
-import { LibraryFileRow } from "@/features/knowledge/LibraryFileRow";
+import { FilePreviewModal } from "@/features/knowledge/FilePreviewModal";
 import type { KnowledgeSpace } from "@/lib/api";
-import { CollectionScrollArea } from "@/components/ui/collection-scroll-area";
-import { ListPagination } from "@/components/ui/list-pagination";
-import { AttentionPopover } from "@/features/attention/AttentionPopover";
+import { AttentionCenter } from "@/features/attention/AttentionCenter";
 import { CreateGroupModal } from "@/features/groups/CreateGroupModal";
 import { CreateProjectModal } from "@/features/projects/CreateProjectModal";
 import { ProfileModal, type ProfileTab } from "@/features/profile/ProfileModal";
@@ -52,7 +53,14 @@ import {
   parseWorkflowPromptIntent,
 } from "@/features/workflows/WorkflowPromptBlock";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
+import {
+  ChatAttachmentDeck,
+  artifactToDeckItem,
+  messageAttachmentToDeckItem,
+  messageAttachmentToLibraryFile,
+} from "@/components/chat/ChatAttachmentDeck";
 import { CommandPalette } from "@/components/chat/CommandPalette";
+import { ManagedComposerVeil, ManagedTakeoverOverlay } from "@/components/chat/ManagedTakeoverOverlay";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
 import { RunTrace } from "@/components/chat/RunTrace";
 import { SidebarConversationItem } from "@/components/chat/SidebarConversationItem";
@@ -63,7 +71,6 @@ import { InteractionHost, InteractionReceipt } from "@/components/interaction/In
 import { useDialogState, useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
-import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import FluidOrb from "@/components/ui/fluid-orb";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
@@ -101,16 +108,20 @@ import {
   fetchArtifacts,
   fetchAttention,
   fetchBranchRuns,
+  fetchConversation,
   fetchConversations,
   fetchLibraryFiles,
   fetchMessages,
   fetchModels,
+  fetchMySpaces,
   fetchProjects,
   groupsApi,
+  redelegateConversation,
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
   submitHumanInput,
+  takeoverConversation,
   updateConversation,
   updateConversationMemoryPolicy,
   uploadLibraryFile,
@@ -132,14 +143,16 @@ import { getTimeGreeting } from "@/lib/profile";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
 import { useTheme } from "@/lib/theme";
+import { cn } from "@/lib/utils";
 
 const WorkflowCanvasDrawer = dynamic(() => import("@/features/workflows/WorkflowCanvasDrawer").then(m => m.WorkflowCanvasDrawer));
 const WorkflowDetailView = dynamic(() => import("@/features/workflows/WorkflowDetailView").then(m => m.WorkflowDetailView));
 const GroupChatView = dynamic(() => import("@/features/groups/GroupChatView").then(m => m.GroupChatView));
+const GroupInviteJoinView = dynamic(() => import("@/features/groups/GroupInviteJoinView").then(m => m.GroupInviteJoinView));
 const ArtifactInspector = dynamic(() => import("@/components/chat/ArtifactInspector").then(m => m.ArtifactInspector));
 const CitationPreviewDrawer = dynamic(() => import("@/components/citation/CitationPreviewDrawer").then(m => m.CitationPreviewDrawer));
 const GroupDrawer = dynamic(() => import("@/features/groups/GroupDrawer").then(m => m.GroupDrawer));
-const KnowledgePanel = dynamic(() => import("@/features/knowledge/KnowledgePanel").then(m => m.KnowledgePanel));
+const LibraryHomeView = dynamic(() => import("@/features/knowledge/LibraryHomeView").then(m => m.LibraryHomeView));
 const ProjectDrawer = dynamic(() => import("@/features/projects/ProjectDrawer").then(m => m.ProjectDrawer));
 const GroupsHomeView = dynamic(() => import("@/features/groups/GroupsHomeView").then(m => m.GroupsHomeView));
 const WorkflowsHomeView = dynamic(() => import("@/features/workflows/WorkflowsHomeView").then(m => m.WorkflowsHomeView));
@@ -215,11 +228,7 @@ export function WorkspaceApp() {
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [interactionReceipt, setInteractionReceipt] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [uploadFailures, setUploadFailures] = useState(0);
   const [deleteFailed, setDeleteFailed] = useState(false);
-  const [libraryPage, setLibraryPage] = useState(1);
-  const [libraryPageSize, setLibraryPageSize] = useState(10);
-  const libraryScrollRef = useRef<HTMLDivElement | null>(null);
   const [navOpen, setNavOpen] = useDialogState();
   const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -283,6 +292,8 @@ export function WorkspaceApp() {
     workflowId: string;
     prompt: string;
   } | null>(null);
+  const [previewChatFile, setPreviewChatFile] = useState<LibraryFile | null>(null);
+  const [previewChatArtifact, setPreviewChatArtifact] = useState<ArtifactItem | null>(null);
   const chatDraftsRef = useRef<Map<string, string>>(new Map());
   const prevDraftScopeRef = useRef<string>("new");
 
@@ -495,7 +506,7 @@ export function WorkspaceApp() {
     queryKey: ["attention", session?.tenantId, session?.principalId],
     queryFn: () => fetchAttention(session!),
     enabled: !!session,
-    refetchInterval: 15000,
+    refetchInterval: 30000,
   });
 
   const { data: projects = [], refetch: refetchProjects } = useQuery({
@@ -767,7 +778,7 @@ export function WorkspaceApp() {
   const handleSelectAttention = useCallback(
     (item: AttentionItem) => {
       setNavOpen(false);
-      if (item.kind === "connector_auth") {
+      if (item.kind === "connector_auth" || item.type === "connector_auth") {
         openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" });
         return;
       }
@@ -776,15 +787,21 @@ export function WorkspaceApp() {
           kind: "workflow",
           workflowId: item.workflow_id,
           runId: item.workflow_run_id ?? null,
+          nodeId: item.node_id ?? null,
         });
         return;
       }
-      if (item.conversation_id) {
+      const targetConvId = item.session_id || item.conversation_id;
+      if (targetConvId) {
         navigateTo({
           kind: "chat",
-          conversationId: item.conversation_id,
+          conversationId: targetConvId,
           branchId: item.branch_id ?? null,
         });
+        return;
+      }
+      if (item.group_id) {
+        navigateTo({ kind: "group", groupId: item.group_id });
       }
     },
     [navigateTo, openSettings],
@@ -884,6 +901,12 @@ export function WorkspaceApp() {
   }, [route, session, setActiveConversation]);
   const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
     (activeBranchId && runs[activeBranchId]) || emptyRun;
+  const isRunning =
+    activeRunStatus === "RECOVERING" ||
+    activeRunStatus === "RUNNING" ||
+    activeRunStatus === "PREPARING" ||
+    activeRunStatus === "QUEUED";
+  const promptBoxInputRef = useRef<HTMLTextAreaElement>(null);
   const setRunStatus = useCallback((activeRunStatus: string, pendingInteraction: PendingInteraction | null) => {
     if (activeRunId && activeBranchId) patchRun(activeBranchId, activeRunId, () => ({ activeRunStatus, pendingInteraction }));
   }, [patchRun, activeBranchId, activeRunId]);
@@ -893,6 +916,101 @@ export function WorkspaceApp() {
     queryFn: () => fetchBranches(session!, activeConversationId!),
     enabled: !!session && !!activeConversationId,
   });
+
+  const {
+    data: activeConversationDetail,
+    refetch: refetchActiveConversation,
+  } = useQuery<ConversationItem>({
+    queryKey: ["conversation-detail", session?.tenantId, session?.principalId, activeConversationId],
+    queryFn: () => fetchConversation(session!, activeConversationId!),
+    enabled: !!session && !!activeConversationId && route.kind === "chat",
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data || data.manager_kind !== "group_agent") return false;
+      if (isRunning) return false;
+      return data.session_status === "running" || data.session_status === "waiting" ? 2500 : 6000;
+    },
+  });
+
+  const isManagedSession = activeConversationDetail?.manager_kind === "group_agent";
+  const isManagedByAgent = isManagedSession && activeConversationDetail?.control_owner === "agent";
+  const isTakeoverActive =
+    isManagedByAgent &&
+    !pendingInteraction &&
+    (isRunning ||
+      activeConversationDetail?.session_status === "running" ||
+      activeConversationDetail?.session_status === "paused" ||
+      activeConversationDetail?.session_status === "waiting");
+  const isManagedIdleLocked =
+    isManagedByAgent &&
+    !isTakeoverActive &&
+    activeConversationDetail?.session_status === "idle";
+  const [controlBusy, setControlBusy] = useState(false);
+  const [controlError, setControlError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setControlError(null);
+  }, [activeConversationId, activeRunId]);
+
+  const handleOpenManagedSession = useCallback(
+    (conversationId: string, branchId?: string) => {
+      setGroupDrawerOpen(false);
+      setWorkflowDrawer(null);
+      setProjectDrawerId(null);
+      setSendError(null);
+      navigateTo({
+        kind: "chat",
+        conversationId,
+        branchId: branchId ?? null,
+      });
+    },
+    [navigateTo],
+  );
+
+  const handleTakeoverManagedSession = useCallback(async () => {
+    if (!session || !activeConversationId || !activeConversationDetail || controlBusy) return;
+    setControlBusy(true);
+    setControlError(null);
+    try {
+      const updated = await takeoverConversation(session, activeConversationId, activeConversationDetail.control_version);
+      const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
+      queryClient.setQueryData<ConversationItem>(detailKey, (prev) => (prev ? { ...prev, ...updated } : updated));
+      void refetchActiveConversation();
+      if (activeConversationDetail.manager_group_id) {
+        void queryClient.invalidateQueries({
+          queryKey: ["group-managed-sessions", session.tenantId, session.principalId, session.workspaceId, activeConversationDetail.manager_group_id],
+        });
+      }
+      window.requestAnimationFrame(() => {
+        promptBoxInputRef.current?.focus();
+      });
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "接手会话失败，请刷新后重试");
+    } finally {
+      setControlBusy(false);
+    }
+  }, [session, activeConversationId, activeConversationDetail, controlBusy, refetchActiveConversation, queryClient]);
+
+  const handleRedelegateManagedSession = useCallback(async () => {
+    if (!session || !activeConversationId || !activeConversationDetail || controlBusy) return;
+    setControlBusy(true);
+    setControlError(null);
+    try {
+      const updated = await redelegateConversation(session, activeConversationId, activeConversationDetail.control_version);
+      const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
+      queryClient.setQueryData<ConversationItem>(detailKey, (prev) => (prev ? { ...prev, ...updated } : updated));
+      void refetchActiveConversation();
+      if (activeConversationDetail.manager_group_id) {
+        void queryClient.invalidateQueries({
+          queryKey: ["group-managed-sessions", session.tenantId, session.principalId, session.workspaceId, activeConversationDetail.manager_group_id],
+        });
+      }
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "交回托管失败，请刷新后重试");
+    } finally {
+      setControlBusy(false);
+    }
+  }, [session, activeConversationId, activeConversationDetail, controlBusy, refetchActiveConversation, queryClient]);
 
   async function fork(node: string) {
     if (!session || !activeConversationId || !activeBranchId) return;
@@ -1090,6 +1208,9 @@ export function WorkspaceApp() {
 
   const {
     data: libraryFiles = [],
+    isLoading: libraryLoading,
+    isError: libraryIsError,
+    error: libraryError,
     refetch: refetchLibrary,
   } = useQuery({
     queryKey: ["library", session?.workspaceId],
@@ -1171,7 +1292,25 @@ export function WorkspaceApp() {
             prompt: (evt.payload.prompt as HumanInputPrompt) ?? {},
           });
         } else if (evt.event_type === "RunStateChanged") {
-          setRunStatus(String(evt.payload.status ?? "RUNNING"), undefined);
+          const nextRunStatus = String(evt.payload.status ?? "RUNNING");
+          setRunStatus(nextRunStatus, undefined);
+          const mappedSessionStatus =
+            nextRunStatus === "PAUSED"
+              ? "paused"
+              : nextRunStatus === "WAITING_INPUT" || nextRunStatus === "WAITING_APPROVAL"
+                ? "waiting"
+                : nextRunStatus === "COMPLETED"
+                  ? "completed"
+                  : nextRunStatus === "CANCELLED"
+                    ? "cancelled"
+                    : nextRunStatus === "FAILED"
+                      ? "failed"
+                      : "running";
+          const detailKey = ["conversation-detail", session.tenantId, session.principalId, conversationId];
+          queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
+            prev?.manager_kind === "group_agent" ? { ...prev, session_status: mappedSessionStatus } : prev,
+          );
+          void queryClient.invalidateQueries({ queryKey: detailKey });
         } else if (evt.event_type === "RunCompleted") {
           const finalStatus = String(evt.payload.status ?? "COMPLETED");
           const currentTrace = useWorkspaceStore.getState().runs[branchId]?.liveTrace ?? [];
@@ -1196,7 +1335,23 @@ export function WorkspaceApp() {
             );
           }
           setRunStatus(finalStatus, null);
+          const mappedTerminalSessionStatus =
+            finalStatus === "COMPLETED"
+              ? "completed"
+              : finalStatus === "CANCELLED"
+                ? "cancelled"
+                : "failed";
+          const detailKey = ["conversation-detail", session.tenantId, session.principalId, conversationId];
+          queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
+            prev?.manager_kind === "group_agent"
+              ? { ...prev, session_status: mappedTerminalSessionStatus }
+              : prev,
+          );
           const refreshMessages = queryClient.refetchQueries({ queryKey: ["messages", branchId] });
+          void queryClient.invalidateQueries({ queryKey: detailKey });
+          void queryClient.invalidateQueries({
+            queryKey: ["group-managed-sessions", session.tenantId, session.principalId, session.workspaceId],
+          });
           void queryClient.invalidateQueries({ queryKey: ["run-trace", session.tenantId, session.principalId, runId] });
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
           void queryClient.invalidateQueries({
@@ -1227,6 +1382,7 @@ export function WorkspaceApp() {
   );
 
   // Reconnect automatically if returning to a branch with an active or waiting background run
+  const managedSessionStatus = activeConversationDetail?.session_status;
   useEffect(() => {
     if (!session || !activeBranchId || !activeConversationId) return;
     let cancelled = false;
@@ -1249,7 +1405,7 @@ export function WorkspaceApp() {
     return () => {
       cancelled = true;
     };
-  }, [session, activeBranchId, activeConversationId, beginRun, patchRun, subscribeToRun]);
+  }, [session, activeBranchId, activeConversationId, managedSessionStatus, beginRun, patchRun, subscribeToRun]);
 
   useEffect(() => { setSendError(null); }, [activeConversationId, activeBranchId]);
 
@@ -1374,6 +1530,20 @@ export function WorkspaceApp() {
         reasoning_effort: effort?.id,
         ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       });
+      if (activeConversationDetail?.manager_kind === "group_agent") {
+        const detailKey = ["conversation-detail", session.tenantId, session.principalId, convId];
+        queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
+          prev
+            ? {
+                ...prev,
+                control_owner: "user",
+                control_principal_id: session.principalId,
+                session_status: "running",
+              }
+            : prev,
+        );
+        void queryClient.invalidateQueries({ queryKey: detailKey });
+      }
       void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
       void queryClient.invalidateQueries({
         queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
@@ -1395,6 +1565,7 @@ export function WorkspaceApp() {
       attachments,
       selectedSpace,
       activeConversationId,
+      activeConversationDetail,
       activeBranchId,
       activeProjectId,
       selectedModelId,
@@ -1454,7 +1625,63 @@ export function WorkspaceApp() {
   );
 
   const archived = branches.find(b => b.branch_id === activeBranchId)?.archived;
-  const isRunning = activeRunStatus === "RECOVERING" || activeRunStatus === "RUNNING" || activeRunStatus === "PREPARING" || activeRunStatus === "QUEUED";
+
+  const handleRunControlCommand = useCallback(
+    async (command: "pause" | "continue" | "cancel") => {
+      if (!session || !activeRunId || controlBusy) return;
+      setControlBusy(true);
+      setControlError(null);
+      try {
+        await sendRunCommand(session, activeRunId, command);
+        if (command === "continue" && activeBranchId && activeConversationId) {
+          setRunStatus("RECOVERING", null);
+          subscribeToRun(activeRunId, activeBranchId, activeConversationId);
+        } else if (command === "cancel" && activeBranchId) {
+          setRunStatus(activeRunStatus === "RUNNING" || activeRunStatus === "PREPARING" ? "CANCELLING" : "CANCELLED", null);
+          if (isManagedSession && activeConversationId) {
+            const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
+            queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
+              prev ? { ...prev, session_status: "cancelled" } : prev,
+            );
+          }
+        }
+        if (isManagedSession) {
+          void refetchActiveConversation();
+        }
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : "操作失败，请稍后重试");
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [
+      session,
+      activeRunId,
+      activeBranchId,
+      activeConversationId,
+      activeRunStatus,
+      controlBusy,
+      isManagedSession,
+      setRunStatus,
+      subscribeToRun,
+      refetchActiveConversation,
+      queryClient,
+    ],
+  );
+
+  const handleSteerRun = useCallback(
+    async (instruction: string) => {
+      const clean = instruction.trim();
+      if (!session || !activeRunId || !clean) return;
+      setControlError(null);
+      try {
+        await sendRunCommand(session, activeRunId, "steer", { text: clean });
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : "补充指令发送失败");
+      }
+    },
+    [session, activeRunId],
+  );
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const items = Array.from(e.clipboardData.items);
@@ -1675,12 +1902,6 @@ export function WorkspaceApp() {
             )}
           </div>
         </nav>
-
-        <AttentionPopover
-          items={attentionItems}
-          onSelect={handleSelectAttention}
-          onDismiss={(id) => void handleDismissAttention(id)}
-        />
 
         <div className="mt-2 flex-1 overflow-y-auto px-2.5 pb-3">
           {projects.length > 0 && (
@@ -1937,6 +2158,7 @@ export function WorkspaceApp() {
             );
             const nonGroupConvs = conversations.filter(
               (c) =>
+                c.manager_kind !== "group_agent" &&
                 !groupConvIds.has(c.conversation_id) &&
                 !wfConvIds.has(c.conversation_id) &&
                 !(c.title || "").startsWith("群组 · ") &&
@@ -2068,6 +2290,56 @@ export function WorkspaceApp() {
             onSelectGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
             onCreateGroup={(ctx) => void handleCreateGroup(ctx)}
           />
+        ) : route.kind === "group-join" && session ? (
+          <GroupInviteJoinView
+            session={session}
+            token={route.token}
+            onBackToGroups={() => navigateTo({ kind: "groups" }, true)}
+            onJoined={async (result) => {
+              if (result.tenant_id !== session.tenantId) {
+                try {
+                  const spaces = await fetchMySpaces(session.token);
+                  const targetSpace = spaces.find((s) => s.tenant_id === result.tenant_id);
+                  if (targetSpace) {
+                    try {
+                      window.localStorage.setItem("dap.activeSpaceId", targetSpace.tenant_id);
+                    } catch {
+                      // ignore storage quota errors
+                    }
+                    for (const { ctrl } of streams.current.values()) {
+                      ctrl.abort();
+                    }
+                    streams.current.clear();
+                    setInspectedArtifact(null);
+                    setInspectedCitation(null);
+                    setProjectDrawerId(null);
+                    setWorkflowDrawer(null);
+                    setGroupDrawerOpen(false);
+                    clearAttachments();
+                    setKnowledge(null);
+                    queryClient.clear();
+                    setSession({
+                      ...session,
+                      spaces,
+                      tenantId: targetSpace.tenant_id,
+                      workspaceId: targetSpace.workspace_id,
+                      tenantName: targetSpace.tenant_name,
+                      role: targetSpace.role,
+                    });
+                    setActiveProjectId(null);
+                  }
+                } catch {
+                  // fall through to navigation even if space refresh fails
+                }
+              } else {
+                await Promise.all([
+                  queryClient.invalidateQueries({ queryKey: ["groups"] }),
+                  queryClient.invalidateQueries({ queryKey: ["groups-list-all"] }),
+                ]);
+              }
+              navigateTo({ kind: "group", groupId: result.group_id }, true);
+            }}
+          />
         ) : route.kind === "group" && session ? (
           <GroupChatView
             session={session}
@@ -2078,6 +2350,7 @@ export function WorkspaceApp() {
             onInspectRun={(runId) => {
               void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
             }}
+            onOpenManagedSession={handleOpenManagedSession}
             onSelectCitation={(citation, siblings) => {
               setGroupDrawerOpen(false);
               setWorkflowDrawer(null);
@@ -2108,6 +2381,7 @@ export function WorkspaceApp() {
             workflowId={route.workflowId}
             pickerModels={pickerModels}
             initialRunId={route.runId}
+            initialNodeId={route.nodeId ?? null}
             initialPrompt={
               pendingWorkflowPrompt?.workflowId === route.workflowId
                 ? pendingWorkflowPrompt.prompt
@@ -2126,142 +2400,152 @@ export function WorkspaceApp() {
               setInspectedCitation(citation, siblings);
             }}
           />
-        ) : route.kind === "library" ? (() => {
-          const libTotalPages = Math.max(1, Math.ceil(libraryFiles.length / libraryPageSize));
-          const libSafePage = Math.min(Math.max(1, libraryPage), libTotalPages);
-          const pagedLibraryFiles = libraryFiles.slice(
-            (libSafePage - 1) * libraryPageSize,
-            libSafePage * libraryPageSize,
-          );
-          return (
-          <section data-testid="library-view" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="shrink-0 px-4 pt-6 sm:px-8 sm:pt-8">
-              <div className="mx-auto w-full max-w-[900px]">
-                <div className="mb-5 flex items-center justify-between">
-                  <h1 className="text-lg font-semibold">资料</h1>
-                  <label className="cursor-pointer rounded-xl bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200">
-                    上传文件
-                    <input
-                      type="file"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files?.length) {
-                          if (!session) return;
-                          const files = Array.from(e.target.files);
-                          e.target.value = "";
-                          setUploadFailures(0);
-                          void Promise.allSettled(files.map((f) => uploadLibraryFile(session, f))).then((results) => {
-                            setUploadFailures(results.filter((r) => r.status === "rejected").length);
-                            return refetchLibrary();
-                          });
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                {session && (
-                  <KnowledgePanel
-                    key={[session.tenantId, session.principalId].join(":")}
-                    version={libraryFiles.map((f) => f.file_id).join(":")}
-                    session={session}
-                    refresh={() => void refetchLibrary()}
-                    className="mb-0"
-                    onAskInChat={(sp) => {
-                      navigateTo({ kind: "chat-new" });
-                      if (sp) {
-                        setKnowledge({ ...sp, scope: draftScope });
-                      } else {
-                        setKnowledge(null);
+        ) : route.kind === "library" ? (
+          <LibraryHomeView
+            session={session}
+            files={libraryFiles}
+            isLoading={libraryLoading}
+            isError={libraryIsError}
+            error={libraryError}
+            projects={projects}
+            deleting={deleting}
+            deleteFailed={deleteFailed}
+            onRefresh={() => refetchLibrary()}
+            onDelete={(f) => handleDelete(f)}
+            onAskInChat={(sp) => {
+              navigateTo({ kind: "chat-new" });
+              if (sp) {
+                setKnowledge({ ...sp, scope: draftScope });
+              } else {
+                setKnowledge(null);
+              }
+            }}
+          />
+        ) : (
+          <>
+            {isManagedSession && activeConversationDetail && (
+              <div
+                data-testid="managed-session-header"
+                className="relative z-30 mx-auto flex w-full max-w-3xl shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 pt-1 pb-2 sm:flex-nowrap sm:px-6"
+              >
+                <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 overflow-hidden sm:basis-auto">
+                  {activeConversationDetail.manager_group_id && (
+                    <button
+                      type="button"
+                      data-testid="managed-session-back-group"
+                      onClick={() =>
+                        navigateTo({ kind: "group", groupId: activeConversationDetail.manager_group_id! })
                       }
-                    }}
-                  />
-                )}
-                {uploadFailures > 0 && <p role="alert" className="mt-2 text-sm text-destructive">{uploadFailures} 个文件上传失败，请重试。</p>}
-                {deleteFailed && <p role="alert" className="mt-2 text-sm text-destructive">文件删除失败，请重试。</p>}
-              </div>
-            </div>
-
-            <CollectionScrollArea
-              scrollRef={libraryScrollRef}
-              maskTestId="library-scroll-fade-mask"
-              scrollTestId="library-scroll-container"
-              ariaLabel="资料文件列表"
-              viewportClassName="px-4 sm:px-8"
-            >
-              {libraryFiles.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-border/80 bg-background/40 py-12 text-center text-sm text-muted-foreground">
-                  暂无文件
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]"
+                    >
+                      <ArrowLeft className="size-3.5 shrink-0" />
+                      <span className="max-w-[112px] truncate sm:max-w-[140px]">
+                        {activeConversationDetail.group_name || "返回群聊"}
+                      </span>
+                    </button>
+                  )}
+                  <span className="shrink-0 text-muted-foreground/40">/</span>
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs text-foreground">
+                    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+                      <Bot className="size-3" />
+                    </span>
+                    <span className="shrink-0 font-medium">
+                      {activeConversationDetail.agent_name || "群组角色"}
+                    </span>
+                    <span className="min-w-0 truncate text-muted-foreground">
+                      · {activeConversationDetail.title}
+                    </span>
+                  </span>
                 </div>
-              ) : (
-                <div className="divide-y divide-border/60 rounded-2xl border border-border/70 bg-background/70">
-                  {pagedLibraryFiles.map((file) => (
-                    <LibraryFileRow
-                      key={file.file_id}
-                      session={session}
-                      file={file}
-                      active={inspectedCitation?.active.fileId === file.file_id}
-                      deleting={deleting}
-                      onPreviewDocument={(f) => {
-                        setGroupDrawerOpen(false);
-                        setWorkflowDrawer(null);
-                        setProjectDrawerId(null);
-                        setInspectedArtifact(null);
-                        setInspectedCitation(
-                          {
-                            id: f.file_id,
-                            kind: "file",
-                            label: f.filename,
-                            title: "原件预览",
-                            sourceName: f.filename,
-                            fileId: f.file_id,
-                            snippet: "",
-                          },
-                          [],
-                        );
-                      }}
-                      onDelete={(f) => void handleDelete(f)}
-                    />
-                  ))}
-                </div>
-              )}
-            </CollectionScrollArea>
-
-            {libraryFiles.length > 0 && (
-              <div className="shrink-0 px-4 pt-3 pb-4 sm:px-8 sm:pb-6">
-                <div className="mx-auto w-full max-w-[900px]">
-                  <ListPagination
-                    className="mt-0"
-                    totalItems={libraryFiles.length}
-                    page={libSafePage}
-                    pageSize={libraryPageSize}
-                    onPageChange={(nextPage) => {
-                      setLibraryPage(nextPage);
-                      libraryScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-                    }}
-                    onPageSizeChange={(nextSize) => {
-                      setLibraryPageSize(nextSize);
-                      setLibraryPage(1);
-                      libraryScrollRef.current?.scrollTo({ top: 0 });
-                    }}
-                    testId="library-pagination"
-                  />
+                <div className="ml-auto flex shrink-0 items-center gap-2">
+                  <span
+                    data-testid="managed-session-control-badge"
+                    data-emphasis={isTakeoverActive ? "secondary" : "default"}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px]",
+                      isTakeoverActive
+                        ? "bg-foreground/[0.045] font-normal text-muted-foreground"
+                        : isManagedByAgent
+                          ? "bg-foreground/[0.05] font-normal text-muted-foreground"
+                          : "bg-foreground/[0.08] font-medium text-foreground/85",
+                    )}
+                  >
+                    {isTakeoverActive && (
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 shrink-0 rounded-full bg-muted-foreground/55"
+                      />
+                    )}
+                    {isTakeoverActive
+                      ? "角色托管中"
+                      : isManagedByAgent
+                        ? activeConversationDetail.session_status === "completed"
+                          ? "托管已完成"
+                          : activeConversationDetail.session_status === "cancelled"
+                            ? "托管已终止"
+                            : activeConversationDetail.session_status === "failed"
+                              ? "托管已中断"
+                              : "角色待命"
+                        : activeConversationDetail.control_principal_id === session?.principalId
+                          ? "你已接手"
+                          : "成员已接管"}
+                  </span>
+                  {isManagedIdleLocked && (
+                    <button
+                      type="button"
+                      data-testid="managed-session-takeover-btn"
+                      disabled={controlBusy}
+                      onClick={() => void handleTakeoverManagedSession()}
+                      className="inline-flex cursor-pointer items-center rounded-full bg-neutral-900 px-3 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
+                    >
+                      接手会话
+                    </button>
+                  )}
+                  {!isManagedByAgent && (
+                    <button
+                      type="button"
+                      data-testid="managed-session-redelegate-btn"
+                      disabled={controlBusy}
+                      onClick={() => void handleRedelegateManagedSession()}
+                      className="inline-flex cursor-pointer items-center rounded-full border border-border/80 bg-background/80 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                    >
+                      交回托管
+                    </button>
+                  )}
                 </div>
               </div>
             )}
-          </section>
-          );
-        })() : (
-          <>
-            {session && activeConversationId && activeBranchId && (
+            {controlError && (
+              <div className="px-3 sm:px-6">
+                <div
+                  role="alert"
+                  className="mx-auto mb-1 flex w-full max-w-3xl items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-200"
+                >
+                  <span>{controlError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setControlError(null)}
+                    className="shrink-0 opacity-70 hover:opacity-100"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            )}
+            {session && activeConversationId && activeBranchId && (!isManagedSession || branches.length > 1) && (
               <BranchNavigation key={activeConversationId} session={session} conversation={activeConversationId} branches={branches} current={activeBranchId}
                 select={id => navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: id })}
                 waiting={new Set(branches.filter(b => runs[b.branch_id]?.pendingInteraction).map(b => b.branch_id))} />
             )}
-            {/* Conversation Stream with Top Scroll Edge Fade Mask */}
+            {/* Conversation Stream with Top Scroll Edge Fade Mask + Codex-style Managed Takeover State */}
+            <div className="relative min-h-0 flex-1 overflow-hidden">
             <div
               data-testid="chat-scroll-fade-mask"
-              className="min-h-0 flex-1 overflow-hidden"
+              data-takeover-active={isTakeoverActive ? "true" : "false"}
+              className={cn(
+                "size-full overflow-hidden transition-[opacity,filter] duration-200 motion-reduce:transition-none",
+                isTakeoverActive && "opacity-60 saturate-[0.65] select-none",
+              )}
               style={{
                 WebkitMaskImage:
                   "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.14) 20px, rgba(0, 0, 0, 0.68) 48px, #000 72px)",
@@ -2274,7 +2558,7 @@ export function WorkspaceApp() {
                   <MessageScrollerViewport
                     ref={chatViewportRef}
                     onScroll={handleChatViewportScroll}
-                    className="px-2 pt-[80px] pb-6 sm:px-4 sm:pb-8"
+                    className="px-3 pt-[80px] pb-6 sm:px-6 sm:pb-8"
                     aria-label="对话消息"
                   >
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
@@ -2330,57 +2614,57 @@ export function WorkspaceApp() {
                       </div>
                     ) : msg.role === "user" ? (() => {
                       const media = messageAttachments(msg.attachments);
-                      const { files: otherAtts, hasMedia, audio: audioAtts } = media;
+                      const { images, videos, audio: audioAtts, files: otherAtts } = media;
+                      const nonAudioAtts = [...images, ...videos, ...otherAtts];
+                      const useDeck = otherAtts.length > 0 || nonAudioAtts.length >= 2;
+                      const inlineMedia = useDeck
+                        ? { images: [], videos: [], audio: audioAtts, files: [], hasMedia: audioAtts.length > 0 }
+                        : media;
                       const hasText = msg.content.trim().length > 0;
                       const workflowIntent = parseWorkflowPromptIntent(msg.content);
-                      const isPureMedia = hasMedia && otherAtts.length === 0 && !hasText;
-                      if (isPureMedia) {
+                      const isPureInlineMedia = !useDeck && inlineMedia.hasMedia && !hasText;
+                      if (isPureInlineMedia) {
                         return (
                           <div
                             className="flex max-w-[80%] flex-col items-end gap-1.5"
                             data-voice-bubble={audioAtts.length > 0 ? "true" : undefined}
                             data-media-bubble="true"
                           >
-                            <MessageMedia session={session!} media={media} />
+                            <MessageMedia session={session!} media={inlineMedia} />
                           </div>
                         );
                       }
-                      const renderedOtherAtts = otherAtts.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {otherAtts.map((a) => (
-                            <Attachment key={a.file_id} size="xs" className="max-w-[min(220px,100%)]">
-                              <AttachmentMedia>
-                                <FileText />
-                              </AttachmentMedia>
-                              <AttachmentContent>
-                                <AttachmentTitle>{a.filename}</AttachmentTitle>
-                                <AttachmentDescription>
-                                  {a.content_type.split("/").pop()?.toUpperCase()} ·{" "}
-                                  {Math.max(1, Math.round(a.size_bytes / 1024))} KB
-                                </AttachmentDescription>
-                              </AttachmentContent>
-                            </Attachment>
-                          ))}
-                        </div>
+                      const renderedDeck = useDeck && (
+                        <ChatAttachmentDeck
+                          session={session}
+                          items={nonAudioAtts.map(messageAttachmentToDeckItem)}
+                          align="end"
+                          onSelectItem={(item) => {
+                            if (!session) return;
+                            const found = nonAudioAtts.find((a) => a.file_id === item.id);
+                            if (found) {
+                              setPreviewChatArtifact(null);
+                              setPreviewChatFile(messageAttachmentToLibraryFile(found, session.workspaceId));
+                            }
+                          }}
+                        />
                       );
                       return (
-                        <div className="flex max-w-[80%] flex-col items-end gap-1.5">
-                          {hasMedia && (
-                            <div className="flex flex-col items-end gap-1.5">
-                              <MessageMedia session={session!} media={media} />
+                        <div className="flex w-full flex-col items-end gap-2">
+                          {inlineMedia.hasMedia && (
+                            <div className="flex max-w-[85%] flex-col items-end gap-1.5 sm:max-w-[80%]">
+                              <MessageMedia session={session!} media={inlineMedia} />
                             </div>
                           )}
+                          {renderedDeck}
                           {workflowIntent ? (
-                            <WorkflowPromptBlock body={workflowIntent.body}>
-                              {renderedOtherAtts}
-                            </WorkflowPromptBlock>
+                            <div className="max-w-[85%] sm:max-w-[80%]">
+                              <WorkflowPromptBlock body={workflowIntent.body} />
+                            </div>
                           ) : (
-                            (hasText || otherAtts.length > 0) && (
-                              <div className="space-y-2 rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
-                                {renderedOtherAtts}
-                                {hasText && (
-                                  <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
-                                )}
+                            hasText && (
+                              <div className="max-w-[85%] rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100 sm:max-w-[80%]">
+                                <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
                               </div>
                             )
                           )}
@@ -2422,30 +2706,24 @@ export function WorkspaceApp() {
                               onWorkflowChanged={() => void refetchWorkflows()}
                             />
                           ))}
-                        {/* Artifact cards generated by this run */}
-                        {artifacts
-                          .filter((art) => art.run_id === msg.run_id)
-                          .map((art: ArtifactItem) => (
-                            <button
-                              key={art.artifact_id}
-                              type="button"
-                              onClick={() => {
-                                setWorkflowDrawer(null);
-                                setProjectDrawerId(null);
-                                setInspectedCitation(null);
-                                setInspectedArtifact(art);
+                        {/* Artifact deck generated by this run */}
+                        {(() => {
+                          const runArtifacts = artifacts.filter((art) => art.run_id === msg.run_id);
+                          if (runArtifacts.length === 0) return null;
+                          return (
+                            <ChatAttachmentDeck
+                              session={session}
+                              items={runArtifacts.map(artifactToDeckItem)}
+                              align="start"
+                              onSelectItem={(item) => {
+                                const art = runArtifacts.find((a) => a.artifact_id === item.id);
+                                if (!art) return;
+                                setPreviewChatFile(null);
+                                setPreviewChatArtifact(art);
                               }}
-                              className="flex max-w-full items-center gap-3 [overflow-wrap:anywhere] rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-left transition-colors hover:bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-neutral-800"
-                            >
-                              <FileText className="size-4 text-indigo-600" />
-                              <div>
-                                <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-                                  {art.filename}
-                                </div>
-                                <div className="text-xs text-neutral-500">点击预览与下载 · v{art.latest_version}</div>
-                              </div>
-                            </button>
-                          ))}
+                            />
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
@@ -2519,30 +2797,46 @@ export function WorkspaceApp() {
                             : activeRunStatus === "CANCELLING" ? "正在取消任务" : activitySummary}
                         </span>
                       )}
-                      {isRunning && session && (
+                      {activeRunStatus === "RUNNING" && session && (
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => void sendRunCommand(session, activeRunId, "pause")}
-                            className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 px-2.5 py-1 text-xs text-neutral-600 hover:bg-neutral-100 dark:border-neutral-800 dark:text-neutral-300"
+                            disabled={controlBusy}
+                            onClick={() => void handleRunControlCommand("pause")}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-neutral-200 px-2.5 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-800"
                           >
                             <Pause className="size-3" /> 暂停
                           </button>
                         </div>
                       )}
                       {activeRunStatus === "PAUSED" && session && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={controlBusy}
+                            onClick={() => void handleRunControlCommand("continue")}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
+                          >
+                            <Play className="size-3" /> 继续
+                          </button>
+                          <button
+                            type="button"
+                            disabled={controlBusy}
+                            onClick={() => void handleRunControlCommand("cancel")}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-neutral-200 px-2.5 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-800"
+                          >
+                            <Square className="size-3" /> 取消
+                          </button>
+                        </div>
+                      )}
+                      {activeRunStatus === "WAITING_INPUT" && session && (
                         <button
                           type="button"
-                          onClick={() => {
-                            void sendRunCommand(session, activeRunId, "continue").then(() => {
-                              if (activeBranchId && activeConversationId) {
-                                subscribeToRun(activeRunId, activeBranchId, activeConversationId);
-                              }
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 rounded-lg bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white dark:bg-neutral-100 dark:text-neutral-900"
+                          disabled={controlBusy}
+                          onClick={() => void handleRunControlCommand("cancel")}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-neutral-200 px-2.5 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-800"
                         >
-                          <Play className="size-3" /> 继续
+                          <Square className="size-3" /> 取消
                         </button>
                       )}
                     </div>
@@ -2657,9 +2951,19 @@ export function WorkspaceApp() {
             </MessageScrollerProvider>
             </div>
 
-            {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox (unified 1000px width) */}
+            <ManagedTakeoverOverlay
+              active={isTakeoverActive}
+              agentName={activeConversationDetail?.agent_name}
+              busy={controlBusy}
+              canTerminate={isRunning && Boolean(activeRunId)}
+              onTakeover={() => void handleTakeoverManagedSession()}
+              onTerminate={() => void handleRunControlCommand("cancel")}
+            />
+            </div>
+
+            {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox (aligned with max-w-3xl conversation stream) */}
             <div className="px-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] pt-1 sm:px-6" onPaste={handlePaste}>
-              <div className="relative mx-auto w-full max-w-[1000px]">
+              <div className="relative mx-auto w-full max-w-3xl">
                 <ScrollToBottomButton
                   visible={chatAwayFromBottom}
                   onClick={() => scrollChatToBottom("smooth")}
@@ -2711,8 +3015,19 @@ export function WorkspaceApp() {
                     )}
                   </div>
                 )}
+                <div className="relative">
                 <PromptBox
-                  disabled={archived || !session || sending || !!pendingInteraction || activeRunStatus === "PAUSED" || attachments.some(a => a.status !== "ready")}
+                  inputRef={promptBoxInputRef}
+                  disabled={
+                    archived ||
+                    !session ||
+                    sending ||
+                    !!pendingInteraction ||
+                    activeRunStatus === "PAUSED" ||
+                    attachments.some((a) => a.status !== "ready") ||
+                    isTakeoverActive ||
+                    isManagedIdleLocked
+                  }
                   allowEmpty={attachments.some((a) => a.status === "ready")}
                   className="mx-auto"
                   value={promptInput}
@@ -2725,6 +3040,7 @@ export function WorkspaceApp() {
                       <WorkflowComposeBanner onExit={() => setWorkflowComposeMode(false)} />
                     ) : undefined
                   }
+                  onSteer={!isTakeoverActive && isRunning && activeRunId ? (text) => void handleSteerRun(text) : undefined}
                   onSubmit={async (prompt, effort) => {
                     const finalPrompt =
                       workflowComposeMode && !parseWorkflowPromptIntent(prompt)
@@ -2744,11 +3060,21 @@ export function WorkspaceApp() {
                       setSending(false);
                     }
                   }}
-                  status={isRunning ? "streaming" : "idle"}
+                  status={isRunning && !isTakeoverActive ? "streaming" : "idle"}
                   onStop={() => {
-                    if (session && activeRunId) void sendRunCommand(session, activeRunId, "cancel");
+                    if (session && activeRunId) void handleRunControlCommand("cancel");
                   }}
-                  placeholder={workflowComposeMode ? "描述触发条件、执行步骤和预期产出…" : "输入任务或添加文件"}
+                  placeholder={
+                    isTakeoverActive
+                      ? "角色托管执行中，可随时点击「接手会话」恢复输入"
+                      : isManagedIdleLocked
+                        ? "角色待命中，点击上方「接手会话」即可直接对话"
+                        : isRunning
+                          ? "输入补充指令以实时调整方向…"
+                          : workflowComposeMode
+                            ? "描述触发条件、执行步骤和预期产出…"
+                            : "输入任务或添加文件"
+                  }
                   hint="长按选择思考深度"
                   actions={
                     <div className="flex w-full min-w-0 items-center gap-1">
@@ -2757,7 +3083,7 @@ export function WorkspaceApp() {
                   }
                   voiceAction={
                     <VoiceRecorderButton
-                      disabled={!session}
+                      disabled={!session || isTakeoverActive || isManagedIdleLocked}
                       onRecorded={(file) => void uploadSingleFile(file)}
                     />
                   }
@@ -2768,10 +3094,12 @@ export function WorkspaceApp() {
                       onOpenKnowledge={() => void pickKnowledge()}
                       globalMemoryEnabled={globalMemoryEnabled}
                       onToggleGlobalMemory={(next) => void handleToggleGlobalMemory(next)}
-                      disabled={!session}
+                      disabled={!session || isTakeoverActive || isManagedIdleLocked}
                     />
                   }
                 />
+                <ManagedComposerVeil active={isTakeoverActive} />
+                </div>
               </div>
             </div>
           </>
@@ -2828,6 +3156,7 @@ export function WorkspaceApp() {
           session={session}
           groupId={route.groupId}
           onClose={() => setGroupDrawerOpen(false)}
+          onOpenManagedSession={handleOpenManagedSession}
           onGroupArchived={() => {
             setGroupDrawerOpen(false);
             void refetchGroups();
@@ -2883,6 +3212,39 @@ export function WorkspaceApp() {
             status: "ready",
           })
         }
+      />
+
+      <FilePreviewModal
+        session={session}
+        file={previewChatFile}
+        artifact={previewChatArtifact}
+        onClose={() => {
+          setPreviewChatFile(null);
+          setPreviewChatArtifact(null);
+        }}
+      />
+
+      <AttentionCenter
+        session={session}
+        onSelectAttention={handleSelectAttention}
+        onOpenGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
+        onSelectStandalone={(item) => {
+          if (item.workflow_id) {
+            navigateTo({
+              kind: "workflow",
+              workflowId: item.workflow_id,
+              runId: item.workflow_run_id ?? null,
+            });
+            return;
+          }
+          if (item.conversation_id) {
+            navigateTo({
+              kind: "chat",
+              conversationId: item.conversation_id,
+              branchId: item.branch_id ?? null,
+            });
+          }
+        }}
       />
     </div>
   );

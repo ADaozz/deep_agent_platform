@@ -186,6 +186,15 @@ class ConnectorService:
         self._call_timeout = call_timeout
         self._refresh_locks_guard = threading.Lock()
         self._refresh_locks: dict[str, threading.Lock] = {}
+        self._attention_notifier: Any = None
+
+    def set_attention_notifier(self, notifier: Any) -> None:
+        self._attention_notifier = notifier
+
+    def _notify_attention(self, ctx: TenantContext) -> None:
+        notifier = self._attention_notifier
+        if notifier is not None:
+            notifier.notify_blocking_change(ctx, broadcast_tenant=False)
 
     def _connection_refresh_lock(self, connection_id: str) -> threading.Lock:
         with self._refresh_locks_guard:
@@ -206,6 +215,7 @@ class ConnectorService:
         status: ConnectionStatus,
     ) -> None:
         self._repo.update_connection_status(ctx, connection_id, status=status)
+        self._notify_attention(ctx)
 
     def _effective_policy(self, ctx: TenantContext, project_id: str | None = None) -> Any:
         if self._policy_service is not None:
@@ -553,6 +563,7 @@ class ConnectorService:
             self._audits, ctx, "connector.connection.upsert", "connector_connection", conn.connection_id,
             metadata={"installation_id": installation_id, "account_label": account_label},
         )
+        self._notify_attention(ctx)
         return conn
 
     def list_connections(self, ctx: TenantContext, *, installation_id: str | None = None) -> list[ConnectorConnection]:
@@ -754,6 +765,7 @@ class ConnectorService:
             token_url = str(defn.oauth_config.get("token_url") or "").strip()
             if not refresh_token or not token_url or not conn.credential_id:
                 self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+                self._notify_attention(ctx)
                 raise AuthorizationError("OAuth token expired and cannot be refreshed; reconnect required")
 
             payload: dict[str, str] = {
@@ -777,6 +789,7 @@ class ConnectorService:
                     raise RuntimeError("Missing access_token in refresh response")
             except Exception as exc:
                 self._repo.update_connection_status(ctx, conn.connection_id, status=ConnectionStatus.EXPIRED)
+                self._notify_attention(ctx)
                 audit(
                     self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
                     metadata={"error": str(exc)[:160]},
@@ -804,6 +817,7 @@ class ConnectorService:
                 status=ConnectionStatus.ACTIVE,
                 token_expires_at=new_exp,
             )
+            self._notify_attention(ctx)
             audit(
                 self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
                 metadata={"installation_id": conn.installation_id},

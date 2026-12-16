@@ -34,6 +34,7 @@ interface GroupChatProps {
   onBackToGroups?: () => void;
   onOpenModelSettings?: () => void;
   onInspectRun?: (runId: string) => void;
+  onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
   onSelectCitation: (citation: CitationRef, siblings: CitationRef[]) => void;
 }
 
@@ -49,6 +50,7 @@ function GroupChatSession({
   onBackToGroups,
   onOpenModelSettings,
   onInspectRun,
+  onOpenManagedSession,
   onSelectCitation,
 }: GroupChatProps) {
   const [input, setInput] = useState("");
@@ -80,7 +82,7 @@ function GroupChatSession({
 
   const {
     detail, detailLoading, detailErrObj, refetchDetail, queryKey, messages, messagesLoading,
-    refetchMessages, tasks, refetchTasks, hasMoreTasks, loadingMoreTasks, handleLoadMoreTasks,
+    refetchMessages, tasks, refetchTasks, managedSessions, hasMoreTasks, loadingMoreTasks, handleLoadMoreTasks,
   } = useGroupFeed(session, groupId);
 
   // Auto-grow single-line composer textarea as input wraps.
@@ -165,16 +167,6 @@ function GroupChatSession({
   const members = detail?.members ?? [];
   const agents = detail?.agents ?? [];
   const agentToneMap = useMemo(() => buildParticipantToneMap(agents, members), [agents, members]);
-  const otherHumanMembersCount = useMemo(
-    () => members.filter((m) => m.principal_id !== session.principalId).length,
-    [members, session.principalId],
-  );
-  const enabledAgentsCount = useMemo(
-    () => agents.filter((a) => a.enabled).length,
-    [agents],
-  );
-  // Identity display strategy depends on session participants, never on message speaker count.
-  const isOneOnOne = Boolean(detail) && otherHumanMembersCount === 0 && enabledAgentsCount <= 1;
 
   const mentionCandidates = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -393,7 +385,7 @@ function GroupChatSession({
   return (
     <section
       data-testid="group-chat-view"
-      data-chat-mode={isOneOnOne ? "one-on-one" : "multi"}
+      data-chat-mode="multi"
       className="relative flex min-h-0 flex-1 overflow-hidden"
     >
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -503,7 +495,7 @@ function GroupChatSession({
       >
         <GroupTimeline
           session={session} groupId={groupId} detail={detail} queryKey={queryKey} messages={messages}
-          messagesLoading={messagesLoading} agentToneMap={agentToneMap} isOneOnOne={isOneOnOne}
+          messagesLoading={messagesLoading} agentToneMap={agentToneMap}
           msgRefs={msgRefs} scrollContainerRef={scrollContainerRef}
           highlightedNodeId={highlightState?.nodeId ?? null}
           highlightSeq={highlightState?.seq ?? 0}
@@ -837,6 +829,7 @@ function GroupChatSession({
               session={session}
               groupId={groupId}
               tasks={tasks}
+              managedSessions={managedSessions}
               hasMore={hasMoreTasks}
               loadingMore={loadingMoreTasks}
               onLoadMore={() => void handleLoadMoreTasks()}
@@ -852,6 +845,14 @@ function GroupChatSession({
                 handleStartReply(msg);
               }}
               onInspectRun={onInspectRun}
+              onOpenManagedSession={
+                onOpenManagedSession
+                  ? (cid, bid) => {
+                      setActivityPanelOpen(false);
+                      onOpenManagedSession(cid, bid);
+                    }
+                  : undefined
+              }
             />
           </div>
         </div>

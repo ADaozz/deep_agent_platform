@@ -1,6 +1,6 @@
 "use client";
 
-import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
+import { Handle, Position, useStore, type Node, type NodeProps } from "@xyflow/react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -31,6 +31,7 @@ import {
   formatTokenCount,
   nodeLabels,
   NODE_ICON_TONES,
+  NODE_TOP_BORDER_TONES,
   type WorkflowGraph,
   type StepLocation,
   type VariableBinding,
@@ -38,6 +39,9 @@ import {
   type WorkflowHoverFocus,
 } from "./workflowGraph";
 import type { LocalizedNodeIssue } from "./workflowValidation";
+
+/** Zoom threshold below which nodes & edges switch to high-contrast overview LOD. */
+export const WORKFLOW_OVERVIEW_ZOOM_THRESHOLD = 0.62;
 
 /** Decoupled hover-highlight context so hovering variables/branches never calls setRfNodes/setRfEdges. */
 export const WorkflowHighlightContext = createContext<WorkflowHighlightSet | null>(null);
@@ -108,8 +112,7 @@ function BindingRow({
       ) : (
         <span className="shrink-0 font-mono text-muted-foreground/75">{`{x}`}</span>
       )}
-      <span className="flex min-w-0 items-center gap-1 truncate text-foreground/90">
-        {binding.paramName && <span className="shrink-0 text-muted-foreground/60">←</span>}
+      <span className="flex min-w-0 items-center truncate text-foreground/90">
         <span className="truncate font-medium">{binding.displaySource}</span>
       </span>
     </div>
@@ -185,6 +188,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
   } = data;
 
   const highlightSet = useContext(WorkflowHighlightContext);
+  const isOverview = useStore((s) => (s.transform[2] || 1) < WORKFLOW_OVERVIEW_ZOOM_THRESHOLD);
   const highlighted = Boolean(highlightSet && highlightSet.nodeIds.has(spec.id));
   const dimmed = Boolean(highlightSet && !highlightSet.nodeIds.has(spec.id));
   const status = nodeRun?.status;
@@ -216,20 +220,22 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
 
   const borderClass =
     status === "RUNNING"
-      ? "border-indigo-500 ring-2 ring-indigo-500/25"
+      ? "border-indigo-500 ring-2 ring-indigo-500/30"
       : status === "FAILED"
-        ? "border-destructive/85 ring-2 ring-destructive/20"
+        ? "border-destructive ring-2 ring-destructive/25"
         : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
-          ? "border-amber-500/85 ring-2 ring-amber-500/20"
+          ? "border-amber-500 ring-2 ring-amber-500/25"
           : selected
-            ? "border-indigo-500 ring-2 ring-indigo-500/25"
+            ? "border-indigo-500 ring-2 ring-indigo-500/30"
             : highlighted
-              ? "border-indigo-500/80 ring-1 ring-indigo-500/25"
+              ? "border-indigo-500/85 ring-1 ring-indigo-500/30"
               : status === "SKIPPED"
-                ? "border-dashed border-border/80"
+                ? "border-dashed border-[var(--wf-node-border)]"
                 : isDisconnected
-                  ? "border-dashed border-amber-500/65"
-                  : "border-border/85 hover:border-foreground/25";
+                  ? "border-dashed border-amber-500/75"
+                  : isOverview
+                    ? "border-[var(--wf-node-border-overview)] hover:border-[var(--wf-node-border-hover)]"
+                    : "border-[var(--wf-node-border)] hover:border-[var(--wf-node-border-hover)]";
 
   const statusDotClass =
     status === "COMPLETED"
@@ -280,14 +286,22 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
       ? incomingNodes(graph, spec.id)
       : [];
 
+  const handleSizeClass = isOverview ? "!size-3" : "!size-2.5";
+  const handlePositionY = isOverview ? "!top-[32px]" : "!top-[28px]";
+
   return (
     <div
       data-testid={`wf-node-${spec.id}`}
       data-highlighted={highlighted ? "true" : "false"}
       data-dimmed={dimmed ? "true" : "false"}
+      data-zoom-lod={isOverview ? "overview" : "detail"}
       onMouseEnter={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
       onMouseLeave={() => onHoverFocus?.(null)}
-      className={`group/wfnode relative w-[264px] cursor-pointer rounded-2xl border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow,opacity] duration-150 dark:bg-[#252629] ${borderClass} ${
+      className={`group/wfnode relative w-[264px] cursor-pointer rounded-2xl bg-[var(--wf-node-bg)] text-card-foreground transition-[border-color,box-shadow,opacity] duration-150 ${
+        isOverview
+          ? "border-[1.5px] border-t-[4px] shadow-[var(--wf-node-shadow-overview)]"
+          : "border border-t-[3px] shadow-[var(--wf-node-shadow)]"
+      } ${borderClass} ${status !== "FAILED" ? NODE_TOP_BORDER_TONES[spec.type] : ""} ${
         dimmed ? "opacity-35" : status === "SKIPPED" ? "opacity-60" : status === "CANCELLED" ? "opacity-65" : ""
       }`}
     >
@@ -296,8 +310,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         <Handle
           type="target"
           position={Position.Left}
-          className={`!-left-[6px] !top-[26px] !size-2.5 !border-2 !border-card transition-all hover:!scale-125 hover:!bg-indigo-500 dark:!border-[#252629] ${
-            isDisconnected ? "!bg-amber-500" : "!bg-muted-foreground/65"
+          className={`!-left-[6.5px] ${handlePositionY} ${handleSizeClass} !border-2 !border-[var(--wf-node-bg)] transition-all hover:!scale-125 hover:!bg-indigo-500 ${
+            isDisconnected ? "!bg-amber-500" : isOverview ? "!bg-slate-500 dark:!bg-slate-300" : "!bg-muted-foreground/75"
           }`}
         />
       )}
@@ -308,11 +322,15 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
           <Handle
             type="source"
             position={Position.Right}
-            className={`!-right-[6px] !top-[26px] !size-2.5 !border-2 !border-card transition-all hover:!scale-125 hover:!bg-indigo-500 dark:!border-[#252629] ${
-              selected || highlighted ? "!bg-indigo-500" : "!bg-muted-foreground/65"
+            className={`!-right-[6.5px] ${handlePositionY} ${handleSizeClass} !border-2 !border-[var(--wf-node-bg)] transition-all hover:!scale-125 hover:!bg-indigo-500 ${
+              selected || highlighted
+                ? "!bg-indigo-500"
+                : isOverview
+                  ? "!bg-slate-500 dark:!bg-slate-300"
+                  : "!bg-muted-foreground/75"
             }`}
           />
-          {!readOnly && onQuickAdd && !isOutput && (
+          {!readOnly && onQuickAdd && !isOutput && !isOverview && (
             <button
               type="button"
               title="添加下游分支节点"
@@ -321,7 +339,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                 e.stopPropagation();
                 onQuickAdd({ source: spec.id });
               }}
-              className="nodrag nopan absolute -right-7 top-[26px] flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground opacity-0 shadow-xs transition-opacity hover:border-indigo-500 hover:bg-indigo-500 hover:text-white group-hover/wfnode:opacity-100"
+              className="nodrag nopan absolute -right-7 top-[28px] flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground opacity-0 shadow-xs transition-opacity hover:border-indigo-500 hover:bg-indigo-500 hover:text-white group-hover/wfnode:opacity-100"
             >
               <Plus className="size-3" />
             </button>
@@ -329,8 +347,112 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         </>
       )}
 
-      {/* Zone A: Unified Node Header */}
-      <div className="flex items-center gap-2.5 px-3 py-2.5">
+      {/* Zoomed-out Overview Mode: high-legibility title, type color & key status without micro-text clutter */}
+      {isOverview ? (
+        <div className="px-3.5 pt-4 pb-3">
+          <div className="flex items-start gap-3">
+            <div
+              className={`flex size-9 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
+            >
+              <Icon className="size-4.5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="line-clamp-2 text-[15.5px] font-semibold leading-snug text-foreground">
+                {spec.title || nodeLabels[spec.type]}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
+                <span>{nodeLabels[spec.type]}</span>
+                {errorIssues.length > 0 && (
+                  <span
+                    data-testid={`wf-node-issue-${spec.id}`}
+                    title={issueTooltip}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="size-3" /> {errorIssues.length}
+                  </span>
+                )}
+                {status === "RUNNING" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-indigo-600 dark:text-indigo-300"
+                  >
+                    <Loader2 className="size-3 animate-spin" /> 运行中
+                  </span>
+                ) : status === "WAITING_APPROVAL" || status === "WAITING_INPUT" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
+                  >
+                    <PauseCircle className="size-3" /> {status === "WAITING_INPUT" ? "待输入" : "待确认"}
+                  </span>
+                ) : status === "FAILED" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-1 rounded-full bg-destructive/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-destructive"
+                  >
+                    <AlertCircle className="size-3" /> 失败
+                  </span>
+                ) : status === "COMPLETED" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <CheckCircle2 className="size-3" /> 完成
+                  </span>
+                ) : status === "SKIPPED" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="rounded-full bg-muted px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
+                  >
+                    已跳过
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          {/* Preserve anchored per-branch source handles for Condition nodes in overview mode */}
+          {isCondition && (
+            <div className="mt-2.5 space-y-1.5">
+              {conditionPorts.map((port, idx) => {
+                const logicTag = port.isElse ? "ELSE" : idx === 0 ? "IF" : `ELIF ${idx}`;
+                const branchText = port.isElse ? "其余" : port.label || `CASE ${idx + 1}`;
+                const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
+                return (
+                  <div
+                    key={port.id}
+                    data-testid={`wf-cond-case-${spec.id}-${port.id}`}
+                    className={`relative flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12px] ${
+                      port.isElse ? "bg-muted/45" : "bg-muted/70"
+                    } ${handleActive ? "ring-1 ring-indigo-500/50" : ""}`}
+                  >
+                    <span className="truncate font-medium text-foreground/90">{branchText}</span>
+                    <span className="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">
+                      {logicTag}
+                    </span>
+                    <Handle
+                      id={port.id}
+                      type="source"
+                      position={Position.Right}
+                      className={`!-right-[20.5px] !top-1/2 !size-3 !border-2 !border-[var(--wf-node-bg)] ${
+                        handleActive || selected ? "!bg-indigo-500" : "!bg-slate-500 dark:!bg-slate-300"
+                      }`}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Zone A: Unified Node Header */}
+          <div className="flex items-center gap-2.5 px-3 pt-3 pb-2.5">
         <div
           className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
         >
@@ -855,6 +977,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             </div>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );

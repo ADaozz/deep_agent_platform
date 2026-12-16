@@ -13,7 +13,7 @@ from temporalio.worker import Worker
 
 from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
-from packages.platform_core.adapters.temporal_dispatch import AgentTurn, WorkflowExecution
+from packages.platform_core.adapters.temporal_dispatch import AgentTurn, GroupTurn, WorkflowExecution
 from packages.platform_core.application.worker_reconciler import reconcile_all_active_tenants
 from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
 
@@ -110,6 +110,39 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             fencing_token=int(ref.get("fencing_token", "1")),
         )
 
+    @activity.defn(name="execute_group_task")
+    async def execute_group_task(ref: dict[str, str]) -> None:
+        try:
+            ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+            fencing = int(ref["fencing_token"]) if ref.get("fencing_token") else None
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    container.group_service.execute_queued_task,
+                    ctx,
+                    ref["group_id"],
+                    ref["task_id"],
+                    fencing_token=fencing,
+                )
+            )
+            while not task.done():
+                activity.heartbeat()
+                await asyncio.wait([task], timeout=5)
+            await task
+        except Exception as exc:
+            logger.exception("worker.execute_group_task_failed", task_id=ref.get("task_id"), error=type(exc).__name__)
+            raise ApplicationError("Group task unavailable", non_retryable=True) from None
+
+    @activity.defn(name="fail_group_task")
+    async def fail_group_task(ref: dict[str, str]) -> None:
+        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+        await asyncio.to_thread(
+            container.group_service.fail_queued_task,
+            ctx,
+            ref["group_id"],
+            ref["task_id"],
+            str(ref.get("error_message") or "执行失败"),
+        )
+
     runtime_dir = Path(settings.runtime_data_dir).resolve()
     cleanup_stale_snapshots(runtime_dir, max_age_seconds=3600.0)
 
@@ -192,8 +225,16 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
         worker = Worker(
             client,
             task_queue=settings.agent_queue,
-            workflows=[AgentTurn, WorkflowExecution],
-            activities=[execute, quarantine, plan_workflow_wave, execute_workflow_node, fail_workflow_run],
+            workflows=[AgentTurn, WorkflowExecution, GroupTurn],
+            activities=[
+                execute,
+                quarantine,
+                plan_workflow_wave,
+                execute_workflow_node,
+                fail_workflow_run,
+                execute_group_task,
+                fail_group_task,
+            ],
             max_concurrent_activities=12,
         )
         await worker.run()
