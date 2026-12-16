@@ -102,3 +102,62 @@ def test_empty_sync_does_not_resolve_a_notification_just_recorded_by_another_req
         items, events = second.sync_and_list_open(ctx)
         assert not items
         assert [event["event_type"] for event in events] == ["attention.resolved"]
+
+
+def test_only_nonempty_attention_details_prepare_immediately_and_restore_the_driver(monkeypatch):
+    from contextlib import ExitStack
+    from dataclasses import replace
+
+    from sqlalchemy import event
+
+    from apps.api.settings import PlatformSettings
+    from packages.platform_core.adapters.postgres.attention import _CANDIDATE_RUNS
+    from packages.platform_core.adapters.postgres.db import PostgresDatabase
+
+    with workspace() as (client, app_db, ctx, ws), ExitStack() as stack:
+        if app_db.engine.dialect.driver != "psycopg":
+            pytest.skip("Immediate preparation only applies to psycopg")
+        _, rid = conversation_run(client, app_db, ctx, ws)
+        # Use a fresh physical connection to observe the first and second executions.
+        db = PostgresDatabase(PlatformSettings().pg_app_url)
+        stack.callback(db.dispose)
+        repo = PostgresAttentionInbox(db)
+
+        with db.tenant_transaction(ctx, reuse_plan=True) as conn:
+            driver = conn.connection.driver_connection
+            assert driver.prepare_threshold == 1
+            assert not repo._collect_candidates(conn, ctx)
+            conn.execute(text("UPDATE runtime.runs SET status='FAILED' WHERE run_id=:rid"), {"rid": rid})
+
+            calls = text("SELECT generic_plans FROM pg_prepared_statements WHERE strpos(statement, :prefix) > 0")
+            prefix = {"prefix": _CANDIDATE_RUNS.strip()[:100]}
+            assert conn.scalar(calls, prefix) is None
+            item, = repo._collect_candidates(conn, ctx)
+            assert item["run_id"] == rid and driver.prepare_threshold == 1
+            assert conn.scalar(calls, prefix) == 1
+
+        other = replace(ctx, tenant_id=f"other_{uuid4().hex}")
+        with db.tenant_transaction(other, reuse_plan=True) as conn:
+            assert conn.connection.driver_connection is driver
+            assert not conn.execute(text(_CANDIDATE_RUNS), {
+                "tid": ctx.tenant_id, "pid": ctx.principal_id,
+            }).all()
+            assert conn.scalar(calls, prefix) == 2
+
+        with db.tenant_transaction(ctx, reuse_plan=True) as conn:
+            def interrupt(conn, cursor, statement, parameters, context, many):
+                if _CANDIDATE_RUNS.strip()[:100] in statement:
+                    assert driver.prepare_threshold == 0
+                    raise RuntimeError("stopped")
+
+            event.listen(conn, "before_cursor_execute", interrupt)
+            try:
+                with pytest.raises(RuntimeError, match="stopped"):
+                    repo._collect_candidates(conn, ctx)
+                assert driver.prepare_threshold == 1
+            finally:
+                event.remove(conn, "before_cursor_execute", interrupt)
+            with monkeypatch.context() as patch:
+                patch.setattr(driver, "prepare_threshold", None)
+                assert repo._collect_candidates(conn, ctx)
+                assert driver.prepare_threshold is None

@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, RowMapping, text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.domain.attention import (
@@ -378,6 +378,22 @@ def _to_legacy_item(item: BlockingAttentionItem, viewer_principal_id: str) -> At
     )
 
 
+def _detail_rows(conn: Connection, sql: str, params: dict[str, str], enabled: bool) -> Iterable[RowMapping]:
+    if not enabled:
+        return ()
+    # A source change causes a sync followed by subscriber revalidation. Prepare
+    # these expensive, RLS-scoped reads on first use, not again on the next poll.
+    driver = conn.connection.driver_connection
+    prepare = getattr(driver, "prepare_threshold", None) == 1
+    if prepare:
+        driver.prepare_threshold = 0
+    try:
+        return conn.execute(text(sql), params).mappings()
+    finally:
+        if prepare:
+            driver.prepare_threshold = 1
+
+
 class PostgresAttentionInbox(PostgresRepository):
     """Unified RLS-isolated persistence & SQL projection for the global Attention Center."""
 
@@ -438,7 +454,7 @@ class PostgresAttentionInbox(PostgresRepository):
         scope = {"tid": ctx.tenant_id, "pid": ctx.principal_id}
         runs, workflows, connections = conn.execute(text(_CANDIDATE_SOURCES), scope).one()
         # 1. Agent & Managed Session Runs (HITL wait + unrecoverable failed)
-        run_rows = conn.execute(text(_CANDIDATE_RUNS), scope).mappings() if runs else ()
+        run_rows = _detail_rows(conn, _CANDIDATE_RUNS, scope, runs)
         for r in run_rows:
             is_managed = r["manager_kind"] == "group_agent" and bool(r["group_id"])
             if r["status"] == "FAILED":
@@ -505,7 +521,7 @@ class PostgresAttentionInbox(PostgresRepository):
             )
 
         # 2. Workflow Runs & Blocked Nodes
-        wf_rows = conn.execute(text(_CANDIDATE_WORKFLOWS), scope).mappings() if workflows else ()
+        wf_rows = _detail_rows(conn, _CANDIDATE_WORKFLOWS, scope, workflows)
         for r in wf_rows:
             node_id = r["node_id"]
             allowed_principals, allowed_roles, dsl_node_title = _workflow_node_meta(r["dsl_snapshot"], node_id)
@@ -597,9 +613,8 @@ class PostgresAttentionInbox(PostgresRepository):
             )
 
         # 3. Expired / Errored Connector Auth actively blocking recent execution
-        conn_rows = (
-            conn.execute(text(_CANDIDATE_CONNECTIONS), {**scope, "prefix": CONNECTOR_CAPABILITY_PREFIX}).mappings()
-            if connections else ()
+        conn_rows = _detail_rows(
+            conn, _CANDIDATE_CONNECTIONS, {**scope, "prefix": CONNECTOR_CAPABILITY_PREFIX}, connections
         )
         for c in conn_rows:
             dedup_key = f"conn:{c['connection_id']}"
