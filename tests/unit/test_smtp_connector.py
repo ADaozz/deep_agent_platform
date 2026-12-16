@@ -10,7 +10,7 @@ import pytest
 
 from packages.platform_core.adapters.email.smtp_client import send_smtp_email, verify_smtp_connection
 from packages.platform_core.application.agent_connectors import ConnectorCapabilityProvider
-from packages.platform_core.application.connector_service import AuthorizedConnectorContext, ConnectorService
+from packages.platform_core.application.connector_service import AuthorizedConnectorContext, ConnectorService, _parse_expires_in
 from packages.platform_core.domain.connectors import (
     ConnectionStatus,
     ConnectorAuthMode,
@@ -41,6 +41,7 @@ class _FakeSMTP:
         self.timeout = timeout
         self.context = context
         self.logged_in: tuple[str, str] | None = None
+        self.closed = False
         self.starttls_called = False
         self.sent: list[tuple[object, str, list[str]]] = []
         self.refused: dict[str, tuple[int, bytes]] = {}
@@ -50,6 +51,7 @@ class _FakeSMTP:
         return self
 
     def __exit__(self, *_exc):
+        self.closed = True
         return False
 
     def ehlo(self):
@@ -244,14 +246,15 @@ def test_connector_service_smtp_test_invoke_and_agent_tool() -> None:
     repo.get_installation.return_value = auth_ctx.installation
     repo.get_definition.return_value = auth_ctx.definition
     audits = MagicMock()
-    svc = ConnectorService(repo=repo, vault_service=MagicMock(), vault_port=MagicMock(), audits=audits)
+    smtp = MagicMock()
+    svc = ConnectorService(repo=repo, vault_service=MagicMock(), vault_port=MagicMock(), audits=audits, smtp=smtp)
     svc.authorize_runtime = MagicMock(return_value=auth_ctx)  # type: ignore[method-assign]
     svc._resolve_secret_material = MagicMock(  # type: ignore[method-assign]
         return_value=({"username": "alice@163.com", "password": "fake-secret-code"}, ("cred_smtp_1",))
     )
 
-    with patch(
-        "packages.platform_core.application.connector_service.verify_smtp_connection",
+    with patch.object(
+        smtp, "verify_smtp_connection",
         return_value={"ok": True, "account": "alice@163.com"},
     ) as mock_verify:
         res = svc.test_installation(_ctx(), "cinst_smtp_1")
@@ -263,8 +266,8 @@ def test_connector_service_smtp_test_invoke_and_agent_tool() -> None:
         )
         repo.record_test_result.assert_called_once()
 
-    with patch(
-        "packages.platform_core.application.connector_service.send_smtp_email",
+    with patch.object(
+        smtp, "send_smtp_email",
         return_value={"ok": True, "message_id": "<m1@163.com>", "to": ["alice@163.com"]},
     ) as mock_send:
         inv = svc.invoke_installation_tool(
@@ -287,6 +290,12 @@ def test_connector_service_smtp_test_invoke_and_agent_tool() -> None:
         assert "审批节点：n_review" in kwargs["body"]
         assert "预算表.xlsx" in kwargs["body"]
         assert kwargs["to"] == ["alice@163.com"]
+
+    repo.reset_mock()
+    smtp.verify_smtp_connection.return_value = {"ok": False}
+    assert not svc.test_installation(_ctx(), "cinst_smtp_1")["ok"]
+    assert repo.record_test_result.call_args.kwargs["status"] == "error"
+    repo.update_connection_status.assert_not_called()
 
     # Agent provider exposes callable send_email tool for SMTP transport without MCP session
     from packages.contracts.capabilities import CapabilityActivationState, CapabilityStateRecord
@@ -320,3 +329,102 @@ def test_connector_service_smtp_test_invoke_and_agent_tool() -> None:
         tools = provider.build_tools(scope, record)
         assert len(tools) == 1
         assert tools[0].name == "mcp__mail_163__send_email"
+
+
+def test_plaintext_transport_never_authenticates_and_closes_even_on_failure() -> None:
+    server = _FakeSMTP("smtp.example.org", 587)
+    with (
+        patch("socket.getaddrinfo", _public_addrinfo),
+        patch("smtplib.SMTP", return_value=server),
+        patch.object(server, "has_extn", return_value=False),
+        pytest.raises(RuntimeError, match="STARTTLS"),
+    ):
+        verify_smtp_connection("smtp://smtp.example.org", username="user", password="test-code")
+    assert server.logged_in is None and server.closed
+
+
+def test_auth_error_releases_connection() -> None:
+    server = _FakeSMTP("smtp.example.org", 465)
+    server.fail_login_with = RuntimeError("failed")
+    with (
+        patch("socket.getaddrinfo", _public_addrinfo),
+        patch("smtplib.SMTP_SSL", return_value=server),
+        pytest.raises(RuntimeError, match="failed"),
+    ):
+        verify_smtp_connection("smtps://smtp.example.org", username="user", password="test-code")
+    assert server.closed
+
+
+@pytest.mark.parametrize("seconds", ["1e300", 10**400, "Infinity", True, None, -1])
+def test_oauth_expiry_outside_valid_range_is_ignored(seconds) -> None:
+    assert _parse_expires_in(seconds) is None
+
+
+@pytest.mark.parametrize("request_name", ["send_email", "mcp__mail_163__send_email"])
+def test_both_tool_names_obey_the_same_restrictions_before_any_outbound_io(request_name: str) -> None:
+    from dataclasses import replace
+
+    auth = _smtp_auth_ctx()
+    smtp = MagicMock()
+    service = ConnectorService(repo=MagicMock(), vault_service=MagicMock(), vault_port=MagicMock(), smtp=smtp)
+    service.authorize_runtime = MagicMock(return_value=auth)
+    service._resolve_secret_material = MagicMock(side_effect=AssertionError("must not load credentials"))
+    kwargs = {"installation_id": auth.installation.installation_id, "tool_name": request_name}
+    with pytest.raises(AuthorizationError, match="个人"):
+        service.invoke_installation_tool(_ctx(), **kwargs, forbid_personal=True)
+    for pattern in ("send_*", "mcp__mail_*"):
+        with pytest.raises(AuthorizationError):
+            service.invoke_installation_tool(_ctx(), **kwargs, blocked_tool_patterns=frozenset({pattern}))
+    for policies in [
+        {"send_email": "allow", "mcp__mail_163__send_email": "deny"},
+        {"send_email": "deny", "mcp__mail_163__send_email": "allow"},
+    ]:
+        limited = replace(auth, tool_policies=policies)
+        assert service.filter_tools_for_auth(limited) == []
+        service.authorize_runtime.return_value = limited
+        with pytest.raises(AuthorizationError):
+            service.invoke_installation_tool(_ctx(), **kwargs)
+    service._resolve_secret_material.assert_not_called()
+    smtp.send_smtp_email.assert_not_called()
+
+
+def test_workflow_checks_the_current_connector_once_and_only_exposes_shared_transports() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from packages.platform_core.application.workflow_service import WorkflowService
+
+    smtp = MagicMock()
+    smtp.send_smtp_email.return_value = {"ok": True}
+    auth = _smtp_auth_ctx()
+    shared = replace(auth, installation=replace(auth.installation, scope=ConnectorScope.ORGANIZATION))
+    connectors = ConnectorService(repo=MagicMock(), vault_service=MagicMock(), vault_port=MagicMock(), smtp=smtp)
+    connectors.authorize_runtime = MagicMock(return_value=shared)
+    connectors._resolve_secret_material = MagicMock(return_value=({"username": "demo", "password": "fake"}, ()))
+    repo = MagicMock()
+    repo.get_workflow.return_value = SimpleNamespace(
+        visibility="tenant", project_id=None, owner_principal_id=_ctx().principal_id, archived=False,
+    )
+    workflows = WorkflowService(
+        repo=repo, tenancy=None, audits=None, agent_run_service=None, file_service=None, connector_service=connectors,
+    )
+    workflows._get_execution_auth = MagicMock(return_value={"execution_source": "group"})
+
+    def invoke():
+        return workflows._authorize_and_invoke_connector_tool(
+            _ctx(), run=SimpleNamespace(workflow_id="local"), node_logs=[], connector_id="cinst_smtp_1",
+            tool_name="send_email", arguments={"subject": "Test", "body": "Test"},
+        )
+
+    assert invoke()["ok"]
+    connectors.authorize_runtime.assert_called_once()
+    for restricted in (
+        auth,
+        replace(shared, definition=replace(auth.definition, transport=ConnectorTransport.HTTP_SESSION)),
+        replace(shared, definition=replace(auth.definition, auth_type=ConnectorAuthType.BROWSER_SESSION)),
+    ):
+        connectors.authorize_runtime.return_value = restricted
+        with pytest.raises(AuthorizationError, match="个人"):
+            invoke()
+    smtp.send_smtp_email.assert_called_once()
+    connectors._resolve_secret_material.assert_called_once()

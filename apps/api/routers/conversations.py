@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Response
@@ -11,9 +10,9 @@ from pydantic import BaseModel, Field
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
 from packages.contracts.runtime import MemoryPolicy
-from packages.platform_core.domain.conversations import GraphNode
+from packages.platform_core.application.agent_run_service import ConversationSnapshot
+from packages.platform_core.domain.conversations import Branch, GraphNode
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -110,33 +109,25 @@ class ControlTransferRequest(BaseModel):
     expected_version: int | None = None
 
 
-def _managed_meta(ctx: TenantCtxDep, container: ContainerDep, conv: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {
-        "manager_kind": conv.manager_kind,
-        "manager_group_id": conv.manager_group_id,
-        "manager_agent_id": conv.manager_agent_id,
-        "control_owner": conv.control_owner,
-        "control_principal_id": conv.control_principal_id,
-        "control_version": conv.control_version,
-        "trigger_source": conv.trigger_source,
-        "session_status": conv.session_status,
-        "last_summary": conv.last_summary,
-        "execution_policy": dict(conv.execution_policy or {}),
-    }
-    if conv.manager_kind == "group_agent" and conv.manager_group_id:
-        try:
-            group = container.group_service._repo.get_group(ctx, conv.manager_group_id)
-            agent = (
-                container.group_service._repo.get_agent(ctx, conv.manager_agent_id)
-                if conv.manager_agent_id
-                else None
-            )
-            base["group_name"] = group.name if group else None
-            base["agent_name"] = agent.name if agent else None
-            base["agent_avatar"] = agent.avatar if agent else None
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("managed_meta lookup skipped: %s", type(exc).__name__)
-    return base
+def _conversation_view(snapshot: ConversationSnapshot, branches: list[Branch] | None = None) -> dict[str, Any]:
+    conv, group, agent = snapshot.conversation, snapshot.group, snapshot.agent
+    view = public_fields(
+        conv, "conversation_id workspace_id project_id title status default_branch_id model_id permission_mode "
+        "manager_kind manager_group_id manager_agent_id control_owner control_principal_id control_version "
+        "trigger_source session_status last_summary",
+        execution_policy=dict(conv.execution_policy or {}),
+        memory_policy=_serialize_memory_policy(conv.memory_policy),
+    )
+    if group is not None:
+        view.update(group_name=group.name, agent_name=agent.name if agent else None, agent_avatar=agent.avatar if agent else None)
+    if branches is None:
+        view["updated_at"] = conv.updated_at.isoformat()
+    else:
+        view["branches"] = [
+            public_fields(b, "branch_id name head_node_id fork_from_node_id parent_branch_id is_default archived")
+            for b in branches
+        ]
+    return view
 
 
 @router.get("/conversations")
@@ -171,16 +162,7 @@ def list_conversations(
 
 @router.get("/conversations/{conversation_id}")
 def get_conversation(conversation_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    conv, branches = container.agent_run_service.get_conversation(ctx, conversation_id)
-    return public_fields(
-        conv, "conversation_id workspace_id project_id title status default_branch_id model_id permission_mode",
-        memory_policy=_serialize_memory_policy(conv.memory_policy),
-        **_managed_meta(ctx, container, conv),
-        branches=[
-            public_fields(b, "branch_id name head_node_id fork_from_node_id parent_branch_id is_default archived")
-            for b in branches
-        ],
-    )
+    return _conversation_view(*container.agent_run_service.get_conversation_detail(ctx, conversation_id))
 
 
 @router.post("/conversations/{conversation_id}/takeover")
@@ -190,15 +172,9 @@ def takeover_conversation(
     container: ContainerDep,
     body: ControlTransferRequest | None = None,
 ) -> dict[str, Any]:
-    conv = container.agent_run_service.takeover_conversation(
-        ctx, conversation_id, expected_version=body.expected_version if body else None,
-    )
-    return public_fields(
-        conv,
-        "conversation_id workspace_id project_id title status default_branch_id model_id permission_mode updated_at",
-        memory_policy=_serialize_memory_policy(conv.memory_policy),
-        **_managed_meta(ctx, container, conv),
-    )
+    return _conversation_view(container.agent_run_service.transfer_control(
+        ctx, conversation_id, "user", body.expected_version if body else None,
+    ))
 
 
 @router.post("/conversations/{conversation_id}/redelegate")
@@ -208,15 +184,9 @@ def redelegate_conversation(
     container: ContainerDep,
     body: ControlTransferRequest | None = None,
 ) -> dict[str, Any]:
-    conv = container.agent_run_service.redelegate_conversation(
-        ctx, conversation_id, expected_version=body.expected_version if body else None,
-    )
-    return public_fields(
-        conv,
-        "conversation_id workspace_id project_id title status default_branch_id model_id permission_mode updated_at",
-        memory_policy=_serialize_memory_policy(conv.memory_policy),
-        **_managed_meta(ctx, container, conv),
-    )
+    return _conversation_view(container.agent_run_service.transfer_control(
+        ctx, conversation_id, "agent", body.expected_version if body else None,
+    ))
 
 
 @router.patch("/conversations/{conversation_id}")

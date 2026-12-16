@@ -44,6 +44,7 @@ export type WorkspaceViewKind = "chat" | "library" | "groups" | "group" | "workf
 
 interface WorkspaceState {
   session: AuthSession | null;
+  workspaceEpoch: number;
   activeView: WorkspaceViewKind;
   activeConversationId: string | null;
   activeBranchId: string | null;
@@ -80,6 +81,7 @@ function releaseAttachment(item: ComposerAttachment) {
 
 export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   session: null,
+  workspaceEpoch: 0,
   activeView: "chat",
   activeConversationId: null,
   activeBranchId: null,
@@ -92,13 +94,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
 
   setSession: (session) =>
     set((state) => {
-      const sameIdentity =
-        Boolean(session && state.session) &&
-        session!.tenantId === state.session!.tenantId &&
-        session!.principalId === state.session!.principalId;
-      return sameIdentity
-        ? { session }
-        : { session, runs: {}, inspectedArtifact: null, inspectedCitation: null };
+      const prev = state.session;
+      // Initial login can follow route hydration. Token and profile refreshes are not workspace changes.
+      if (!prev || (
+        prev.tenantId === session.tenantId && prev.principalId === session.principalId &&
+        prev.workspaceId === session.workspaceId
+      )) return { session };
+      state.attachments.forEach(releaseAttachment);
+      return {
+        session, workspaceEpoch: state.workspaceEpoch + 1, activeConversationId: null, activeBranchId: null,
+        selectedModelId: "default", runs: {}, attachments: [], inspectedArtifact: null, inspectedCitation: null,
+      };
     }),
   setActiveView: (activeView) => set({ activeView, inspectedArtifact: null, inspectedCitation: null }),
   setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>

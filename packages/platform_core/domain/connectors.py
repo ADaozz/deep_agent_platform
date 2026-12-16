@@ -13,6 +13,17 @@ from packages.platform_core.domain.tenancy import TenantContext
 CONNECTOR_CAPABILITY_PREFIX = "connector."
 
 
+class SMTPPort(Protocol):
+    def verify_smtp_connection(
+        self, endpoint_url: str, *, username: str, password: str,
+    ) -> dict[str, Any]: ...
+
+    def send_smtp_email(
+        self, endpoint_url: str, *, username: str, password: str, to: Sequence[str],
+        subject: str, body: str, cc: Sequence[str], html: str | None,
+    ) -> dict[str, Any]: ...
+
+
 class ConnectorTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
     STDIO = "stdio"

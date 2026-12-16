@@ -110,7 +110,9 @@ import {
   fetchBranchRuns,
   fetchConversation,
   fetchConversations,
+  type AuthSession,
   fetchLibraryFiles,
+  libraryQueryKey,
   fetchMessages,
   fetchModels,
   fetchMySpaces,
@@ -139,6 +141,7 @@ import {
   saveNavPreferences,
   workspaceRouteToUrl,
 } from "@/lib/navigation";
+import { sidebarResources } from "@/lib/sidebarResources";
 import { getTimeGreeting } from "@/lib/profile";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, type UserSettings } from "@/lib/settings";
 import { emptyRun, type ComposerAttachment, useWorkspaceStore } from "@/lib/store";
@@ -250,6 +253,7 @@ export function WorkspaceApp() {
 
   const {
     session,
+    workspaceEpoch,
     activeView,
     activeConversationId,
     activeBranchId,
@@ -271,6 +275,9 @@ export function WorkspaceApp() {
     setInspectedArtifact,
     setInspectedCitation,
   } = useWorkspaceStore();
+  const isCurrentWorkspace = useCallback(
+    () => useWorkspaceStore.getState().workspaceEpoch === workspaceEpoch, [workspaceEpoch],
+  );
   const [knowledge, setKnowledge] = useState<(KnowledgeSpace & { scope: string }) | null>(null);
   const draftScope = JSON.stringify([session?.tenantId, session?.principalId, activeBranchId]);
   const selectedSpace = knowledge?.scope === draftScope ? knowledge : null;
@@ -313,50 +320,19 @@ export function WorkspaceApp() {
     [session],
   );
 
-  const handleTogglePinGroup = useCallback(
-    (groupId: string) => {
+  const { handleTogglePinGroup, handleTogglePinWorkflow, handleTogglePinConversation } = useMemo(() => {
+    const toggle = (key: "pinnedGroupIds" | "pinnedWorkflowIds" | "pinnedConversationIds") => (id: string) => {
       updateNavPrefs((prev) => {
-        const exists = prev.pinnedGroupIds.includes(groupId);
-        return {
-          ...prev,
-          pinnedGroupIds: exists
-            ? prev.pinnedGroupIds.filter((id) => id !== groupId)
-            : [groupId, ...prev.pinnedGroupIds],
-        };
+        const pins = prev[key];
+        return { ...prev, [key]: pins.includes(id) ? pins.filter((item) => item !== id) : [id, ...pins] };
       });
-    },
-    [updateNavPrefs],
-  );
-
-  const handleTogglePinWorkflow = useCallback(
-    (workflowId: string) => {
-      updateNavPrefs((prev) => {
-        const exists = prev.pinnedWorkflowIds.includes(workflowId);
-        return {
-          ...prev,
-          pinnedWorkflowIds: exists
-            ? prev.pinnedWorkflowIds.filter((id) => id !== workflowId)
-            : [workflowId, ...prev.pinnedWorkflowIds],
-        };
-      });
-    },
-    [updateNavPrefs],
-  );
-
-  const handleTogglePinConversation = useCallback(
-    (conversationId: string) => {
-      updateNavPrefs((prev) => {
-        const exists = prev.pinnedConversationIds.includes(conversationId);
-        return {
-          ...prev,
-          pinnedConversationIds: exists
-            ? prev.pinnedConversationIds.filter((id) => id !== conversationId)
-            : [conversationId, ...prev.pinnedConversationIds],
-        };
-      });
-    },
-    [updateNavPrefs],
-  );
+    };
+    return {
+      handleTogglePinGroup: toggle("pinnedGroupIds"),
+      handleTogglePinWorkflow: toggle("pinnedWorkflowIds"),
+      handleTogglePinConversation: toggle("pinnedConversationIds"),
+    };
+  }, [updateNavPrefs]);
 
   const invalidateConversations = useCallback(() => {
     if (!session) return;
@@ -456,7 +432,7 @@ export function WorkspaceApp() {
           session,
           initialTab,
           onDisplayNameUpdated: (nextName: string) => {
-            if (!session) return;
+            if (!session || !isCurrentWorkspace()) return;
             setSession({ ...session, displayName: nextName });
             void queryClient.invalidateQueries({ queryKey: ["group-detail"] });
             void queryClient.invalidateQueries({ queryKey: ["group-messages"] });
@@ -465,7 +441,7 @@ export function WorkspaceApp() {
         { wide: true },
       );
     },
-    [modal, queryClient, session, setSession],
+    [isCurrentWorkspace, modal, queryClient, session, setSession],
   );
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -680,6 +656,30 @@ export function WorkspaceApp() {
     navigateTo({ kind: "chat-new" });
   }, [modal, navigateTo, refetchProjects, session]);
 
+  const enterWorkspace = useCallback((next: AuthSession) => {
+    // Stop UI subscriptions, not server runs. All paths (switch, invitation, recovery)
+    // must discard drafts and pending retries before displaying the new workspace.
+    for (const { ctrl } of streams.current.values()) ctrl.abort();
+    streams.current.clear();
+    lastSequencesRef.current = {};
+    chatDraftsRef.current.clear();
+    prevDraftScopeRef.current = "new";
+    setPromptInput("");
+    setLastFailedPrompt(null);
+    setSendError(null);
+    setSending(false);
+    setKnowledge(null);
+    setProjectDrawerId(null);
+    setWorkflowDrawer(null);
+    setGroupDrawerOpen(false);
+    setWorkflowComposeMode(false);
+    setPendingWorkflowPrompt(null);
+    setExpandedProjectIds({});
+    setActiveProjectId(null);
+    queryClient.clear();
+    setSession(next);
+  }, [queryClient, setSession]);
+
   const handleSwitchSpace = useCallback(
     (targetSpace: TenantSpace) => {
       if (!session || targetSpace.tenant_id === session.tenantId) return;
@@ -695,20 +695,6 @@ export function WorkspaceApp() {
       } catch {
         // Ignore storage quota errors.
       }
-      // Abort active SSE streams so old-space events never cross-wire (does NOT cancel background server runs).
-      for (const { ctrl } of streams.current.values()) {
-        ctrl.abort();
-      }
-      streams.current.clear();
-      setInspectedArtifact(null);
-      setInspectedCitation(null);
-      setProjectDrawerId(null);
-      setWorkflowDrawer(null);
-      setGroupDrawerOpen(false);
-      clearAttachments();
-      setKnowledge(null);
-      queryClient.clear();
-
       const existingSpaces = session.spaces ?? [];
       const spacesWithTarget = existingSpaces.some((s) => s.tenant_id === targetSpace.tenant_id)
         ? existingSpaces
@@ -721,9 +707,7 @@ export function WorkspaceApp() {
         tenantName: targetSpace.tenant_name,
         role: targetSpace.role,
       };
-      setSession(nextSession);
-      lastSequencesRef.current = {};
-      chatDraftsRef.current.clear();
+      enterWorkspace(nextSession);
 
       let restored = false;
       try {
@@ -748,16 +732,7 @@ export function WorkspaceApp() {
       }
     },
     [
-      activeProjectId,
-      clearAttachments,
-      navigateTo,
-      queryClient,
-      route,
-      router,
-      session,
-      setInspectedArtifact,
-      setInspectedCitation,
-      setSession,
+      activeProjectId, enterWorkspace, navigateTo, route, router, session,
     ],
   );
 
@@ -765,14 +740,9 @@ export function WorkspaceApp() {
     async (name: string) => {
       if (!session) return;
       const created = await createTenantSpace(session, name);
-      const updatedSpaces = [...(session.spaces ?? []), created];
-      const nextSession = { ...session, spaces: updatedSpaces };
-      setSession(nextSession);
-      lastSequencesRef.current = {};
-      chatDraftsRef.current.clear();
-      handleSwitchSpace(created);
+      if (isCurrentWorkspace()) handleSwitchSpace(created);
     },
-    [handleSwitchSpace, session, setSession],
+    [handleSwitchSpace, isCurrentWorkspace, session],
   );
 
   const handleSelectAttention = useCallback(
@@ -1047,10 +1017,8 @@ export function WorkspaceApp() {
       }
       bootstrapDevSession()
         .then((fresh) => {
-          queryClient.clear();
-          setActiveProjectId(null);
-          setExpandedProjectIds({});
-          setSession(fresh);
+          if (!isCurrentWorkspace()) return;
+          enterWorkspace(fresh);
           navigateTo({ kind: "chat-new" }, true);
         })
         .catch(() => {
@@ -1062,7 +1030,7 @@ export function WorkspaceApp() {
     };
     window.addEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
     return () => window.removeEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
-  }, [navigateTo, queryClient, session, setSession]);
+  }, [enterWorkspace, isCurrentWorkspace, navigateTo, session]);
 
   useEffect(() => {
     if (!commandOpen && commandReturnFocus.current) {
@@ -1118,6 +1086,11 @@ export function WorkspaceApp() {
     enabled: !!session,
   });
 
+  const activeChat = route.kind === "chat" ? route.conversationId : null;
+  const { projects: projectResources, pinnedGroups, pinnedWorkflows, visibleConvs, pinnedSet } = useMemo(
+    () => sidebarResources(conversations, groups, workflows, navPrefs, activeChat),
+    [conversations, groups, workflows, navPrefs, activeChat],
+  );
   const activeConversation = useMemo(
     () => conversations.find((c) => c.conversation_id === activeConversationId) ?? null,
     [conversations, activeConversationId],
@@ -1213,7 +1186,7 @@ export function WorkspaceApp() {
     error: libraryError,
     refetch: refetchLibrary,
   } = useQuery({
-    queryKey: ["library", session?.workspaceId],
+    queryKey: libraryQueryKey(session),
     queryFn: () => fetchLibraryFiles(session!),
     enabled: !!session && (activeView === "library" || commandOpen),
   });
@@ -1430,7 +1403,7 @@ export function WorkspaceApp() {
       }
       try {
         const uploaded = await uploadLibraryFile(session, file, upload.signal);
-        void queryClient.invalidateQueries({ queryKey: ["library", session.workspaceId] });
+        void queryClient.invalidateQueries({ queryKey: libraryQueryKey(session) });
         updateAttachment(localId, { fileId: uploaded.file_id, status: "ready", upload: undefined });
       } catch {
         if (upload.signal.aborted) return;
@@ -1479,7 +1452,7 @@ export function WorkspaceApp() {
   const handleOpenLibraryPicker = useCallback(async () => {
     if (!session) return;
     const picked = await modal.open(LibraryPickerModal, { session });
-    if (!picked?.length) return;
+    if (!picked?.length || !isCurrentWorkspace()) return;
     picked.forEach((f) => {
       addAttachment({
         localId: `lib_${f.file_id}`,
@@ -1490,7 +1463,7 @@ export function WorkspaceApp() {
         status: "ready",
       });
     });
-  }, [session, modal, addAttachment]);
+  }, [isCurrentWorkspace, session, modal, addAttachment]);
 
   const handleSend = useCallback(
     async (text: string, effort?: PromptEffort, idempotencyKey?: string) => {
@@ -1513,7 +1486,7 @@ export function WorkspaceApp() {
         });
         convId = created.conversation_id;
         branchId = created.default_branch_id;
-        if (useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
+        if (!isCurrentWorkspace() || useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
         chatDraftsRef.current.set("new", "");
         prevDraftScopeRef.current = convId;
         setActiveConversation(convId, branchId, true);
@@ -1530,6 +1503,7 @@ export function WorkspaceApp() {
         reasoning_effort: effort?.id,
         ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       });
+      if (!isCurrentWorkspace()) return;
       if (activeConversationDetail?.manager_kind === "group_agent") {
         const detailKey = ["conversation-detail", session.tenantId, session.principalId, convId];
         queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
@@ -1562,6 +1536,7 @@ export function WorkspaceApp() {
     },
     [
       session,
+      isCurrentWorkspace,
       attachments,
       selectedSpace,
       activeConversationId,
@@ -1920,19 +1895,9 @@ export function WorkspaceApp() {
               <div className="space-y-0.5">
                 {projects.map((proj) => {
                   const isExpanded = Boolean(expandedProjectIds[proj.project_id]);
-                  const projConvs = conversations.filter(
-                    (c) =>
-                      c.project_id === proj.project_id &&
-                      c.has_messages !== false &&
-                      !(c.title || "").startsWith("群组 · ") &&
-                      !(c.title || "").startsWith("工作流 · "),
-                  );
-                  const projGroups = groups.filter(
-                    (g) => !g.archived && (g.project_id === proj.project_id || (g.linked_project_ids ?? []).includes(proj.project_id)),
-                  );
-                  const projWorkflows = workflows.filter(
-                    (w) => !w.archived && (w.project_id === proj.project_id || (w.linked_project_ids ?? []).includes(proj.project_id)),
-                  );
+                  const projConvs = projectResources.chats.get(proj.project_id) ?? [];
+                  const projGroups = projectResources.groups.get(proj.project_id) ?? [];
+                  const projWorkflows = projectResources.workflows.get(proj.project_id) ?? [];
                   return (
                     <div key={proj.project_id}>
                       <div className="group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-neutral-600 transition-colors hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60">
@@ -2051,8 +2016,6 @@ export function WorkspaceApp() {
           )}
 
           {(() => {
-            const pinnedWfSet = new Set(navPrefs.pinnedWorkflowIds);
-            const pinnedWorkflows = workflows.filter((wf) => !wf.archived && pinnedWfSet.has(wf.workflow_id));
             if (pinnedWorkflows.length === 0) return null;
             return (
               <div className="mt-5" data-testid="sidebar-pinned-workflows-section">
@@ -2095,8 +2058,6 @@ export function WorkspaceApp() {
           })()}
 
           {(() => {
-            const pinnedGrpSet = new Set(navPrefs.pinnedGroupIds);
-            const pinnedGroups = groups.filter((g) => !g.archived && pinnedGrpSet.has(g.group_id));
             if (pinnedGroups.length === 0) return null;
 
             return (
@@ -2152,26 +2113,6 @@ export function WorkspaceApp() {
             if (lastFailedPrompt?.convId) {
               failedConvIds.add(lastFailedPrompt.convId);
             }
-            const groupConvIds = new Set(groups.map((g) => g.conversation_id));
-            const wfConvIds = new Set(
-              workflows.map((w) => w.source_conversation_id).filter((id): id is string => Boolean(id)),
-            );
-            const nonGroupConvs = conversations.filter(
-              (c) =>
-                c.manager_kind !== "group_agent" &&
-                !groupConvIds.has(c.conversation_id) &&
-                !wfConvIds.has(c.conversation_id) &&
-                !(c.title || "").startsWith("群组 · ") &&
-                !(c.title || "").startsWith("工作流 · ") &&
-                (c.has_messages !== false || (route.kind === "chat" && route.conversationId === c.conversation_id)),
-            );
-            const pinnedOrder = navPrefs.pinnedConversationIds;
-            const pinnedSet = new Set(pinnedOrder);
-            const pinnedConvs = pinnedOrder
-              .map((id) => nonGroupConvs.find((c) => c.conversation_id === id))
-              .filter((c): c is ConversationItem => Boolean(c));
-            const unpinnedConvs = nonGroupConvs.filter((c) => !pinnedSet.has(c.conversation_id));
-            const visibleConvs = [...pinnedConvs, ...unpinnedConvs].slice(0, 15);
             if (visibleConvs.length === 0) return null;
             return (
               <div className="mt-5" data-testid="sidebar-recent-chats-section">
@@ -2299,6 +2240,7 @@ export function WorkspaceApp() {
               if (result.tenant_id !== session.tenantId) {
                 try {
                   const spaces = await fetchMySpaces(session.token);
+                  if (!isCurrentWorkspace()) return;
                   const targetSpace = spaces.find((s) => s.tenant_id === result.tenant_id);
                   if (targetSpace) {
                     try {
@@ -2306,19 +2248,7 @@ export function WorkspaceApp() {
                     } catch {
                       // ignore storage quota errors
                     }
-                    for (const { ctrl } of streams.current.values()) {
-                      ctrl.abort();
-                    }
-                    streams.current.clear();
-                    setInspectedArtifact(null);
-                    setInspectedCitation(null);
-                    setProjectDrawerId(null);
-                    setWorkflowDrawer(null);
-                    setGroupDrawerOpen(false);
-                    clearAttachments();
-                    setKnowledge(null);
-                    queryClient.clear();
-                    setSession({
+                    enterWorkspace({
                       ...session,
                       spaces,
                       tenantId: targetSpace.tenant_id,
@@ -2326,10 +2256,9 @@ export function WorkspaceApp() {
                       tenantName: targetSpace.tenant_name,
                       role: targetSpace.role,
                     });
-                    setActiveProjectId(null);
                   }
                 } catch {
-                  // fall through to navigation even if space refresh fails
+                  if (!isCurrentWorkspace()) return;
                 }
               } else {
                 await Promise.all([
@@ -2912,10 +2841,11 @@ export function WorkspaceApp() {
                     try {
                       await handleSend(retryPrompt, undefined, idem);
                     } catch {
+                      if (!isCurrentWorkspace()) return;
                       setLastFailedPrompt({ text: retryPrompt, convId: activeConversationId, idempotencyKey: idem });
                       setSendError("消息未发出，请检查网络或服务后重试");
                     } finally {
-                      setSending(false);
+                      if (isCurrentWorkspace()) setSending(false);
                     }
                   };
 
@@ -3017,6 +2947,7 @@ export function WorkspaceApp() {
                 )}
                 <div className="relative">
                 <PromptBox
+                  key={workspaceEpoch}
                   inputRef={promptBoxInputRef}
                   disabled={
                     archived ||
@@ -3052,12 +2983,13 @@ export function WorkspaceApp() {
                     setLastFailedPrompt(null);
                     try {
                       await handleSend(finalPrompt, effort, idem);
-                      if (workflowComposeMode) setWorkflowComposeMode(false);
+                      if (isCurrentWorkspace() && workflowComposeMode) setWorkflowComposeMode(false);
                     } catch {
+                      if (!isCurrentWorkspace()) return;
                       setLastFailedPrompt({ text: finalPrompt, convId: activeConversationId, idempotencyKey: idem });
                       setSendError("消息未发出，请检查网络或服务后重试");
                     } finally {
-                      setSending(false);
+                      if (isCurrentWorkspace()) setSending(false);
                     }
                   }}
                   status={isRunning && !isTakeoverActive ? "streaming" : "idle"}

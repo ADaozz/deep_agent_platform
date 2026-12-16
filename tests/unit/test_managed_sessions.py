@@ -13,6 +13,7 @@ import pytest
 from packages.contracts.runtime import MemoryPolicy, RuntimeScope
 from packages.platform_core.application.agent_managed_sessions import ManagedSessionCapabilityProvider
 from packages.platform_core.application.agent_run_service import AgentRunService
+from packages.platform_core.application.group_service import GroupService
 from packages.platform_core.application.worker_reconciler import reconcile_tenant_runs
 from packages.platform_core.domain.conversations import Branch, Conversation, RunConflictError
 from packages.platform_core.domain.groups import (
@@ -208,11 +209,14 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
 
     conv_repo.update_managed_control.side_effect = _update_ctrl
 
-    group = SimpleNamespace(group_id="grp_1", archived=False, project_id=None, knowledge_space_ids=[])
-    agent = SimpleNamespace(agent_id="ag_1", enabled=True, knowledge_space_ids=[], skill_ids=[])
+    group = SimpleNamespace(group_id="grp_1", name="研究组", archived=False, project_id=None, knowledge_space_ids=[])
+    agent = SimpleNamespace(
+        agent_id="ag_1", group_id="grp_1", name="研究员", avatar="r", enabled=True, knowledge_space_ids=[], skill_ids=[],
+    )
     group_svc = MagicMock()
     group_svc.require_group_member.return_value = (group, SimpleNamespace(role="member"))
     group_svc._repo.get_agent.return_value = agent
+    group_svc.managed_actor.side_effect = lambda *args: GroupService.managed_actor(group_svc, *args)
 
     run_repo = MagicMock()
     run_repo.count_runs_for_conversation.return_value = 2  # at budget cap!
@@ -258,8 +262,35 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
     with pytest.raises(AuthorizationError):
         svc.update_conversation_memory_policy(ctx, "conv_m1", MemoryPolicy(global_read=True))
 
+    # The response reuses the very actor used for authorization, never a second lookup.
+    from apps.api.routers.conversations import get_conversation, takeover_conversation
+
+    container = SimpleNamespace(agent_run_service=svc, group_service=group_svc)
+    group_svc.reset_mock()
+    detail = get_conversation("conv_m1", ctx, container)
+    assert detail["group_name"] == "研究组" and detail["agent_name"] == "研究员"
+    assert detail["agent_avatar"] == "r" and detail["control_version"] == 1
+    assert detail["branches"][0]["branch_id"] == "br_m1" and "updated_at" not in detail
+    assert "tenant_id" not in detail and "owner_principal_id" not in detail
+    group_svc.require_group_member.assert_called_once()
+    group_svc._repo.get_agent.assert_called_once()
+    agent.group_id = "unrelated"
+    masked = get_conversation("conv_m1", ctx, container)
+    assert masked["agent_name"] is None and masked["agent_avatar"] is None
+    with pytest.raises(RunConflictError, match="disabled or removed"):
+        svc.redelegate_conversation(ctx, "conv_m1", expected_version=1)
+    agent.group_id = "grp_1"
+
     # 4. Takeover transitions agent -> user and bumps control_version
-    taken = svc.takeover_conversation(ctx, "conv_m1", expected_version=1)
+    group_svc.reset_mock()
+    handoff = takeover_conversation("conv_m1", ctx, container)
+    assert handoff["control_version"] == 2 and "updated_at" in handoff and "branches" not in handoff
+    assert handoff["agent_name"] == "研究员" and handoff["control_owner"] == "user"
+    group_svc.require_group_member.assert_called_once()
+    group_svc._repo.get_agent.assert_called_once()
+    with pytest.raises(RunConflictError, match="changed concurrently"):
+        svc.takeover_conversation(ctx, "conv_m1", expected_version=1)
+    taken = svc.takeover_conversation(ctx, "conv_m1", expected_version=2)
     assert taken.control_owner == "user"
     assert taken.control_principal_id == "usr_2"
     assert taken.control_version == 2

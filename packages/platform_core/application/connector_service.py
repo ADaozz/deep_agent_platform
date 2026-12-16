@@ -32,7 +32,6 @@ from agent.mcp.config import MCPServerConfig
 from agent.mcp.contracts import external_tool_name, valid_server_name
 from agent.redaction import SecretRef
 
-from packages.platform_core.adapters.email.smtp_client import send_smtp_email, verify_smtp_connection
 from packages.platform_core.application.audit import audit
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
@@ -48,12 +47,14 @@ from packages.platform_core.domain.connectors import (
     ConnectorRepository,
     ConnectorScope,
     ConnectorTransport,
+    SMTPPort,
 )
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url, validate_outbound_smtp_url
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
 from packages.platform_core.domain.rbac import AuthorizationResolver
+from packages.platform_core.domain.scope import matches_policy_pattern
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 
 
@@ -103,11 +104,11 @@ def _parse_expires_in(raw: Any) -> datetime | None:
         return None
     try:
         secs = float(raw)
-    except (TypeError, ValueError):
+        if math.isfinite(secs) and secs > 0:
+            return datetime.now(UTC) + timedelta(seconds=int(secs))
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(secs) or secs <= 0:
-        return None
-    return datetime.now(UTC) + timedelta(seconds=int(secs))
+    return None
 
 
 logger = logging.getLogger(__name__)
@@ -165,6 +166,7 @@ class ConnectorService:
         repo: ConnectorRepository,
         vault_service: CredentialVaultService,
         vault_port: CredentialVaultPort,
+        smtp: SMTPPort | None = None,
         tenancy: TenancyService | None = None,
         audits: AuditRepository | None = None,
         policy_service: Any = None,
@@ -176,6 +178,7 @@ class ConnectorService:
         self._repo = repo
         self._vault_service = vault_service
         self._vault_port = vault_port
+        self._smtp = smtp
         self._tenancy = tenancy
         self._audits = audits
         self._policy_service = policy_service
@@ -187,6 +190,12 @@ class ConnectorService:
         self._refresh_locks_guard = threading.Lock()
         self._refresh_locks: dict[str, threading.Lock] = {}
         self._attention_notifier: Any = None
+
+    @property
+    def smtp(self) -> SMTPPort:
+        if self._smtp is None:
+            raise RuntimeError("SMTP 服务未配置")
+        return self._smtp
 
     def set_attention_notifier(self, notifier: Any) -> None:
         self._attention_notifier = notifier
@@ -900,6 +909,17 @@ class ConnectorService:
     # 5. Live Runtime Authorization (Strict Fail-Closed, No Fallback)
     # ------------------------------------------------------------------
 
+    def active_installation(self, ctx: TenantContext, installation_id: str) -> ConnectorInstallation | None:
+        """Live metadata only. Tool use additionally requires a runtime grant."""
+        inst = self._repo.get_installation(ctx, installation_id)
+        if (
+            inst is None or inst.installation_id != installation_id or inst.tenant_id != ctx.tenant_id
+            or not inst.enabled or inst.revoked_at is not None or not isinstance(inst.scope, ConnectorScope)
+            or (inst.scope is ConnectorScope.PROJECT and not inst.project_id)
+        ):
+            return None
+        return inst
+
     def authorize_runtime(
         self,
         ctx: TenantContext,
@@ -908,14 +928,16 @@ class ConnectorService:
         project_id: str | None = None,
     ) -> AuthorizedConnectorContext | None:
         """Return live authorization context, or None if unauthorized/revoked/disconnected/blocked by policy."""
-        from packages.platform_core.domain.rbac import AuthorizationResolver
         from packages.platform_core.domain.scope import ResourceAction, ResourceType
 
-        inst = self._repo.get_installation(ctx, installation_id)
-        if inst is None or not inst.enabled or inst.revoked_at is not None:
+        inst = self.active_installation(ctx, installation_id)
+        if inst is None:
             return None
         defn = self._repo.get_definition(ctx, inst.definition_id)
-        if defn is None or not defn.enabled or defn.deleted_at is not None:
+        if (
+            defn is None or defn.tenant_id != ctx.tenant_id or defn.definition_id != inst.definition_id
+            or not defn.enabled or defn.deleted_at is not None
+        ):
             return None
 
         # Effective security policy check (org mandatory + project monotonic tightening)
@@ -932,30 +954,21 @@ class ConnectorService:
         if inst.scope is ConnectorScope.PERSONAL and inst.owner_principal_id != ctx.principal_id:
             return None
         if inst.project_id is not None:
-            if inst.project_id == project_id:
-                if self._tenancy is not None:
-                    try:
-                        # Using a project connector to execute tasks requires EDITOR+ (VIEWER is read-only)
-                        self._tenancy.require_project_access(ctx, inst.project_id, minimum_role=ProjectRole.EDITOR)
-                    except (AuthorizationError, ResourceNotFoundError):
-                        return None
-            else:
-                # Cross-project access is ONLY allowed via an explicit active ResourceLink granting USE!
-                if not project_id or self._resource_links is None:
+            if not project_id or self._tenancy is None:
+                return None
+            if inst.project_id != project_id:
+                if self._resource_links is None:
                     return None
                 links = self._resource_links.list_links(
-                    ctx,
-                    resource_type=ResourceType.CONNECTOR,
-                    resource_id=inst.installation_id,
+                    ctx, resource_type=ResourceType.CONNECTOR, resource_id=inst.installation_id,
                     target_project_id=project_id,
                 )
-                if not any(ResourceAction.USE in lk.granted_actions for lk in links):
+                if not any(ResourceAction.USE in link.granted_actions for link in links):
                     return None
-                if self._tenancy is not None:
-                    try:
-                        self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
-                    except (AuthorizationError, ResourceNotFoundError):
-                        return None
+            try:
+                self._tenancy.require_project_access(ctx, project_id, minimum_role=ProjectRole.EDITOR)
+            except (AuthorizationError, ResourceNotFoundError):
+                return None
 
         # Resolve grants: if ANY grants (active or revoked) exist for this installation,
         # require an active matching grant so revoking a grant immediately blocks execution!
@@ -964,6 +977,8 @@ class ConnectorService:
         tool_policies: dict[str, str] = dict(inst.tool_policies or {})
         max_calls = 12
 
+        if all_grants is None:
+            return None
         if all_grants:
             matching = [
                 g
@@ -978,7 +993,9 @@ class ConnectorService:
             matching.sort(key=lambda g: (g.principal_id is not None, g.project_id is not None), reverse=True)
             chosen = matching[0]
             allowed_tools = chosen.allowed_tools if chosen.allowed_tools else None
-            tool_policies.update(chosen.tool_policies)
+            for name, policy in chosen.tool_policies.items():
+                if tool_policies.get(name) != "deny":
+                    tool_policies[name] = policy
             max_calls = chosen.max_calls_per_run
 
         # Overlay mandatory effective security policy tool block rules onto cached tools (policy can only tighten!)
@@ -1004,6 +1021,9 @@ class ConnectorService:
             connection = self._repo.get_user_connection(ctx, installation_id)
             if (
                 connection is None
+                or connection.tenant_id != ctx.tenant_id
+                or connection.principal_id != ctx.principal_id
+                or connection.installation_id != installation_id
                 or connection.revoked_at is not None
                 or connection.status is not ConnectionStatus.ACTIVE
             ):
@@ -1269,7 +1289,9 @@ class ConnectorService:
                 }
             ]
             try:
-                probe = verify_smtp_connection(defn.endpoint_url or "", username=username, password=password)
+                probe = self.smtp.verify_smtp_connection(defn.endpoint_url or "", username=username, password=password)
+                if not probe.get("ok"):
+                    raise RuntimeError("SMTP 连接检查未通过")
             except AuthorizationError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1286,7 +1308,7 @@ class ConnectorService:
                 metadata={"tool_count": len(discovered), "transport": "smtp"},
             )
             return {
-                "ok": bool(probe.get("ok")),
+                "ok": True,
                 "installation_id": installation_id,
                 "slug": defn.slug,
                 "account": probe.get("account"),
@@ -1381,8 +1403,7 @@ class ConnectorService:
                 continue
             if allowed_set is not None and remote not in allowed_set and local not in allowed_set:
                 continue
-            pol = auth_ctx.tool_policies.get(remote) or auth_ctx.tool_policies.get(local) or ""
-            if pol == "deny":
+            if auth_ctx.tool_policies.get(remote) == "deny" or auth_ctx.tool_policies.get(local) == "deny":
                 continue
             out.append(
                 {
@@ -1401,32 +1422,41 @@ class ConnectorService:
         tool_name: str,
         arguments: Mapping[str, Any] | None = None,
         project_id: str | None = None,
+        forbid_personal: bool = False,
+        blocked_tool_patterns: frozenset[str] = frozenset(),
     ) -> Any:
-        """Invoke a single authorized MCP tool on an installation, re-checking live grants."""
+        """Use one live decision for caller constraints, grant checks and dispatch."""
         auth_ctx = self.authorize_runtime(ctx, installation_id, project_id=project_id)
         if auth_ctx is None:
             raise AuthorizationError(f"Connector '{installation_id}' is not authorized or connected")
+        if forbid_personal and (
+            auth_ctx.installation.scope == ConnectorScope.PERSONAL
+            or auth_ctx.definition.transport == ConnectorTransport.HTTP_SESSION
+            or auth_ctx.definition.auth_type == ConnectorAuthType.BROWSER_SESSION
+        ):
+            raise AuthorizationError("禁止在组织、项目、群聊或定时工作流中调用个人连接器或个人浏览器会话")
         if auth_ctx.definition.transport is ConnectorTransport.STDIO and not self._allow_stdio_exec:
             raise AuthorizationError("Untrusted stdio MCP cannot be executed in this process")
         effective_policy = self._effective_policy(ctx, project_id=project_id or auth_ctx.installation.project_id)
-        if AuthorizationResolver.is_tool_blocked(tool_name, effective_policy):
-            raise AuthorizationError(f"Tool '{tool_name}' is blocked by security policy")
-        if (
-            auth_ctx.allowed_remote_tools is not None
-            and tool_name not in auth_ctx.allowed_remote_tools
-            and external_tool_name(auth_ctx.definition.slug, tool_name) not in auth_ctx.allowed_remote_tools
-        ):
-            raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
-        if auth_ctx.tool_policies.get(tool_name) == "deny":
-            raise AuthorizationError(f"Tool '{tool_name}' is denied by connector tool policy")
-        allowed = self.filter_tools_for_auth(auth_ctx)
+        blocked = blocked_tool_patterns.union(effective_policy.blocked_tool_patterns)
+
+        def check_names(local: str, remote: str) -> None:
+            if auth_ctx.allowed_remote_tools is not None and not {local, remote}.intersection(auth_ctx.allowed_remote_tools):
+                raise AuthorizationError(f"Tool '{tool_name}' is not allowed by active connector grant")
+            for name in (local, remote):
+                if auth_ctx.tool_policies.get(name) == "deny" or matches_policy_pattern(name, blocked):
+                    raise AuthorizationError(f"Tool '{tool_name}' is blocked by security policy")
+
         if auth_ctx.installation.cached_tools:
-            match_meta = next(
-                (t for t in allowed if t["name"] == tool_name or t["remote_name"] == tool_name),
-                None,
-            )
-            if match_meta is None:
+            aliases = next((
+                (t["name"], t["remote_name"]) for t in self.filter_tools_for_auth(auth_ctx)
+                if tool_name in (t["name"], t["remote_name"])
+            ), None)
+            if aliases is None:
                 raise AuthorizationError(f"Tool '{tool_name}' is denied or not allowed by active connector policy")
+            check_names(*aliases)
+        else:
+            check_names(external_tool_name(auth_ctx.definition.slug, tool_name), tool_name)
 
         if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
             if self._browser_session_service is None or not auth_ctx.credential_id:
@@ -1477,7 +1507,7 @@ class ConnectorService:
             if extra_lines:
                 body = (f"{body}\n\n---\n" + "\n".join(extra_lines)) if body else "\n".join(extra_lines)
             html_body = str(args["html"]) if args.get("html") else None
-            result = send_smtp_email(
+            result = self.smtp.send_smtp_email(
                 auth_ctx.definition.endpoint_url or "",
                 username=username,
                 password=password,
@@ -1503,6 +1533,7 @@ class ConnectorService:
             for t in session.loaded.tools:
                 remote_name = str(getattr(t, "mcp_remote_name", "") or t.name)
                 if t.name == tool_name or remote_name == tool_name:
+                    check_names(t.name, remote_name)
                     target = t
                     break
             if target is None:

@@ -17,6 +17,7 @@ from packages.contracts.runtime import SkillPin
 from packages.platform_core.adapters import documents
 from packages.platform_core.adapters.artifacts.libreoffice_preview import LibreOfficePreviewAdapter
 from packages.platform_core.adapters.auth.oidc import OIDCTokenVerifier
+from packages.platform_core.adapters.email import smtp_client
 from packages.platform_core.adapters.models.catalog_factory import DeepAgentModelFactory
 from packages.platform_core.adapters.models.completion import complete
 from packages.platform_core.adapters.models.retrieval import QwenRetrieval
@@ -307,6 +308,7 @@ def build_container(
     )
     connector_service = ConnectorService(
         repo=PostgresConnectorRepository(db),
+        smtp=smtp_client,
         vault_service=vault_service,
         vault_port=vault_adapter,
         tenancy=tenancy,

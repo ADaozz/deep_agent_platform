@@ -85,6 +85,26 @@ def _workflow_node_meta(dsl_snapshot: Any, node_id: str | None) -> tuple[list[st
     return [], [], ""
 
 
+# Skip expensive join plans only if the tenant has no possible source rows.
+# These coarse predicates must be supersets: the queries below still decide
+# visibility, eligibility and who may act (in particular for shared agents).
+_CANDIDATE_SOURCES = """
+    SELECT EXISTS (
+               SELECT 1 FROM runtime.runs
+               WHERE tenant_id = :tid AND status IN ('WAITING_INPUT', 'FAILED')
+           ),
+           EXISTS (
+               SELECT 1 FROM workflow.runs
+               WHERE tenant_id = :tid AND trigger_type <> 'test'
+                 AND status IN ('WAITING_INPUT', 'WAITING_APPROVAL', 'FAILED')
+           ),
+           EXISTS (
+               SELECT 1 FROM capability.connector_connections
+               WHERE tenant_id = :tid AND principal_id = :pid
+                 AND revoked_at IS NULL AND status IN ('expired', 'error')
+           )
+"""
+
 _CANDIDATE_RUNS = """
     SELECT r.run_id,
            r.tenant_id,
@@ -415,8 +435,10 @@ class PostgresAttentionInbox(PostgresRepository):
         candidates: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
 
+        scope = {"tid": ctx.tenant_id, "pid": ctx.principal_id}
+        runs, workflows, connections = conn.execute(text(_CANDIDATE_SOURCES), scope).one()
         # 1. Agent & Managed Session Runs (HITL wait + unrecoverable failed)
-        run_rows = conn.execute(text(_CANDIDATE_RUNS), {"tid": ctx.tenant_id, "pid": ctx.principal_id}).mappings()
+        run_rows = conn.execute(text(_CANDIDATE_RUNS), scope).mappings() if runs else ()
         for r in run_rows:
             is_managed = r["manager_kind"] == "group_agent" and bool(r["group_id"])
             if r["status"] == "FAILED":
@@ -483,7 +505,7 @@ class PostgresAttentionInbox(PostgresRepository):
             )
 
         # 2. Workflow Runs & Blocked Nodes
-        wf_rows = conn.execute(text(_CANDIDATE_WORKFLOWS), {"tid": ctx.tenant_id, "pid": ctx.principal_id}).mappings()
+        wf_rows = conn.execute(text(_CANDIDATE_WORKFLOWS), scope).mappings() if workflows else ()
         for r in wf_rows:
             node_id = r["node_id"]
             allowed_principals, allowed_roles, dsl_node_title = _workflow_node_meta(r["dsl_snapshot"], node_id)
@@ -575,10 +597,10 @@ class PostgresAttentionInbox(PostgresRepository):
             )
 
         # 3. Expired / Errored Connector Auth actively blocking recent execution
-        conn_rows = conn.execute(
-            text(_CANDIDATE_CONNECTIONS),
-            {"tid": ctx.tenant_id, "pid": ctx.principal_id, "prefix": CONNECTOR_CAPABILITY_PREFIX},
-        ).mappings()
+        conn_rows = (
+            conn.execute(text(_CANDIDATE_CONNECTIONS), {**scope, "prefix": CONNECTOR_CAPABILITY_PREFIX}).mappings()
+            if connections else ()
+        )
         for c in conn_rows:
             dedup_key = f"conn:{c['connection_id']}"
             if dedup_key in seen_keys:
@@ -625,8 +647,9 @@ class PostgresAttentionInbox(PostgresRepository):
         self, ctx: TenantContext, *, record_events: bool = True
     ) -> tuple[list[BlockingAttentionItem], list[dict[str, Any]]]:
         events: list[dict[str, Any]] = []
-        with self._db.tenant_transaction(ctx) as conn:
-            candidates = self._collect_candidates(conn, ctx)
+        with self._db.tenant_transaction(ctx, reuse_plan=True) as conn:
+            # Reconcile only rows which predate the source scan. A concurrent
+            # notification opened during that scan is not evidence of staleness.
             existing_rows = {
                 row["dedup_key"]: row
                 for row in conn.execute(
@@ -634,6 +657,9 @@ class PostgresAttentionInbox(PostgresRepository):
                     {"tid": ctx.tenant_id},
                 ).mappings()
             }
+            candidates = self._collect_candidates(conn, ctx)
+            if not candidates and not existing_rows:
+                return [], []
             live_keys: set[str] = set()
             now = datetime.now(UTC)
 

@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
 import type { ActivityOverview, AttentionItem, StandaloneActivityItem } from "@/lib/api";
 import { ActivityTab } from "./ActivityTab";
 import type { AttentionCenterTab } from "./attentionStore";
-import { AttentionTab } from "./AttentionTree";
+import { AttentionTab } from "./AttentionTab";
 import { useFloatingPosition } from "./useFloatingPosition";
 
 export function FloatingPanel({

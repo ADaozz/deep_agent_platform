@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from packages.platform_core.adapters.postgres.attention import PostgresAttentionInbox
 from tests.integration.test_event_replay import seed_run
 from tests.integration.test_workspace_lists import workspace
 
@@ -73,3 +74,31 @@ def test_expired_connection_uses_the_persisted_connector_capability_key():
             WHERE run_id = :rid
         """, rid=rid)
         assert all(item["kind"] != "connector_auth" for item in client.get("/api/v1/attention").json())
+
+
+def test_empty_sync_does_not_resolve_a_notification_just_recorded_by_another_request(monkeypatch):
+    with workspace() as (client, db, ctx, ws):
+        _, rid = conversation_run(client, db, ctx, ws)
+        first = PostgresAttentionInbox(db)
+        second = PostgresAttentionInbox(db)
+        collect = first._collect_candidates
+
+        def interrupted(conn, viewer):
+            candidates = collect(conn, viewer)
+            assert not candidates
+            db.execute(ctx, "UPDATE runtime.runs SET status = 'WAITING_INPUT' WHERE run_id = :rid", rid=rid)
+            opened, events = second.sync_and_list_open(ctx)
+            assert [item.run_id for item in opened] == [rid]
+            assert [event["event_type"] for event in events] == ["attention.created"]
+            return candidates
+
+        monkeypatch.setattr(first, "_collect_candidates", interrupted)
+        _, events = first.sync_and_list_open(ctx)
+        assert events == []
+        items, events = second.sync_and_list_open(ctx)
+        assert [item.run_id for item in items] == [rid]
+        assert events == []
+        db.execute(ctx, "UPDATE runtime.runs SET status = 'COMPLETED' WHERE run_id = :rid", rid=rid)
+        items, events = second.sync_and_list_open(ctx)
+        assert not items
+        assert [event["event_type"] for event in events] == ["attention.resolved"]

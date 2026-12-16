@@ -408,6 +408,8 @@ def test_personal_and_org_connector_scope_dry_run_live_and_idempotency() -> None
             arguments: dict[str, Any],
             *,
             project_id: str | None = None,
+            forbid_personal: bool = False,
+            blocked_tool_patterns: frozenset[str] = frozenset(),
         ) -> dict[str, Any]:
             invocations.append((installation_id, tool_name, dict(arguments)))
             return {"ok": True, "tool": tool_name}

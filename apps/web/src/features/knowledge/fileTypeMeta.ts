@@ -10,8 +10,8 @@ export type LibraryFileCategory =
   | "other";
 
 export const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"]);
-export const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "ogg", "oga", "flac", "aac"]);
-export const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "mkv", "ogv", "m4v"]);
+export const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "ogg", "oga", "flac", "aac", "opus"]);
+export const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "mkv", "ogv", "m4v", "avi"]);
 export const SPREADSHEET_EXTS = new Set(["xlsx", "xlsm", "xls", "csv", "tsv"]);
 export const PRESENTATION_EXTS = new Set(["pptx", "ppt", "odp", "key"]);
 export const DOCUMENT_EXTS = new Set(["pdf", "docx", "doc", "odt", "rtf", "md", "markdown", "mdx", "txt"]);
@@ -21,7 +21,7 @@ export const CODE_EXTS = new Set([
   "scss", "sql", "sh", "bash", "zsh", "go", "rs", "java", "kt", "c", "cpp", "h", "log",
 ]);
 export const MARKDOWN_EXTS = new Set(["md", "markdown", "mdx"]);
-export const HTML_EXTS = new Set(["html", "htm"]);
+export const HTML_EXTS = new Set(["html", "htm", "xhtml"]);
 export const OFFICE_PDF_PREVIEW_EXTS = new Set(["pptx", "ppt", "doc", "xls", "odt", "odp", "rtf"]);
 
 export function fileExtension(filename: string): string {

@@ -40,6 +40,10 @@ export async function uploadLibraryFile(session: AuthSession, file: File, signal
   return apiClient(session).post("/files/uploads", form, signal);
 }
 
+export function libraryQueryKey(session: AuthSession | null) {
+  return ["library", session?.tenantId, session?.principalId, session?.workspaceId] as const;
+}
+
 export function fetchLibraryFiles(session: AuthSession, query = "", limit = 500): Promise<LibraryFile[]> {
   return apiClient(session).get("/files", { workspace_id: session.workspaceId, q: query.trim(), limit });
 }
@@ -68,8 +72,8 @@ export interface SpreadsheetPreview {
   sheets: Array<{ name: string; rows: string[][] }>;
 }
 
-export function fetchSpreadsheetPreview(session: AuthSession, fileId: string): Promise<SpreadsheetPreview> {
-  return apiClient(session).get(`/files/${segment(fileId)}/spreadsheet`);
+export function fetchSpreadsheetPreview(session: AuthSession, fileId: string, signal?: AbortSignal): Promise<SpreadsheetPreview> {
+  return apiClient(session).get(`/files/${segment(fileId)}/spreadsheet`, undefined, signal);
 }
 
 export function fetchArtifacts(session: AuthSession, conversationId: string): Promise<ArtifactItem[]> {
@@ -80,11 +84,15 @@ export function fetchArtifactDetail(session: AuthSession, artifactId: string): P
   return apiClient(session).get(`/artifacts/${segment(artifactId)}`);
 }
 
-export async function fetchAuthorizedBlob(session: AuthSession, url: string, signal?: AbortSignal) {
+export async function fetchAuthorizedFile(session: AuthSession, url: string, signal?: AbortSignal) {
   const target = new URL(url, window.location.href);
   if (target.origin !== window.location.origin || !target.pathname.startsWith("/api/v1/")) {
     throw new Error("无效的文件地址");
   }
-  const response = await request(target.pathname + target.search, { headers: authHeaders(session), redirect: "error", signal });
+  return request(target.pathname + target.search, { headers: authHeaders(session), redirect: "error", signal });
+}
+
+export async function fetchAuthorizedBlob(session: AuthSession, url: string, signal?: AbortSignal) {
+  const response = await fetchAuthorizedFile(session, url, signal);
   return { blob: await response.blob(), contentType: response.headers.get("content-type") || "application/octet-stream" };
 }

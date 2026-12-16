@@ -85,3 +85,24 @@ def test_parse_failure_rolls_back_previous_batches_and_allows_retry(monkeypatch)
         assert not service.index.passages(ctx, space, exact="provisional")
         assert client.post(f"{path}/files/{fid}/index").status_code == 202
         assert service.index.passages(ctx, space, exact="good")[0]["source_id"].endswith("/0")
+
+
+def test_lexical_candidates_are_exact_and_stable_across_ties_and_spaces():
+    with workspace() as (client, _db, ctx, ws):
+        service = client.app.state.container.knowledge_service
+
+        def upload(name, lines):
+            space = client.post(SPACES, json={"name": name}).raise_for_status().json()["space_id"]
+            result = client.post(
+                f"{SPACES}/{space}/uploads", data={"workspace_id": ws},
+                files={"file": ("sample.txt", "\n".join(lines).encode())},
+            ).raise_for_status().json()
+            return space, result["file_id"]
+
+        upload("other", ["target"] * 100)
+        space, file_id = upload("visible", ["target"] * 90 + ["target extra", "other"])
+        actual = service.index.nearest(ctx, space, vector(terms("target")))
+        expected = sorted(str(i) for i in range(90))[:60]
+        assert [row["source_id"].split("/")[-1] for row in actual] == expected
+        assert all(row["file_id"] == file_id and row["text"] == "target" for row in actual)
+        assert service.index.nearest(ctx, space, vector(terms("target"))) == actual

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import smtplib
 import ssl
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import make_msgid
 from typing import Any
@@ -28,18 +29,24 @@ def _redact(text: str, secret: str) -> str:
     return text
 
 
-def _open_smtp(scheme: str, host: str, port: int, *, username: str, password: str, timeout: float):
+@contextmanager
+def _open_smtp(
+    scheme: str, host: str, port: int, *, username: str, password: str, timeout: float,
+) -> Iterator[smtplib.SMTP]:
     ctx = ssl.create_default_context()
-    if scheme == "smtps":
-        server: smtplib.SMTP = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx)
-    else:
-        server = smtplib.SMTP(host, port, timeout=timeout)
-        server.ehlo()
-        if server.has_extn("starttls"):
+    server = (
+        smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx)
+        if scheme == "smtps" else smtplib.SMTP(host, port, timeout=timeout)
+    )
+    with server:
+        if scheme == "smtp":
+            server.ehlo()
+            if not server.has_extn("starttls"):
+                raise RuntimeError("SMTP 服务不支持 STARTTLS")
             server.starttls(context=ctx)
             server.ehlo()
-    server.login(username, password)
-    return server
+        server.login(username, password)
+        yield server
 
 
 def verify_smtp_connection(

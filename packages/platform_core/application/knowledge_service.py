@@ -17,7 +17,8 @@ from packages.platform_core.domain.tenancy import ProjectRole
 
 def terms(value):
     words = set()
-    for token in re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", value.casefold()):
+    # A term set ignores frequency. Expand each distinct CJK token only once.
+    for token in set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", value.casefold())):
         if token.isascii():
             words.add(token)
         else:
@@ -210,24 +211,24 @@ class KnowledgeService:
         return docs, requeue_ids
 
     def index_documents(self, ctx, space):
+        def pending():
+            docs, _ = self.list_documents(ctx, space)
+            return [doc for doc in docs if not doc["indexed"] and doc["state"] != "ready"]
+
+        # A scoped read must not queue behind another user's unrelated parser.
+        # Only pending work needs serialization and a fresh visibility/state check.
+        unavailable = {"unsupported", "unreadable"}
+        docs = pending()
+        if all(doc["state"] in unavailable for doc in docs):
+            return [doc["filename"] for doc in docs]
         with self._tenant_index_lock(ctx.tenant_id):
-            skipped = []
             deadline = monotonic() + 30
-            for doc in self.index.documents(ctx, space):
-                if doc["indexed"] or doc["state"] == "ready":
-                    continue
-                is_still_unsupported = (
-                    doc["state"] == "unsupported"
-                    and not self.is_supported_filename(str(doc.get("filename") or ""))
-                )
-                if (
-                    monotonic() >= deadline
-                    or doc["state"] == "unreadable"
-                    or is_still_unsupported
-                    or not self.index_file(ctx, doc["file_id"])
-                ):
-                    skipped.append(doc["filename"])
-            return skipped
+            return [
+                doc["filename"] for doc in pending()
+                if doc["state"] in unavailable
+                or monotonic() >= deadline
+                or not self.index_file(ctx, doc["file_id"])
+            ]
 
     def ask(self, ctx, space, question):
         skipped = self.index_documents(ctx, space)

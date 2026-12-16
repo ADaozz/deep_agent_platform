@@ -213,13 +213,12 @@ class WorkflowService:
     def set_attention_notifier(self, notifier: Any) -> None:
         self._attention_notifier = notifier
 
-    def _notify_attention(self, ctx: TenantContext, *, activity: bool = True) -> None:
+    def _notify_attention(self, ctx: TenantContext) -> None:
         notifier = self._attention_notifier
         if notifier is None:
             return
         notifier.notify_blocking_change(ctx, broadcast_tenant=True)
-        if activity:
-            notifier.notify_activity_changed(ctx)
+        notifier.notify_activity_changed(ctx)
 
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
@@ -968,7 +967,8 @@ class WorkflowService:
             raw_extra.get("forbid_personal_resources", False)
             or wf.visibility != "personal"
             or ctx.principal_id != wf.owner_principal_id
-            or exec_source == "group"
+            or exec_source in {"group", "schedule"}
+            or trigger_type == "schedule"
             or parent_forbids_base
         )
 
@@ -1038,6 +1038,35 @@ class WorkflowService:
             "allowed_knowledge_space_ids": None,
             "allowed_connector_ids": None,
         }
+
+    def _personal_resources_allowed(
+        self,
+        ctx: TenantContext,
+        run: WorkflowRunRecord,
+        workflow: WorkflowRecord | None,
+        auth: Mapping[str, Any],
+    ) -> bool:
+        """A live access check can narrow a snapshot; it cannot widen it."""
+        from packages.platform_core.domain.scope import ExecutionSource
+
+        if workflow is None or workflow.archived:
+            raise AuthorizationError("Workflow is no longer available for execution")
+        self._authorize_workflow_execute(ctx, workflow)
+        try:
+            source = ExecutionSource(auth.get("execution_source"))
+        except (ValueError, TypeError) as exc:
+            raise AuthorizationError("Invalid workflow execution source") from exc
+        if auth.get("execution_principal_id", ctx.principal_id) != ctx.principal_id:
+            raise AuthorizationError("Workflow execution principal changed")
+        if auth.get("workflow_project_id", workflow.project_id) != workflow.project_id:
+            raise AuthorizationError("Workflow project changed since execution started")
+        return (
+            not auth.get("forbid_personal_resources", False)
+            and workflow.visibility == auth.get("workflow_visibility", "personal") == "personal"
+            and workflow.owner_principal_id == ctx.principal_id
+            and source not in {ExecutionSource.GROUP, ExecutionSource.SCHEDULE}
+            and getattr(run, "trigger_type", None) != "schedule"
+        )
 
     def start_run(
         self,
@@ -1685,15 +1714,7 @@ class WorkflowService:
 
             wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
             exec_auth = self._get_execution_auth(run)
-            wf_vis = wf_record.visibility if wf_record is not None else str(exec_auth.get("workflow_visibility") or "personal")
-            wf_pid = wf_record.project_id if wf_record is not None else exec_auth.get("workflow_project_id")
-            forbid_personal = bool(
-                exec_auth.get("forbid_personal_resources", False)
-                or wf_vis != "personal"
-                or (wf_record is not None and ctx.principal_id != wf_record.owner_principal_id)
-                or exec_auth.get("execution_source") == "group"
-            )
-            allow_personal = not forbid_personal
+            allow_personal = self._personal_resources_allowed(ctx, run, wf_record, exec_auth)
 
             requested_spaces = [str(s).strip() for s in (spec.knowledge_space_ids or ()) if str(s).strip()]
             if not requested_spaces:
@@ -1706,8 +1727,8 @@ class WorkflowService:
 
             authorized_spaces = self._allowed_knowledge_space_ids_for_scope(
                 ctx,
-                visibility=wf_vis,
-                project_id=wf_pid,
+                visibility=wf_record.visibility,
+                project_id=wf_record.project_id,
                 allow_personal=allow_personal,
             )
             parent_allowed_spaces = exec_auth.get("allowed_knowledge_space_ids")
@@ -1762,13 +1783,7 @@ class WorkflowService:
                 raise RuntimeError("File service is unavailable")
             wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
             exec_auth = self._get_execution_auth(run)
-            wf_vis = wf_record.visibility if wf_record is not None else str(exec_auth.get("workflow_visibility") or "personal")
-            forbid_personal = bool(
-                exec_auth.get("forbid_personal_resources", False)
-                or wf_vis != "personal"
-                or (wf_record is not None and ctx.principal_id != wf_record.owner_principal_id)
-                or exec_auth.get("execution_source") == "group"
-            )
+            forbid_personal = not self._personal_resources_allowed(ctx, run, wf_record, exec_auth)
             raw_ids: list[str] = []
             if spec.file_source.strip():
                 resolved_src = resolve_templates(spec.file_source, context)
@@ -1945,13 +1960,7 @@ class WorkflowService:
     ) -> list[dict[str, Any]]:
         wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
         exec_auth = self._get_execution_auth(run)
-        wf_vis = wf_record.visibility if wf_record is not None else str(exec_auth.get("workflow_visibility") or "personal")
-        forbid_personal = bool(
-            exec_auth.get("forbid_personal_resources", False)
-            or wf_vis != "personal"
-            or (wf_record is not None and ctx.principal_id != wf_record.owner_principal_id)
-            or exec_auth.get("execution_source") == "group"
-        )
+        forbid_personal = not self._personal_resources_allowed(ctx, run, wf_record, exec_auth)
         raw_ids: list[str] = []
         for src in sources or ():
             clean_src = str(src or "").strip()
@@ -2013,38 +2022,9 @@ class WorkflowService:
         wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
         exec_auth = self._get_execution_auth(run)
         project_id = wf_record.project_id if wf_record is not None else exec_auth.get("workflow_project_id")
-        wf_vis = wf_record.visibility if wf_record is not None else str(exec_auth.get("workflow_visibility") or "personal")
-        forbid_personal = bool(
-            exec_auth.get("forbid_personal_resources", False)
-            or wf_vis != "personal"
-            or (wf_record is not None and ctx.principal_id != wf_record.owner_principal_id)
-            or exec_auth.get("execution_source") == "group"
-        )
-        if wf_record is not None:
-            self._authorize_workflow_execute(ctx, wf_record)
-
         parent_allowed_conns = exec_auth.get("allowed_connector_ids")
         if parent_allowed_conns is not None and connector_id not in set(parent_allowed_conns):
             raise AuthorizationError(f"连接器 '{connector_id}' 未在当前上游执行作用域中授权")
-
-        inst = (
-            self._connectors._repo.get_installation(ctx, connector_id)
-            if hasattr(self._connectors, "_repo")
-            else None
-        )
-        defn = (
-            self._connectors._repo.get_definition(ctx, inst.definition_id)
-            if (inst is not None and hasattr(self._connectors, "_repo"))
-            else None
-        )
-        if forbid_personal and inst is not None:
-            inst_scope_val = getattr(inst.scope, "value", str(inst.scope))
-            transport_val = getattr(getattr(defn, "transport", None), "value", str(getattr(defn, "transport", "") or ""))
-            auth_type_val = getattr(getattr(defn, "auth_type", None), "value", str(getattr(defn, "auth_type", "") or ""))
-            if inst_scope_val == "personal" or transport_val == "http_session" or auth_type_val == "browser_session":
-                raise AuthorizationError(
-                    "禁止在组织、项目、群聊或定时工作流中调用个人连接器或个人浏览器会话"
-                )
 
         blocked_patterns: set[str] = set(exec_auth.get("blocked_tool_patterns") or ())
         if self._policy_service is not None:
@@ -2054,40 +2034,18 @@ class WorkflowService:
         if tool_name and blocked_patterns and matches_policy_pattern(tool_name, blocked_patterns):
             raise AuthorizationError(f"工具 {tool_name} 已被组织、项目或上游安全策略禁止执行")
 
-        if hasattr(self._connectors, "authorize_runtime"):
-            auth_ctx = self._connectors.authorize_runtime(ctx, connector_id, project_id=project_id)
-            if auth_ctx is None:
-                raise AuthorizationError(f"连接器 '{connector_id}' 当前未授权、未连接或已被安全策略禁用")
-            if hasattr(self._connectors, "filter_tools_for_auth"):
-                filtered = self._connectors.filter_tools_for_auth(auth_ctx)
-                if auth_ctx.installation.cached_tools:
-                    match_meta = next(
-                        (t for t in filtered if t["name"] == tool_name or t["remote_name"] == tool_name),
-                        None,
-                    )
-                    if match_meta is None:
-                        raise AuthorizationError(f"工具 '{tool_name}' 未在连接器授权范围内或已被禁用")
-                    if blocked_patterns and (
-                        matches_policy_pattern(str(match_meta.get("name") or ""), blocked_patterns)
-                        or matches_policy_pattern(str(match_meta.get("remote_name") or ""), blocked_patterns)
-                    ):
-                        raise AuthorizationError(f"工具 {tool_name} 已被安全策略禁止执行")
-
-        node_logs.append(
-            _node_log(
-                "info",
-                f"{log_prefix}：{tool_name}",
-                detail=json.dumps(arguments, ensure_ascii=False)[:240],
-            )
-        )
+        forbid_personal = not self._personal_resources_allowed(ctx, run, wf_record, exec_auth)
+        call_log = _node_log("info", f"{log_prefix}：{tool_name}")
         res = self._connectors.invoke_installation_tool(
             ctx,
             installation_id=connector_id,
             tool_name=tool_name,
             arguments=arguments,
             project_id=project_id,
+            forbid_personal=forbid_personal,
+            blocked_tool_patterns=frozenset(blocked_patterns),
         )
-        node_logs.append(_node_log("info", f"工具 {tool_name} 返回结果"))
+        node_logs.extend((call_log, _node_log("info", f"工具 {tool_name} 返回结果")))
         return res
 
     def _execute_subworkflow_node(
@@ -2119,13 +2077,7 @@ class WorkflowService:
             raise AuthorizationError(f"子工作流「{target_wf.name}」已归档，无法执行")
 
         parent_wf = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
-        parent_vis = parent_wf.visibility if parent_wf is not None else str(exec_auth.get("workflow_visibility") or "personal")
-        forbid_personal = bool(
-            exec_auth.get("forbid_personal_resources", False)
-            or parent_vis != "personal"
-            or (parent_wf is not None and ctx.principal_id != parent_wf.owner_principal_id)
-            or exec_auth.get("execution_source") == "group"
-        )
+        forbid_personal = not self._personal_resources_allowed(ctx, run, parent_wf, exec_auth)
         if forbid_personal and target_wf.visibility == "personal":
             raise AuthorizationError(f"当前共享或受限作用域禁止调用个人私有工作流「{target_wf.name}」")
 
@@ -2134,7 +2086,7 @@ class WorkflowService:
             "initiator_principal_id": exec_auth.get("initiator_principal_id") or ctx.principal_id,
             "parent_run_id": run.workflow_run_id,
             "parent_agent_id": exec_auth.get("parent_agent_id"),
-            "caller_scope_type": exec_auth.get("caller_scope_type") or parent_vis,
+            "caller_scope_type": exec_auth.get("caller_scope_type") or parent_wf.visibility,
             "caller_project_id": exec_auth.get("caller_project_id"),
             "forbid_personal_resources": forbid_personal,
             "allowed_knowledge_space_ids": exec_auth.get("allowed_knowledge_space_ids"),
@@ -2412,6 +2364,8 @@ class WorkflowService:
             if wf.visibility != "project" or not wf.project_id:
                 raise AuthorizationError("Cannot modify another user's workflow schedule")
             self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        if sched.status == status == "cancelled" and name is cron_expr is timezone is None:
+            return sched
         if sched.status in {"revoked", "cancelled"}:
             raise RunConflictError("A cancelled or revoked schedule cannot be reactivated")
 

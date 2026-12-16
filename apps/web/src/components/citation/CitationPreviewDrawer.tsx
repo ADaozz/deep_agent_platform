@@ -1,7 +1,7 @@
 "use client";
 
 import { Brain, Download, ExternalLink, FileText, Globe, Loader2, X } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 
 import { SourceBadgeIcon } from "@/components/citation/InlineCitationPill";
 import type { CitationRef } from "@/components/citation/types";
@@ -11,99 +11,10 @@ import { SpreadsheetDocumentViewer } from "@/components/citation/viewers/Spreads
 import { TextDocumentViewer } from "@/components/citation/viewers/TextDocumentViewer";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { StreamingResponse } from "@/components/ui/streaming-response";
-import {
-  type AuthSession,
-  type SpreadsheetPreview,
-  fetchAuthorizedBlob,
-  fetchSpreadsheetPreview,
-} from "@/lib/api";
+import { type AuthSession, fetchAuthorizedBlob } from "@/lib/api";
+import { segment } from "@/lib/api/transport";
+import { useFilePreview } from "@/features/knowledge/useFilePreview";
 import { cn } from "@/lib/utils";
-
-type LoadedOriginal =
-  | { kind: "docx"; blob: Blob }
-  | { kind: "pdf"; data: ArrayBuffer }
-  | { kind: "spreadsheet"; data: SpreadsheetPreview }
-  | { kind: "image"; url: string }
-  | { kind: "audio"; url: string }
-  | { kind: "video"; url: string }
-  | { kind: "text"; text: string; ext: string }
-  | { kind: "unsupported" };
-
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"]);
-const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "aac", "opus", "webm"]);
-const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "mkv", "avi", "ogv"]);
-const MARKDOWN_EXTS = new Set(["md", "markdown"]);
-const HTML_EXTS = new Set(["html", "htm", "xhtml"]);
-const TEXT_EXTS = new Set([
-  "md",
-  "markdown",
-  "txt",
-  "rst",
-  "csv",
-  "tsv",
-  "json",
-  "jsonl",
-  "ndjson",
-  "yaml",
-  "yml",
-  "xml",
-  "html",
-  "htm",
-  "xhtml",
-  "py",
-  "ts",
-  "tsx",
-  "js",
-  "jsx",
-  "css",
-  "sql",
-  "sh",
-  "log",
-  "ini",
-  "cfg",
-  "conf",
-  "toml",
-  "env",
-]);
-const OFFICE_PDF_EXTS = new Set(["pptx", "ppt", "doc", "rtf", "odt", "odp"]);
-const SHEET_EXTS = new Set(["xlsx", "xlsm"]);
-
-function fileExt(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  return dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
-}
-
-function isTextMime(contentType: string): boolean {
-  const lower = contentType.toLowerCase();
-  return (
-    lower.startsWith("text/") ||
-    lower.includes("json") ||
-    lower.includes("xml") ||
-    lower.includes("markdown") ||
-    lower.includes("javascript") ||
-    lower.includes("yaml")
-  );
-}
-
-function readBlobAsText(blob: Blob): Promise<string> {
-  if (typeof blob.text === "function") return blob.text();
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read text blob"));
-    reader.readAsText(blob);
-  });
-}
-
-function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
-  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
-  return new Promise<ArrayBuffer>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to read binary blob"));
-    reader.readAsArrayBuffer(blob);
-  });
-}
 
 export function CitationPreviewDrawer({
   session,
@@ -120,173 +31,22 @@ export function CitationPreviewDrawer({
   onSelectSibling?: (next: CitationRef) => void;
   onClose: () => void;
 }) {
-  const [loaded, setLoaded] = useState<{ fileId: string; payload: LoadedOriginal } | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState(false);
+  const { loaded: payload, loading, error: loadError } = useFilePreview(session,
+    citation.kind === "file" && citation.fileId
+      ? { source: "citation", id: citation.fileId, filename: citation.sourceName, version: citation.versionId }
+      : null);
   const [localJumpNonce, setLocalJumpNonce] = useState(0);
   const [imageZoomOpen, setImageZoomOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
-  const objectUrlRef = useRef<string | null>(null);
   const effectiveJumpNonce = jumpNonce + localJumpNonce;
 
   useEffect(() => {
     setViewMode(citation.snippet?.trim() ? "source" : "rendered");
   }, [citation.fileId, citation.snippet]);
 
-  useEffect(() => {
-    if (citation.kind !== "file" || !citation.fileId) {
-      setLoaded(null);
-      setLoading(false);
-      setLoadError(false);
-      return;
-    }
-
-    const fileId = citation.fileId;
-    if (loaded?.fileId === fileId) {
-      return;
-    }
-
-    let active = true;
-    const revokePrevious = () => {
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-        objectUrlRef.current = null;
-      }
-    };
-
-    setLoading(true);
-    setLoadError(false);
-    setLoaded(null);
-    revokePrevious();
-
-    const ext = fileExt(citation.sourceName);
-
-    async function loadOriginal() {
-      try {
-        if (ext === "docx") {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "docx", blob } });
-          return;
-        }
-
-        if (ext === "pdf") {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          const data = await readBlobAsArrayBuffer(blob);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "pdf", data } });
-          return;
-        }
-
-        if (SHEET_EXTS.has(ext)) {
-          const data = await fetchSpreadsheetPreview(session, fileId);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "spreadsheet", data } });
-          return;
-        }
-
-        if (OFFICE_PDF_EXTS.has(ext)) {
-          const { blob, contentType } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/preview`);
-          if (!active) return;
-          if (contentType.toLowerCase().includes("pdf")) {
-            const data = await readBlobAsArrayBuffer(blob);
-            if (!active) return;
-            setLoaded({ fileId, payload: { kind: "pdf", data } });
-          } else {
-            setLoaded({ fileId, payload: { kind: "unsupported" } });
-          }
-          return;
-        }
-
-        if (IMAGE_EXTS.has(ext)) {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          if (!active) return;
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "image", url } });
-          return;
-        }
-
-        if (VIDEO_EXTS.has(ext)) {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          if (!active) return;
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "video", url } });
-          return;
-        }
-
-        if (AUDIO_EXTS.has(ext)) {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          if (!active) return;
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "audio", url } });
-          return;
-        }
-
-        if (TEXT_EXTS.has(ext)) {
-          const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/content`);
-          const text = await readBlobAsText(blob);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "text", text, ext } });
-          return;
-        }
-
-        // Unknown extension: inspect /preview first so PDF/image/text formats still render natively.
-        const { blob, contentType } = await fetchAuthorizedBlob(session, `/api/v1/files/${fileId}/preview`);
-        if (!active) return;
-        const lowerType = contentType.toLowerCase();
-        if (lowerType.includes("pdf")) {
-          const data = await readBlobAsArrayBuffer(blob);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "pdf", data } });
-        } else if (lowerType.startsWith("image/")) {
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "image", url } });
-        } else if (lowerType.startsWith("video/")) {
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "video", url } });
-        } else if (lowerType.startsWith("audio/")) {
-          const url = URL.createObjectURL(blob);
-          objectUrlRef.current = url;
-          setLoaded({ fileId, payload: { kind: "audio", url } });
-        } else if (isTextMime(lowerType)) {
-          const text = await readBlobAsText(blob);
-          if (!active) return;
-          setLoaded({ fileId, payload: { kind: "text", text, ext } });
-        } else {
-          setLoaded({ fileId, payload: { kind: "unsupported" } });
-        }
-      } catch {
-        if (active) setLoadError(true);
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-
-    void loadOriginal();
-    return () => {
-      active = false;
-    };
-    // Keep loaded payload cached when switching between citations within the same file.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, citation.kind, citation.fileId, citation.sourceName]);
-
-  useEffect(() => {
-    return () => {
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-        objectUrlRef.current = null;
-      }
-    };
-  }, []);
-
   const handleDownload = async () => {
     if (!citation.fileId) return;
-    const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${citation.fileId}/content`);
+    const { blob } = await fetchAuthorizedBlob(session, `/api/v1/files/${segment(citation.fileId)}/content`);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -294,8 +54,6 @@ export function CitationPreviewDrawer({
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
   };
-
-  const payload = loaded?.fileId === citation.fileId ? loaded?.payload : null;
 
   return (
     <aside
@@ -536,8 +294,8 @@ export function CitationPreviewDrawer({
           </div>
         ) : (
           (() => {
-            const isMarkdown = MARKDOWN_EXTS.has(payload.ext);
-            const isHtml = HTML_EXTS.has(payload.ext);
+            const isMarkdown = payload.kind === "markdown";
+            const isHtml = payload.kind === "html";
             const canRenderRich = isMarkdown || isHtml;
             const showRendered = canRenderRich && viewMode === "rendered";
             return (

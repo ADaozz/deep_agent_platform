@@ -82,6 +82,8 @@ class _FakeConnectorService:
         tool_name: str,
         arguments: dict[str, Any],
         project_id: str | None = None,
+        forbid_personal: bool = False,
+        blocked_tool_patterns: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         self.invocations.append(
             {

@@ -18,7 +18,7 @@ from tests.integration.test_knowledge import login
 
 
 @pytest.mark.integration
-def test_project_knowledge_binding_crud_rls_and_dynamic_scope() -> None:
+def test_project_knowledge_binding_crud_rls_and_dynamic_scope(monkeypatch) -> None:
     """Project-bound spaces join default Dynamic Agent scope without leaking unbound spaces or other tenants."""
     script = [
         AIMessage(
@@ -82,6 +82,10 @@ def test_project_knowledge_binding_crud_rls_and_dynamic_scope() -> None:
             ).json()
             branch_id = conv["default_branch_id"]
 
+            # Capture the production dispatch contract and deliver exactly that
+            # reference once; a simultaneous Temporal worker would race this test.
+            dispatched = []
+            monkeypatch.setattr(container.agent_run_service, "_dispatch", dispatched.append)
             run_resp = client_a.post(
                 f"/api/v1/branches/{branch_id}/runs",
                 json={"prompt": "查一下项目规范 ALPHA-PROJ-42", "attachment_ids": []},
@@ -94,11 +98,12 @@ def test_project_knowledge_binding_crud_rls_and_dynamic_scope() -> None:
             run_rec = container.agent_run_service.get_run(ctx, run_id)
             assert run_rec.knowledge_space_id is None
 
-            container.agent_run_service.execute_turn(
-                ctx,
-                {"run": run_id, "revision": run_rec.updated_at.isoformat(), "command": ""},
-                lambda _runner: nullcontext(),
-            )
+            ref, = dispatched
+            assert ref == {
+                "tenant": ctx.tenant_id, "principal": ctx.principal_id, "run": run_id,
+                "revision": run_rec.updated_at.isoformat(), "command": "",
+            }
+            container.agent_run_service.execute_turn(ctx, ref, lambda _runner: nullcontext())
             final = client_a.get(f"/api/v1/runs/{run_id}").json()
             assert final["status"] == "COMPLETED", final
 

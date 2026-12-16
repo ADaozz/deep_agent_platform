@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModalHostProvider } from "@/components/modal/ModalHost";
+import { FilePreviewModal } from "@/features/knowledge/FilePreviewModal";
 import { LibraryHomeView } from "@/features/knowledge/LibraryHomeView";
 import type { AuthSession, LibraryFile, ProjectItem } from "@/lib/api";
 
@@ -154,4 +155,52 @@ describe("LibraryHomeView unified resource layout and centered FilePreviewModal"
       Reflect.deleteProperty(URL, "revokeObjectURL");
     }
   });
+});
+
+it("a slow body from a previous file cannot replace the active preview", async () => {
+  let finish!: (value: string) => void;
+  const slow = new Promise<string>((resolve) => { finish = resolve; });
+  const read = vi.fn(() => slow);
+  const first = new Response("ignored", { headers: { "content-type": "text/markdown" } });
+  vi.spyOn(first, "text").mockImplementation(read);
+  vi.spyOn(first, "blob").mockResolvedValue(Object.assign(new Blob(), { text: read }));
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(new Response("Current policy", { headers: { "content-type": "text/markdown" } }));
+  const props = { session, onClose: vi.fn() };
+  const { rerender, unmount } = render(<FilePreviewModal {...props} file={files[0]} />);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  const current = { ...files[0], file_id: "next" };
+  rerender(<FilePreviewModal {...props} file={current} />);
+  expect(await screen.findByText("Current policy")).toBeInTheDocument();
+  expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  await act(async () => { finish("Previous policy"); await slow; });
+  rerender(<FilePreviewModal {...props} file={{ ...current }} />);
+  expect(screen.getByText("Current policy")).toBeInTheDocument();
+  expect(screen.queryByText("Previous policy")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  unmount();
+});
+
+it("releases media URLs on replacement and on exit", async () => {
+  const create = vi.fn().mockReturnValueOnce("blob:first").mockReturnValueOnce("blob:second");
+  const revoke = vi.fn();
+  Object.defineProperties(URL, {
+    createObjectURL: { value: create, configurable: true },
+    revokeObjectURL: { value: revoke, configurable: true },
+  });
+  try {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("img", { headers: { "content-type": "image/png" } }));
+    const file = files.find((f) => f.file_id === "fil_img")!;
+    const { rerender, unmount } = render(<FilePreviewModal session={session} file={file} onClose={vi.fn()} />);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    rerender(<FilePreviewModal session={session} file={{ ...file, file_id: "another" }} onClose={vi.fn()} />);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(revoke.mock.calls).toEqual([["blob:first"]]);
+    unmount();
+    expect(revoke.mock.calls).toEqual([["blob:first"], ["blob:second"]]);
+  } finally {
+    Reflect.deleteProperty(URL, "createObjectURL");
+    Reflect.deleteProperty(URL, "revokeObjectURL");
+  }
 });

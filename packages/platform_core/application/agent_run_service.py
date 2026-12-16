@@ -7,7 +7,7 @@ import json
 import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Lock, Thread
 from typing import Any, Never
 
@@ -60,6 +60,7 @@ from packages.platform_core.domain.conversations import (
     Branch,
     Conversation,
     ConversationSummary,
+    ControlOwner,
     GraphNode,
     MessageNode,
     ModelOption,
@@ -68,6 +69,7 @@ from packages.platform_core.domain.conversations import (
     RunConflictError,
     RunRecord,
 )
+from packages.platform_core.domain.groups import GroupAgentRecord, GroupRecord
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.ports import (
     AuditRepository,
@@ -85,6 +87,15 @@ from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 logger = structlog.get_logger(__name__)
 
 _DEFAULT_CONVERSATION_TITLES = frozenset({"New Conversation", "新对话", ""})
+
+
+@dataclass(frozen=True)
+class ConversationSnapshot:
+    """Authorized conversation and the same actor records used to check access."""
+
+    conversation: Conversation
+    group: GroupRecord | None
+    agent: GroupAgentRecord | None
 
 
 class AgentRunService:
@@ -331,18 +342,13 @@ class AgentRunService:
 
     def _authorize_conversation_actor(
         self, ctx: TenantContext, conv: Conversation, *, write: bool = False,
-    ) -> tuple[Any | None, Any | None]:
+    ) -> tuple[GroupRecord | None, GroupAgentRecord | None]:
         if conv.manager_kind == "group_agent":
             if self._group_service is None or not conv.manager_group_id:
                 raise AuthorizationError("Managed session group context unavailable")
-            group, _member = self._group_service.require_group_member(ctx, conv.manager_group_id)
+            group, agent = self._group_service.managed_actor(ctx, conv.manager_group_id, conv.manager_agent_id)
             if write and group.archived:
                 raise RunConflictError("Group is archived")
-            agent = (
-                self._group_service._repo.get_agent(ctx, conv.manager_agent_id)
-                if conv.manager_agent_id
-                else None
-            )
             return group, agent
         ws = self._workspaces.get_workspace(ctx, conv.workspace_id)
         if ws is None:
@@ -353,76 +359,58 @@ class AgentRunService:
         return None, None
 
     def get_conversation(self, ctx: TenantContext, conversation_id: str) -> tuple[Conversation, list[Branch]]:
-        return self._require_conversation(ctx, conversation_id), self._conversations.list_branches(ctx, conversation_id)
+        snapshot, branches = self.get_conversation_detail(ctx, conversation_id)
+        return snapshot.conversation, branches
+
+    def get_conversation_detail(self, ctx: TenantContext, conversation_id: str) -> tuple[ConversationSnapshot, list[Branch]]:
+        return self._snapshot(ctx, conversation_id), self._conversations.list_branches(ctx, conversation_id)
 
     def _require_conversation(self, ctx: TenantContext, conversation_id: str) -> Conversation:
+        return self._snapshot(ctx, conversation_id).conversation
+
+    def _snapshot(self, ctx: TenantContext, conversation_id: str, *, write: bool = False) -> ConversationSnapshot:
         conv = self._conversations.get_conversation(ctx, conversation_id)
         if conv is None:
             raise ResourceNotFoundError(f"Conversation '{conversation_id}' not found")
-        self._authorize_conversation_actor(ctx, conv, write=False)
-        return conv
+        group, agent = self._authorize_conversation_actor(ctx, conv, write=write)
+        return ConversationSnapshot(conv, group, agent)
 
     def takeover_conversation(
         self, ctx: TenantContext, conversation_id: str, *, expected_version: int | None = None,
     ) -> Conversation:
-        conv = self._require_conversation(ctx, conversation_id)
-        if conv.manager_kind != "group_agent":
-            raise ValueError("Only role-managed sessions support takeover")
-        self._authorize_conversation_actor(ctx, conv, write=True)
-        if conv.control_owner == "user" and conv.control_principal_id == ctx.principal_id:
-            if expected_version is not None and conv.control_version != expected_version:
-                raise RunConflictError("Session control state changed concurrently")
-            return conv
-        updated = self._conversations.update_managed_control(
-            ctx,
-            conv.conversation_id,
-            control_owner="user",
-            control_principal_id=ctx.principal_id,
-            expected_version=expected_version if expected_version is not None else conv.control_version,
-        )
-        audit(
-            self._audits,
-            ctx,
-            "conversation.takeover",
-            "conversation",
-            conv.conversation_id,
-            metadata={"group_id": conv.manager_group_id, "agent_id": conv.manager_agent_id, "control_version": updated.control_version},
-        )
-        if self._group_service is not None:
-            self._group_service.notify_managed_session_updated(ctx, updated)
-        return updated
+        return self.transfer_control(ctx, conversation_id, "user", expected_version).conversation
 
     def redelegate_conversation(
         self, ctx: TenantContext, conversation_id: str, *, expected_version: int | None = None,
     ) -> Conversation:
-        conv = self._require_conversation(ctx, conversation_id)
+        return self.transfer_control(ctx, conversation_id, "agent", expected_version).conversation
+
+    def transfer_control(
+        self, ctx: TenantContext, conversation_id: str, owner: ControlOwner, expected_version: int | None,
+    ) -> ConversationSnapshot:
+        snapshot = self._snapshot(ctx, conversation_id, write=True)
+        conv = snapshot.conversation
         if conv.manager_kind != "group_agent":
-            raise ValueError("Only role-managed sessions support re-delegation")
-        _group, agent = self._authorize_conversation_actor(ctx, conv, write=True)
-        if agent is None or not agent.enabled:
+            action = "takeover" if owner == "user" else "re-delegation"
+            raise ValueError(f"Only role-managed sessions support {action}")
+        if owner == "agent" and (snapshot.agent is None or not snapshot.agent.enabled):
             raise RunConflictError("Managing role is disabled or removed")
-        if conv.control_owner == "agent":
-            if expected_version is not None and conv.control_version != expected_version:
-                raise RunConflictError("Session control state changed concurrently")
-            return conv
+        if expected_version is not None and conv.control_version != expected_version:
+            raise RunConflictError("Session control state changed concurrently")
+        principal_id = ctx.principal_id if owner == "user" else None
+        if conv.control_owner == owner and (owner == "agent" or conv.control_principal_id == principal_id):
+            return snapshot
         updated = self._conversations.update_managed_control(
-            ctx,
-            conv.conversation_id,
-            control_owner="agent",
-            control_principal_id=None,
-            expected_version=expected_version if expected_version is not None else conv.control_version,
+            ctx, conversation_id, control_owner=owner, control_principal_id=principal_id,
+            expected_version=conv.control_version,
         )
         audit(
-            self._audits,
-            ctx,
-            "conversation.redelegate",
-            "conversation",
-            conv.conversation_id,
+            self._audits, ctx, "conversation.takeover" if owner == "user" else "conversation.redelegate",
+            "conversation", conversation_id,
             metadata={"group_id": conv.manager_group_id, "agent_id": conv.manager_agent_id, "control_version": updated.control_version},
         )
-        if self._group_service is not None:
-            self._group_service.notify_managed_session_updated(ctx, updated)
-        return updated
+        self._group_service.notify_managed_session_updated(ctx, updated)
+        return replace(snapshot, conversation=updated)
 
     def update_conversation_memory_policy(
         self,

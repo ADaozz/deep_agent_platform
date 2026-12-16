@@ -12,6 +12,7 @@ from sqlalchemy import Connection, text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.adapters.postgres.records import record
+from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import ResourceNotFoundError
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.platform_core.domain.workflows import (
@@ -502,12 +503,23 @@ class PostgresWorkflowRepository(PostgresRepository):
                 sets.append(f"{key} = :{key}")
                 params[key] = val
         row = self._db.row(
-            ctx, f"UPDATE workflow.schedules SET {', '.join(sets)} WHERE schedule_id = :sid RETURNING *",
+            ctx,
+            f"UPDATE workflow.schedules SET {', '.join(sets)} "
+            "WHERE schedule_id = :sid AND status NOT IN ('cancelled','revoked') RETURNING *",
             **params,
         )
-        if row is None:
+        if row is not None:
+            return _to_schedule(row)
+        current = self.get_schedule(ctx, schedule_id)
+        if current is None:
             raise ResourceNotFoundError(f"Schedule '{schedule_id}' not found")
-        return _to_schedule(row)
+        if (
+            current.status == fields.get("status") == "cancelled"
+            and fields.keys() <= {"status", "next_run_at", "paused_reason"}
+            and fields.get("next_run_at") is fields.get("paused_reason") is None
+        ):
+            return current
+        raise RunConflictError("A cancelled or revoked schedule cannot be modified")
 
     def list_due_schedules(self, now: datetime, *, limit: int = 10) -> list[WorkflowScheduleRecord]:
         """Read candidates. The create_run transaction owns the actual claim."""

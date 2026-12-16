@@ -444,6 +444,13 @@ class GroupService:
                 raise AuthorizationError("Personal group management requires group owner")
         return group, member
 
+    def managed_actor(
+        self, ctx: TenantContext, group_id: str, agent_id: str | None,
+    ) -> tuple[GroupRecord, GroupAgentRecord | None]:
+        group, _ = self.require_group_member(ctx, group_id)
+        agent = self._repo.get_agent(ctx, agent_id) if agent_id else None
+        return group, agent if agent and agent.group_id == group_id else None
+
     def _validate_org_knowledge_spaces(
         self,
         ctx: TenantContext,
@@ -495,8 +502,8 @@ class GroupService:
             cid = str(raw).strip()
             if not cid:
                 continue
-            inst = self._connectors._repo.get_installation(ctx, cid)
-            if inst is None or inst.revoked_at is not None or not inst.enabled:
+            inst = self._connectors.active_installation(ctx, cid)
+            if inst is None:
                 raise AuthorizationError(f"Connector '{cid}' is unavailable or revoked")
             inst_scope = str(inst.scope)
             if inst_scope == "organization" or inst_scope == "project" and project_id and inst.project_id == project_id:
@@ -572,8 +579,8 @@ class GroupService:
         for cid in connector_ids:
             if cid in out:
                 continue
-            inst = self._connectors._repo.get_installation(ctx, cid)
-            if inst is None or not inst.enabled or inst.revoked_at is not None:
+            inst = self._connectors.active_installation(ctx, cid)
+            if inst is None:
                 continue
             inst_scope = getattr(inst.scope, "value", str(inst.scope))
             if inst_scope == "personal":

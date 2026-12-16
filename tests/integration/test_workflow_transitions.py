@@ -75,6 +75,26 @@ def test_cancel_uses_bounded_statements_and_rolls_back_parent_and_nodes_together
         assert len(rows) == 50 and all(r.status == run.status == "CANCELLED" for r in rows)
 
 
+def test_cancel_once_reconciles_blockers_and_activity_before_and_after_start():
+    from unittest.mock import Mock
+
+    with workspace() as (client, _, ctx, ws):
+        svc, rid, _ = start(client, ctx, ws, [{"id": "a", "type": "input"}])
+        notifier = Mock()
+        svc.set_attention_notifier(notifier)
+        svc.cancel_run(ctx, rid)
+        svc.cancel_run(ctx, rid)
+        notifier.notify_activity_changed.assert_called_once_with(ctx)
+        notifier.notify_blocking_change.assert_called_once_with(ctx, broadcast_tenant=True)
+
+        svc, rid, _ = start(client, ctx, ws, [{"id": "a", "type": "input"}])
+        svc.plan_next_wave(ctx, rid, advance_controls=False)
+        notifier.reset_mock()
+        svc.cancel_run(ctx, rid)
+        notifier.notify_activity_changed.assert_called_once_with(ctx)
+        notifier.notify_blocking_change.assert_called_once_with(ctx, broadcast_tenant=True)
+
+
 def test_duplicate_delivery_during_a_blocked_node_and_cancel_while_its_body_runs(monkeypatch):
     with workspace() as (client, _, ctx, ws):
         svc, rid, _ = start(client, ctx, ws, [{"id": "a", "type": "input", "state_updates": {"count": 1}}],

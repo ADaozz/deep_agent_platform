@@ -11,6 +11,7 @@ import {
   bindProjectKnowledgeSpace,
   detachProjectFile,
   fetchLibraryFiles,
+  libraryQueryKey,
   fetchProjectFiles,
   fetchProjectKnowledgeSpaces,
   fetchProjectMembers,
@@ -51,7 +52,7 @@ export function ProjectDrawer({
   });
 
   const { data: libraryFiles = [] } = useQuery({
-    queryKey: ["library", session.tenantId, session.principalId, session.workspaceId],
+    queryKey: libraryQueryKey(session),
     queryFn: () => fetchLibraryFiles(session),
   });
 

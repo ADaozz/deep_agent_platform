@@ -33,38 +33,18 @@ import {
   type ArtifactItem,
   type AuthSession,
   type LibraryFile,
-  type SpreadsheetPreview,
   fetchAuthorizedBlob,
-  fetchSpreadsheetPreview,
 } from "@/lib/api";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
   AUDIO_EXTS,
-  CODE_EXTS,
-  HTML_EXTS,
-  IMAGE_EXTS,
-  MARKDOWN_EXTS,
-  OFFICE_PDF_PREVIEW_EXTS,
-  VIDEO_EXTS,
   classifyLibraryFile,
   fileExtension,
   fileTypeLabel,
   formatFileSize,
 } from "./fileTypeMeta";
-
-type LoadedPreview =
-  | { kind: "pdf"; buffer: ArrayBuffer; blob: Blob }
-  | { kind: "docx"; blob: Blob }
-  | { kind: "spreadsheet"; data: SpreadsheetPreview }
-  | { kind: "image"; objectUrl: string; blob: Blob }
-  | { kind: "video"; objectUrl: string; contentType: string; blob: Blob }
-  | { kind: "audio"; objectUrl: string; contentType: string; blob: Blob }
-  | { kind: "markdown"; text: string; blob: Blob }
-  | { kind: "html"; text: string; blob: Blob }
-  | { kind: "code"; text: string; blob: Blob }
-  | { kind: "text"; text: string; blob: Blob }
-  | { kind: "unsupported"; reason?: string };
+import { useFilePreview } from "./useFilePreview";
 
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 2.0;
@@ -110,9 +90,12 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
       : "";
   const isOpen = Boolean(file || artifact);
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [loaded, setLoaded] = useState<LoadedPreview | null>(null);
+  const { loaded, error, loading } = useFilePreview(session, file
+    ? { source: "file", id: file.file_id, filename: file.filename, contentType: file.content_type }
+    : artifact
+      ? { source: "artifact", id: artifact.artifact_id, filename: artifact.filename,
+          contentType: artifact.content_type, version: artifact.latest_version }
+      : null);
   const [fullscreen, setFullscreen] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [richMode, setRichMode] = useState<"rendered" | "source">("rendered");
@@ -133,99 +116,6 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
     };
   }, []);
 
-  useEffect(() => {
-    if (!session || (!file && !artifact)) {
-      setLoaded(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
-
-    const ac = new AbortController();
-    let createdObjectUrl: string | null = null;
-    setLoading(true);
-    setError(null);
-    setLoaded(null);
-
-    const ext = fileExtension(targetFilename);
-    const ct = targetContentType.toLowerCase();
-    const contentUrl = file
-      ? `/api/v1/files/${encodeURIComponent(file.file_id)}/content`
-      : `/api/v1/artifacts/${encodeURIComponent(artifact!.artifact_id)}/download`;
-    const previewUrl = file
-      ? `/api/v1/files/${encodeURIComponent(file.file_id)}/preview`
-      : `/api/v1/artifacts/${encodeURIComponent(artifact!.artifact_id)}/preview`;
-
-    async function load() {
-      try {
-        if (file && (ext === "xlsx" || ext === "xlsm")) {
-          const data = await fetchSpreadsheetPreview(session!, file.file_id);
-          if (ac.signal.aborted) return;
-          setLoaded({ kind: "spreadsheet", data });
-          return;
-        }
-
-        if (OFFICE_PDF_PREVIEW_EXTS.has(ext) || (!file && (ext === "xlsx" || ext === "xlsm"))) {
-          try {
-            const { blob, contentType } = await fetchAuthorizedBlob(session!, previewUrl, ac.signal);
-            if (ac.signal.aborted) return;
-            if (contentType.toLowerCase().includes("pdf")) {
-              setLoaded({ kind: "pdf", buffer: await blob.arrayBuffer(), blob });
-              return;
-            }
-          } catch {
-            if (ac.signal.aborted) return;
-          }
-          setLoaded({
-            kind: "unsupported",
-            reason: "当前 Office 格式暂未启用 PDF 转换预览，请直接下载原件查看。",
-          });
-          return;
-        }
-
-        const { blob, contentType } = await fetchAuthorizedBlob(session!, contentUrl, ac.signal);
-        if (ac.signal.aborted) return;
-        const mime = (contentType || ct).toLowerCase();
-
-        if (ext === "pdf" || mime.includes("pdf")) {
-          setLoaded({ kind: "pdf", buffer: await blob.arrayBuffer(), blob });
-        } else if (ext === "docx" || mime.includes("wordprocessingml")) {
-          setLoaded({ kind: "docx", blob });
-        } else if (IMAGE_EXTS.has(ext) || mime.startsWith("image/")) {
-          createdObjectUrl = URL.createObjectURL(blob);
-          setLoaded({ kind: "image", objectUrl: createdObjectUrl, blob });
-        } else if (VIDEO_EXTS.has(ext) || mime.startsWith("video/")) {
-          createdObjectUrl = URL.createObjectURL(blob);
-          setLoaded({ kind: "video", objectUrl: createdObjectUrl, contentType: mime || "video/mp4", blob });
-        } else if (AUDIO_EXTS.has(ext) || mime.startsWith("audio/")) {
-          createdObjectUrl = URL.createObjectURL(blob);
-          setLoaded({ kind: "audio", objectUrl: createdObjectUrl, contentType: mime || "audio/mpeg", blob });
-        } else if (MARKDOWN_EXTS.has(ext) || mime.includes("markdown")) {
-          setLoaded({ kind: "markdown", text: await blob.text(), blob });
-        } else if (HTML_EXTS.has(ext) || mime.includes("text/html")) {
-          setLoaded({ kind: "html", text: await blob.text(), blob });
-        } else if (CODE_EXTS.has(ext) || mime.includes("json") || mime.includes("xml") || ext === "csv" || ext === "tsv") {
-          setLoaded({ kind: "code", text: await blob.text(), blob });
-        } else if (ext === "txt" || mime.startsWith("text/")) {
-          setLoaded({ kind: "text", text: await blob.text(), blob });
-        } else {
-          setLoaded({ kind: "unsupported" });
-        }
-      } catch (err) {
-        if (ac.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "加载文件预览失败");
-      } finally {
-        if (!ac.signal.aborted) setLoading(false);
-      }
-    }
-
-    void load();
-    return () => {
-      ac.abort();
-      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
-    };
-  }, [session, file, artifact, targetFilename, targetContentType]);
-
   const handleDownload = async () => {
     if (!session || (!file && !artifact) || downloading) return;
     setDownloading(true);
@@ -245,10 +135,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
     }
   };
 
-  const copyableText =
-    loaded && (loaded.kind === "markdown" || loaded.kind === "html" || loaded.kind === "code" || loaded.kind === "text")
-      ? loaded.text
-      : null;
+  const copyableText = loaded && "text" in loaded ? loaded.text : null;
 
   const handleCopy = async () => {
     if (!copyableText) return;
@@ -270,7 +157,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
         finalFocus={false}
         data-testid="library-file-preview-modal"
         data-preview-fullscreen={fullscreen ? "true" : "false"}
-        data-preview-kind={loaded?.kind ?? "loading"}
+        data-preview-kind={error ? "error" : loaded?.kind ?? "loading"}
         className={cn(
           "flex flex-col gap-0 overflow-hidden bg-background p-0 shadow-2xl transition-[width,height,border-radius] duration-200",
           fullscreen
@@ -465,7 +352,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
             </div>
           ) : loaded?.kind === "pdf" ? (
             <PdfDocumentViewer
-              data={loaded.buffer}
+              data={loaded.data}
               filename={targetFilename || "document.pdf"}
               zoom={zoom}
             />
@@ -480,7 +367,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
           ) : loaded?.kind === "image" ? (
             <div className="flex flex-1 items-center justify-center overflow-auto bg-neutral-100/80 p-6 dark:bg-neutral-950/80">
               <img
-                src={loaded.objectUrl}
+                src={loaded.url}
                 alt={targetFilename || "预览图片"}
                 style={{
                   transform: `scale(${zoom})`,
@@ -492,7 +379,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
           ) : loaded?.kind === "video" ? (
             <div className="flex flex-1 items-center justify-center bg-black/90 p-6">
               <video
-                src={loaded.objectUrl}
+                src={loaded.url}
                 controls
                 playsInline
                 className="max-h-full max-w-full rounded-xl shadow-2xl"
@@ -509,7 +396,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
                   <p className="mt-0.5 text-xs text-muted-foreground">{targetMeta}</p>
                 )}
               </div>
-              <audio src={loaded.objectUrl} controls className="w-full max-w-md" />
+              <audio src={loaded.url} controls className="w-full max-w-md" />
             </div>
           ) : loaded?.kind === "markdown" ? (
             richMode === "rendered" ? (

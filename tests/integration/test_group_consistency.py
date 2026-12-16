@@ -109,7 +109,8 @@ def test_concurrent_reservations_obey_group_limit():
         assert len(granted) == 1
 
 
-def test_stop_interrupts_bound_runner_and_suppresses_next_agent(monkeypatch):
+@pytest.mark.parametrize("queued", [False, True], ids=["inline", "worker"])
+def test_stop_interrupts_bound_runner_and_suppresses_next_agent(monkeypatch, queued):
     from threading import Event
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -137,16 +138,33 @@ def test_stop_interrupts_bound_runner_and_suppresses_next_agent(monkeypatch):
 
         monkeypatch.setattr(type(container.runtime), "create_runner", runner)
         monkeypatch.setattr(container.model_catalog_service, "build_model", lambda *a, **kw: RuntimeModel(Mock()))
+        dispatched = []
+        monkeypatch.setattr(service, "_dispatch_group", dispatched.append)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            posted = pool.submit(service.post_message, ctx, group, content="@all 一起检查")
+            if queued:
+                receipt = service.post_message(ctx, group, content="@all 一起检查")
+                ref, = dispatched
+                assert ref["group_id"] == group
+                assert receipt["tasks"][0]["task_id"] == ref["task_id"]
+                posted = pool.submit(
+                    service.execute_queued_task, ctx, group, ref["task_id"], fencing_token=int(ref["fencing_token"]),
+                )
+            else:
+                posted = pool.submit(service.post_message, ctx, group, content="@all 一起检查", execute_inline=True)
             assert started.wait(timeout=5)
             cancelled = service.stop_active_tasks(ctx, group)
             assert len(cancelled) == 1
             assert interrupted.wait(timeout=2)
             result = posted.result(timeout=5)
         assert len(calls) == 1
-        assert result["replies"] == []
-        assert [t["status"] for t in result["tasks"]] == ["CANCELLED"]
+        if queued:
+            assert result.status == "CANCELLED"
+            assert len(dispatched) == 1
+            assert service.execute_queued_task(ctx, group, ref["task_id"], fencing_token=int(ref["fencing_token"])) is None
+        else:
+            assert result["replies"] == []
+            assert [t["status"] for t in result["tasks"]] == ["CANCELLED"]
+            assert not dispatched
         assert len(service.list_messages(ctx, group)) == 1
         run = container.runs.get_run(ctx, calls[0])
         assert run.status is PlatformRunStatus.CANCELLED

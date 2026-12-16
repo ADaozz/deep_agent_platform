@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 from sqlalchemy import event, text
 
+from packages.platform_core.domain.conversations import RunConflictError
 from tests.integration.test_workspace_lists import create_workflow, workspace
 
 pytestmark = pytest.mark.integration
@@ -110,3 +111,9 @@ def test_delete_schedule_removes_it_from_active_views_without_removing_history()
         with db.tenant_transaction(ctx) as conn:
             status = conn.execute(text("SELECT status FROM workflow.schedules WHERE workflow_id=:wid"), {"wid": wid}).scalar_one()
         assert status == "cancelled"
+        assert client.patch(url, json={"name": "stale editor"}).status_code == 409
+        # A stale editor that read the active schedule before DELETE cannot revive it.
+        repo = client.app.state.container.workflow_service._repo
+        with pytest.raises(RunConflictError):
+            repo.update_schedule(ctx, plan["schedule_id"], status="active")
+        assert repo.get_schedule(ctx, plan["schedule_id"]).status == "cancelled"
