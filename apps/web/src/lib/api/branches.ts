@@ -53,8 +53,9 @@ export interface GraphMessage {
   role: MessageItem["role"];
   references: Record<string, string>;
   preview: string;
+  created_at?: string | null;
 }
 
-export function fetchGraph(session: AuthSession, conversation: string) {
-  return apiClient(session).get<GraphMessage[]>(`/conversations/${segment(conversation)}/graph`);
+export function fetchGraph(session: AuthSession, conversation: string, signal?: AbortSignal) {
+  return apiClient(session).get<GraphMessage[]>(`/conversations/${segment(conversation)}/graph`, undefined, signal);
 }

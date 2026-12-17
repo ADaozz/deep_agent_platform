@@ -27,6 +27,7 @@ interface Confirmation {
 
 interface ModalOptions {
   wide?: boolean;
+  canvas?: boolean;
   confirmation?: Confirmation;
   render?: (resolve: (val: unknown) => void, dismiss: () => void) => React.ReactNode;
 }
@@ -35,7 +36,7 @@ export interface ModalHostApi {
   open: <TProps extends object, TResult>(
     Component: React.ComponentType<TProps & ModalComponentProps<TResult>>,
     props: TProps,
-    options?: { wide?: boolean; signal?: AbortSignal },
+    options?: { wide?: boolean; canvas?: boolean; signal?: AbortSignal },
   ) => Promise<TResult | null>;
   confirm: (options: Confirmation, signal?: AbortSignal) => Promise<boolean>;
   closeAll: () => void;
@@ -141,6 +142,7 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
   const api = useMemo<ModalHostApi>(() => ({
     open: (Component, props, options) => enqueue({
       wide: options?.wide,
+      canvas: options?.canvas,
       render: (resolve, dismiss) => <Component {...props} resolve={resolve} dismiss={dismiss} />,
     }, options?.signal),
     confirm: async (confirmation, signal) => (await enqueue<boolean>({ confirmation }, signal)) === true,
@@ -172,7 +174,14 @@ export function ModalHostProvider({ children }: { children: React.ReactNode }) {
         </AlertDialog>
       ) : (
         <Dialog key={entry.id} open onOpenChange={(open) => { if (!open) closeById(entry.id, null); }}>
-          <DialogContent className={`max-h-[90dvh] overflow-x-hidden overflow-y-auto rounded-2xl bg-[#ebebeb] p-4 sm:p-5 dark:bg-popover ${entry.wide ? "sm:max-w-[min(64rem,calc(100%-2rem))]" : "sm:max-w-[min(32rem,calc(100%-2rem))]"}`}>
+          <DialogContent
+            showCloseButton={!entry.canvas}
+            className={
+              entry.canvas
+                ? "h-[100dvh] max-h-[100dvh] w-screen max-w-none gap-0 overflow-hidden rounded-none border-0 bg-background p-0 shadow-2xl ring-1 ring-border/80 md:h-[92dvh] md:max-h-[92dvh] md:w-[min(96vw,1600px)] md:max-w-none md:rounded-2xl"
+                : `max-h-[90dvh] overflow-x-hidden overflow-y-auto rounded-2xl bg-[#ebebeb] p-4 sm:p-5 dark:bg-popover ${entry.wide ? "sm:max-w-[min(64rem,calc(100%-2rem))]" : "sm:max-w-[min(32rem,calc(100%-2rem))]"}`
+            }
+          >
             <DialogTitle className="sr-only">工作空间</DialogTitle>
             {entry.render?.(
               (val) => closeById(entry.id, val),

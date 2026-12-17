@@ -2731,9 +2731,19 @@ export function WorkspaceApp() {
               </div>
             )}
             {session && activeConversationId && activeBranchId && (!isManagedSession || branches.length > 1) && (
-              <BranchNavigation key={activeConversationId} session={session} conversation={activeConversationId} branches={branches} current={activeBranchId}
+              <BranchNavigation
+                key={activeConversationId}
+                session={session}
+                conversation={activeConversationId}
+                branches={branches}
+                current={activeBranchId}
                 select={id => navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: id })}
-                waiting={new Set(branches.filter(b => runs[b.branch_id]?.pendingInteraction).map(b => b.branch_id))} />
+                waiting={new Set(branches.filter(b => runs[b.branch_id]?.pendingInteraction).map(b => b.branch_id))}
+                running={new Set(branches.filter(b => {
+                  const st = String(runs[b.branch_id]?.activeRunStatus ?? "").toUpperCase();
+                  return st === "QUEUED" || st === "RUNNING" || st === "EXECUTING";
+                }).map(b => b.branch_id))}
+              />
             )}
             {/* Conversation Stream with Top Scroll Edge Fade Mask + Codex-style Managed Takeover State */}
             <div className="relative min-h-0 flex-1 overflow-hidden">

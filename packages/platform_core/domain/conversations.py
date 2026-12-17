@@ -119,6 +119,7 @@ class GraphNode:
     role: str
     preview: str
     references: Mapping[str, str]
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)

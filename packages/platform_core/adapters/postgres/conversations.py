@@ -516,7 +516,7 @@ class PostgresConversationRepository(PostgresRepository):
         with self._db.tenant_transaction(ctx) as conn:
             rows = conn.execute(text("""
                 SELECT node_id, branch_id, parent_node_id, role, left(content, 96) AS preview,
-                       source_heads AS "references"
+                       source_heads AS "references", created_at
                 FROM conversation.message_nodes
                 WHERE conversation_id = :id ORDER BY created_at, node_id
             """), {"id": conversation_id}).mappings()

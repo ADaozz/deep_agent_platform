@@ -486,4 +486,106 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
     fireEvent.error(moreBtn.querySelectorAll("img")[0]);
     expect(moreBtn.querySelector('[data-slot="website-favicon-fallback"]')).not.toBeNull();
   });
+
+  it("strips redundant inline source parentheticals next to or wrapping citation pills while keeping legitimate parens", () => {
+    const ref1 = {
+      ...evidenceToCitationRef(
+        { file_id: "f1", filename: "采购内控红线.docx", location: "段落 2", text: "条款二", key: "K1" },
+        "K1",
+      ),
+      index: 1,
+    };
+    const ref2 = {
+      ...evidenceToCitationRef(
+        { file_id: "f1", filename: "采购内控红线.docx", location: "段落 3", text: "条款三", key: "K2" },
+        "K2",
+      ),
+      index: 2,
+    };
+    const ref3 = {
+      ...evidenceToCitationRef(
+        { file_id: "f1", filename: "采购内控红线.docx", location: "段落 1", text: "标题", key: "K3" },
+        "K3",
+      ),
+      index: 3,
+    };
+    const webRef = { ...webLinkToCitationRef("https://docs.python.org/3/", "Python Docs"), index: 4 };
+    const map = new Map<string, CitationRef>([
+      ["K1", ref1],
+      ["K2", ref2],
+      ["K3", ref3],
+      ["https://docs.python.org/3/", webRef],
+    ]);
+
+    const exactScreenshotSample = [
+      "1. **冻结付款并上报的条件**：单笔采购金额超过 50 万元，且审批状态为「待补签」的订单，必须**立即冻结付款并上报财务总监**。[K1]（来源：《采购内控红线.docx》段落 2）",
+      "2. **附加 ROI 说明的条件**：季度硬件类（GPU 服务器）采购总额若超过 150 万元，需在**月报中附加 ROI 说明**。[K2]（来源：《采购内控红线.docx》段落 3）",
+      "文件标题为《采购内控红线（2026）》。[K3]（来源：《采购内控红线.docx》段落 1）",
+    ].join("\n\n");
+
+    const { container, rerender } = render(
+      <StreamingResponse
+        text={exactScreenshotSample}
+        status="done"
+        actions={false}
+        citations={map}
+        onSelectCitation={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: "查看来源 采购内控红线.docx" })).toHaveLength(3);
+    expect(container.textContent).not.toContain("来源：");
+    expect(container.textContent).toContain("（GPU 服务器）");
+    expect(container.textContent).toContain("（2026）");
+
+    // Wrapped & pre-citation forms
+    rerender(
+      <StreamingResponse
+        text="形态一（来源：[K1]），形态二（来源：《采购内控红线.docx》[K2] 段落 3），形态三（来源：《采购内控红线.docx》段落 1）[K3]。"
+        status="done"
+        actions={false}
+        citations={map}
+        onSelectCitation={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: "查看来源 采购内控红线.docx" })).toHaveLength(3);
+    expect(container.textContent).not.toContain("来源：");
+
+    // Streaming suppresses half-typed trailing source parenthetical without flashing
+    rerender(
+      <StreamingResponse
+        text="必须立即冻结付款[K1]（来源：《采购"
+        status="streaming"
+        actions={false}
+        citations={map}
+        onSelectCitation={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "查看来源 采购内控红线.docx" })).toBeInTheDocument();
+    expect(container.textContent).not.toContain("来源");
+
+    // Safety guard: standalone (来源：...) with no adjacent/wrapped citation pill is preserved
+    rerender(
+      <StreamingResponse
+        text="本数据来自内部台账（来源：财务部内部统计），请核对。"
+        status="done"
+        actions={false}
+        citations={map}
+        onSelectCitation={vi.fn()}
+      />,
+    );
+    expect(container.textContent).toContain("（来源：财务部内部统计）");
+
+    // Web citation wrapped and trailing forms
+    rerender(
+      <StreamingResponse
+        text="官方文档（来源：[Python Docs](https://docs.python.org/3/)），另见 [Python Docs](https://docs.python.org/3/)（来源：docs.python.org）。"
+        status="done"
+        actions={false}
+        citations={map}
+        onSelectCitation={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: "查看来源 docs.python.org" })).toHaveLength(2);
+    expect(container.textContent).not.toContain("来源：");
+  });
 });

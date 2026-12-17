@@ -156,6 +156,64 @@ function closingParen(src: string, from: number) {
 const CITATION_GROUP_AT =
     /^(?:(?:\[|【)\s*(?:(?:K\d+|M\d+|A\d+|\d+)(?:\s*[,，、;；]\s*(?:K\d+|M\d+|A\d+|\d+))*)\s*(?:\]|】)\s*)+/
 
+const REDUNDANT_SOURCE_PAREN_OPEN =
+    /^[ \t]*([（(])\s*(?:参考|引用)?(?:来源|出处|Source|Citation|Ref)\s*[:：]/i
+
+function findMatchingSourceParen(src: string, openIdx: number, maxLen = 140): number {
+    const openChar = src[openIdx]
+    const closeChar = openChar === '（' ? '）' : ')'
+    let depth = 0
+    for (let j = openIdx; j < src.length; j += 1) {
+        const ch = src[j]
+        if (ch === '\n' || j - openIdx > maxLen) {
+            return -1
+        }
+        if (ch === openChar) {
+            depth += 1
+        } else if (ch === closeChar) {
+            depth -= 1
+            if (depth === 0) {
+                return j
+            }
+        }
+    }
+    return -1
+}
+
+function matchTrailingRedundantSourceParen(slice: string, final: boolean): number {
+    const openMatch = slice.match(REDUNDANT_SOURCE_PAREN_OPEN)
+    if (!openMatch) {
+        return 0
+    }
+    const openIdx = openMatch[0].indexOf(openMatch[1])
+    const closeIdx = findMatchingSourceParen(slice, openIdx)
+    if (closeIdx >= 0) {
+        const inner = slice.slice(openIdx + 1, closeIdx)
+        if (inner.includes('](http')) {
+            return 0
+        }
+        return closeIdx + 1
+    }
+    if (!final && !slice.includes('\n') && slice.length <= 140) {
+        return slice.length
+    }
+    return 0
+}
+
+function extractCitationKeys(text: string, citationMap: ReadonlyMap<string, CitationRef>): string[] {
+    const keys: string[] = []
+    for (const match of text.matchAll(
+        /(?:\[|【)\s*((?:K\d+|M\d+|A\d+|\d+)(?:\s*[,，、;；]\s*(?:K\d+|M\d+|A\d+|\d+))*)\s*(?:\]|】)(?!\()/g,
+    )) {
+        for (const keyMatch of match[1].matchAll(/\b(K\d+|M\d+|A\d+|\d+)\b/g)) {
+            if (citationMap.has(keyMatch[1])) {
+                keys.push(keyMatch[1])
+            }
+        }
+    }
+    return Array.from(new Set(keys))
+}
+
 function plainInlineText(nodes: Inline[]): string {
     return nodes
         .map((n) => {
@@ -195,7 +253,59 @@ function parseInline(src: string, final: boolean, citationMap?: ReadonlyMap<stri
                     flush()
                     out.push({ type: 'citation', keys: Array.from(new Set(keys)) })
                     i += match[0].trimEnd().length
+                    i += matchTrailingRedundantSourceParen(src.slice(i), final)
                     continue
+                }
+            }
+        }
+        if ((c === '（' || c === '(') && citationMap && citationMap.size > 0) {
+            const slice = src.slice(i)
+            const openMatch = slice.match(REDUNDANT_SOURCE_PAREN_OPEN)
+            const closeIdx = openMatch && openMatch[0].startsWith(c) ? findMatchingSourceParen(slice, 0) : -1
+            if (openMatch && closeIdx >= 0) {
+                const inner = slice.slice(1, closeIdx)
+                if (!inner.includes('](http')) {
+                    const wrappedKeys = extractCitationKeys(inner, citationMap)
+                    if (wrappedKeys.length > 0) {
+                        flush()
+                        out.push({ type: 'citation', keys: wrappedKeys })
+                        i += closeIdx + 1
+                        continue
+                    }
+                    const afterParen = slice.slice(closeIdx + 1)
+                    const wsLen = afterParen.match(/^[ \t]*/)?.[0].length ?? 0
+                    const rest = afterParen.slice(wsLen)
+                    const nextCit = rest.match(CITATION_GROUP_AT)
+                    if (
+                        nextCit &&
+                        rest[nextCit[0].length] !== '(' &&
+                        Array.from(nextCit[0].matchAll(/\b(K\d+|M\d+|A\d+|\d+)\b/g), (m) => m[1]).some((k) =>
+                            citationMap.has(k),
+                        )
+                    ) {
+                        i += closeIdx + 1 + wsLen
+                        continue
+                    }
+                }
+                const afterPrefix = slice.slice(openMatch[0].length, closeIdx).trim()
+                if (afterPrefix.startsWith('[')) {
+                    const bracket = afterPrefix.indexOf(']', 1)
+                    if (bracket > 0 && afterPrefix[bracket + 1] === '(') {
+                        const paren = closingParen(afterPrefix, bracket + 2)
+                        if (paren === afterPrefix.length - 1) {
+                            const href = afterPrefix.slice(bracket + 2, paren)
+                            if (SAFE_HREF.test(href)) {
+                                flush()
+                                out.push({
+                                    type: 'link',
+                                    href,
+                                    children: parseInline(afterPrefix.slice(1, bracket), final, citationMap),
+                                })
+                                i += closeIdx + 1
+                                continue
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -237,13 +347,17 @@ function parseInline(src: string, final: boolean, citationMap?: ReadonlyMap<stri
                 const paren = after === '(' ? closingParen(src, bracket + 2) : -1
                 if (!(final && after === '(' && paren < 0)) {
                     const href = paren >= 0 ? src.slice(bracket + 2, paren) : undefined
+                    const validHref = href && SAFE_HREF.test(href) ? href : undefined
                     flush()
                     out.push({
                         type: 'link',
-                        href: href && SAFE_HREF.test(href) ? href : undefined,
+                        href: validHref,
                         children: parseInline(src.slice(i + 1, bracket < 0 ? undefined : bracket), final, citationMap),
                     })
                     i = paren >= 0 ? paren + 1 : after === '(' || bracket < 0 ? src.length : bracket + 1
+                    if (validHref) {
+                        i += matchTrailingRedundantSourceParen(src.slice(i), final)
+                    }
                     continue
                 }
             }

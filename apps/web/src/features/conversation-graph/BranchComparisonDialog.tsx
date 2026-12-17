@@ -42,7 +42,12 @@ export function BranchComparisonDialog({ session, branches, target, resolve }: M
 
   return (
     <div className="space-y-4">
-      <h2 className="font-medium">比较分支</h2>
+      <div className="space-y-1">
+        <h2 className="text-base font-medium text-foreground">跨分支引用</h2>
+        <p className="text-xs text-muted-foreground">
+          选择同一会话的来源分支对比最新结论并创建引用记录；仅引用结论，保留当前工作区文件，不执行工作区合并。
+        </p>
+      </div>
       <div className="flex flex-wrap gap-3">
         {branches.filter(b => b.branch_id !== target).map(b => (
           <label key={b.branch_id} className="flex min-w-0 items-center gap-2 text-sm [overflow-wrap:anywhere]">
