@@ -17,6 +17,7 @@ import {
   type Variants,
 } from "motion/react";
 import { FileCode, FileImage, FileSpreadsheet, FileText, FolderSearch } from "lucide-react";
+import { WebsiteFavicon } from "@/components/citation/WebsiteFavicon";
 import { cn } from "@/lib/utils";
 
 export type SearchSourceKind = "web" | "file";
@@ -80,14 +81,6 @@ const STROKE = {
 
 const RING_CIRCLE = { ...STROKE, cx: 14, cy: 14, r: 13, strokeWidth: 1.5 };
 
-const hash = (text: string) => {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-  }
-  return h >>> 0;
-};
-
 const hostOf = (url: string) => {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
@@ -98,7 +91,7 @@ const hostOf = (url: string) => {
 
 // without an href an anchor keeps its look but goes nowhere, for previews that shouldn't send visitors away
 const linkTo = (url: string, linked: boolean) =>
-  linked ? { href: url, target: "_blank", rel: "noreferrer" } : {};
+  linked && /^https?:\/\//i.test(url) ? { href: url, target: "_blank", rel: "noopener noreferrer" } : {};
 
 // developer.mozilla.org reads as "mozilla", the way people say it
 const siteName = (url: string) => {
@@ -440,7 +433,7 @@ function SourceCard({
     </>
   );
 
-  if (onSelect) {
+  if (isFile && onSelect) {
     return (
       <button
         type="button"
@@ -467,7 +460,7 @@ function SourceCard({
         CARD_SHELL,
         compact && "h-[72px] p-2",
         "group justify-between",
-        !linked && "cursor-default",
+        !(linked && /^https?:\/\//i.test(source.url)) && "cursor-default",
       )}
     >
       {content}
@@ -696,41 +689,10 @@ function FileTypeBadgeIcon({ filename, size }: { filename: string; size: number 
 }
 
 function Favicon({ source, size }: { source: WebSource; size: number }) {
-  const [broken, setBroken] = useState(false);
   if (source.kind === "file") {
     return <FileTypeBadgeIcon filename={source.title} size={size} />;
   }
-  const name = siteName(source.url);
-  const hue = hash(name) % 360;
-  const image = source.favicon && !broken;
-
-  return (
-    <span
-      aria-hidden
-      className="flex shrink-0 items-center justify-center overflow-hidden rounded-full font-bold uppercase leading-none text-white"
-      style={{
-        width: size,
-        height: size,
-        fontSize: size * 0.5,
-        background: image
-          ? undefined
-          : `linear-gradient(135deg, oklch(0.72 0.15 ${hue}), oklch(0.58 0.17 ${(hue + 30) % 360}))`,
-      }}
-    >
-      {image ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          src={source.favicon}
-          alt=""
-          draggable={false}
-          onError={() => setBroken(true)}
-          className="size-full object-cover"
-        />
-      ) : (
-        name.charAt(0)
-      )}
-    </span>
-  );
+  return <WebsiteFavicon url={source.url} favicon={source.favicon} size={size} />;
 }
 
 function GlobeTile({

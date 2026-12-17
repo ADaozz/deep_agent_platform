@@ -3,10 +3,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AlertCircle,
   Archive,
   Check,
   ChevronRight,
+  CircleAlert,
   Folder,
   FolderMinus,
   MoreHorizontal,
@@ -288,9 +288,10 @@ export function SidebarConversationItem({
       )}
 
       {hasFailed && !renaming && (
-        <AlertCircle
+        <CircleAlert
           aria-label="消息发送失败"
-          className="size-3.5 shrink-0 text-rose-500"
+          className="size-3.5 shrink-0 text-destructive/75"
+          strokeWidth={1.75}
         />
       )}
 

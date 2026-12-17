@@ -421,6 +421,11 @@ def _extract_web_search_sources(*candidates: Any) -> list[dict[str, Any]]:
             seen.add(url)
             title = str(item.get("title") or url).strip()
             snippet = str(item.get("snippet") or item.get("description") or item.get("summary") or "").strip()
+            if not snippet and isinstance(item.get("excerpts"), list):
+                for ex in item["excerpts"]:
+                    if isinstance(ex, str) and ex.strip():
+                        snippet = re.sub(r"\s+", " ", ex).strip()
+                        break
             raw_icon = str(item.get("site_icon") or item.get("favicon") or "").strip()
             favicon = raw_icon if raw_icon.startswith(("http://", "https://")) else None
             entry: dict[str, Any] = {
@@ -595,6 +600,8 @@ def approval_summary(call: Mapping[str, Any]) -> str:
         return "运行 Node.js 命令"
     if words[:1] in (["ffmpeg"], ["ffprobe"]):
         return "处理音视频流"
+    if words[:1] in (["curl"], ["wget"]):
+        return "获取网络数据"
     return fallback
 
 
@@ -902,8 +909,13 @@ class PresentationProjector:
             else:
                 summary = f"正在读取 {count} 个视频" if active else f"已读取 {count} 个视频"
         elif gkey == "executing":
-            unit = "command" if count == 1 else "commands"
-            summary = f"Running {count} {unit}" if active else f"Ran {count} {unit}"
+            cmds = group.get("commands") or []
+            if count == 1:
+                cmd_label = str(cmds[0].get("label") or "").strip() if cmds else ""
+                cmd_label = cmd_label or desc or "运行工作区命令"
+                summary = f"正在{cmd_label}" if active else f"已{cmd_label}"
+            else:
+                summary = f"正在执行 {count} 条命令" if active else f"已执行 {count} 条命令"
         elif gkey == "writing":
             file_diffs = list(group.get("file_diffs") or [])
             if file_diffs:
@@ -1004,10 +1016,11 @@ class PresentationProjector:
             return None
 
         tool_name = getattr(event, "name", "") or ""
+        if kind == "tool_started":
+            self._finish_thinking_if_active()
         if tool_name in _SUPPRESSED_TOOL_NAMES:
             return None
         if kind == "tool_started":
-            self._finish_thinking_if_active()
             raw_tcid = str(getattr(event, "tool_call_id", "") or "").strip()
             call_key = raw_tcid or f"call_{self._seq + 1}_{uuid.uuid4().hex[:6]}"
             raw_args = getattr(event, "arguments", None)

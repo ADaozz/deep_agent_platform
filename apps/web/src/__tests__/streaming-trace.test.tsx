@@ -88,6 +88,25 @@ describe("applyPresentationEventToTrace", () => {
       { kind: "thinking", round: 2, sequence: 6, text: "整理结论", active: true },
     ]);
   });
+
+  it("never reopens completed historical thinking rounds when round numbers reset after pause/resume", () => {
+    let items: RunTraceItem[] = [];
+    items = applyPresentationEventToTrace(items, envelope(1, "ThinkingDelta", { round: 1, text: "首段1" }));
+    items = applyPresentationEventToTrace(items, envelope(2, "ThinkingDelta", { round: 1, text: "", done: true, duration_ms: 800 }));
+    items = applyPresentationEventToTrace(items, envelope(3, "ThinkingDelta", { round: 3, text: "暂停前3" }));
+    items = applyPresentationEventToTrace(items, envelope(4, "RunStateChanged", { status: "PAUSED" }));
+    items = applyPresentationEventToTrace(items, envelope(5, "ThinkingDelta", { round: 1, text: "恢复后1" }));
+    items = applyPresentationEventToTrace(items, envelope(6, "ActivitySummaryUpdated", { step_id: "s1", summary: "已读取", phase: "reading", active: true }));
+    items = applyPresentationEventToTrace(items, envelope(7, "ThinkingDelta", { round: 3, text: "恢复后3" }));
+
+    expect(items.map((item) => (item.kind === "thinking" ? { round: item.round, text: item.text, active: item.active } : item.kind))).toEqual([
+      { round: 1, text: "首段1", active: false },
+      { round: 3, text: "暂停前3", active: false },
+      { round: 1, text: "恢复后1", active: false },
+      "step",
+      { round: 3, text: "恢复后3", active: true },
+    ]);
+  });
 });
 
 describe("RunTrace nested thinking & empty suppression", () => {
@@ -248,11 +267,35 @@ describe("RunTrace green check, per-item durations, expandable diffs & commands"
     expect(diffBox).toHaveTextContent("11");
     expect(diffBox).toHaveTextContent("return a + b");
 
-    // Click Ran 2 commands to expand command list
+    // Click localized multi-command summary (including legacy English "Ran 2 commands") to expand command list
     expect(screen.queryByTestId("run-trace-commands-expanded")).not.toBeInTheDocument();
-    await user.click(screen.getByText("Ran 2 commands"));
+    await user.click(screen.getByText("已执行 2 条命令"));
     const cmdBox = await screen.findByTestId("run-trace-commands-expanded");
     expect(cmdBox).toHaveTextContent("执行 Python 代码");
     expect(cmdBox).toHaveTextContent("查看工作区目录内容");
+  });
+
+  it("renders a single command cleanly in Chinese without a redundant collapsible wrapper", async () => {
+    const user = userEvent.setup();
+    const liveItems: RunTraceItem[] = [
+      {
+        kind: "step",
+        step_id: "cmd_single",
+        sequence: 1,
+        summary: "Ran 1 command",
+        phase: "executing",
+        active: false,
+        duration_ms: 4800,
+        commands: [{ id: "c1", label: "运行工作区命令", status: "done", duration_ms: 4800 }],
+      },
+    ];
+    render(<RunTrace session={SESSION} runId="run_single_cmd" liveItems={liveItems} active={false} durationMs={4800} />, {
+      wrapper: makeWrapper(),
+    });
+
+    await user.click(screen.getByRole("button", { name: /执行过程 用时 4.8s/ }));
+    expect(screen.getByText("已运行工作区命令")).toBeInTheDocument();
+    expect(screen.queryByText(/Ran 1 command/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("run-trace-commands-expanded")).not.toBeInTheDocument();
   });
 });

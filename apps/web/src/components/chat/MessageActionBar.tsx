@@ -228,12 +228,14 @@ export function ExecutionDetailModal({
 export function MessageActionBar({
   msg,
   timestamp,
+  inlineStatus,
   onFork,
   onInspectExecution,
   onShowInfo,
 }: {
   msg: MessageItem;
   timestamp: { label: string; full: string };
+  inlineStatus?: React.ReactNode;
   onFork?: (nodeId: string) => void;
   onInspectExecution?: (msg: MessageItem) => void;
   onShowInfo?: (msg: MessageItem) => void;
@@ -299,9 +301,10 @@ export function MessageActionBar({
   if (msg.role === "user") {
     return (
       <div
-        className="mt-1.5 flex min-h-7 items-center justify-end gap-1.5"
+        className="mt-1.5 flex min-h-7 flex-wrap items-center justify-end gap-1.5"
         data-testid="user-message-actions"
       >
+        {inlineStatus}
         <div className="flex items-center gap-1">
           {msg.content && <CopyMessageButton text={msg.content} className={subtleActionClass} />}
         </div>

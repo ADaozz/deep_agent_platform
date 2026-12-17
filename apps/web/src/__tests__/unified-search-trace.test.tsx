@@ -144,10 +144,14 @@ describe("Unified RunTrace search component, collapsed live summary, and source 
       wrap(<RunTrace session={MOCK_SESSION} runId="r1" liveItems={liveItems} active onSelectSource={onSelectSource} />),
     );
 
-    // Running state: Rare UI AiStatus shows "执行中···" and live latest summary underneath.
+    // Running state: Rare UI AiStatus shows "执行中···" and live collapsed preview directly renders the compact WebSearch capsule.
     const toggle = screen.getByRole("button", { name: /展开执行过程/ });
     expect(toggle).toHaveTextContent("执行中···");
-    expect(screen.getByTestId("run-trace-latest-summary")).toHaveTextContent("已搜索 1 个网页来源");
+    const liveSummary = screen.getByTestId("run-trace-latest-summary");
+    expect(liveSummary).toHaveTextContent("已搜索 1 个网页来源");
+    const liveCapsule = liveSummary.querySelector('[data-slot="web-search"][data-search-kind="web"][data-compact="true"]');
+    expect(liveCapsule).not.toBeNull();
+    expect(liveCapsule?.querySelector("img")?.getAttribute("src")).toContain("google.com/s2/favicons?domain=www.rareui.com");
 
     // Completed state: transitions to AiStatus done ("用时 4.2s") and retracts collapsed latest summary.
     rerender(
@@ -187,13 +191,51 @@ describe("Unified RunTrace search component, collapsed live summary, and source 
       expect.any(Array),
     );
 
-    // Click web search capsule -> expands source cards; clicking source card triggers CitationPreviewDrawer callback.
+    // Click web search capsule -> expands source cards; web card renders as external link and never invokes drawer callback.
+    onSelectSource.mockClear();
     fireEvent.click(webSearch.querySelector('[data-slot="web-search-trigger"]')!);
-    const webCard = screen.getByText("Rare UI WebSearch").closest("button")!;
-    fireEvent.click(webCard);
-    expect(onSelectSource).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "web", url: "https://www.rareui.com/components/websearch", title: "Rare UI WebSearch" }),
-      expect.any(Array),
+    const webLink = screen.getByText("Rare UI WebSearch").closest("a");
+    expect(webLink).not.toBeNull();
+    expect(webLink).toHaveAttribute("href", "https://www.rareui.com/components/websearch");
+    expect(webLink).toHaveAttribute("target", "_blank");
+    expect(webLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(webLink?.querySelector("img")?.getAttribute("src")).toContain("google.com/s2/favicons?domain=www.rareui.com");
+    expect(webSearch.querySelector('[data-slot="web-search-stack"] img')?.getAttribute("src")).toContain(
+      "google.com/s2/favicons?domain=www.rareui.com",
     );
+    expect(onSelectSource).not.toHaveBeenCalled();
+  });
+
+  it("keeps live WebSearch capsule visible in collapsed preview during immediate post-search thinking", () => {
+    const liveItems: RunTraceItem[] = [
+      {
+        kind: "search",
+        sequence: 1,
+        search_id: "srch_live_post",
+        search_kind: "web",
+        status: "done",
+        summary: "已搜索 2 个网页来源",
+        phase: "searching",
+        source_refs: [
+          { id: "w1", kind: "web", title: "Python.org", url: "https://www.python.org/downloads/" },
+          { id: "w2", kind: "web", title: "Python Docs", url: "https://docs.python.org/3/" },
+        ],
+        source_count: 2,
+        active: false,
+      },
+      {
+        kind: "thinking",
+        round: 2,
+        sequence: 2,
+        text: "汇总最新版本结果",
+        active: true,
+      },
+    ];
+
+    render(wrap(<RunTrace session={MOCK_SESSION} runId="r_post_search" liveItems={liveItems} active />));
+    const liveSummary = screen.getByTestId("run-trace-latest-summary");
+    expect(liveSummary.querySelector('[data-slot="web-search"][data-search-kind="web"]')).not.toBeNull();
+    expect(liveSummary).toHaveTextContent("已搜索 2 个网页来源");
+    expect(liveSummary).toHaveTextContent("正在思考");
   });
 });

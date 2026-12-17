@@ -24,6 +24,10 @@ class StartRunRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class RetryRunRequest(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class RunCommandRequest(BaseModel):
     command_type: RunCommandType
     idempotency_key: str = Field(min_length=1, max_length=128)
@@ -82,6 +86,22 @@ def post_run_command(
 ) -> dict[str, Any]:
     cmd = container.agent_run_service.submit_command(ctx, run_id=run_id, **body.model_dump())
     return public_fields(cmd, "command_id run_id command_type status")
+
+
+@router.post("/runs/{run_id}/retry", status_code=202)
+def retry_run_endpoint(
+    run_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    body: RetryRunRequest | None = None,
+) -> dict[str, Any]:
+    """Retry or checkpoint-resume the branch's latest FAILED run without duplicating the user turn."""
+    run, resume_after_sequence = container.agent_run_service.retry_run(
+        ctx,
+        run_id=run_id,
+        idempotency_key=body.idempotency_key if body else None,
+    )
+    return _serialize_run(run) | {"resume_after_sequence": resume_after_sequence}
 
 
 @router.post("/runs/{run_id}/human-input", status_code=202)

@@ -1,10 +1,11 @@
 "use client";
 
-import { Brain, ChevronLeft, ChevronRight, FileSpreadsheet, FileText, Globe, Presentation } from "lucide-react";
+import { Brain, ChevronLeft, ChevronRight, FileSpreadsheet, FileText, Presentation } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import type { CitationRef } from "@/components/citation/types";
+import { type CitationRef, openExternalWebCitation } from "@/components/citation/types";
+import { WebsiteFavicon } from "@/components/citation/WebsiteFavicon";
 import { cn } from "@/lib/utils";
 
 function badgeTone(citation: CitationRef): string {
@@ -34,9 +35,12 @@ export function SourceBadgeIcon({ citation, size = "sm" }: { citation: CitationR
 
   if (citation.kind === "web") {
     return (
-      <span className={cn("inline-flex shrink-0 items-center justify-center rounded-full", tone, box)}>
-        <Globe className={glyph} />
-      </span>
+      <WebsiteFavicon
+        url={citation.url}
+        host={citation.sourceName}
+        favicon={citation.favicon}
+        size={size === "sm" ? 14 : 20}
+      />
     );
   }
   if (citation.kind === "memory") {
@@ -136,6 +140,7 @@ export function InlineCitationPill({
           e.preventDefault();
           e.stopPropagation();
           setOpen(false);
+          if (openExternalWebCitation(current)) return;
           onSelect?.(current);
         }}
         className={cn(
@@ -221,6 +226,7 @@ export function InlineCitationPill({
                 e.preventDefault();
                 e.stopPropagation();
                 setOpen(false);
+                if (openExternalWebCitation(current)) return;
                 onSelect?.(current);
               }}
               className="block w-full space-y-1.5 rounded-xl text-left outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50"

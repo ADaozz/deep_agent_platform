@@ -18,7 +18,7 @@ export interface ComposerAttachment {
   upload?: AbortController;
 }
 
-interface BranchRun {
+export interface BranchRun {
   // Active run Level 0/1 state
   activeRunId: string | null;
   activeRunStatus: string | null;
@@ -26,6 +26,8 @@ interface BranchRun {
   activitySummary: string;
   activityPhase: string;
   pendingInteraction: PendingInteraction | null;
+  errorMessage: string | null;
+  retrying: boolean;
 
   liveTrace: RunTraceItem[];
 }
@@ -37,6 +39,8 @@ export const emptyRun: BranchRun = {
   activitySummary: "",
   activityPhase: "thinking",
   pendingInteraction: null,
+  errorMessage: null,
+  retrying: false,
   liveTrace: [],
 };
 

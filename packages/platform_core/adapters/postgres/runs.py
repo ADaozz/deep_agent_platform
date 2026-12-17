@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from packages.contracts.runtime import PlatformRunStatus, PresentationEvent, PresentationEventType
 from packages.platform_core.adapters.postgres.conversations import lock_branch, message_from_row
@@ -67,7 +68,7 @@ class PostgresRunRepository(PostgresRepository):
                         SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
                                (SELECT c.command_id FROM runtime.run_commands c
                                 WHERE c.run_id = r.run_id AND c.status = 'accepted'
-                                  AND c.command_type = 'continue'
+                                  AND c.command_type IN ('continue', 'retry')
                                 ORDER BY c.created_at DESC LIMIT 1) AS pending_cmd
                         FROM runtime.runs r
                         LEFT JOIN runtime.run_leases l
@@ -161,6 +162,52 @@ class PostgresRunRepository(PostgresRepository):
         """,
             rid=run_id,
         )
+        return self._to_run(row) if row else None
+
+    def reopen_failed_run(
+        self,
+        ctx: TenantContext,
+        run_id: str,
+        *,
+        expected: RunRecord,
+    ) -> RunRecord | None:
+        """Atomically reopen the branch's latest FAILED run back to RECOVERING without adding a duplicate user turn."""
+        with self._db.tenant_transaction(ctx) as conn:
+            if lock_branch(conn, expected.branch_id)["archived"]:
+                raise RunConflictError("Branch is archived")
+            latest_rid = conn.execute(
+                text(
+                    "SELECT run_id FROM runtime.runs WHERE branch_id = :bid ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"bid": expected.branch_id},
+            ).scalar()
+            if latest_rid != run_id:
+                raise RunConflictError("Only the latest run on this branch can be retried")
+            try:
+                row = conn.execute(
+                    text(
+                        """
+                        UPDATE runtime.runs
+                        SET status = 'RECOVERING',
+                            error_message = NULL,
+                            pending_interaction = NULL,
+                            completed_at = NULL,
+                            updated_at = NOW()
+                        WHERE run_id = :rid
+                          AND status = 'FAILED'
+                          AND completed_at IS NOT NULL
+                          AND updated_at = :revision
+                        RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
+                                  runtime_thread_id, status, model_id, permission_mode, reasoning_effort,
+                                  skill_versions, knowledge_space_id, prompt_text, output_text,
+                                  error_message, pending_interaction, created_at, started_at,
+                                  completed_at, updated_at
+                        """
+                    ),
+                    {"rid": run_id, "revision": expected.updated_at},
+                ).mappings().one_or_none()
+            except IntegrityError as exc:
+                raise RunConflictError("This branch already has an active run") from exc
         return self._to_run(row) if row else None
 
     def list_runs_for_branch(self, ctx: TenantContext, branch_id: str, *, limit: int = 50) -> list[RunRecord]:

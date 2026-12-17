@@ -24,6 +24,7 @@ class RunConflictError(ResourceConflictError):
 class RunCommandType(StrEnum):
     PAUSE = "pause"
     CONTINUE = "continue"
+    RETRY = "retry"
     CANCEL = "cancel"
     STEER = "steer"
     FOLLOW_UP = "follow_up"

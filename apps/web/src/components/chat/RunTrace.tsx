@@ -38,8 +38,25 @@ import {
   type RunTraceCommandItem,
   type RunTraceItem,
   type RunTraceSearch,
+  type RunTraceStep,
   fetchRunTraceDetail,
 } from "@/lib/api";
+
+function formatStepSummary(item: RunTraceStep): string {
+  if (item.phase === "executing") {
+    const match = /^(Running|Ran)\s+(\d+)\s+commands?$/i.exec(item.summary.trim());
+    if (match) {
+      const isRunning = match[1].toLowerCase() === "running";
+      const count = Number(match[2]);
+      if (count === 1) {
+        const label = item.commands?.[0]?.label?.trim() || "运行工作区命令";
+        return `${isRunning ? "正在" : "已"}${label}`;
+      }
+      return isRunning ? `正在执行 ${count} 条命令` : `已执行 ${count} 条命令`;
+    }
+  }
+  return item.summary;
+}
 
 function mapPhaseToIconState(phase: string): AiStatusState {
   if (phase === "searching" || phase === "memory") return "researching";
@@ -188,7 +205,7 @@ function FileDiffExpanded({ diffs }: { diffs: FileDiffSummary[] }) {
 function CommandListExpanded({ commands }: { commands: RunTraceCommandItem[] }) {
   return (
     <div
-      className="space-y-1 rounded-md border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]"
+      className="space-y-1 py-0.5 text-[11px]"
       data-testid="run-trace-commands-expanded"
     >
       {commands.map((cmd, idx) => {
@@ -199,7 +216,7 @@ function CommandListExpanded({ commands }: { commands: RunTraceCommandItem[] }) 
               <span
                 className={
                   cmd.status === "error"
-                    ? "size-1.5 shrink-0 rounded-full bg-rose-500"
+                    ? "size-1.5 shrink-0 rounded-full bg-destructive"
                     : cmd.status === "running"
                       ? "size-1.5 shrink-0 animate-pulse rounded-full bg-amber-500"
                       : "size-1.5 shrink-0 rounded-full bg-emerald-500"
@@ -290,7 +307,9 @@ export function RunTrace({
       ? latestItem.active
         ? "正在思考"
         : "思考过程"
-      : latestItem.summary;
+      : latestItem.kind === "step"
+        ? formatStepSummary(latestItem)
+        : latestItem.summary;
   const activePhase =
     latestItem.kind === "thinking"
       ? "thinking"
@@ -316,6 +335,45 @@ export function RunTrace({
         ? `用时 ${formattedDuration}`
         : "已完成";
 
+  const renderSearchItem = (searchItem: RunTraceSearch, keyPrefix: string) => {
+    const webSources = toWebSources(searchItem);
+    const siblingRefs = webSources.map((s, idx) => toCitationRef(s, idx));
+    const searchDur = !searchItem.active ? formatDurationMs(searchItem.duration_ms) : null;
+    const searchLabel = searchDur ? `${searchItem.summary} · ${searchDur}` : searchItem.summary;
+    return (
+      <div
+        key={`${keyPrefix}-search-${searchItem.search_id}`}
+        data-testid={`run-trace-search-${searchItem.search_kind}`}
+      >
+        <WebSearch
+          compact
+          searchKind={searchItem.search_kind}
+          status={searchItem.status}
+          label={searchLabel}
+          sources={webSources}
+          defaultOpen={false}
+          onSourceSelect={
+            onSelectSource && searchItem.search_kind === "file"
+              ? (clicked) => {
+                  const idx = webSources.findIndex((s) => s.id === clicked.id);
+                  const chosen = siblingRefs[idx >= 0 ? idx : 0] ?? toCitationRef(clicked, 0);
+                  onSelectSource(chosen, siblingRefs);
+                }
+              : undefined
+          }
+        />
+      </div>
+    );
+  };
+
+  const prevItem = items.length >= 2 ? items[items.length - 2] : null;
+  const liveSearchItem: RunTraceSearch | null =
+    latestItem.kind === "search"
+      ? latestItem
+      : latestItem.kind === "thinking" && prevItem?.kind === "search"
+        ? prevItem
+        : null;
+
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
       <CollapsibleTrigger
@@ -331,13 +389,22 @@ export function RunTrace({
         />
       </CollapsibleTrigger>
 
-      {/* Collapsed live preview: show latest step summary only while running; collapses cleanly on completion */}
+      {/* Collapsed live preview: show WebSearch capsule / latest step summary while running; collapses cleanly on completion */}
       {!open && active && latestSummary && (
         <div
           data-testid="run-trace-latest-summary"
           className="mt-1 pl-6 text-xs text-muted-foreground"
         >
-          {latestItem.kind === "step" && latestItem.file_diffs && latestItem.file_diffs.length > 0 ? (
+          {latestItem.kind === "search" ? (
+            renderSearchItem(latestItem, "live")
+          ) : liveSearchItem !== null ? (
+            <div className="space-y-1.5">
+              {renderSearchItem(liveSearchItem, "live")}
+              <span className="block truncate">
+                <Shimmer reduced={reduced}>{latestSummary}</Shimmer>
+              </span>
+            </div>
+          ) : latestItem.kind === "step" && latestItem.file_diffs && latestItem.file_diffs.length > 0 ? (
             <FileDiffInline diffs={latestItem.file_diffs} active reduced={reduced} />
           ) : (
             <span className="block truncate">
@@ -380,39 +447,16 @@ export function RunTrace({
               }
 
               if (item.kind === "search") {
-                const webSources = toWebSources(item);
-                const siblingRefs = webSources.map((s, idx) => toCitationRef(s, idx));
-                const searchDur = !item.active ? formatDurationMs(item.duration_ms) : null;
-                const searchLabel = searchDur ? `${item.summary} · ${searchDur}` : item.summary;
-                return (
-                  <div key={`search-${item.search_id}`} data-testid={`run-trace-search-${item.search_kind}`}>
-                    <WebSearch
-                      compact
-                      searchKind={item.search_kind}
-                      status={item.status}
-                      label={searchLabel}
-                      sources={webSources}
-                      defaultOpen={false}
-                      onSourceSelect={
-                        onSelectSource
-                          ? (clicked) => {
-                              const idx = webSources.findIndex((s) => s.id === clicked.id);
-                              const chosen = siblingRefs[idx >= 0 ? idx : 0] ?? toCitationRef(clicked, 0);
-                              onSelectSource(chosen, siblingRefs);
-                            }
-                          : undefined
-                      }
-                    />
-                  </div>
-                );
+                return renderSearchItem(item, "trace");
               }
 
               const hasDiffs = Boolean(item.file_diffs && item.file_diffs.length > 0);
               const hasExpandableDiff = Boolean(
                 item.file_diffs && item.file_diffs.some((d) => Array.isArray(d.lines) && d.lines.length > 0),
               );
-              const hasExpandableCommands = Boolean(item.commands && item.commands.length > 0);
-              const stepKey = item.step_id ? `step-${item.step_id}` : `step-${item.sequence}-${item.summary}`;
+              const hasExpandableCommands = Boolean(item.commands && item.commands.length > 1);
+              const displaySummary = formatStepSummary(item);
+              const stepKey = item.step_id ? `step-${item.step_id}` : `step-${item.sequence}-${displaySummary}`;
               const stepRow = (
                 <TraceLine status={item.active ? "running" : undefined} className="text-xs">
                   <TraceIcon>
@@ -426,9 +470,9 @@ export function RunTrace({
                     {hasDiffs && item.file_diffs ? (
                       <FileDiffInline diffs={item.file_diffs} active={item.active} reduced={reduced} />
                     ) : item.active ? (
-                      <Shimmer reduced={reduced}>{item.summary}</Shimmer>
+                      <Shimmer reduced={reduced}>{displaySummary}</Shimmer>
                     ) : (
-                      item.summary
+                      displaySummary
                     )}
                     {!item.active && <StepDuration durationMs={item.duration_ms} />}
                   </TraceTitle>

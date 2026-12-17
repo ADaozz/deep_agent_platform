@@ -2,7 +2,6 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertCircle,
   ArrowLeft,
   Bot,
   Brain,
@@ -15,11 +14,9 @@ import {
   MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
-  Pause,
   Pin,
   Play,
   Plus,
-  RotateCcw,
   Search,
   SlidersHorizontal,
   Square,
@@ -59,9 +56,11 @@ import {
   messageAttachmentToDeckItem,
   messageAttachmentToLibraryFile,
 } from "@/components/chat/ChatAttachmentDeck";
+import { type CitationRef, openExternalWebCitation } from "@/components/citation/types";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { ManagedComposerVeil, ManagedTakeoverOverlay } from "@/components/chat/ManagedTakeoverOverlay";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
+import { InlineFailureStatus, sanitizeFailureDetail } from "@/components/chat/InlineFailureStatus";
 import { RunTrace } from "@/components/chat/RunTrace";
 import { SidebarConversationItem } from "@/components/chat/SidebarConversationItem";
 import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
@@ -72,7 +71,6 @@ import { useDialogState, useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import FluidOrb from "@/components/ui/fluid-orb";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { ModelPicker, type PickerModel } from "@/components/ui/model-picker";
 import {
@@ -92,6 +90,8 @@ import {
   type ConversationItem,
   type HumanInputPrompt,
   type LibraryFile,
+  type MessageAttachment,
+  type MessageItem,
   type PresentationEventEnvelope,
   type ProjectItem,
   type TenantSpace,
@@ -117,6 +117,7 @@ import {
   fetchProjects,
   groupsApi,
   redelegateConversation,
+  retryRun,
   sendRunCommand,
   startRun,
   streamRunPresentationEvents,
@@ -164,6 +165,27 @@ function mapPhaseToAiStatus(phase: string, status: string | null): AiStatusState
   if (phase === "writing") return "writing";
   if (phase === "reading" || phase === "executing" || phase === "subagents") return "analyzing";
   return "thinking";
+}
+
+interface FailedUserSend {
+  scopeKey: string;
+  conversationId: string | null;
+  branchId: string | null;
+  text: string;
+  attachmentIds: string[];
+  attachments: MessageAttachment[];
+  effort?: PromptEffort;
+  idempotencyKey: string;
+  createdAt: string;
+  errorDetail: string | null;
+  retrying: boolean;
+}
+
+function extractClientErrorDetail(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return sanitizeFailureDetail(err.message) ?? fallback;
+  }
+  return fallback;
 }
 
 function formatMessageTimestamp(iso: string): { label: string; full: string } {
@@ -217,7 +239,13 @@ export function WorkspaceApp() {
     return () => { active.forEach((entry) => entry.ctrl.abort()); active.clear(); };
   }, []);
   const lastSequencesRef = useRef<Record<string, number>>({});
-  const [sendError, setSendError] = useState<string | null>(null);
+  const lastSendScopeRef = useRef<{ conversationId: string | null; branchId: string | null }>({
+    conversationId: null,
+    branchId: null,
+  });
+  const sendInFlightRef = useRef(false);
+  const retryRunLockRef = useRef(false);
+  const [noticeError, setNoticeError] = useState<string | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [sending, setSending] = useState(false);
   const [draftGlobalMemory, setDraftGlobalMemory] = useState<boolean>(DEFAULT_USER_SETTINGS.defaultGlobalMemory);
@@ -473,11 +501,7 @@ export function WorkspaceApp() {
   const [projectDrawerId, setProjectDrawerId] = useState<string | null>(null);
   const [workflowDrawer, setWorkflowDrawer] = useState<{ workflowId: string; runId?: string | null } | null>(null);
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
-  const [lastFailedPrompt, setLastFailedPrompt] = useState<{
-    text: string;
-    convId: string | null;
-    idempotencyKey?: string;
-  } | null>(null);
+  const [failedUserSend, setFailedUserSend] = useState<FailedUserSend | null>(null);
 
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
@@ -775,6 +799,19 @@ export function WorkspaceApp() {
     [handleSwitchSpace, session, setSession],
   );
 
+  const handleSelectCitation = useCallback(
+    (citation: CitationRef, siblings: CitationRef[]) => {
+      if (openExternalWebCitation(citation)) return;
+      const previewSiblings = siblings.filter((s) => s.kind !== "web");
+      setGroupDrawerOpen(false);
+      setWorkflowDrawer(null);
+      setProjectDrawerId(null);
+      setInspectedArtifact(null);
+      setInspectedCitation(citation, previewSiblings.length ? previewSiblings : [citation]);
+    },
+    [setInspectedArtifact, setInspectedCitation],
+  );
+
   const handleSelectAttention = useCallback(
     (item: AttentionItem) => {
       setNavOpen(false);
@@ -893,14 +930,23 @@ export function WorkspaceApp() {
         setActiveConversation(route.conversationId, def.branch_id, true);
       })
       .catch(() => {
-        if (!cancelled) setSendError("无法加载该对话，可能不存在或无权限访问。");
+        if (!cancelled) setNoticeError("无法加载该对话，可能不存在或无权限访问。");
       });
     return () => {
       cancelled = true;
     };
   }, [route, session, setActiveConversation]);
-  const { activeRunId, activeRunStatus, streamingText, activitySummary, activityPhase, pendingInteraction, liveTrace } =
-    (activeBranchId && runs[activeBranchId]) || emptyRun;
+  const {
+    activeRunId,
+    activeRunStatus,
+    streamingText,
+    activitySummary,
+    activityPhase,
+    pendingInteraction,
+    errorMessage: activeRunErrorMessage,
+    retrying: retryingActiveRun,
+    liveTrace,
+  } = (activeBranchId && runs[activeBranchId]) || emptyRun;
   const isRunning =
     activeRunStatus === "RECOVERING" ||
     activeRunStatus === "RUNNING" ||
@@ -957,7 +1003,7 @@ export function WorkspaceApp() {
       setGroupDrawerOpen(false);
       setWorkflowDrawer(null);
       setProjectDrawerId(null);
-      setSendError(null);
+      setNoticeError(null);
       navigateTo({
         kind: "chat",
         conversationId,
@@ -1021,7 +1067,7 @@ export function WorkspaceApp() {
         navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: created.branch_id });
       }
     } catch {
-      setSendError("未能创建分支，请检查消息及文件权限。");
+      setNoticeError("未能创建分支，请检查消息及文件权限。");
     }
   }
 
@@ -1141,12 +1187,12 @@ export function WorkspaceApp() {
           archive_recall: enabled,
           project_memory: enabled,
         });
-        setSendError(null);
+        setNoticeError(null);
         await queryClient.invalidateQueries({
           queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
         });
       } catch {
-        setSendError("未能更新记忆设置，请检查连接后重试。");
+        setNoticeError("未能更新记忆设置，请检查连接后重试。");
       } finally {
         setUpdatingMemoryPolicy(false);
       }
@@ -1233,13 +1279,16 @@ export function WorkspaceApp() {
   );
 
   const subscribeToRun = useCallback(
-    (runId: string, branchId: string, conversationId: string) => {
+    (runId: string, branchId: string, conversationId: string, afterSequence?: number) => {
       if (!session) return;
       const existing = streams.current.get(branchId);
-      if (existing && existing.runId === runId && !existing.ctrl.signal.aborted) {
+      if (existing && existing.runId === runId && !existing.ctrl.signal.aborted && afterSequence === undefined) {
         return;
       }
       existing?.ctrl.abort();
+      if (afterSequence !== undefined) {
+        lastSequencesRef.current[runId] = afterSequence;
+      }
       const ctrl = new AbortController();
       streams.current.set(branchId, { runId, ctrl });
       const setRunStatus = (activeRunStatus: string, pendingInteraction?: PendingInteraction | null) =>
@@ -1253,6 +1302,8 @@ export function WorkspaceApp() {
           const didReset = Boolean(evt.payload.reset);
           patchRun(branchId, runId, (current) => ({
             streamingText: didReset ? chunk : current.streamingText + chunk,
+            errorMessage: null,
+            retrying: false,
             ...(chunk
               ? {
                   activitySummary: "正在生成回答",
@@ -1293,7 +1344,15 @@ export function WorkspaceApp() {
           });
         } else if (evt.event_type === "RunStateChanged") {
           const nextRunStatus = String(evt.payload.status ?? "RUNNING");
-          setRunStatus(nextRunStatus, undefined);
+          const eventError =
+            typeof evt.payload.error === "string" && evt.payload.error.trim()
+              ? evt.payload.error.trim()
+              : undefined;
+          patchRun(branchId, runId, (current) => ({
+            activeRunStatus: nextRunStatus,
+            errorMessage: nextRunStatus === "FAILED" ? (eventError ?? current.errorMessage) : null,
+            retrying: false,
+          }));
           const mappedSessionStatus =
             nextRunStatus === "PAUSED"
               ? "paused"
@@ -1313,6 +1372,10 @@ export function WorkspaceApp() {
           void queryClient.invalidateQueries({ queryKey: detailKey });
         } else if (evt.event_type === "RunCompleted") {
           const finalStatus = String(evt.payload.status ?? "COMPLETED");
+          const completedError =
+            typeof evt.payload.error === "string" && evt.payload.error.trim()
+              ? evt.payload.error.trim()
+              : null;
           const currentTrace = useWorkspaceStore.getState().runs[branchId]?.liveTrace ?? [];
           const completedDurationMs =
             typeof evt.payload.duration_ms === "number" ? evt.payload.duration_ms : null;
@@ -1334,7 +1397,15 @@ export function WorkspaceApp() {
               },
             );
           }
-          setRunStatus(finalStatus, null);
+          patchRun(branchId, runId, () => ({
+            activeRunStatus: finalStatus,
+            pendingInteraction: null,
+            errorMessage:
+              finalStatus === "FAILED"
+                ? (completedError ?? "任务未完成。请核对已执行的操作后再试。")
+                : null,
+            retrying: false,
+          }));
           const mappedTerminalSessionStatus =
             finalStatus === "COMPLETED"
               ? "completed"
@@ -1354,6 +1425,7 @@ export function WorkspaceApp() {
           });
           void queryClient.invalidateQueries({ queryKey: ["run-trace", session.tenantId, session.principalId, runId] });
           void queryClient.invalidateQueries({ queryKey: ["artifacts", conversationId] });
+          void queryClient.invalidateQueries({ queryKey: ["attention"] });
           void queryClient.invalidateQueries({
             queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
           });
@@ -1372,8 +1444,41 @@ export function WorkspaceApp() {
         ctrl.signal,
         lastSequencesRef.current[runId] ?? 0,
       ).catch(() => {
-        if (!ctrl.signal.aborted && useWorkspaceStore.getState().activeBranchId === branchId)
-          setSendError("连接中断，请重新打开此分支。");
+        if (ctrl.signal.aborted) return;
+        void fetchBranchRuns(session, branchId)
+          .then((branchRuns) => {
+            const latest = branchRuns.find((r) => r.run_id === runId) ?? branchRuns[0];
+            if (latest && latest.run_id === runId) {
+              if (latest.status === "COMPLETED") {
+                void queryClient.refetchQueries({ queryKey: ["messages", branchId] }).finally(() => {
+                  patchRun(branchId, runId, () => emptyRun);
+                });
+                return;
+              }
+              patchRun(branchId, runId, () => ({
+                activeRunStatus: latest.status,
+                pendingInteraction: latest.pending_interaction,
+                errorMessage:
+                  latest.status === "FAILED"
+                    ? (latest.error_message ?? "连接中断，请尝试重新生成。")
+                    : null,
+                retrying: false,
+              }));
+              return;
+            }
+            patchRun(branchId, runId, () => ({
+              activeRunStatus: "FAILED",
+              errorMessage: "连接中断，请尝试重新生成。",
+              retrying: false,
+            }));
+          })
+          .catch(() => {
+            patchRun(branchId, runId, () => ({
+              activeRunStatus: "FAILED",
+              errorMessage: "连接中断，请尝试重新生成。",
+              retrying: false,
+            }));
+          });
       }).finally(() => {
         if (streams.current.get(branchId)?.ctrl === ctrl) streams.current.delete(branchId);
       });
@@ -1381,24 +1486,37 @@ export function WorkspaceApp() {
     [session, patchRun, queryClient],
   );
 
-  // Reconnect automatically if returning to a branch with an active or waiting background run
+  // Reconnect automatically if returning to a branch with an active, waiting, or failed background run
   const managedSessionStatus = activeConversationDetail?.session_status;
   useEffect(() => {
     if (!session || !activeBranchId || !activeConversationId) return;
     let cancelled = false;
     fetchBranchRuns(session, activeBranchId)
-      .then((runs) => {
+      .then((branchRuns) => {
         if (cancelled || streams.current.has(activeBranchId)) return;
-        const latest = runs[0];
+        const latest = branchRuns[0];
         if (!latest) return;
         if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
           beginRun(activeBranchId, latest.run_id);
           patchRun(activeBranchId, latest.run_id, () => ({
-            activeRunStatus: latest.status, pendingInteraction: latest.pending_interaction,
+            activeRunStatus: latest.status,
+            pendingInteraction: latest.pending_interaction,
+            errorMessage: null,
+            retrying: false,
           }));
           if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING"].includes(latest.status)) {
             subscribeToRun(latest.run_id, activeBranchId, activeConversationId);
           }
+        } else if (latest.status === "FAILED") {
+          beginRun(activeBranchId, latest.run_id);
+          patchRun(activeBranchId, latest.run_id, () => ({
+            activeRunStatus: "FAILED",
+            pendingInteraction: null,
+            errorMessage: latest.error_message ?? "任务未完成。请核对已执行的操作后再试。",
+            retrying: false,
+          }));
+        } else if (useWorkspaceStore.getState().runs[activeBranchId]?.activeRunId === latest.run_id) {
+          patchRun(activeBranchId, latest.run_id, () => emptyRun);
         }
       })
       .catch(() => {});
@@ -1407,7 +1525,7 @@ export function WorkspaceApp() {
     };
   }, [session, activeBranchId, activeConversationId, managedSessionStatus, beginRun, patchRun, subscribeToRun]);
 
-  useEffect(() => { setSendError(null); }, [activeConversationId, activeBranchId]);
+  useEffect(() => { setNoticeError(null); }, [activeConversationId, activeBranchId]);
 
   const uploadSingleFile = useCallback(
     async (file: File, existingLocalId?: string) => {
@@ -1493,13 +1611,20 @@ export function WorkspaceApp() {
   }, [session, modal, addAttachment]);
 
   const handleSend = useCallback(
-    async (text: string, effort?: PromptEffort, idempotencyKey?: string) => {
+    async (
+      text: string,
+      effort?: PromptEffort,
+      idempotencyKey?: string,
+      attachmentIdsOverride?: string[],
+    ) => {
       if (!session) return;
-      const readyIds = attachments.filter((a) => a.status === "ready" && a.fileId).map((a) => a.fileId!);
+      const readyIds =
+        attachmentIdsOverride ?? attachments.filter((a) => a.status === "ready" && a.fileId).map((a) => a.fileId!);
       if (!text.trim() && readyIds.length === 0) return;
 
       let convId = activeConversationId;
       let branchId = activeBranchId;
+      lastSendScopeRef.current = { conversationId: convId, branchId };
       if (!convId || !branchId) {
         const created = await createConversation(session, {
           model_id: selectedModelId,
@@ -1513,6 +1638,7 @@ export function WorkspaceApp() {
         });
         convId = created.conversation_id;
         branchId = created.default_branch_id;
+        lastSendScopeRef.current = { conversationId: convId, branchId };
         if (useWorkspaceStore.getState().activeConversationId !== activeConversationId) return;
         chatDraftsRef.current.set("new", "");
         prevDraftScopeRef.current = convId;
@@ -1520,7 +1646,6 @@ export function WorkspaceApp() {
         navigateTo({ kind: "chat", conversationId: convId, branchId }, true);
         void queryClient.invalidateQueries({ queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId] });
       }
-
 
       const run = await startRun(session, branchId, {
         prompt: text.trim(),
@@ -1578,6 +1703,91 @@ export function WorkspaceApp() {
       queryClient,
     ],
   );
+
+  const handleRetryActiveRun = useCallback(async () => {
+    if (
+      !session ||
+      !activeRunId ||
+      !activeBranchId ||
+      !activeConversationId ||
+      retryRunLockRef.current ||
+      retryingActiveRun
+    ) {
+      return;
+    }
+    retryRunLockRef.current = true;
+    const idem = `retry-${activeRunId}-${Date.now()}`;
+    patchRun(activeBranchId, activeRunId, () => ({ retrying: true }));
+    try {
+      const resumed = await retryRun(session, activeRunId, idem);
+      patchRun(activeBranchId, activeRunId, () => ({
+        activeRunStatus: resumed.status || "RECOVERING",
+        streamingText: "",
+        activitySummary: "正在恢复执行···",
+        activityPhase: "thinking",
+        pendingInteraction: null,
+        errorMessage: null,
+        retrying: false,
+      }));
+      void queryClient.invalidateQueries({ queryKey: ["attention"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["run-trace", session.tenantId, session.principalId, activeRunId],
+      });
+      subscribeToRun(activeRunId, activeBranchId, activeConversationId, resumed.resume_after_sequence ?? 0);
+    } catch (err) {
+      patchRun(activeBranchId, activeRunId, (cur) => ({
+        activeRunStatus: "FAILED",
+        retrying: false,
+        errorMessage: extractClientErrorDetail(err, cur.errorMessage ?? "重新生成失败，请稍后重试。"),
+      }));
+    } finally {
+      retryRunLockRef.current = false;
+    }
+  }, [
+    session,
+    activeRunId,
+    activeBranchId,
+    activeConversationId,
+    retryingActiveRun,
+    patchRun,
+    queryClient,
+    subscribeToRun,
+  ]);
+
+  const handleRetryUserSend = useCallback(async () => {
+    if (!failedUserSend || failedUserSend.retrying || sendInFlightRef.current) return;
+    sendInFlightRef.current = true;
+    setSending(true);
+    setNoticeError(null);
+    setFailedUserSend((prev) => (prev ? { ...prev, retrying: true } : prev));
+    try {
+      await handleSend(
+        failedUserSend.text,
+        failedUserSend.effort,
+        failedUserSend.idempotencyKey,
+        failedUserSend.attachmentIds,
+      );
+      setFailedUserSend(null);
+    } catch (err) {
+      const target = lastSendScopeRef.current;
+      const nextScope = target.branchId ?? target.conversationId ?? failedUserSend.scopeKey;
+      setFailedUserSend((prev) =>
+        prev
+          ? {
+              ...prev,
+              scopeKey: nextScope,
+              conversationId: target.conversationId ?? prev.conversationId,
+              branchId: target.branchId ?? prev.branchId,
+              retrying: false,
+              errorDetail: extractClientErrorDetail(err, "消息未发出，请检查网络或服务后重试"),
+            }
+          : prev,
+      );
+    } finally {
+      sendInFlightRef.current = false;
+      setSending(false);
+    }
+  }, [failedUserSend, handleSend]);
 
   useEffect(() => {
     if (activeRunId && lastInteractionRun.current !== activeRunId) {
@@ -2149,8 +2359,8 @@ export function WorkspaceApp() {
             if (activeConversationId && activeRunStatus === "FAILED") {
               failedConvIds.add(activeConversationId);
             }
-            if (lastFailedPrompt?.convId) {
-              failedConvIds.add(lastFailedPrompt.convId);
+            if (failedUserSend?.conversationId) {
+              failedConvIds.add(failedUserSend.conversationId);
             }
             const groupConvIds = new Set(groups.map((g) => g.conversation_id));
             const wfConvIds = new Set(
@@ -2191,7 +2401,7 @@ export function WorkspaceApp() {
                         projects={projects}
                         onSelect={() => {
                           setNavOpen(false);
-                          setSendError(null);
+                          setNoticeError(null);
                           navigateTo({
                             kind: "chat",
                             conversationId: conv.conversation_id,
@@ -2351,13 +2561,7 @@ export function WorkspaceApp() {
               void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
             }}
             onOpenManagedSession={handleOpenManagedSession}
-            onSelectCitation={(citation, siblings) => {
-              setGroupDrawerOpen(false);
-              setWorkflowDrawer(null);
-              setProjectDrawerId(null);
-              setInspectedArtifact(null);
-              setInspectedCitation(citation, siblings);
-            }}
+            onSelectCitation={handleSelectCitation}
           />
         ) : route.kind === "workflows" && session ? (
           <WorkflowsHomeView
@@ -2392,13 +2596,7 @@ export function WorkspaceApp() {
             onTogglePin={() => handleTogglePinWorkflow(route.workflowId)}
             onBackToList={() => navigateTo({ kind: "workflows" })}
             onWorkflowChanged={() => void refetchWorkflows()}
-            onSelectCitation={(citation, siblings) => {
-              setGroupDrawerOpen(false);
-              setWorkflowDrawer(null);
-              setProjectDrawerId(null);
-              setInspectedArtifact(null);
-              setInspectedCitation(citation, siblings);
-            }}
+            onSelectCitation={handleSelectCitation}
           />
         ) : route.kind === "library" ? (
           <LibraryHomeView
@@ -2519,13 +2717,13 @@ export function WorkspaceApp() {
               <div className="px-3 sm:px-6">
                 <div
                   role="alert"
-                  className="mx-auto mb-1 flex w-full max-w-3xl items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-200"
+                  className="mx-auto mb-1 flex w-full max-w-3xl items-center justify-between gap-2 px-1 py-1 text-xs"
                 >
-                  <span>{controlError}</span>
+                  <span className="text-destructive/80">{controlError}</span>
                   <button
                     type="button"
                     onClick={() => setControlError(null)}
-                    className="shrink-0 opacity-70 hover:opacity-100"
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   >
                     关闭
                   </button>
@@ -2562,28 +2760,80 @@ export function WorkspaceApp() {
                     aria-label="对话消息"
                   >
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
-                {messages.length === 0 && !activeRunId && (
-                  <MessageScrollerItem messageId="empty-state">
-                  <div className="py-[min(10dvh,5rem)] text-center">
-                    <div className="mb-6 flex justify-center">
-                      <FluidOrb size={92} color="#6366F1" />
-                    </div>
-                    <h1
-                      data-testid="home-greeting"
-                      className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100 sm:text-3xl"
-                    >
-                      {session?.displayName
-                        ? `${getTimeGreeting()}，${session.displayName}`
-                        : getTimeGreeting()}
-                    </h1>
-                    <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 sm:text-base">
-                      今天要推进哪项任务？
-                    </p>
-                  </div>
-                  </MessageScrollerItem>
-                )}
-
                 {(() => {
+                  const currentScopeKey = activeBranchId ?? activeConversationId ?? "new";
+                  const visibleFailedUserSend =
+                    failedUserSend &&
+                    failedUserSend.scopeKey === currentScopeKey &&
+                    !messages.some(
+                      (m) =>
+                        m.role === "user" &&
+                        m.content.trim() === failedUserSend.text.trim() &&
+                        Math.abs(Date.parse(m.created_at) - Date.parse(failedUserSend.createdAt)) < 60_000,
+                    )
+                      ? failedUserSend
+                      : null;
+
+                  const renderUserBubbleContent = (content: string, attList: MessageAttachment[]) => {
+                    const media = messageAttachments(attList);
+                    const { images, videos, audio: audioAtts, files: otherAtts } = media;
+                    const nonAudioAtts = [...images, ...videos, ...otherAtts];
+                    const useDeck = otherAtts.length > 0 || nonAudioAtts.length >= 2;
+                    const inlineMedia = useDeck
+                      ? { images: [], videos: [], audio: audioAtts, files: [], hasMedia: audioAtts.length > 0 }
+                      : media;
+                    const hasText = content.trim().length > 0;
+                    const workflowIntent = parseWorkflowPromptIntent(content);
+                    const isPureInlineMedia = !useDeck && inlineMedia.hasMedia && !hasText;
+                    if (isPureInlineMedia) {
+                      return (
+                        <div
+                          className="flex max-w-[80%] flex-col items-end gap-1.5"
+                          data-voice-bubble={audioAtts.length > 0 ? "true" : undefined}
+                          data-media-bubble="true"
+                        >
+                          <MessageMedia session={session!} media={inlineMedia} />
+                        </div>
+                      );
+                    }
+                    const renderedDeck = useDeck && (
+                      <ChatAttachmentDeck
+                        session={session}
+                        items={nonAudioAtts.map(messageAttachmentToDeckItem)}
+                        align="end"
+                        onSelectItem={(item) => {
+                          if (!session) return;
+                          const found = nonAudioAtts.find((a) => a.file_id === item.id);
+                          if (found) {
+                            setPreviewChatArtifact(null);
+                            setPreviewChatFile(messageAttachmentToLibraryFile(found, session.workspaceId));
+                          }
+                        }}
+                      />
+                    );
+                    return (
+                      <div className="flex w-full flex-col items-end gap-2">
+                        {inlineMedia.hasMedia && (
+                          <div className="flex max-w-[85%] flex-col items-end gap-1.5 sm:max-w-[80%]">
+                            <MessageMedia session={session!} media={inlineMedia} />
+                          </div>
+                        )}
+                        {renderedDeck}
+                        {workflowIntent ? (
+                          <div className="max-w-[85%] sm:max-w-[80%]">
+                            <WorkflowPromptBlock body={workflowIntent.body} />
+                          </div>
+                        ) : (
+                          hasText && (
+                            <div className="max-w-[85%] rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100 sm:max-w-[80%]">
+                              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{content}</div>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    );
+                  };
+
                   let lastUserNodeId: string | null = null;
                   for (let i = messages.length - 1; i >= 0; i--) {
                     if (messages[i].role === "user") {
@@ -2591,176 +2841,180 @@ export function WorkspaceApp() {
                       break;
                     }
                   }
-                  return messages.map((msg) => (
-                  <MessageScrollerItem
-                    key={msg.node_id}
-                    messageId={msg.node_id}
-                    scrollAnchor={msg.role === "user" && msg.node_id === lastUserNodeId}
-                  >
-                  <div className="group/message">
-                  <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
-                    {msg.role === "system" && msg.references ? (
-                      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                        引用分支
-                        {Object.entries(msg.references).map(([id, node]) => {
-                          const branch = branches.find(b => b.branch_id === id);
-                          return branch && session && (
-                            <button key={id} className="rounded-full border px-3 py-1 hover:bg-muted [overflow-wrap:anywhere]"
-                              onClick={() => void modal.open(ReferencedMessage, { session, branch, node })}>
-                              {branch.is_default ? "主干" : branch.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : msg.role === "user" ? (() => {
-                      const media = messageAttachments(msg.attachments);
-                      const { images, videos, audio: audioAtts, files: otherAtts } = media;
-                      const nonAudioAtts = [...images, ...videos, ...otherAtts];
-                      const useDeck = otherAtts.length > 0 || nonAudioAtts.length >= 2;
-                      const inlineMedia = useDeck
-                        ? { images: [], videos: [], audio: audioAtts, files: [], hasMedia: audioAtts.length > 0 }
-                        : media;
-                      const hasText = msg.content.trim().length > 0;
-                      const workflowIntent = parseWorkflowPromptIntent(msg.content);
-                      const isPureInlineMedia = !useDeck && inlineMedia.hasMedia && !hasText;
-                      if (isPureInlineMedia) {
-                        return (
-                          <div
-                            className="flex max-w-[80%] flex-col items-end gap-1.5"
-                            data-voice-bubble={audioAtts.length > 0 ? "true" : undefined}
-                            data-media-bubble="true"
-                          >
-                            <MessageMedia session={session!} media={inlineMedia} />
-                          </div>
-                        );
+
+                  const failedUserMessageNode: MessageItem | null = visibleFailedUserSend
+                    ? {
+                        node_id: `failed-send-${visibleFailedUserSend.idempotencyKey}`,
+                        branch_id: activeBranchId ?? "new",
+                        role: "user",
+                        content: visibleFailedUserSend.text,
+                        run_id: null,
+                        attachments: visibleFailedUserSend.attachments,
+                        created_at: visibleFailedUserSend.createdAt,
                       }
-                      const renderedDeck = useDeck && (
-                        <ChatAttachmentDeck
-                          session={session}
-                          items={nonAudioAtts.map(messageAttachmentToDeckItem)}
-                          align="end"
-                          onSelectItem={(item) => {
-                            if (!session) return;
-                            const found = nonAudioAtts.find((a) => a.file_id === item.id);
-                            if (found) {
-                              setPreviewChatArtifact(null);
-                              setPreviewChatFile(messageAttachmentToLibraryFile(found, session.workspaceId));
-                            }
-                          }}
-                        />
-                      );
-                      return (
-                        <div className="flex w-full flex-col items-end gap-2">
-                          {inlineMedia.hasMedia && (
-                            <div className="flex max-w-[85%] flex-col items-end gap-1.5 sm:max-w-[80%]">
-                              <MessageMedia session={session!} media={inlineMedia} />
+                    : null;
+
+                  return (
+                    <>
+                      {messages.length === 0 && !activeRunId && !visibleFailedUserSend && (
+                        <MessageScrollerItem messageId="empty-state">
+                          <div className="py-[min(10dvh,5rem)] text-center">
+                            <h1
+                              data-testid="home-greeting"
+                              className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-100 sm:text-3xl"
+                            >
+                              {session?.displayName
+                                ? `${getTimeGreeting()}，${session.displayName}`
+                                : getTimeGreeting()}
+                            </h1>
+                            <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 sm:text-base">
+                              今天要推进哪项任务？
+                            </p>
+                          </div>
+                        </MessageScrollerItem>
+                      )}
+
+                      {messages.map((msg) => (
+                        <MessageScrollerItem
+                          key={msg.node_id}
+                          messageId={msg.node_id}
+                          scrollAnchor={msg.role === "user" && msg.node_id === lastUserNodeId && !failedUserMessageNode}
+                        >
+                          <div className="group/message">
+                            <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
+                              {msg.role === "system" && msg.references ? (
+                                <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                                  引用分支
+                                  {Object.entries(msg.references).map(([id, node]) => {
+                                    const branch = branches.find(b => b.branch_id === id);
+                                    return branch && session && (
+                                      <button key={id} className="rounded-full border px-3 py-1 hover:bg-muted [overflow-wrap:anywhere]"
+                                        onClick={() => void modal.open(ReferencedMessage, { session, branch, node })}>
+                                        {branch.is_default ? "主干" : branch.name}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : msg.role === "user" ? (
+                                renderUserBubbleContent(msg.content, msg.attachments)
+                              ) : (
+                                <div className="space-y-3">
+                                  {msg.run_id && session && (
+                                    <RunTrace
+                                      session={session}
+                                      runId={msg.run_id}
+                                      durationMs={msg.duration_ms}
+                                      onSelectSource={handleSelectCitation}
+                                    />
+                                  )}
+                                  <AssistantMessageContent
+                                    session={session}
+                                    runId={msg.run_id}
+                                    content={msg.content}
+                                    onSelectCitation={handleSelectCitation}
+                                  />
+                                  {/* Layer 1 Conversation Workflow Cards when assistant created/edited a workflow */}
+                                  {session &&
+                                    extractWorkflowIds(msg.content).map((wfId) => (
+                                      <WorkflowCard
+                                        key={wfId}
+                                        session={session}
+                                        workflowId={wfId}
+                                        onOpenCanvas={(id, runId) => openWorkflowCanvas(id, runId)}
+                                        onWorkflowChanged={() => void refetchWorkflows()}
+                                      />
+                                    ))}
+                                  {/* Artifact deck generated by this run */}
+                                  {(() => {
+                                    const runArtifacts = artifacts.filter((art) => art.run_id === msg.run_id);
+                                    if (runArtifacts.length === 0) return null;
+                                    return (
+                                      <ChatAttachmentDeck
+                                        session={session}
+                                        items={runArtifacts.map(artifactToDeckItem)}
+                                        align="start"
+                                        onSelectItem={(item) => {
+                                          const art = runArtifacts.find((a) => a.artifact_id === item.id);
+                                          if (!art) return;
+                                          setPreviewChatFile(null);
+                                          setPreviewChatArtifact(art);
+                                        }}
+                                      />
+                                    );
+                                  })()}
+                                </div>
+                              )}
                             </div>
-                          )}
-                          {renderedDeck}
-                          {workflowIntent ? (
-                            <div className="max-w-[85%] sm:max-w-[80%]">
-                              <WorkflowPromptBlock body={workflowIntent.body} />
-                            </div>
-                          ) : (
-                            hasText && (
-                              <div className="max-w-[85%] rounded-2xl bg-white px-4 py-3 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100 sm:max-w-[80%]">
-                                <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.content}</div>
+                            {msg.role !== "system" && (() => {
+                              const ts = formatMessageTimestamp(msg.created_at);
+                              return (
+                                <MessageActionBar
+                                  msg={msg}
+                                  timestamp={ts}
+                                  onFork={(nodeId) => void fork(nodeId)}
+                                  onInspectExecution={
+                                    session
+                                      ? (target) => {
+                                          if (!target.run_id) return;
+                                          void modal.open(ExecutionDetailModal, {
+                                            session,
+                                            runId: target.run_id,
+                                            durationMs: target.duration_ms,
+                                          });
+                                        }
+                                      : undefined
+                                  }
+                                  onShowInfo={(target) => {
+                                    void modal.open(MessageInfoModal, {
+                                      msg: target,
+                                      fullTimestamp: ts.full,
+                                    });
+                                  }}
+                                />
+                              );
+                            })()}
+                          </div>
+                        </MessageScrollerItem>
+                      ))}
+
+                      {visibleFailedUserSend && failedUserMessageNode && (() => {
+                        const ts = formatMessageTimestamp(failedUserMessageNode.created_at);
+                        return (
+                          <MessageScrollerItem
+                            key={failedUserMessageNode.node_id}
+                            messageId={failedUserMessageNode.node_id}
+                            scrollAnchor
+                          >
+                            <div className="group/message" data-testid="failed-user-message-item">
+                              <div className="flex justify-end">
+                                {renderUserBubbleContent(
+                                  failedUserMessageNode.content,
+                                  failedUserMessageNode.attachments,
+                                )}
                               </div>
-                            )
-                          )}
-                        </div>
-                      );
-                    })() : (
-                      <div className="space-y-3">
-                        {msg.run_id && session && (
-                          <RunTrace
-                            session={session}
-                            runId={msg.run_id}
-                            durationMs={msg.duration_ms}
-                            onSelectSource={(citation, siblings) => {
-                              setWorkflowDrawer(null);
-                              setProjectDrawerId(null);
-                              setInspectedArtifact(null);
-                              setInspectedCitation(citation, siblings);
-                            }}
-                          />
-                        )}
-                        <AssistantMessageContent
-                          session={session}
-                          runId={msg.run_id}
-                          content={msg.content}
-                          onSelectCitation={(citation, siblings) => {
-                            setWorkflowDrawer(null);
-                            setProjectDrawerId(null);
-                            setInspectedCitation(citation, siblings);
-                          }}
-                        />
-                        {/* Layer 1 Conversation Workflow Cards when assistant created/edited a workflow */}
-                        {session &&
-                          extractWorkflowIds(msg.content).map((wfId) => (
-                            <WorkflowCard
-                              key={wfId}
-                              session={session}
-                              workflowId={wfId}
-                              onOpenCanvas={(id, runId) => openWorkflowCanvas(id, runId)}
-                              onWorkflowChanged={() => void refetchWorkflows()}
-                            />
-                          ))}
-                        {/* Artifact deck generated by this run */}
-                        {(() => {
-                          const runArtifacts = artifacts.filter((art) => art.run_id === msg.run_id);
-                          if (runArtifacts.length === 0) return null;
-                          return (
-                            <ChatAttachmentDeck
-                              session={session}
-                              items={runArtifacts.map(artifactToDeckItem)}
-                              align="start"
-                              onSelectItem={(item) => {
-                                const art = runArtifacts.find((a) => a.artifact_id === item.id);
-                                if (!art) return;
-                                setPreviewChatFile(null);
-                                setPreviewChatArtifact(art);
-                              }}
-                            />
-                          );
-                        })()}
-                      </div>
-                    )}
-                  </div>
-                  {msg.role !== "system" && (() => {
-                    const ts = formatMessageTimestamp(msg.created_at);
-                    return (
-                      <MessageActionBar
-                        msg={msg}
-                        timestamp={ts}
-                        onFork={(nodeId) => void fork(nodeId)}
-                        onInspectExecution={
-                          session
-                            ? (target) => {
-                                if (!target.run_id) return;
-                                void modal.open(ExecutionDetailModal, {
-                                  session,
-                                  runId: target.run_id,
-                                  durationMs: target.duration_ms,
-                                });
-                              }
-                            : undefined
-                        }
-                        onShowInfo={(target) => {
-                          void modal.open(MessageInfoModal, {
-                            msg: target,
-                            fullTimestamp: ts.full,
-                          });
-                        }}
-                      />
-                    );
-                  })()}
-                  </div>
-                  </MessageScrollerItem>
-                  ));
+                              <MessageActionBar
+                                msg={failedUserMessageNode}
+                                timestamp={ts}
+                                inlineStatus={
+                                  <InlineFailureStatus
+                                    testId="user-send-failure-inline"
+                                    label="发送失败"
+                                    actionLabel="重试"
+                                    retrying={visibleFailedUserSend.retrying}
+                                    detail={visibleFailedUserSend.errorDetail}
+                                    onRetry={() => void handleRetryUserSend()}
+                                  />
+                                }
+                              />
+                            </div>
+                          </MessageScrollerItem>
+                        );
+                      })()}
+                    </>
+                  );
                 })()}
 
-                {/* Active Run: Level 1 Single-Line AiStatus + Level 0 Streaming Response */}
+                {/* Active Run: Level 1 Single-Line AiStatus, Level 0 Streaming Response, or Inline Agent Failure */}
                 {activeRunId && !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId) && (
                   <MessageScrollerItem messageId={`active-run-${activeRunId}`}>
                   <div className="space-y-3" data-testid="active-run-surface">
@@ -2780,12 +3034,7 @@ export function WorkspaceApp() {
                                 runId={activeRunId}
                                 liveItems={liveTrace}
                                 active={isRunning}
-                                onSelectSource={(citation, siblings) => {
-                                  setWorkflowDrawer(null);
-                                  setProjectDrawerId(null);
-                                  setInspectedArtifact(null);
-                                  setInspectedCitation(citation, siblings);
-                                }}
+                                onSelectSource={handleSelectCitation}
                               />
                             )}
                           </div>
@@ -2796,18 +3045,6 @@ export function WorkspaceApp() {
                             : activeRunStatus === "CANCELLED" ? "任务已取消"
                             : activeRunStatus === "CANCELLING" ? "正在取消任务" : activitySummary}
                         </span>
-                      )}
-                      {activeRunStatus === "RUNNING" && session && (
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={controlBusy}
-                            onClick={() => void handleRunControlCommand("pause")}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-neutral-200 px-2.5 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-800"
-                          >
-                            <Pause className="size-3" /> 暂停
-                          </button>
-                        </div>
                       )}
                       {activeRunStatus === "PAUSED" && session && (
                         <div className="flex items-center gap-1.5">
@@ -2847,12 +3084,7 @@ export function WorkspaceApp() {
                         runId={activeRunId}
                         liveItems={liveTrace}
                         active={false}
-                        onSelectSource={(citation, siblings) => {
-                          setWorkflowDrawer(null);
-                          setProjectDrawerId(null);
-                          setInspectedArtifact(null);
-                          setInspectedCitation(citation, siblings);
-                        }}
+                        onSelectSource={handleSelectCitation}
                       />
                     )}
 
@@ -2867,6 +3099,17 @@ export function WorkspaceApp() {
                     )}
 
                     {streamingText && <StreamingResponse text={streamingText} status="streaming" actions={false} />}
+
+                    {!isRunning && !pendingInteraction && activeRunStatus === "FAILED" && (
+                      <InlineFailureStatus
+                        testId="agent-failure-inline"
+                        label="未能生成回复"
+                        actionLabel="重新生成"
+                        retrying={retryingActiveRun}
+                        detail={activeRunErrorMessage}
+                        onRetry={session ? () => void handleRetryActiveRun() : undefined}
+                      />
+                    )}
                   </div>
                   </MessageScrollerItem>
                 )}
@@ -2875,76 +3118,6 @@ export function WorkspaceApp() {
                     <InteractionReceipt text={interactionReceipt} />
                   </MessageScrollerItem>
                 )}
-
-                {/* Red Error Bubble with Retry Button when a message failed to send or latest run failed */}
-                {(() => {
-                  const failedAttentionForConv = activeConversationId
-                    ? attentionItems.find(
-                        (item) => item.kind === "run_failed" && item.conversation_id === activeConversationId,
-                      ) ?? null
-                    : null;
-                  const showFailedBubble =
-                    !isRunning &&
-                    !pendingInteraction &&
-                    (Boolean(sendError) ||
-                      activeRunStatus === "FAILED" ||
-                      Boolean(failedAttentionForConv));
-                  if (!showFailedBubble) return null;
-
-                  const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
-                  const retryPrompt =
-                    (lastFailedPrompt?.convId === activeConversationId ? lastFailedPrompt.text : null) ||
-                    lastUserMsg?.content?.trim() ||
-                    "";
-
-                  const retryIdemKey =
-                    lastFailedPrompt?.convId === activeConversationId ? lastFailedPrompt.idempotencyKey : undefined;
-
-                  const handleRetryFailed = async () => {
-                    if (!retryPrompt || sending) return;
-                    const idem = retryIdemKey ?? `send-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-                    setSending(true);
-                    setSendError(null);
-                    setLastFailedPrompt(null);
-                    if (failedAttentionForConv) {
-                      void handleDismissAttention(failedAttentionForConv.item_id);
-                    }
-                    try {
-                      await handleSend(retryPrompt, undefined, idem);
-                    } catch {
-                      setLastFailedPrompt({ text: retryPrompt, convId: activeConversationId, idempotencyKey: idem });
-                      setSendError("消息未发出，请检查网络或服务后重试");
-                    } finally {
-                      setSending(false);
-                    }
-                  };
-
-                  return (
-                    <MessageScrollerItem messageId="chat-failed-bubble">
-                      <div className="flex justify-end">
-                        <div
-                          role="alert"
-                          data-testid="chat-failed-bubble"
-                          className="inline-flex max-w-[85%] flex-wrap items-center gap-2.5 rounded-[20px] border border-rose-500/30 bg-rose-500/12 px-4 py-2.5 text-sm text-rose-700 shadow-2xs dark:border-rose-400/30 dark:bg-rose-500/18 dark:text-rose-200"
-                        >
-                          <AlertCircle className="size-4 shrink-0 text-rose-500 dark:text-rose-400" />
-                          <span>{sendError || "消息发送失败，未能完成响应"}</span>
-                          {retryPrompt && (
-                            <button
-                              type="button"
-                              disabled={sending}
-                              onClick={() => void handleRetryFailed()}
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-500 px-2.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                            >
-                              <RotateCcw className="size-3" />
-                              <span>重试</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </MessageScrollerItem>
-                  );
-                })()}
                   </MessageScrollerContent>
                 </MessageScrollerViewport>
               </MessageScroller>
@@ -2975,6 +3148,11 @@ export function WorkspaceApp() {
                     if (att.rawFile) void uploadSingleFile(att.rawFile, att.localId);
                   }}
                 />
+                {noticeError && (
+                  <p role="alert" className="mb-2 text-center text-xs text-destructive/80">
+                    {noticeError}
+                  </p>
+                )}
                 {!session && connectionFailed && (
                   <p role="alert" className="mb-2 text-center text-sm text-muted-foreground">
                     无法连接工作空间。<button className="underline" onClick={() => location.reload()}>重试</button>
@@ -3042,21 +3220,47 @@ export function WorkspaceApp() {
                   }
                   onSteer={!isTakeoverActive && isRunning && activeRunId ? (text) => void handleSteerRun(text) : undefined}
                   onSubmit={async (prompt, effort) => {
+                    if (sendInFlightRef.current) return;
                     const finalPrompt =
                       workflowComposeMode && !parseWorkflowPromptIntent(prompt)
                         ? `${WORKFLOW_INTENT_PREFIX}${prompt}`
                         : prompt;
+                    const readyAtts = attachments.filter((a) => a.status === "ready" && a.fileId);
+                    const readyIds = readyAtts.map((a) => a.fileId!);
+                    const readyMeta: MessageAttachment[] = readyAtts.map((a) => ({
+                      file_id: a.fileId!,
+                      filename: a.filename,
+                      content_type: a.contentType,
+                      size_bytes: a.sizeBytes,
+                    }));
                     const idem = `send-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+                    sendInFlightRef.current = true;
                     setSending(true);
-                    setSendError(null);
-                    setLastFailedPrompt(null);
+                    setNoticeError(null);
+                    setFailedUserSend(null);
                     try {
-                      await handleSend(finalPrompt, effort, idem);
+                      await handleSend(finalPrompt, effort, idem, readyIds);
                       if (workflowComposeMode) setWorkflowComposeMode(false);
-                    } catch {
-                      setLastFailedPrompt({ text: finalPrompt, convId: activeConversationId, idempotencyKey: idem });
-                      setSendError("消息未发出，请检查网络或服务后重试");
+                    } catch (err) {
+                      const target = lastSendScopeRef.current;
+                      const targetConvId = target.conversationId ?? activeConversationId;
+                      const targetBranchId = target.branchId ?? activeBranchId;
+                      clearAttachments();
+                      setFailedUserSend({
+                        scopeKey: targetBranchId ?? targetConvId ?? "new",
+                        conversationId: targetConvId,
+                        branchId: targetBranchId,
+                        text: finalPrompt,
+                        attachmentIds: readyIds,
+                        attachments: readyMeta,
+                        effort,
+                        idempotencyKey: idem,
+                        createdAt: new Date().toISOString(),
+                        errorDetail: extractClientErrorDetail(err, "消息未发出，请检查网络或服务后重试"),
+                        retrying: false,
+                      });
                     } finally {
+                      sendInFlightRef.current = false;
                       setSending(false);
                     }
                   }}

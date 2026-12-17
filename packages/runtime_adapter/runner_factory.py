@@ -14,6 +14,7 @@ from agent.bootstrap.runtime_settings import Settings
 from agent.execution.policy import BindMount, SandboxConfig
 from agent.runtime.contracts import RunResult
 from agent.secrets.store import SecretStore
+from agent.sessions.contracts import StopReason
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
@@ -109,6 +110,13 @@ class ScopedAgentRunner:
         config = {"configurable": {"thread_id": self.scope.runtime_thread_id, "checkpoint_ns": ""}}
         return self.session_store.checkpointer.get_tuple(config) is not None
 
+    def has_resumable_checkpoint(self) -> bool:
+        """True when LangGraph checkpoint holds unfinished pending nodes without an active interrupt."""
+        state = self.runner.prepared.graph.get_state({"configurable": {"thread_id": self.scope.runtime_thread_id}})
+        if state is None or not getattr(state, "next", None):
+            return False
+        return self.runner.current_interrupt() is None
+
     def seed_history(self, history: Sequence[tuple[str, str, str]]) -> None:
         """Initialize an empty thread with visible text only, without resuming any source task."""
         graph = self.runner.prepared.graph
@@ -122,6 +130,21 @@ class ScopedAgentRunner:
 
     def invoke(self, text: str) -> RunResult:
         return self._run_and_project(self.runner.invoke, text)
+
+    def resume_or_invoke(self, text: str) -> RunResult:
+        """Resume from an unfinished LangGraph checkpoint if available; otherwise re-run the prompt without duplicating user messages."""
+        if self.has_resumable_checkpoint():
+            def _resume_checkpoint(*, on_delta: Any = None, on_event: Any = None) -> RunResult:
+                self.runner._require_active_session()
+                self.runner.control.set_defer_steering(False)
+                if self.runner._resume_context is not None:
+                    self.runner._resume_context.armed = True
+                if self.runner.session_store is not None:
+                    self.runner.session_store.touch(self.runner.thread_id, last_run_status=StopReason.PENDING)
+                return self.runner._stream(None, on_delta=on_delta, on_event=on_event)
+
+            return self._run_and_project(_resume_checkpoint)
+        return self.invoke(text)
 
     def submit_human_input(
         self,

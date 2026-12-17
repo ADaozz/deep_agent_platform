@@ -18,6 +18,7 @@ from packages.platform_core.application.agent_groups import GroupCapabilityProvi
 from packages.platform_core.application.agent_knowledge import KnowledgeRagCapabilityProvider
 from packages.platform_core.application.agent_managed_sessions import ManagedSessionCapabilityProvider
 from packages.platform_core.application.agent_runtime import AgentHandle, AgentRuntime
+from packages.platform_core.application.agent_web import DEFAULT_PARALLEL_MCP_URL, WebSearchCapabilityProvider
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
@@ -94,6 +95,10 @@ class GroupTurnExecutor:
     runtime: AgentRuntime
     workflows: WorkflowService
     resolve_context: Callable[[str, str], TenantContext]
+    web_search_enabled_resolver: Callable[[TenantContext], bool] | None = None
+    web_search_mcp_url: str = DEFAULT_PARALLEL_MCP_URL
+    web_search_api_key_resolver: Callable[[TenantContext], str | None] | None = None
+    web_search_trust_env: bool = False
 
     def _branch(self, ctx: TenantContext, group: GroupRecord, agent_id: str) -> Branch:
         # Every persistent agent needs an independent branch for the unique active-run constraint.
@@ -186,6 +191,14 @@ class GroupTurnExecutor:
                         service=self.knowledge, run=run, resolve_context=self.resolve_context,
                         project_id="__group__" if len(spaces) > 1 else None,
                         project_space_resolver=lambda _c, _p: spaces,
+                    ))
+                if self.web_search_enabled_resolver is not None:
+                    providers.append(WebSearchCapabilityProvider(
+                        resolve_context=self.resolve_context,
+                        enabled_resolver=self.web_search_enabled_resolver,
+                        api_key_resolver=self.web_search_api_key_resolver,
+                        mcp_url=self.web_search_mcp_url,
+                        trust_env=self.web_search_trust_env,
                     ))
                 if connectors:
                     for provider in build_connector_providers(

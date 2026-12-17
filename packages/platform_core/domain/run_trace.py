@@ -104,25 +104,48 @@ def project_run_trace(events: Sequence[PresentationEvent], *, is_active: bool = 
         items.append(item)
         return item
 
+    def close_open_thinking(event: PresentationEvent, *, keep: dict[str, Any] | None = None) -> None:
+        for entry in rounds.values():
+            if entry is not keep and entry.get("active"):
+                entry["active"] = False
+                _finish(entry, event)
+
     for event in events:
         payload = event.payload
+        if event.event_type is PresentationEventType.RUN_STATE_CHANGED:
+            status = str(payload.get("status") or "").upper()
+            if status in {"PAUSED", "FAILED", "CANCELLED", "COMPLETED"}:
+                close_open_thinking(event)
+            continue
+
         if event.event_type is PresentationEventType.THINKING_DELTA:
             number = _non_negative(payload.get("round")) or 1
             text = str(payload.get("text") or "")
-            reset = payload.get("reset")
-            entry = rounds.get(number)
-            if entry is None:
-                if not text and not reset:
-                    continue
-                entry = rounds[number] = add("thinking", event, round=number, text=[], active=True)
+            reset = bool(payload.get("reset"))
+            done = bool(payload.get("done"))
+            existing = rounds.get(number)
             if reset:
+                if existing is None:
+                    close_open_thinking(event)
+                    entry = rounds[number] = add("thinking", event, round=number, text=[], active=True)
+                else:
+                    close_open_thinking(event, keep=existing)
+                    entry = existing
                 entry["text"].clear()
                 entry["_started"] = event.timestamp
                 entry.pop("duration_ms", None)
+                entry["active"] = True
+            elif existing is not None and existing.get("active"):
+                entry = existing
+            else:
+                if not text:
+                    continue
+                close_open_thinking(event)
+                entry = rounds[number] = add("thinking", event, round=number, text=[], active=True)
             if text:
                 entry["text"].append(text)
                 entry["active"] = True
-            if payload.get("done"):
+            if done:
                 entry["active"] = False
                 _finish(entry, event)
             continue
@@ -134,6 +157,8 @@ def project_run_trace(events: Sequence[PresentationEvent], *, is_active: bool = 
             continue
         phase = str(payload.get("phase") or "")
         active = bool(payload.get("active"))
+        if active:
+            close_open_thinking(event)
         search_id = str(payload.get("search_id") or "").strip()
         step_id = str(payload.get("step_id") or "").strip()
         if search_id or (not step_id and phase == "searching"):

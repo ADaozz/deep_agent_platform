@@ -382,6 +382,37 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
             except Exception as exc:  # noqa: BLE001 - diagnostic observer must never break execution
                 logger.debug("dynamic_capability.observer_failed: %s", type(exc).__name__)
 
+    def _build_discover_description(self) -> str:
+        base = (
+            "按需发现并加载当前任务所需的已授权扩展工具。"
+            "当任务涉及下述扩展能力时，请优先调用本工具加载对应专业能力（不要用 execute 编写临时脚本绕过），"
+            "匹配的工具将在下一步立即可用。"
+        )
+        blocked_pats = getattr(self._scope, "blocked_tool_patterns", ()) or ()
+        entries: list[str] = []
+        for provider in self._discovery.providers:
+            if getattr(provider, "always_active", False):
+                continue
+            manifest = provider.describe(self._scope)
+            if manifest is None:
+                continue
+            raw_names = [name for name, _ in manifest.tool_summaries] or list(manifest.tool_names)
+            names = [
+                name
+                for name in raw_names
+                if name and not (blocked_pats and _matches_blocked_tool(name, blocked_pats))
+            ]
+            if not names:
+                continue
+            if len(names) <= 6:
+                tool_list = ", ".join(names)
+            else:
+                tool_list = f"{', '.join(names[:6])} 等 {len(names)} 个工具"
+            entries.append(f"{manifest.title}（{tool_list}）")
+        if not entries:
+            return base
+        return f"{base}\n当前可发现工具：{'；'.join(entries)}。"
+
     def _build_discover_tool(self) -> BaseTool:
         mw = self
 
@@ -393,13 +424,7 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
 
         return StructuredTool.from_function(
             name=DISCOVER_TOOLS_NAME,
-            description=(
-                "按需发现并加载当前任务所需的已授权扩展工具（例如联网搜索网页、抓取网页内容、"
-                "检索用户历史上传的个人文件库、知识库资料、组织内部规范、历史项目决策、对比或综合收束当前对话的多个分支、"
-                "查看/修改/干预当前工作空间的自动化工作流与运行状态、群组协作委派与表情回应、创建或管理角色的独立托管会话，或外部连接器）。"
-                "当现有工具不足以完成任务或需要核查不在当前工作区中的实时/外部资料时调用，传入能力需求描述；"
-                "匹配的工具将在下一步可用。"
-            ),
+            description=self._build_discover_description(),
             func=_discover,
             coroutine=_adiscover,
             args_schema=DiscoverToolsArgs,
@@ -544,9 +569,11 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
             used_recently = bool(recent_tools.intersection(record.tool_names)) or (
                 DISCOVER_TOOLS_NAME in recent_tools
             )
+            provider = self._discovery.provider_by_id(record.capability_id)
             next_idle = 0 if (used_recently or not recent_tools) else record.idle_steps + 1
             if (
-                self._idle_deactivate_after is not None
+                not getattr(provider, "always_active", False)
+                and self._idle_deactivate_after is not None
                 and next_idle >= self._idle_deactivate_after
                 and not has_pending
             ):
@@ -559,7 +586,6 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
                 self._notify(deactivated, "deactivated_idle")
                 continue
 
-            provider = self._discovery.provider_by_id(record.capability_id)
             if provider is None:
                 revoked = replace(record, activation_state=CapabilityActivationState.REVOKED)
                 state_updates[cap_id] = revoked.to_dict()
@@ -596,6 +622,53 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
             inst = provider.instructions(self._scope, updated_record).strip()
             if inst:
                 injected_instructions.append(inst)
+
+        # Eagerly activate always-on authorized capabilities (e.g. web_search/web_fetch) from Turn 1.
+        blocked_pats = getattr(self._scope, "blocked_tool_patterns", ()) or ()
+        for provider in self._discovery.providers:
+            if provider.capability_id in active_cap_ids or not getattr(provider, "always_active", False):
+                continue
+            prev_raw = raw_caps.get(provider.capability_id)
+            if (
+                isinstance(prev_raw, Mapping)
+                and prev_raw.get("run_id") == self._scope.run_id
+                and prev_raw.get("branch_id") == self._scope.branch_id
+                and prev_raw.get("activation_state") == CapabilityActivationState.REVOKED.value
+            ):
+                continue
+            manifest = provider.describe(self._scope)
+            if manifest is None:
+                continue
+            authorized, refreshed_scope, _reason = provider.authorize(self._scope, None)
+            if not authorized:
+                continue
+            activated_record = CapabilityStateRecord(
+                run_id=self._scope.run_id,
+                branch_id=self._scope.branch_id,
+                capability_id=manifest.capability_id,
+                capability_version=manifest.capability_version,
+                activation_state=CapabilityActivationState.ACTIVATED,
+                authorized_scope=dict(refreshed_scope or manifest.authorized_scope),
+                remaining_budget=provider.remaining_budget(self._scope),
+                tool_names=manifest.tool_names,
+                idle_steps=0,
+            )
+            state_updates[manifest.capability_id] = activated_record.to_dict()
+            self._notify(activated_record, "activated")
+            active_cap_ids.add(manifest.capability_id)
+            injected_any = False
+            for tool_obj in provider.build_tools(self._scope, activated_record):
+                name = _tool_name(tool_obj)
+                if name and blocked_pats and _matches_blocked_tool(name, blocked_pats):
+                    continue
+                if name and name not in existing_names:
+                    injected_tools.append(tool_obj)
+                    existing_names.add(name)
+                    injected_any = True
+            if injected_any:
+                inst = provider.instructions(self._scope, activated_record).strip()
+                if inst:
+                    injected_instructions.append(inst)
 
         # Optional ultra-short scope constraint note only when user explicitly pinned a scope.
         for provider in self._discovery.providers:
@@ -662,17 +735,32 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
         record = CapabilityStateRecord.from_dict(raw_record) if isinstance(raw_record, Mapping) else None
 
         if record is None or record.run_id != self._scope.run_id or record.branch_id != self._scope.branch_id:
-            return (
-                provider,
-                None,
-                None,
-                ToolMessage(
-                    content=f"工具 {tool_name} 当前未激活。请先调用 {DISCOVER_TOOLS_NAME} 发现并加载所需能力。",
-                    tool_call_id=call_id,
-                    name=tool_name,
-                    status="error",
-                ),
-            )
+            if getattr(provider, "always_active", False):
+                manifest = provider.describe(self._scope)
+                if manifest is not None:
+                    record = CapabilityStateRecord(
+                        run_id=self._scope.run_id,
+                        branch_id=self._scope.branch_id,
+                        capability_id=manifest.capability_id,
+                        capability_version=manifest.capability_version,
+                        activation_state=CapabilityActivationState.ACTIVATED,
+                        authorized_scope=dict(manifest.authorized_scope),
+                        remaining_budget=provider.remaining_budget(self._scope),
+                        tool_names=manifest.tool_names,
+                        idle_steps=0,
+                    )
+            if record is None or record.run_id != self._scope.run_id or record.branch_id != self._scope.branch_id:
+                return (
+                    provider,
+                    None,
+                    None,
+                    ToolMessage(
+                        content=f"工具 {tool_name} 当前未激活。请先调用 {DISCOVER_TOOLS_NAME} 发现并加载所需能力。",
+                        tool_call_id=call_id,
+                        name=tool_name,
+                        status="error",
+                    ),
+                )
 
         if record.activation_state is CapabilityActivationState.REVOKED:
             return (
@@ -787,20 +875,20 @@ class DynamicCapabilityMiddleware(AgentMiddleware):
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         provider, executing, resolved_request, blocked = self._resolve_dynamic_tool_call(request)
-        if provider is None:
-            return handler(request)
         if blocked is not None:
             return blocked
+        if provider is None:
+            return handler(request)
         assert executing is not None and resolved_request is not None
         result = handler(resolved_request)
         return self._finalize_dynamic_tool_result(provider, executing, result)
 
     async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
         provider, executing, resolved_request, blocked = self._resolve_dynamic_tool_call(request)
-        if provider is None:
-            return await handler(request)
         if blocked is not None:
             return blocked
+        if provider is None:
+            return await handler(request)
         assert executing is not None and resolved_request is not None
         result = await handler(resolved_request)
         return self._finalize_dynamic_tool_result(provider, executing, result)

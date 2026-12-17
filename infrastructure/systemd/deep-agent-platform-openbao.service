@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/home/neo/.local/bin/bao server -config=/home/neo/project/deep_agent_platform/infrastructure/openbao/config.hcl
+ExecStartPost=/usr/bin/python3 /home/neo/project/deep_agent_platform/infrastructure/scripts/unseal-local.py
 Restart=on-failure
 RestartSec=3
 

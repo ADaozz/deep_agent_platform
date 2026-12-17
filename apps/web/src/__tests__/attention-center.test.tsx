@@ -269,7 +269,9 @@ describe("Global Attention Center", () => {
       await qc.invalidateQueries({ queryKey: ["attention", SESSION.tenantId, SESSION.principalId] });
     });
     await waitFor(() => {
-      expect(screen.getByTestId("attention-floating-badge")).toHaveTextContent("1");
+      const badge = screen.getByTestId("attention-floating-badge");
+      expect(badge).toHaveTextContent("1");
+      expect(badge.className).toContain("bg-red-500");
     });
     expect(screen.getByTestId("attention-tab-activity")).toHaveAttribute("aria-selected", "true");
     // New block triggered shake class cleanly (note: JSDOM matches default matchMedia undefined -> prefersReducedMotion false)

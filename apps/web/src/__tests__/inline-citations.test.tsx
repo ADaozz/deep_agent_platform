@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
   type CitationRef,
   assignAnswerCitationNumbers,
   evidenceToCitationRef,
+  webLinkToCitationRef,
 } from "@/components/citation/types";
 import {
   findRawMatchRange,
@@ -116,6 +117,23 @@ describe("Unified inline citation pills, hover card, and direct original preview
 
     const webPill = screen.getByRole("button", { name: "查看来源 example.com" });
     expect(webPill).toHaveTextContent("ChatGPT Learn");
+    const webPillImg = webPill.querySelector("img");
+    expect(webPillImg).not.toBeNull();
+    expect(webPillImg?.getAttribute("src")).toContain("google.com/s2/favicons?domain=example.com");
+
+    // Clicking a web citation opens the webpage directly instead of calling onSelect (right drawer).
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      await user.click(webPill);
+      expect(openSpy).toHaveBeenCalledWith("https://example.com/learn", "_blank", "noopener,noreferrer");
+      expect(onSelect).not.toHaveBeenCalled();
+
+      // Clicking a file citation still invokes onSelect for the right-hand preview drawer.
+      await user.click(filePill);
+      expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "file", sourceName: "policy.docx" }));
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it("opens original text/markdown file directly with highlighted excerpt and no chunk-list tab", async () => {
@@ -381,7 +399,7 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
     ]);
     expect(pills.every((p) => p.querySelector("svg") !== null)).toBe(true);
 
-    // Footer groups K2 + K1 into a single 差旅制度.docx bubble (2处), shows 2 files + ··· +2 pill.
+    // Footer groups K2 + K1 into a single 差旅制度.docx bubble (2处), shows 2 files + stacked capsule +2 pill.
     const footer = container.querySelector('[data-slot="citation-footer-bar"]')!;
     expect(footer).toHaveTextContent("差旅制度.docx");
     expect(footer).toHaveTextContent("2处");
@@ -390,17 +408,24 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
     expect(footer).not.toHaveTextContent("审批手册.md");
 
     const moreBtn = screen.getByRole("button", { name: "展开其余 2 个引用来源" });
-    expect(moreBtn).toHaveTextContent("··· +2");
+    expect(moreBtn).toHaveAttribute("aria-expanded", "false");
+    expect(moreBtn).toHaveTextContent("+2");
+    expect(moreBtn.textContent).not.toContain("···");
 
-    // Clicking ··· +2 reveals the remaining cited files inline.
+    // Clicking +2 capsule reveals the remaining cited files inline and flips to a 收起 capsule.
     await user.click(moreBtn);
     expect(footer).toHaveTextContent("预算表.xlsx");
     expect(footer).toHaveTextContent("审批手册.md");
-    expect(screen.getByRole("button", { name: "收起" })).toBeInTheDocument();
+    const collapseBtn = screen.getByRole("button", { name: "收起" });
+    expect(collapseBtn).toHaveAttribute("aria-expanded", "true");
 
     // Clicking a footer file bubble invokes onSelect with that file's citation.
     await user.click(footer.querySelector('[aria-label="查看来源 预算表.xlsx"]')!);
     expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ sourceName: "预算表.xlsx", index: 4 }));
+
+    // Clicking 收起 collapses hidden sources back into the +2 capsule.
+    await user.click(collapseBtn);
+    expect(screen.getByRole("button", { name: "展开其余 2 个引用来源" })).toBeInTheDocument();
   });
 
   it("assigns unique React keys to multiple inline strong, em, link, and line-break siblings in static and streaming modes", () => {
@@ -426,5 +451,39 @@ describe("Inline numbering badges and compact paper-style CitationFooterBar", ()
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it("renders unified real website favicons across CitationFooterBar visible pills and collapsed +N capsule with fallback", () => {
+    const webRefs: CitationRef[] = [
+      { ...webLinkToCitationRef("https://www.bbc.co.uk/news", "BBC News"), index: 1 },
+      { ...webLinkToCitationRef("https://www.cnbc.com/tech", "CNBC"), index: 2 },
+      { ...webLinkToCitationRef("https://www.theguardian.com/tech", "The Guardian"), index: 3 },
+      { ...webLinkToCitationRef("https://www.python.org/downloads/", "Python"), index: 4 },
+    ];
+    const { container } = render(<CitationFooterBar citations={webRefs} onSelect={vi.fn()} />);
+    const visibleImgs = Array.from(container.querySelectorAll('[data-slot="citation-source-pill"] img'));
+    expect(visibleImgs.map((img) => img.getAttribute("src"))).toEqual([
+      "https://www.google.com/s2/favicons?domain=www.bbc.co.uk&sz=64",
+      "https://www.google.com/s2/favicons?domain=www.cnbc.com&sz=64",
+    ]);
+
+    const moreBtn = container.querySelector('[data-slot="citation-footer-more"]')!;
+    const stackedImgs = Array.from(moreBtn.querySelectorAll("img"));
+    expect(stackedImgs.map((img) => img.getAttribute("src"))).toEqual([
+      "https://www.google.com/s2/favicons?domain=www.theguardian.com&sz=64",
+      "https://www.google.com/s2/favicons?domain=www.python.org&sz=64",
+    ]);
+
+    // Stepping through failed favicon candidates falls back from Google S2 -> DDG -> host/favicon.ico -> monogram
+    fireEvent.error(stackedImgs[0]);
+    expect(moreBtn.querySelectorAll("img")[0]?.getAttribute("src")).toBe(
+      "https://icons.duckduckgo.com/ip3/www.theguardian.com.ico",
+    );
+    fireEvent.error(moreBtn.querySelectorAll("img")[0]);
+    expect(moreBtn.querySelectorAll("img")[0]?.getAttribute("src")).toBe(
+      "https://www.theguardian.com/favicon.ico",
+    );
+    fireEvent.error(moreBtn.querySelectorAll("img")[0]);
+    expect(moreBtn.querySelector('[data-slot="website-favicon-fallback"]')).not.toBeNull();
   });
 });

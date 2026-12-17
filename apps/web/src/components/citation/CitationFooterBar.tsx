@@ -1,15 +1,31 @@
 "use client";
 
+import { ChevronDown, ChevronUp } from "lucide-react";
 import React, { useMemo, useState } from "react";
 
-import { InlineCitationPill } from "@/components/citation/InlineCitationPill";
-import { type CitationRef, groupCitationsBySource } from "@/components/citation/types";
+import { InlineCitationPill, SourceBadgeIcon } from "@/components/citation/InlineCitationPill";
+import { type CitationRef, type CitedSourceGroup, groupCitationsBySource } from "@/components/citation/types";
 
 const DEFAULT_MAX_VISIBLE = 2;
 
+function StackedSourcePreview({ groups }: { groups: CitedSourceGroup[] }) {
+  return (
+    <span aria-hidden className="inline-flex items-center -space-x-1.5">
+      {groups.map((group) => (
+        <span
+          key={group.groupKey}
+          className="inline-flex size-4 items-center justify-center rounded-full bg-background ring-[1.5px] ring-background"
+        >
+          <SourceBadgeIcon citation={group.primary} size="sm" />
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /**
- * Compact paper-style cited files strip rendered at the end of an assistant answer:
- * collapses unique cited documents into inline bubbles with a `··· +N` overflow pill.
+ * Compact paper-style cited sources strip rendered at the end of an assistant answer:
+ * collapses unique cited documents/links into inline bubbles with a collapsible source-stack capsule.
  */
 export function CitationFooterBar({
   citations,
@@ -26,6 +42,7 @@ export function CitationFooterBar({
   if (groups.length === 0) return null;
 
   const hiddenCount = Math.max(0, groups.length - maxVisible);
+  const hiddenGroups = hiddenCount > 0 ? groups.slice(maxVisible) : [];
   const visibleGroups = expanded || hiddenCount === 0 ? groups : groups.slice(0, maxVisible);
 
   return (
@@ -47,20 +64,26 @@ export function CitationFooterBar({
         <button
           type="button"
           data-slot="citation-footer-more"
+          aria-expanded={false}
           aria-label={`展开其余 ${hiddenCount} 个引用来源`}
           onClick={() => setExpanded(true)}
-          className="inline-flex cursor-pointer items-center rounded-full border border-black/[0.06] bg-neutral-200/65 px-2 py-0.5 text-[11px] font-medium tabular-nums leading-4 text-neutral-600 transition-colors hover:bg-neutral-300/80 hover:text-neutral-900 dark:border-white/[0.08] dark:bg-neutral-800/85 dark:text-neutral-300 dark:hover:bg-neutral-700/90"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/75 bg-muted/60 py-0.5 pl-1 pr-2 text-[11px] font-medium leading-4 text-muted-foreground transition-all hover:border-border hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
-          ··· +{hiddenCount}
+          <StackedSourcePreview groups={hiddenGroups.slice(0, 3)} />
+          <span className="tabular-nums">+{hiddenCount}</span>
+          <ChevronDown className="size-3 opacity-75" />
         </button>
       )}
       {hiddenCount > 0 && expanded && (
         <button
           type="button"
+          data-slot="citation-footer-collapse"
+          aria-expanded={true}
           onClick={() => setExpanded(false)}
-          className="inline-flex cursor-pointer items-center rounded-full px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/75 bg-muted/60 px-2 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground transition-all hover:border-border hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
-          收起
+          <span>收起</span>
+          <ChevronUp className="size-3 opacity-75" />
         </button>
       )}
     </div>

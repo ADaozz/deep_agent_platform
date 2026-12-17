@@ -25,6 +25,8 @@ _SYNC_COMMON = (
     "Networked and offline commands run in separate sandboxes that share the workspace ({workspace_root}), "
     "/tmp, /home, and declared extra mounts, but have separate PID and network namespaces. "
     "Commands that depend on each other's running processes must use the same network value."
+    " Use execute for workspace files, code, builds, and local commands—do NOT use curl/wget/python scripts "
+    "in execute for general web search or reading public webpages when web_search/web_fetch are available."
 )
 _INTERACTIVE_GUIDANCE = (
     " Use yield_time for long-running or interactive commands. "

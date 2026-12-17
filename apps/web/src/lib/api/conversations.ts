@@ -233,6 +233,21 @@ export function sendRunCommand(
   return apiClient(session).post(`/runs/${segment(runId)}/commands`, { command_type, idempotency_key, payload });
 }
 
+export type RetryRunResponse = RunItem & {
+  resume_after_sequence?: number;
+};
+
+/** Reopen a failed run in-place for checkpoint resume or prompt retry without duplicating user turns. */
+export function retryRun(
+  session: AuthSession,
+  runId: string,
+  idempotencyKey?: string,
+): Promise<RetryRunResponse> {
+  const idempotency_key =
+    idempotencyKey ?? `retry-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return apiClient(session).post(`/runs/${segment(runId)}/retry`, { idempotency_key });
+}
+
 /** Submit structured input; secret fields travel separately and are never written to run commands. */
 export function submitHumanInput(
   session: AuthSession,

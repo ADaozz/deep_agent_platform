@@ -19,6 +19,27 @@ export interface CitationRef {
   versionId?: string;
   location?: string;
   url?: string;
+  favicon?: string;
+}
+
+export function isSafeHttpUrl(url: string | undefined | null): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function openExternalWebCitation(citation: CitationRef): boolean {
+  if (citation.kind !== "web" || !isSafeHttpUrl(citation.url)) {
+    return false;
+  }
+  if (typeof window !== "undefined") {
+    window.open(citation.url, "_blank", "noopener,noreferrer");
+  }
+  return true;
 }
 
 export interface CitedSourceGroup {

@@ -294,7 +294,10 @@ def test_coalescing_sink_orders_thinking_and_message_deltas(tmp_path: Path) -> N
         PresentationEventType.RUN_COMPLETED,
     ]
     assert persisted[0].payload == {"text": "一二三", "round": 1}
-    assert persisted[1].payload == {"text": "", "round": 1, "done": True}
+    assert persisted[1].payload["text"] == ""
+    assert persisted[1].payload["round"] == 1
+    assert persisted[1].payload["done"] is True
+    assert isinstance(persisted[1].payload["duration_ms"], int) and persisted[1].payload["duration_ms"] >= 0
     assert persisted[2].payload == {"text": "答案在此"}
     assert [e.sequence for e in persisted] == [1, 2, 3, 4]
     assert len(published) == 4
@@ -413,7 +416,7 @@ def test_projector_merges_consecutive_tools_silences_internal_and_simplifies_com
     trace = project_run_trace(projector.events, is_active=False)
     assert [(t["kind"], t.get("phase"), t.get("summary")) for t in trace] == [
         ("step", "reading", "已阅读 3 个文件"),
-        ("step", "executing", "Ran 2 commands"),
+        ("step", "executing", "已执行 2 条命令"),
         ("step", "writing", "a.py"),
         ("step", "deleting", "已删除 old.tmp"),
         ("search", "searching", "已查看 1 个网页"),
@@ -489,3 +492,87 @@ def test_trace_reset_restarts_round_and_legacy_steps_close_last_matching_phase()
     assert first["active"] and second["active"] and not third["active"]
     assert third["summary"] == "done" and third["duration_ms"] == 11
     assert thinking["text"] == "new…" and thinking["active"] and "duration_ms" not in thinking
+
+
+def test_single_command_summary_uses_chinese_action_without_english_wrapper(tmp_path: Path) -> None:
+    projector = PresentationProjector(_scope(tmp_path))
+    e1 = projector.on_event(
+        RunEvent(type="tool_started", tool_call_id="c1", name="execute", arguments={"command": "python3 -c 'print(1)'"})
+    )
+    assert e1 is not None and e1.payload["summary"] == "正在执行 Python 代码"
+    e2 = projector.on_event(RunEvent(type="tool_completed", tool_call_id="c1", name="execute", result="1"))
+    assert e2 is not None and e2.payload["summary"] == "已执行 Python 代码"
+
+    # Consecutive execute tool in same turn groups into multi-command Chinese summary
+    e3 = projector.on_event(
+        RunEvent(type="tool_started", tool_call_id="c2", name="execute", arguments={"command": "curl -s https://example.com"})
+    )
+    assert e3 is not None and e3.payload["summary"] == "正在执行 2 条命令"
+    e4 = projector.on_event(RunEvent(type="tool_completed", tool_call_id="c2", name="execute", result="ok"))
+    assert e4 is not None and e4.payload["summary"] == "已执行 2 条命令"
+
+    # Isolated single curl command uses localized action summary directly
+    projector2 = PresentationProjector(_scope(tmp_path))
+    s1 = projector2.on_event(
+        RunEvent(type="tool_started", tool_call_id="c3", name="execute", arguments={"command": "curl -s https://example.com"})
+    )
+    assert s1 is not None and s1.payload["summary"] == "正在获取网络数据"
+    s2 = projector2.on_event(RunEvent(type="tool_completed", tool_call_id="c3", name="execute", result="ok"))
+    assert s2 is not None and s2.payload["summary"] == "已获取网络数据"
+
+
+def test_resumed_run_with_restarted_rounds_never_reopens_historical_thinking(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 12, 17, 1, 50, 0, tzinfo=UTC)
+
+    def _ev(seq: int, offset_s: int, etype: PresentationEventType, payload: dict[str, Any]) -> PresentationEvent:
+        return PresentationEvent(
+            event_id=f"e_{seq}",
+            sequence=seq,
+            schema_version="1.0",
+            tenant_id="t",
+            conversation_id="c",
+            branch_id="b",
+            run_id="r",
+            event_type=etype,
+            payload=payload,
+            timestamp=t0 + timedelta(seconds=offset_s),
+        )
+
+    events = [
+        _ev(1, 0, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "第一段思考1"}),
+        _ev(2, 2, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "", "done": True, "duration_ms": 2000}),
+        _ev(3, 3, PresentationEventType.THINKING_DELTA, {"round": 2, "text": "第一段思考2"}),
+        _ev(4, 5, PresentationEventType.THINKING_DELTA, {"round": 2, "text": "", "done": True, "duration_ms": 2000}),
+        _ev(5, 6, PresentationEventType.ACTIVITY_SUMMARY_UPDATED, {"step_id": "s1", "phase": "searching", "summary": "已找到 2 条资料", "active": False, "duration_ms": 1000}),
+        _ev(6, 7, PresentationEventType.THINKING_DELTA, {"round": 3, "text": "暂停前思考3"}),
+        # Run paused without explicit done:true on round 3
+        _ev(7, 8, PresentationEventType.RUN_STATE_CHANGED, {"status": "PAUSED"}),
+        # Resumed later: projector starts from round=1 again
+        _ev(8, 300, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "恢复后思考1"}),
+        _ev(9, 302, PresentationEventType.THINKING_DELTA, {"round": 1, "text": "", "done": True, "duration_ms": 2000}),
+        _ev(10, 303, PresentationEventType.THINKING_DELTA, {"round": 3, "text": "恢复后思考3"}),
+    ]
+    trace = project_run_trace(events, is_active=True)
+    assert [(item["kind"], item.get("round"), item.get("text"), item.get("active")) for item in trace] == [
+        ("thinking", 1, "第一段思考1", False),
+        ("thinking", 2, "第一段思考2", False),
+        ("step", None, None, False),
+        ("thinking", 3, "暂停前思考3", False),
+        ("thinking", 1, "恢复后思考1", False),
+        ("thinking", 3, "恢复后思考3", True),
+    ]
+    # Historical round=3 must retain pre-pause duration, not span across the 300s pause gap
+    assert trace[3]["duration_ms"] == 1000
+
+
+def test_suppressed_discover_tools_closes_active_thinking(tmp_path: Path) -> None:
+    projector = PresentationProjector(_scope(tmp_path))
+    projector.on_delta("reasoning", "需要查找工具")
+    projector.on_event(RunEvent(type="tool_started", tool_call_id="d1", name="discover_tools", arguments={"query": "email"}))
+    projector.on_event(RunEvent(type="tool_completed", tool_call_id="d1", name="discover_tools", result="[]"))
+    trace = project_run_trace(projector.events, is_active=True)
+    assert len(trace) == 1
+    assert trace[0]["kind"] == "thinking"
+    assert trace[0]["active"] is False

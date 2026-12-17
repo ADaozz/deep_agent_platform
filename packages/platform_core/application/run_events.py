@@ -132,7 +132,11 @@ class CoalescingRunEventSink:
                     self._flush_locked()
             if thinking and data.get("done"):
                 self._flush_locked()
-                self._write(kind, {"text": "", "round": current_round, "done": True})
+                done_payload: dict[str, Any] = {"text": "", "round": current_round, "done": True}
+                raw_dur = data.get("duration_ms")
+                if isinstance(raw_dur, (int, float)) and raw_dur >= 0:
+                    done_payload["duration_ms"] = int(raw_dur)
+                self._write(kind, done_payload)
 
     def flush_terminal(self, extra_payload: Mapping[str, Any] | None = None) -> None:
         with self._lock:

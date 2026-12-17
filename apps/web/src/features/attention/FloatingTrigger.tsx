@@ -96,16 +96,12 @@ export function FloatingTrigger({
           {hasBlocking && (
             <span
               data-testid="attention-floating-badge"
-              className={`pointer-events-none absolute -top-1 -right-1 flex h-[19px] min-w-[19px] items-center justify-center rounded-full px-1 text-[10.5px] leading-none font-semibold tabular-nums shadow-xs ring-2 ring-background ${
+              className={`pointer-events-none absolute -top-1 -right-1 flex h-[19px] min-w-[19px] items-center justify-center rounded-full bg-red-500 px-1 text-[10.5px] leading-none font-semibold text-white tabular-nums shadow-xs ring-2 ring-background ${
                 badgePopKey > 0
                   ? badgePopKey % 2 === 0
                     ? "dap-attention-badge-pop-a"
                     : "dap-attention-badge-pop-b"
                   : ""
-              } ${
-                isOpen
-                  ? "bg-amber-500 text-white"
-                  : "bg-foreground text-background dark:bg-amber-500 dark:text-neutral-950"
               }`}
             >
               {badgeText}

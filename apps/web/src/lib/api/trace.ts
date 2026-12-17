@@ -71,11 +71,41 @@ function mergeSearchSources(existing: SearchSourceRef[], incoming: SearchSourceR
   return out;
 }
 
+function closeActiveThinking(items: RunTraceItem[], exceptIndex = -1): RunTraceItem[] {
+  let changed = false;
+  const next = items.map((item, idx) => {
+    if (idx !== exceptIndex && item.kind === "thinking" && item.active) {
+      changed = true;
+      return { ...item, active: false };
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+function findLastThinkingIndex(items: RunTraceItem[], round: number): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "thinking" && item.round === round) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 /** Apply a single live PresentationEvent to the chronological RunTrace timeline. */
 export function applyPresentationEventToTrace(
   items: RunTraceItem[],
   evt: PresentationEventEnvelope,
 ): RunTraceItem[] {
+  if (evt.event_type === "RunStateChanged") {
+    const status = String(evt.payload.status ?? "").toUpperCase();
+    if (status === "PAUSED" || status === "FAILED" || status === "CANCELLED" || status === "COMPLETED") {
+      return closeActiveThinking(items);
+    }
+    return items;
+  }
+
   if (evt.event_type === "ThinkingDelta") {
     const round = Number(evt.payload.round ?? 1) || 1;
     const text = String(evt.payload.text ?? "");
@@ -83,27 +113,62 @@ export function applyPresentationEventToTrace(
     const done = Boolean(evt.payload.done);
     const rawDur = evt.payload.duration_ms;
     const durationMs = typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : undefined;
-    const idx = items.findIndex((item) => item.kind === "thinking" && item.round === round);
-    if (idx === -1) {
-      if (!text && !didReset) return items;
-      const created: RunTraceThinking = {
+    const idx = findLastThinkingIndex(items, round);
+    const existing = idx !== -1 ? (items[idx] as RunTraceThinking) : null;
+
+    if (didReset) {
+      if (existing === null) {
+        const closed = closeActiveThinking(items);
+        const created: RunTraceThinking = {
+          kind: "thinking",
+          round,
+          sequence: evt.sequence,
+          text,
+          active: !done,
+          ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+        };
+        return [...closed, created].slice(-60);
+      }
+      const copy = closeActiveThinking(items, idx).slice();
+      copy[idx] = {
         kind: "thinking",
         round,
-        sequence: evt.sequence,
+        sequence: existing.sequence,
         text,
         active: !done,
         ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
       };
-      return [...items, created].slice(-60);
+      return copy;
     }
-    const existing = items[idx] as RunTraceThinking;
-    const nextText = didReset ? text : existing.text + text;
-    const nextActive = done ? false : text ? true : existing.active;
-    const nextDur = durationMs ?? existing.duration_ms;
-    if (nextText === existing.text && nextActive === existing.active && nextDur === existing.duration_ms) return items;
-    const copy = items.slice();
-    copy[idx] = { ...existing, text: nextText, active: nextActive, ...(nextDur !== undefined ? { duration_ms: nextDur } : {}) };
-    return copy;
+
+    if (existing !== null && existing.active) {
+      const nextText = existing.text + text;
+      const nextActive = done ? false : text ? true : existing.active;
+      const nextDur = durationMs ?? existing.duration_ms;
+      if (nextText === existing.text && nextActive === existing.active && nextDur === existing.duration_ms) {
+        return items;
+      }
+      const copy = items.slice();
+      copy[idx] = {
+        ...existing,
+        text: nextText,
+        active: nextActive,
+        ...(nextDur !== undefined ? { duration_ms: nextDur } : {}),
+      };
+      return copy;
+    }
+
+    if (!text) return items;
+    const closed = closeActiveThinking(items);
+    const created: RunTraceThinking = {
+      kind: "thinking",
+      round,
+      sequence: evt.sequence,
+      text,
+      active: !done,
+      ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+    };
+    return [...closed, created].slice(-60);
   }
 
   if (evt.event_type === "ActivitySummaryUpdated") {
@@ -111,6 +176,7 @@ export function applyPresentationEventToTrace(
     if (!summary) return items;
     const phase = String(evt.payload.phase ?? "");
     const active = Boolean(evt.payload.active);
+    const baseItems = active ? closeActiveThinking(items) : items;
     const rawDur = evt.payload.duration_ms;
     const durationMs = typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : undefined;
     const searchId = String(evt.payload.search_id ?? "").trim();
@@ -123,7 +189,7 @@ export function applyPresentationEventToTrace(
         ? (evt.payload.source_refs as SearchSourceRef[])
         : [];
       const sourceCount = Number(evt.payload.source_count ?? incomingRefs.length) || incomingRefs.length;
-      const copy = items.map((item) => ({ ...item }));
+      const copy = baseItems.map((item) => ({ ...item }));
       const idx = copy.findIndex((item) => item.kind === "search" && item.search_id === searchId);
       if (idx !== -1) {
         const prev = copy[idx] as RunTraceSearch;
@@ -154,7 +220,7 @@ export function applyPresentationEventToTrace(
       });
       return copy.slice(-60);
     }
-    const copy = items.map((item) => ({ ...item }));
+    const copy = baseItems.map((item) => ({ ...item }));
     const stepId = String(evt.payload.step_id ?? "").trim();
     const toolName = String(evt.payload.tool_name ?? "").trim() || undefined;
     const fileDiffs = Array.isArray(evt.payload.file_diffs)

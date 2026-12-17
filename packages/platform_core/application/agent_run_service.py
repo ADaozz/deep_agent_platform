@@ -37,7 +37,7 @@ from packages.platform_core.application.agent_knowledge import (
 from packages.platform_core.application.agent_memory import MemoryCapabilityProvider
 from packages.platform_core.application.agent_runtime import AgentHandle, AgentRuntime
 from packages.platform_core.application.agent_skill_builder import SkillBuilderCapabilityProvider
-from packages.platform_core.application.agent_web import WebSearchCapabilityProvider
+from packages.platform_core.application.agent_web import DEFAULT_PARALLEL_MCP_URL, WebSearchCapabilityProvider
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.artifact_service import ArtifactService
 from packages.platform_core.application.audit import audit
@@ -53,7 +53,7 @@ from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.application.knowledge_service import KnowledgeService
 from packages.platform_core.application.memory_service import MemoryService
 from packages.platform_core.application.model_resolution import resolve_model
-from packages.platform_core.application.run_events import CoalescingRunEventSink
+from packages.platform_core.application.run_events import CoalescingRunEventSink, serialize_presentation_event
 from packages.platform_core.application.skill_service import SkillService
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.domain.conversations import (
@@ -87,6 +87,28 @@ logger = structlog.get_logger(__name__)
 _DEFAULT_CONVERSATION_TITLES = frozenset({"New Conversation", "新对话", ""})
 
 
+def _safe_failure_message(exc: BaseException | str | None) -> str:
+    """Map runtime exceptions to concise, non-sensitive Chinese failure summaries."""
+    if isinstance(exc, AuthorizationError):
+        return "当前无权使用所需资源或模型，请检查权限配置。"
+    if isinstance(exc, RunConflictError) or type(exc).__name__ == "LeaseConflictError":
+        return "执行任务状态冲突，请稍后重试。"
+    raw = str(exc or "").lower()
+    if any(tok in raw for tok in ("sealed", "openbao", "28200", "vault")):
+        return "凭证服务暂不可用，请检查服务状态后重试。"
+    if any(tok in raw for tok in ("401", "403", "unauthorized", "forbidden", "invalid api key", "api_key", "authentication")):
+        return "模型或服务鉴权失败，请检查凭证配置。"
+    if any(tok in raw for tok in ("429", "rate limit", "too many requests", "quota")):
+        return "请求频率过高或配额不足，请稍后重试。"
+    if isinstance(exc, TimeoutError) or any(tok in raw for tok in ("timeout", "timed out", "504", "gateway timeout")):
+        return "请求响应超时，请稍后重试。"
+    if isinstance(exc, ConnectionError) or any(tok in raw for tok in ("connect", "connection", "dns", "network", "unreachable")):
+        return "网络连接异常，请检查网络或服务状态后重试。"
+    if any(tok in raw for tok in ("500", "502", "503", "bad gateway", "service unavailable", "internal server error")):
+        return "上游服务暂不可用，请稍后重试。"
+    return RUN_FAILURE_MESSAGE
+
+
 class AgentRunService:
     """Manages conversations, background Core runs, HITL controls, and SSE replay."""
 
@@ -108,6 +130,8 @@ class AgentRunService:
         connector_service: ConnectorService | None = None,
         resolve_context: Callable[[str, str], TenantContext] | None = None,
         project_space_resolver: Callable[[TenantContext, str], Sequence[str]] | None = None,
+        web_search_enabled_resolver: Callable[[TenantContext], bool] | None = None,
+        web_search_mcp_url: str = DEFAULT_PARALLEL_MCP_URL,
         web_search_api_key_resolver: Callable[[TenantContext], str | None] | None = None,
         web_search_trust_env: bool = False,
         extra_capability_providers: (
@@ -129,6 +153,8 @@ class AgentRunService:
         self._policy_service = policy_service
         self._resolve_context = resolve_context
         self._project_space_resolver = project_space_resolver
+        self._web_search_enabled_resolver = web_search_enabled_resolver
+        self._web_search_mcp_url = (web_search_mcp_url or DEFAULT_PARALLEL_MCP_URL).strip()
         self._web_search_api_key_resolver = web_search_api_key_resolver
         self._web_search_trust_env = web_search_trust_env
         self._extra_capability_providers = extra_capability_providers
@@ -1327,6 +1353,111 @@ class AgentRunService:
         )
 
     @staticmethod
+    def _build_user_turn_prompt(prompt_text: str, attachments: Sequence[Any]) -> str:
+        prompt = prompt_text
+        if attachments:
+            listed = "\n".join(
+                f"- files/{a.filename} ({a.content_type}, {a.size_bytes} bytes)" for a in attachments
+            )
+            prompt += f"\n\n[Attached files available in workspace]:\n{listed}"
+        return prompt
+
+    def retry_run(
+        self,
+        ctx: TenantContext,
+        *,
+        run_id: str,
+        idempotency_key: str | None = None,
+    ) -> tuple[RunRecord, int]:
+        """Reopen a branch's latest FAILED run in-place for checkpoint resume or prompt re-run without inserting a duplicate user turn."""
+        run = self.get_run(ctx, run_id)
+        conv = self._require_conversation(ctx, run.conversation_id)
+        if conv.manager_kind == "group_agent":
+            self._authorize_conversation_actor(ctx, conv, write=True)
+            if conv.control_owner != "user":
+                raise RunConflictError("该会话当前由角色持续执行中，请先点击「接手会话」")
+        elif run.principal_id != ctx.principal_id:
+            raise AuthorizationError("Only the run owner can retry this run")
+
+        clean_idem = (idempotency_key or "").strip() or f"retry-{uuid.uuid4().hex[:16]}"
+        cmd = RunCommand(
+            command_id=f"cmd_{uuid.uuid4().hex[:20]}",
+            run_id=run.run_id,
+            tenant_id=ctx.tenant_id,
+            principal_id=ctx.principal_id,
+            idempotency_key=clean_idem,
+            command_type=RunCommandType.RETRY,
+            payload={},
+        )
+        stored, created = self._runs.record_command(ctx, cmd)
+        if not created:
+            if stored.command_type is not RunCommandType.RETRY or stored.status == "failed":
+                raise RunConflictError("Retry command key already used or rejected")
+            return run, self._runs.get_last_sequence(ctx, run.run_id)
+
+        if run.status is not PlatformRunStatus.FAILED:
+            self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+            raise RunConflictError("Only failed runs can be retried")
+
+        if self._quota_check is not None:
+            try:
+                self._quota_check(ctx, "active_runs")
+            except Exception:
+                self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+                raise
+
+        try:
+            claimed = self._runs.reopen_failed_run(ctx, run.run_id, expected=run)
+        except Exception:
+            self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+            raise
+        if claimed is None:
+            self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+            raise RunConflictError("Run state changed concurrently; please refresh and try again")
+
+        last_seq = self._runs.get_last_sequence(ctx, claimed.run_id)
+        resume_event = PresentationEvent(
+            event_id=f"evt_{uuid.uuid4().hex[:16]}",
+            sequence=last_seq + 1,
+            schema_version="1.0",
+            tenant_id=ctx.tenant_id,
+            conversation_id=claimed.conversation_id,
+            branch_id=claimed.branch_id,
+            run_id=claimed.run_id,
+            event_type=PresentationEventType.RUN_STATE_CHANGED,
+            payload={"status": PlatformRunStatus.RECOVERING.value, "retry": True},
+        )
+        try:
+            self._runs.append_event(ctx, resume_event)
+            try:
+                self._bus.publish_event(
+                    ctx.tenant_id,
+                    claimed.run_id,
+                    serialize_presentation_event(resume_event),
+                )
+            except (ConnectionError, TimeoutError):
+                logger.warning("agent_run.retry_event_publish_unavailable", run_id=claimed.run_id)
+            self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.RECOVERING, run_id=claimed.run_id)
+            self._notify_attention(ctx, broadcast_tenant=(conv.manager_kind == "group_agent"), activity=True)
+            self._dispatch(self._ref(claimed, stored.command_id))
+        except Exception:
+            self._runs.update_run_state(
+                ctx,
+                claimed.run_id,
+                status=PlatformRunStatus.FAILED,
+                error_message=run.error_message or RUN_FAILURE_MESSAGE,
+                completed=True,
+                expected=claimed,
+            )
+            self._runs.mark_command_processed(ctx, stored.command_id, status="failed")
+            self._sync_managed_session_state(ctx, conv, status=PlatformRunStatus.FAILED, run_id=claimed.run_id)
+            self._notify_attention(ctx, broadcast_tenant=(conv.manager_kind == "group_agent"), activity=True)
+            raise
+
+        audit(self._audits, ctx, "run.retry", "run", claimed.run_id)
+        return claimed, last_seq
+
+    @staticmethod
     def _build_resume_action(
         command_type: RunCommandType,
         payload: Mapping[str, Any],
@@ -1418,20 +1549,25 @@ class AgentRunService:
                 if len(pins) != len(run.skill_versions):
                     raise AuthorizationError("Pinned skill version unavailable")
             first_turn_prompt: str | None = None
+            is_retry = False
+            message: MessageNode | None = None
             if run.status is PlatformRunStatus.QUEUED:
                 message = self._runs.input_message(ctx, run.run_id)
                 if branch.is_default and message.parent_node_id is None and run.prompt_text.strip():
                     first_turn_prompt = run.prompt_text.strip()
-                prompt = run.prompt_text
-                if message.attachments:
-                    listed = "\n".join(
-                        f"- files/{a.filename} ({a.content_type}, {a.size_bytes} bytes)" for a in message.attachments
-                    )
-                    prompt += f"\n\n[Attached files available in workspace]:\n{listed}"
+                prompt = self._build_user_turn_prompt(run.prompt_text, message.attachments)
                 action = lambda r: r.invoke(prompt)
             elif command_id:
                 cmd = self._runs.get_command(ctx, run.run_id, command_id)
-                action = self._build_resume_action(cmd.command_type, cmd.payload)
+                if cmd.command_type is RunCommandType.RETRY:
+                    is_retry = True
+                    message = self._runs.input_message(ctx, run.run_id)
+                    if branch.is_default and message.parent_node_id is None and run.prompt_text.strip():
+                        first_turn_prompt = run.prompt_text.strip()
+                    prompt = self._build_user_turn_prompt(run.prompt_text, message.attachments)
+                    action = lambda r: r.resume_or_invoke(prompt)
+                else:
+                    action = self._build_resume_action(cmd.command_type, cmd.payload)
             else:
                 path = self._input_path(run)
                 form = self._vault.get_secret(path)
@@ -1548,11 +1684,13 @@ class AgentRunService:
                             project_space_resolver=lambda _c, _p, _sp=effective_spaces: _sp,
                         )
                     )
-                if self._web_search_api_key_resolver and self._resolve_context:
+                if (self._web_search_enabled_resolver is not None or self._web_search_api_key_resolver is not None) and self._resolve_context:
                     providers.append(
                         WebSearchCapabilityProvider(
                             resolve_context=self._resolve_context,
+                            enabled_resolver=self._web_search_enabled_resolver,
                             api_key_resolver=self._web_search_api_key_resolver,
+                            mcp_url=self._web_search_mcp_url,
                             trust_env=self._web_search_trust_env,
                         )
                     )
@@ -1696,11 +1834,13 @@ class AgentRunService:
                             resolve_live_policy=_resolve_live_memory_policy_chat,
                         )
                     )
-                if self._web_search_api_key_resolver and self._resolve_context:
+                if (self._web_search_enabled_resolver is not None or self._web_search_api_key_resolver is not None) and self._resolve_context:
                     providers.append(
                         WebSearchCapabilityProvider(
                             resolve_context=self._resolve_context,
+                            enabled_resolver=self._web_search_enabled_resolver,
                             api_key_resolver=self._web_search_api_key_resolver,
+                            mcp_url=self._web_search_mcp_url,
                             trust_env=self._web_search_trust_env,
                         )
                     )
@@ -1833,7 +1973,12 @@ class AgentRunService:
                 on_archive=None if is_managed else on_archive,
                 on_summary=_dispatch_core_summary if needs_core_summary else None,
             )
-            if branch.fork_from_node_id and run.status is PlatformRunStatus.QUEUED and not runner.has_checkpoint():
+            if (
+                branch.fork_from_node_id
+                and (run.status is PlatformRunStatus.QUEUED or is_retry)
+                and message is not None
+                and not runner.has_checkpoint()
+            ):
                 history = self._conversations.list_messages(ctx, branch.branch_id)
                 if not history or history[-1].node_id != message.node_id:
                     raise RunConflictError("Fork head changed")
@@ -1946,13 +2091,18 @@ class AgentRunService:
             # Otherwise an SSE reconnect can observe WAITING_APPROVAL/COMPLETED while the event
             # row is still uncommitted, return without a boundary event, and leave the UI active.
             sink.flush_terminal(extra_payload=pending_interaction)
+            err_msg = (
+                _safe_failure_message(getattr(result, "error", None))
+                if final_status is PlatformRunStatus.FAILED
+                else None
+            )
             if (
                 self._runs.update_run_state(
                     ctx,
                     run.run_id,
                     status=final_status,
                     output_text=result.output or "",
-                    error_message=RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else None,
+                    error_message=err_msg,
                     pending_interaction=pending_interaction,
                     completed=terminal,
                     fencing_token=fencing_token,
@@ -1967,7 +2117,7 @@ class AgentRunService:
                 final_summary = (
                     (result.output or "").strip().splitlines()[0][:240]
                     if final_status is PlatformRunStatus.COMPLETED and (result.output or "").strip()
-                    else (last_activity_summary[0] or (RUN_FAILURE_MESSAGE if final_status is PlatformRunStatus.FAILED else ""))
+                    else (last_activity_summary[0] or (err_msg or "" if final_status is PlatformRunStatus.FAILED else ""))
                 )
                 self._sync_managed_session_state(
                     ctx,
@@ -1987,13 +2137,14 @@ class AgentRunService:
                 self._notify_attention(ctx, broadcast_tenant=is_managed, activity=True)
         except Exception as exc:  # noqa: BLE001 - sanitize all worker failures at this boundary
             logger.error("agent_run.failed", run_id=run.run_id, error_type=type(exc).__name__)
+            err_msg = _safe_failure_message(exc)
             updated_fail = None
             try:
                 updated_fail = self._runs.update_run_state(
                     ctx,
                     run.run_id,
                     status=PlatformRunStatus.FAILED,
-                    error_message=RUN_FAILURE_MESSAGE,
+                    error_message=err_msg,
                     completed=True,
                     fencing_token=claimed_fencing_token,
                 )
@@ -2004,7 +2155,7 @@ class AgentRunService:
                 try:
                     sink.emit_custom(
                         PresentationEventType.RUN_COMPLETED,
-                        {"status": PlatformRunStatus.FAILED.value, "output": "", "error": RUN_FAILURE_MESSAGE},
+                        {"status": PlatformRunStatus.FAILED.value, "output": "", "error": err_msg},
                     )
                 except Exception as emit_exc:  # noqa: BLE001
                     logger.warning("agent_run.fail_event_emit_error", run_id=run.run_id, error=str(emit_exc))
@@ -2013,7 +2164,7 @@ class AgentRunService:
                         ctx,
                         conv_holder[0],
                         status=PlatformRunStatus.FAILED,
-                        summary=RUN_FAILURE_MESSAGE,
+                        summary=err_msg,
                         run_id=run.run_id,
                         notify_milestone=True,
                     )

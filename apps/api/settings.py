@@ -20,6 +20,9 @@ class PlatformSettings(BaseSettings):
     retrieval_generation: str = "qwen3-embedding-0.6b-97b0c614-bm25-v1"
     models: tuple[PlatformModel, ...] = ()
     deepseek_api_key: str | None = Field(default=None, repr=False)
+    web_search_enabled: bool = True
+    web_search_mcp_url: str = "https://mcp.parallel.ai/mcp"
+    parallel_api_key: str | None = Field(default=None, repr=False)
     web_search_trust_env: bool = False
     model_config = SettingsConfigDict(env_prefix="DAP_", env_file=".env", extra="ignore")
 
