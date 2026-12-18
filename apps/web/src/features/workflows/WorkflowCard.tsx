@@ -28,9 +28,11 @@ import React, { useState } from "react";
 import {
   type AuthSession,
   type WorkflowNodeType,
-  type WorkflowRunStatus,
   workflowsApi,
 } from "@/lib/api";
+import { isWaitingWorkflowRunStatus, workflowStatusMeta } from "./workflowRunStatus";
+
+export { workflowStatusMeta };
 
 const WORKFLOW_ID_RE = /\bwf_[a-f0-9]{20}\b/g;
 
@@ -67,33 +69,6 @@ export function nodeTypeIcon(type: WorkflowNodeType) {
       return FileOutput;
     default:
       return Play;
-  }
-}
-
-export function workflowStatusMeta(status: WorkflowRunStatus | undefined): {
-  label: string;
-  tone: string;
-} {
-  switch (status) {
-    case "RUNNING":
-      return { label: "执行中", tone: "text-indigo-600 dark:text-indigo-400" };
-    case "READY":
-    case "PENDING":
-      return { label: "待执行", tone: "text-muted-foreground" };
-    case "SKIPPED":
-      return { label: "已跳过", tone: "text-muted-foreground" };
-    case "WAITING_APPROVAL":
-    case "WAITING_INPUT":
-      return { label: "等待确认", tone: "text-amber-600 dark:text-amber-400" };
-    case "COMPLETED":
-      return { label: "已完成", tone: "text-emerald-600 dark:text-emerald-400" };
-    case "FAILED":
-      return { label: "执行失败", tone: "text-destructive" };
-    case "CANCELLED":
-    case "CANCELLING":
-      return { label: "已取消", tone: "text-muted-foreground" };
-    default:
-      return { label: "就绪", tone: "text-muted-foreground" };
   }
 }
 
@@ -214,7 +189,7 @@ export function WorkflowCard({
         version_id: triggerType === "manual" ? workflow.published_version_id : null,
       });
       refresh();
-      if (run.status === "WAITING_APPROVAL" || run.status === "WAITING_INPUT") {
+      if (isWaitingWorkflowRunStatus(run.status)) {
         setNotice("流程暂停，等待人工确认");
         onOpenCanvas(workflowId, run.workflow_run_id);
       } else if (run.status === "COMPLETED") {

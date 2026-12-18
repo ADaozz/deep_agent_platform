@@ -78,7 +78,6 @@ import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
   type WorkflowDSL,
-  type WorkflowNodeRunItem,
   type WorkflowNodeSpec,
   type WorkflowNodeType,
   type WorkflowStateFieldSpec,
@@ -86,7 +85,14 @@ import {
   workflowsApi,
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
-import { nodeTypeIcon, workflowStatusMeta } from "./WorkflowCard";
+import { nodeTypeIcon } from "./WorkflowCard";
+import { WorkflowLiveExecutionBanner } from "./WorkflowLiveExecutionBanner";
+import { useWorkflowRunTracker } from "./useWorkflowRunTracker";
+import {
+  deriveEdgeFlowState,
+  isWaitingWorkflowRunStatus,
+  workflowStatusMeta,
+} from "./workflowRunStatus";
 import "@xyflow/react/dist/style.css";
 import { runElkLayout } from "./workflowLayout";
 import { WorkflowDataEdge, type FlowEdgeData } from "./WorkflowDataEdge";
@@ -180,7 +186,6 @@ function WorkflowCanvas({
   const [newStateType, setNewStateType] = useState<NonNullable<WorkflowStateFieldSpec["type"]>>("string");
   const [newStateReducer, setNewStateReducer] = useState<NonNullable<WorkflowStateFieldSpec["reducer"]>>("replace");
   const [newStateDesc, setNewStateDesc] = useState("");
-  const [activeRunId, setActiveRunId] = useState<string | null>(initialRunId);
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   useEffect(() => {
@@ -232,23 +237,6 @@ function WorkflowCanvas({
     staleTime: 5_000,
   });
 
-  const { data: runs = [], refetch: refetchRuns } = useQuery({
-    ...workflowQueries(session, workflowId).runs(20),
-    refetchInterval: 4000,
-  });
-
-  const resolvedRunId = activeRunId ?? runs[0]?.workflow_run_id ?? null;
-
-  const { data: runDetail, refetch: refetchRunDetail } = useQuery({
-    queryKey: ["workflow-run-detail", session.tenantId, resolvedRunId, session.principalId],
-    queryFn: () => workflowsApi(session).getRun(resolvedRunId!),
-    enabled: Boolean(resolvedRunId),
-    refetchInterval: (q) => {
-      const st = q.state.data?.status;
-      return st === "RUNNING" || st === "PENDING" || st === "READY" ? 2000 : false;
-    },
-  });
-
   const versions = useMemo(() => workflow?.versions ?? [], [workflow?.versions]);
   const viewingVersion = useMemo(
     () => (selectedVersionId ? (versions.find((v) => v.version_id === selectedVersionId) ?? null) : null),
@@ -256,6 +244,31 @@ function WorkflowCanvas({
   );
   const isViewingVersion = Boolean(viewingVersion);
   const activeDsl = viewingVersion ? viewingVersion.dsl : dsl;
+
+  const {
+    runs,
+    resolvedRunId,
+    runDetail,
+    activeExecution,
+    starting: startingRun,
+    nodeRunMap,
+    effectiveRunStatus,
+    liveProgress,
+    refetchRuns,
+    refetchRunDetail,
+    beginManualStart,
+    commitStartedRun,
+    abortManualStart,
+    commitUpdatedRun,
+    pinHistoryRun,
+    followActiveRun,
+  } = useWorkflowRunTracker({
+    session,
+    workflowId,
+    initialRunId,
+    activeDsl,
+    agentBusy,
+  });
 
   const hasLlmNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "llm"));
   const hasKnowledgeNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "knowledge"));
@@ -295,6 +308,14 @@ function WorkflowCanvas({
     setFocusSeq((s) => s + 1);
   }, []);
 
+  const handleLocateNode = useCallback((nodeId: string) => {
+    setStepPicker(null);
+    setHoverFocus(null);
+    setSelectedNodeId(nodeId);
+    setViewportMode("focus");
+    setFocusSeq((s) => s + 1);
+  }, []);
+
   const handleUserViewportInteract = useCallback(() => {
     setViewportMode("manual");
   }, []);
@@ -320,7 +341,6 @@ function WorkflowCanvas({
   // Sync external initialRunId / initialNodeId changes (e.g. clicking an Attention item)
   useEffect(() => {
     if (initialRunId) {
-      setActiveRunId(initialRunId);
       setActiveTab("runs");
     }
     if (initialNodeId) {
@@ -444,14 +464,6 @@ function WorkflowCanvas({
     [],
   );
 
-  const nodeRunMap = useMemo(() => {
-    const map = new Map<string, WorkflowNodeRunItem>();
-    for (const nr of runDetail?.nodes ?? []) {
-      map.set(nr.node_id, nr);
-    }
-    return map;
-  }, [runDetail]);
-
   // Generate display coordinates only. Opening an unpositioned branch must not write a draft.
   const graphKey = JSON.stringify([activeDsl?.nodes.map((node) => node.id), activeDsl?.edges]);
   const [seed, setSeed] = useState<{ key: string; positions: Map<string, { x: number; y: number }> } | null>(null);
@@ -526,7 +538,7 @@ function WorkflowCanvas({
             dsl: activeDsl,
             graph,
             nodeRun: nodeRunMap.get(spec.id),
-            runStatus: runDetail?.status,
+            runStatus: effectiveRunStatus,
             runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
             issues: validationSummary.byNode.get(spec.id),
             readOnly,
@@ -545,25 +557,12 @@ function WorkflowCanvas({
       const srcNode = nodeById.get(e.source);
       const srcStatus = nodeRunMap.get(e.source)?.status;
       const tgtStatus = nodeRunMap.get(e.target)?.status;
-      const activeFlow = srcStatus === "COMPLETED" && tgtStatus === "RUNNING";
-      const waitingFlow =
-        srcStatus === "COMPLETED" && (tgtStatus === "WAITING_APPROVAL" || tgtStatus === "WAITING_INPUT");
-      const failedFlow = srcStatus === "COMPLETED" && tgtStatus === "FAILED";
-      const completedFlow = srcStatus === "COMPLETED" && tgtStatus === "COMPLETED";
       const isLoopBack = e.edge_kind === "loop_back";
-      const flowState: FlowEdgeData["flowState"] = isLoopBack
-        ? "loop_back"
-        : activeFlow
-          ? "running"
-          : waitingFlow
-            ? "waiting"
-            : failedFlow
-              ? "failed"
-              : completedFlow
-                ? "completed"
-                : tgtStatus === "SKIPPED"
-                  ? "skipped"
-                  : "idle";
+      const flowState: FlowEdgeData["flowState"] = deriveEdgeFlowState(
+        srcStatus,
+        tgtStatus,
+        isLoopBack,
+      );
       const branch =
         srcNode?.type === "condition"
           ? (branchOf(e.condition_label) ?? conditionBranchesOf(srcNode)[0]?.id ?? "true")
@@ -605,7 +604,7 @@ function WorkflowCanvas({
     selectedNodeId,
     activeTab,
     nodeRunMap,
-    runDetail?.status,
+    effectiveRunStatus,
     resolvedRunId,
     validationSummary,
     readOnly,
@@ -835,21 +834,23 @@ function WorkflowCanvas({
     if (!runInputs) return;
     setBusy(triggerType);
     setStatusMessage(null);
+    beginManualStart();
     try {
       const run = await workflowsApi(session).startRun(workflowId, {
         trigger_type: triggerType,
         version_id: triggerType === "manual" ? versionId : null,
         inputs: runInputs,
       });
-      setActiveRunId(run.workflow_run_id);
+      commitStartedRun(run);
       if (triggerType === "manual" && !versionId) {
         void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
         void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
         onWorkflowChanged?.();
       }
-      await refetchRuns();
+      void refetchRuns();
       void queryClient.invalidateQueries({ queryKey: ["attention"] });
     } catch (err) {
+      abortManualStart();
       setStatusMessage(err instanceof Error ? err.message : "启动失败");
     } finally {
       setBusy(null);
@@ -870,7 +871,7 @@ function WorkflowCanvas({
       const resolvedAction = action ?? (approved ? "approve" : "reject");
       const fallbackText =
         resolvedAction === "skip" ? "已跳过" : approved ? "确认通过" : "拒绝执行";
-      await workflowsApi(session).respondReview(resolvedRunId, nodeId, {
+      const updatedRun = await workflowsApi(session).respondReview(resolvedRunId, nodeId, {
         approved,
         action: resolvedAction,
         comment: trimmedReason || fallbackText,
@@ -878,6 +879,7 @@ function WorkflowCanvas({
         values: reviewFieldValues,
         attachment_file_ids: reviewAttachments.map((a) => a.file_id),
       });
+      commitUpdatedRun(updatedRun);
       setReviewComment("");
       setReviewFieldValues({});
       setReviewAttachments([]);
@@ -891,8 +893,8 @@ function WorkflowCanvas({
               ? "已提交驳回结果，流程将沿下游分支继续"
               : "已拒绝并终止流程",
       );
-      await refetchRunDetail();
-      await refetchRuns();
+      void refetchRunDetail();
+      void refetchRuns();
       void queryClient.invalidateQueries({ queryKey: ["attention"] });
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "提交失败");
@@ -927,10 +929,11 @@ function WorkflowCanvas({
     setBusy("resume");
     setStatusMessage(null);
     try {
-      await workflowsApi(session).resumeRun(resolvedRunId, { retry_node_id: retryNodeId ?? null });
+      const resumed = await workflowsApi(session).resumeRun(resolvedRunId, { retry_node_id: retryNodeId ?? null });
+      commitUpdatedRun(resumed);
       setStatusMessage("已从中断节点恢复运行");
-      await refetchRunDetail();
-      await refetchRuns();
+      void refetchRunDetail();
+      void refetchRuns();
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "恢复失败");
     } finally {
@@ -943,9 +946,7 @@ function WorkflowCanvas({
   useEffect(() => {
     if (selectedNodeId && !selectedSpec) setSelectedNodeId(null);
   }, [selectedSpec, selectedNodeId]);
-  const waitingNode = (runDetail?.nodes ?? []).find(
-    (n) => n.status === "WAITING_APPROVAL" || n.status === "WAITING_INPUT",
-  );
+  const waitingNode = (runDetail?.nodes ?? []).find((n) => isWaitingWorkflowRunStatus(n.status));
 
   const updateSelectedNode = (patch: Partial<WorkflowNodeSpec>) => {
     if (!dsl || !selectedNodeId) return;
@@ -969,11 +970,10 @@ function WorkflowCanvas({
     setTimeout(() => URL.revokeObjectURL(url), 15_000);
   };
 
-  const activeExecution = runs.find((run) =>
-    ["PENDING", "READY", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT", "CANCELLING"].includes(run.status),
-  );
-  const blocked = !!busy || !activeDsl || !!activeExecution || agentBusy || (!isViewingVersion && (dirty || saving));
-  const publishDisabled = !!busy || !dsl || !!activeExecution || agentBusy || saving || hasValidationErrors || isViewingVersion;
+  const blocked =
+    !!busy || startingRun || !activeDsl || !!activeExecution || agentBusy || (!isViewingVersion && (dirty || saving));
+  const publishDisabled =
+    !!busy || startingRun || !dsl || !!activeExecution || agentBusy || saving || hasValidationErrors || isViewingVersion;
   const showMap =
     mapOverride ??
     (rfNodes.length >= 8 || (rfNodes.length >= 5 && new Set(rfEdges.map((edge) => edge.source)).size < rfEdges.length));
@@ -1693,6 +1693,13 @@ function WorkflowCanvas({
               ))}
             </div>
           </div>
+          <WorkflowLiveExecutionBanner
+            progress={liveProgress}
+            leftInset={leftOverlayInset}
+            rightInset={rightOverlayInset}
+            onLocateNode={handleLocateNode}
+            onFollowActiveRun={followActiveRun}
+          />
           {isLoading || !activeDsl ? (
             <div className="grid h-full place-items-center text-xs text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
@@ -1754,6 +1761,7 @@ function WorkflowCanvas({
                   modeKey={focusMode ? "focus" : "split"}
                   leftInset={leftOverlayInset}
                   rightInset={rightOverlayInset}
+                  topInset={liveProgress ? 104 : 58}
                   viewportMode={viewportMode}
                   focusedNodeId={selectedNodeId}
                   focusSeq={focusSeq}
@@ -1958,7 +1966,7 @@ function WorkflowCanvas({
                           <button
                             key={r.workflow_run_id}
                             type="button"
-                            onClick={() => setActiveRunId(r.workflow_run_id)}
+                            onClick={() => pinHistoryRun(r.workflow_run_id)}
                             className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors ${
                               resolvedRunId === r.workflow_run_id
                                 ? "border-indigo-500/50 bg-indigo-500/5"

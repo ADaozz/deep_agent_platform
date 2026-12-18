@@ -4,7 +4,7 @@ import { Check, Copy, Download, ExternalLink, Eye, Paperclip, Terminal } from "l
 import { useState } from "react";
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
 import { type AuthSession, type WorkflowNodeRunItem } from "@/lib/api";
-import { workflowStatusMeta } from "./WorkflowCard";
+import { workflowStatusMeta } from "./workflowRunStatus";
 import { formatDurationMs, formatTokenCount } from "./workflowGraph";
 
 function HtmlArtifactPreviewModal({

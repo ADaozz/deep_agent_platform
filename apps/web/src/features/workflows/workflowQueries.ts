@@ -8,8 +8,12 @@ export function workflowQueries(session: AuthSession, workflowId: string) {
   return {
     detail: { queryKey: key("workflow"), queryFn: () => api.get(workflowId), retry: false },
     runs: (limit: number) => ({
-      queryKey: [...key("workflow-runs"), limit],
+      queryKey: [...key("workflow-runs"), limit] as const,
       queryFn: () => api.listRuns(workflowId, limit),
+    }),
+    runDetail: (runId: string) => ({
+      queryKey: ["workflow-run-detail", tenantId, runId, principalId] as const,
+      queryFn: () => api.getRun(runId),
     }),
     schedules: { queryKey: key("workflow-schedules"), queryFn: () => api.listSchedules(workflowId) },
     tools: { queryKey: key("workflow-inspector-tools"), queryFn: () => api.tools(workflowId), staleTime: 30_000, retry: false },

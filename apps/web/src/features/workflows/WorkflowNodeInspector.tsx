@@ -21,6 +21,7 @@ import {
 import { WorkflowNodeSettings, type NodeSettingsProps } from "./WorkflowNodeSettings";
 import { LoopBackEdgeEditor } from "./WorkflowLoopEditor";
 import { NodeExecutionDetailsSection } from "./WorkflowNodeExecution";
+import { isWaitingWorkflowRunStatus } from "./workflowRunStatus";
 
 export { parseConditionExpression, serializeConditionRules, type ConditionRule } from "./workflowConditions";
 
@@ -114,7 +115,7 @@ export function WorkflowNodeInspector(props: InspectorProps) {
       ? "bg-rose-500"
       : selectedRunNode.status === "RUNNING"
         ? "bg-indigo-500 animate-pulse"
-        : selectedRunNode.status === "WAITING_APPROVAL" || selectedRunNode.status === "WAITING_INPUT"
+        : isWaitingWorkflowRunStatus(selectedRunNode.status)
           ? "bg-amber-500"
           : selectedRunNode.status === "COMPLETED"
             ? "bg-emerald-500"

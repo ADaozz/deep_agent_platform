@@ -22,6 +22,7 @@ import type {
   WorkflowRunItem,
 } from "@/lib/api";
 import { nodeTypeIcon } from "./WorkflowCard";
+import { isActiveWorkflowRunStatus, isWaitingWorkflowRunStatus } from "./workflowRunStatus";
 import {
   conditionBranchesOf,
   incomingNodes,
@@ -211,19 +212,15 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
   const highlightedHandleSet = highlightSet?.handleKeys ?? new Set<string>();
 
   const isDisconnected = errorIssues.some((i) => i.code === "disconnected_node");
-  const isActiveRun =
-    runStatus === "RUNNING" ||
-    runStatus === "PENDING" ||
-    runStatus === "READY" ||
-    runStatus === "WAITING_APPROVAL" ||
-    runStatus === "WAITING_INPUT";
+  const isActiveRun = isActiveWorkflowRunStatus(runStatus);
+  const isWaitingStatus = isWaitingWorkflowRunStatus(status);
 
   const borderClass =
     status === "RUNNING"
       ? "border-indigo-500 ring-2 ring-indigo-500/30"
       : status === "FAILED"
         ? "border-destructive ring-2 ring-destructive/25"
-        : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
+        : isWaitingStatus
           ? "border-amber-500 ring-2 ring-amber-500/25"
           : selected
             ? "border-indigo-500 ring-2 ring-indigo-500/30"
@@ -242,7 +239,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
       ? "bg-emerald-500"
       : status === "RUNNING"
         ? "animate-pulse bg-indigo-500"
-        : status === "WAITING_APPROVAL" || status === "WAITING_INPUT"
+        : isWaitingStatus
           ? "animate-pulse bg-amber-500"
           : status === "FAILED"
             ? "bg-destructive"
@@ -379,7 +376,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                   >
                     <Loader2 className="size-3 animate-spin" /> 运行中
                   </span>
-                ) : status === "WAITING_APPROVAL" || status === "WAITING_INPUT" ? (
+                ) : isWaitingStatus ? (
                   <span
                     data-testid={`wf-node-status-${spec.id}`}
                     data-status={status}
@@ -410,6 +407,22 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                     className="rounded-full bg-muted px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
                   >
                     已跳过
+                  </span>
+                ) : status === "CANCELLED" || status === "CANCELLING" ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
+                  >
+                    <Ban className="size-3" /> {status === "CANCELLING" ? "取消中" : "已取消"}
+                  </span>
+                ) : (status === "PENDING" || status === "READY") && isActiveRun ? (
+                  <span
+                    data-testid={`wf-node-status-${spec.id}`}
+                    data-status={status}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-muted/70 px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
+                  >
+                    <Clock className="size-3" /> 待执行
                   </span>
                 ) : null}
               </div>
@@ -485,7 +498,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             >
               <Loader2 className="size-3 animate-spin" /> 运行中
             </span>
-          ) : status === "WAITING_APPROVAL" || status === "WAITING_INPUT" ? (
+          ) : isWaitingStatus ? (
             <span
               data-testid={`wf-node-status-${spec.id}`}
               data-status={status}

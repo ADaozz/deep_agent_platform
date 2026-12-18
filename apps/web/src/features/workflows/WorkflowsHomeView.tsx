@@ -39,7 +39,7 @@ import {
   getListViewMemory,
   setListViewMemory,
 } from "@/lib/navigation";
-import { workflowStatusMeta } from "./WorkflowCard";
+import { workflowStatusMeta } from "./workflowRunStatus";
 import { WorkflowExecutionSettingsModal } from "./WorkflowExecutionSettingsModal";
 
 type WorkflowFilter = "all" | "active" | "published" | "draft" | "archived";

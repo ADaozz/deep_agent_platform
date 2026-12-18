@@ -283,7 +283,7 @@ export interface WorkflowRunItem {
   status: WorkflowRunStatus;
   inputs: Record<string, unknown>;
   outputs: Record<string, unknown>;
-  dsl_snapshot: WorkflowDSL;
+  dsl_snapshot?: WorkflowDSL;
   error_message: string | null;
   started_at: string | null;
   completed_at: string | null;
