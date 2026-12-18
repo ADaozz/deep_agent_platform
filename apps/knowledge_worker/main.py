@@ -10,7 +10,7 @@ def rebuild(container, tenant, principal, space):
     service = container.knowledge_service
     authorize = container.identity_service.worker_context
     ctx = authorize(principal, tenant)
-    if not service.qa or not service.qa.visible(ctx):
+    if not service.qa:
         raise PermissionError("No authorized retrieval profile")
     skipped = service.index_documents(ctx, space)
     count = 0

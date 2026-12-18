@@ -58,9 +58,9 @@ def test_hybrid_qa_cold_query_stays_nonblocking_and_diversifies_docs() -> None:
 
     # Does not stall cold queries with synchronous projection when >16 chunks are unembedded.
     assert index.project.call_count == 0
-    assert len(hits) == 10
-    # First 8 slots include at most 4 from f_a plus all 4 from f_b before backfilling remaining f_a slots.
-    file_ids_top8 = [h["file_id"] for h in hits[:8]]
+    assert len(hits) == 8
+    # Unified top-8 budget enforces diversity cap (<=4 per file first): 4 from f_a + 4 from f_b.
+    file_ids_top8 = [h["file_id"] for h in hits]
     assert file_ids_top8.count("f_a") == 4
     assert file_ids_top8.count("f_b") == 4
 

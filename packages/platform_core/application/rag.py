@@ -14,6 +14,13 @@ class RetrievalError(Exception):
     pass
 
 
+# Unified retrieval budget shared across Chat and Workflow pipelines.
+RERANK_CANDIDATE_LIMIT = 8
+RETRIEVAL_TOP_K = 8
+RERANK_PER_FILE_CAP = 4
+RERANK_PASSAGE_MAX_CHARS = 700
+
+
 class Reference(BaseModel):
     id: StrictInt = Field(ge=1)
     quote: str = Field(min_length=1, max_length=800)
@@ -113,7 +120,7 @@ class HybridQA:
         self.generation = generation
 
     def visible(self, ctx):
-        return any(m.model_id == self.model_id for m in self.factory.list_models(ctx))
+        return bool(self.model_id) and any(m.model_id == self.model_id for m in self.factory.list_models(ctx))
 
     def backfill(self, ctx, space):
         return self._project(ctx, self.index.missing(ctx, space, self.generation))
@@ -129,7 +136,9 @@ class HybridQA:
         missing = self.index.missing(ctx, space, self.generation, limit=17)
         if len(missing) > 16:
             # Keep cold queries fast & non-blocking when many chunks await background embedding.
-            candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
+            candidates = self.index.unembedded_candidates(
+                ctx, space, frequencies(question), limit=RERANK_CANDIDATE_LIMIT
+            )
             if not candidates:
                 return []
             return self._rerank(question, candidates)
@@ -137,30 +146,35 @@ class HybridQA:
             try:
                 self._project(ctx, missing)
             except Exception:  # noqa: BLE001 - read-only viewers lack search_index INSERT; fall back gracefully
-                candidates = self.index.unembedded_candidates(ctx, space, frequencies(question))
+                candidates = self.index.unembedded_candidates(
+                    ctx, space, frequencies(question), limit=RERANK_CANDIDATE_LIMIT
+                )
                 return self._rerank(question, candidates) if candidates else []
         vector = self.inference.embed([question], query=True)[0]
         channels = self.index.hybrid(ctx, space, self.generation, vector, frequencies(question))
-        hits = fuse(*channels)[:16]
+        hits = fuse(*channels)[:RERANK_CANDIDATE_LIMIT]
         if not hits:
             return []
         return self._rerank(question, hits)
 
     def _rerank(self, question, hits):
-        scores = self.inference.rank(question, [f"{h['filename']} {h['location']}\n{h['text']}" for h in hits])
+        if len(hits) <= 1:
+            return list(hits)
+        passages = [f"{h['filename']} {h['location']}\n{h['text']}"[:RERANK_PASSAGE_MAX_CHARS] for h in hits]
+        scores = self.inference.rank(question, passages)
         ranked = [h for _, h in sorted(zip(scores, hits, strict=True), key=lambda p: -p[0])]
-        # Preserve cross-document diversity: cap any single file to 4 top slots first, then backfill up to 10.
+        # Preserve cross-document diversity: cap any single file first, then backfill up to RETRIEVAL_TOP_K.
         per_file: dict[str, int] = {}
         primary: list[dict] = []
         overflow: list[dict] = []
         for h in ranked:
             fid = str(h.get("file_id") or "")
-            if fid and per_file.get(fid, 0) >= 4:
+            if fid and per_file.get(fid, 0) >= RERANK_PER_FILE_CAP:
                 overflow.append(h)
             else:
                 per_file[fid] = per_file.get(fid, 0) + 1
                 primary.append(h)
-        return (primary + overflow)[:10]
+        return (primary + overflow)[:RETRIEVAL_TOP_K]
 
     def _authorize(self, ctx, space, hits):
         ctx = self.resolve_context(ctx.principal_id, ctx.tenant_id)

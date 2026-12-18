@@ -1682,6 +1682,7 @@ class WorkflowService:
             if self._knowledge is None:
                 raise RuntimeError("Knowledge service is unavailable")
             from packages.platform_core.application.agent_knowledge import _retrieve
+            from packages.platform_core.application.rag import RETRIEVAL_TOP_K
 
             wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
             exec_auth = self._get_execution_auth(run)
@@ -1730,7 +1731,7 @@ class WorkflowService:
                 )
             )
             self._knowledge.index_documents(ctx, spaces)
-            hits = _retrieve(self._knowledge, ctx, spaces, query_text, exact=False)[:6]
+            hits = _retrieve(self._knowledge, ctx, spaces, query_text, exact=False)[:RETRIEVAL_TOP_K]
             hit_files = list(dict.fromkeys(str(h.get("filename") or "") for h in hits if h.get("filename")))
             node_logs.append(
                 _node_log(

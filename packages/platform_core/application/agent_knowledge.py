@@ -19,7 +19,7 @@ from packages.contracts.capabilities import (
     ToolCapabilityManifest,
 )
 from packages.contracts.runtime import MemoryPolicy, RuntimeScope
-from packages.platform_core.application.knowledge_service import question_terms, vector
+from packages.platform_core.application.rag import RETRIEVAL_TOP_K
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.tenancy import TenantContext
 
@@ -224,11 +224,57 @@ def resolve_knowledge_scope(
     )
 
 
+_CODE_RE = re.compile(r"(?<![a-zA-Z0-9])[a-zA-Z]{1,16}(?:-[a-zA-Z0-9]+)+")
+_COMPOUND_QUERY_RE = re.compile(r"另外|除此之外|此外还|顺便")
+
+
+def _is_compound_query(query: str) -> bool:
+    return (query.count("？") + query.count("?")) >= 2 or bool(_COMPOUND_QUERY_RE.search(query))
+
+
+def _expand_referenced_codes(
+    index: Any,
+    ctx: TenantContext,
+    spaces: Sequence[str],
+    initial_codes: list[str],
+    exact_hits: list[dict[str, Any]],
+    *,
+    max_followups: int = 2,
+) -> list[dict[str, Any]]:
+    """Follow up to two newly referenced structured codes discovered inside exact hits (1-hop)."""
+    seen_codes = {code.casefold() for code in initial_codes}
+    seen_ids = {hit["source_id"] for hit in exact_hits}
+    discovered: list[str] = []
+    for hit in exact_hits:
+        text = str(hit.get("text") or "")
+        for code in _CODE_RE.findall(text):
+            low = code.casefold()
+            # Skip self-header bracketed IDs like "[G-290-000]" and already queried codes.
+            if low in seen_codes or f"[{code}]" in text:
+                continue
+            seen_codes.add(low)
+            discovered.append(code)
+            if len(discovered) >= max_followups:
+                break
+        if len(discovered) >= max_followups:
+            break
+    if not discovered:
+        return exact_hits
+    expanded = list(exact_hits)
+    for code in discovered:
+        for hit in index.passages(ctx, spaces, exact=code):
+            sid = hit["source_id"]
+            if sid not in seen_ids:
+                seen_ids.add(sid)
+                expanded.append(hit)
+    return expanded
+
+
 def _retrieve(service, ctx, spaces, query, exact):
     index = service.index
     if exact:
         return index.passages(ctx, spaces, exact=query)
-    codes = list(dict.fromkeys(re.findall(r"(?<![a-zA-Z0-9])[a-zA-Z]{1,16}(?:-[a-zA-Z0-9]+)+", query)))
+    codes = list(dict.fromkeys(_CODE_RE.findall(query)))
     exact_hits: list[dict[str, Any]] = []
     if 1 <= len(codes) <= 4:
         seen_ids: set[str] = set()
@@ -238,33 +284,22 @@ def _retrieve(service, ctx, spaces, query, exact):
                 if sid not in seen_ids:
                     seen_ids.add(sid)
                     exact_hits.append(hit)
-        remainder = query
-        for code in codes:
-            remainder = remainder.replace(code, " ")
-        remainder_text = re.sub(r"[\s\[\]()（）《》「」:：,，、.。;；/\\|+-]+", "", remainder)
-        if exact_hits and len(remainder_text) <= 4 and all(
-            any(code.casefold() in h["text"].casefold() for h in exact_hits) for code in codes
-        ):
-            return exact_hits
+        all_codes_matched = bool(exact_hits) and all(
+            any(code.casefold() in str(h.get("text") or "").casefold() for h in exact_hits)
+            for code in codes
+        )
+        if all_codes_matched:
+            exact_hits = _expand_referenced_codes(index, ctx, spaces, codes, exact_hits)
+            if not _is_compound_query(query):
+                return exact_hits[:RETRIEVAL_TOP_K]
     qa = service.qa
-    if qa and (qa.visible(ctx) or bool(qa.factory.list_models(ctx))):
-        hybrid_hits = qa.retrieve(ctx, spaces, query)
-        if exact_hits:
-            seen = {h["source_id"] for h in exact_hits}
-            return [*exact_hits, *(h for h in hybrid_hits if h["source_id"] not in seen)]
-        return hybrid_hits
-    literal = index.passages(ctx, spaces, exact=query)
-    if literal:
-        if exact_hits:
-            seen = {h["source_id"] for h in exact_hits}
-            return [*exact_hits, *(h for h in literal if h["source_id"] not in seen)]
-        return literal
+    if qa is None:
+        raise RuntimeError("Hybrid retrieval engine is unavailable")
+    hybrid_hits = qa.retrieve(ctx, spaces, query)
     if exact_hits:
-        return exact_hits
-    words = question_terms(query)
-    if not words:
-        return []
-    return index.nearest(ctx, spaces, vector(words))
+        seen = {h["source_id"] for h in exact_hits}
+        return [*exact_hits, *(h for h in hybrid_hits if h["source_id"] not in seen)][:RETRIEVAL_TOP_K]
+    return hybrid_hits[:RETRIEVAL_TOP_K]
 
 
 def knowledge_tool(

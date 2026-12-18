@@ -281,8 +281,14 @@ def build_container(
     factory = model_factory or model_catalog_service
     index = KnowledgeIndex(db)
     retrieval_client = QwenRetrieval(cfg.retrieval_port)
-    qa = HybridQA(index,retrieval_client,factory,cfg.knowledge_model_id,
-                  cfg.retrieval_generation,identity.worker_context) if cfg.knowledge_model_id else None
+    qa = HybridQA(
+        index,
+        retrieval_client,
+        factory,
+        cfg.knowledge_model_id,
+        cfg.retrieval_generation,
+        identity.worker_context,
+    )
     knowledge = KnowledgeService(
         index, file_service, documents.parse_document, documents.FORMATS, qa,
         tenancy=tenancy, quota_check=quota_service.enforce,

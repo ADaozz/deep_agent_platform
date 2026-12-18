@@ -64,6 +64,11 @@ def _scope_params(space: str | Sequence[str]) -> tuple[bool, list[str]]:
     return include_base, space_ids
 
 
+def _like_pattern(value: str) -> str:
+    escaped = value.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 class KnowledgeIndex:
     def __init__(self, db):
         self.db = db
@@ -358,8 +363,8 @@ class KnowledgeIndex:
             predicate = "c.file_id=:file AND c.version_id=:version AND c.ordinal BETWEEN :low AND :high"
             params = {"file": file, "version": version, "low": int(ordinal) - 2, "high": int(ordinal) + 2}
         else:
-            predicate = "strpos(lower(c.body),lower(:q))>0"
-            params = {"q": exact}
+            predicate = "lower(c.body) LIKE :pattern ESCAPE '\\'"
+            params = {"pattern": _like_pattern(exact)}
         sql = _HIT + _CHUNKS + f"WHERE {predicate} ORDER BY c.file_id,c.ordinal LIMIT 6"
         return [dict(r) for r in self._visible(ctx, space, sql, **params)]
 
@@ -423,7 +428,7 @@ class KnowledgeIndex:
         """, sources=run["knowledge_sources"])
         return [dict(r) for r in rows]
 
-    def unembedded_candidates(self, ctx, space, terms):
+    def unembedded_candidates(self, ctx, space, terms, *, limit: int = 8):
         """Rank actual terms, avoiding hash collisions before semantic backfill completes."""
         def priority(word):
             ascii_code = word.isascii() and any(ch.isdigit() for ch in word)
@@ -440,10 +445,10 @@ class KnowledgeIndex:
               WHERE strpos(body,term)>0
             ), ranked AS (
               SELECT file_id,ordinal,sum(ln(1+(SELECT count(*) FROM docs)::float/df)) AS score
-              FROM matches GROUP BY file_id,ordinal ORDER BY score DESC,file_id,ordinal LIMIT 12
+              FROM matches GROUP BY file_id,ordinal ORDER BY score DESC,file_id,ordinal LIMIT :limit
             )
             {_HIT} {_CHUNKS}
             JOIN ranked r ON r.file_id=c.file_id AND r.ordinal=c.ordinal
             ORDER BY r.score DESC,c.file_id,c.ordinal
-        """, words=words)
+        """, words=words, limit=limit)
         return [dict(r) for r in rows]
