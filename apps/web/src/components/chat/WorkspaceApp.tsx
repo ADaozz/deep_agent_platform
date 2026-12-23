@@ -10,6 +10,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Loader2,
   Menu,
   MessageSquare,
   MessageSquarePlus,
@@ -57,6 +58,7 @@ import {
   messageAttachmentToLibraryFile,
 } from "@/components/chat/ChatAttachmentDeck";
 import { type CitationRef, openExternalWebCitation } from "@/components/citation/types";
+import { ChatSelectionToolbar, QuoteCommentModal, type SelectionQuoteContext } from "@/components/chat/ChatSelectionActions";
 import { CommandPalette } from "@/components/chat/CommandPalette";
 import { ManagedComposerVeil, ManagedTakeoverOverlay } from "@/components/chat/ManagedTakeoverOverlay";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
@@ -69,6 +71,7 @@ import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
 import { useDialogState, useModalHost } from "@/components/modal/ModalHost";
 import { AboutModal, LibraryPickerModal } from "@/components/modal/Modals";
+import { AddFileToConversationModal, AddFileToGroupModal } from "@/features/knowledge/AddFileTargetModals";
 import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
@@ -85,6 +88,7 @@ import { ScrollToBottomButton } from "@/components/ui/scroll-to-bottom-button";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  AUTH_EXPIRED_EVENT,
   type ArtifactItem,
   type AttentionItem,
   type ConversationItem,
@@ -98,7 +102,8 @@ import {
   type TokenUsage,
   TENANT_ACCESS_REVOKED_EVENT,
   applyPresentationEventToTrace,
-  bootstrapDevSession,
+  clearStoredActiveSpaceId,
+  clearStoredAuthToken,
   createConversation,
   createProject,
   createTenantSpace,
@@ -116,9 +121,13 @@ import {
   fetchMySpaces,
   fetchProjects,
   groupsApi,
+  logoutSession,
   redelegateConversation,
+  refreshSessionFromCookie,
+  restoreSessionFromToken,
   retryRun,
   sendRunCommand,
+  setStoredActiveSpaceId,
   startRun,
   streamRunPresentationEvents,
   submitHumanInput,
@@ -287,6 +296,7 @@ export function WorkspaceApp() {
     inspectedArtifact,
     inspectedCitation,
     setSession,
+    clearSession,
     setActiveView,
     setActiveConversation,
     setSelectedModelId,
@@ -504,6 +514,10 @@ export function WorkspaceApp() {
   const [failedUserSend, setFailedUserSend] = useState<FailedUserSend | null>(null);
 
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
+  const [pendingGroupAttachment, setPendingGroupAttachment] = useState<{
+    groupId: string;
+    file: LibraryFile;
+  } | null>(null);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
   const navMoreRef = useRef<HTMLDivElement>(null);
 
@@ -587,7 +601,7 @@ export function WorkspaceApp() {
             void queryClient.invalidateQueries({ queryKey: ["workflows-list-all"] });
           },
           onTenantDeleted: () => {
-            window.localStorage.removeItem("dap.activeSpaceId");
+            if (session) clearStoredActiveSpaceId(session.principalId);
             window.location.reload();
           },
         },
@@ -658,7 +672,7 @@ export function WorkspaceApp() {
 
   const handleCreateGroup = useCallback(
     async (context?: { scope?: "personal" | "project" | "organization"; projectId?: string | null }) => {
-      if (!session) return;
+      if (!session) return null;
       setNavOpen(false);
       const inheritedProjectId = context?.projectId !== undefined ? context.projectId : activeProjectId;
       const inheritedScope =
@@ -670,7 +684,7 @@ export function WorkspaceApp() {
         defaultScope: inheritedScope,
         defaultProjectId: inheritedProjectId,
       });
-      if (!result) return;
+      if (!result) return null;
       const created = await groupsApi(session).create({
         name: result.name,
         scope: result.scope,
@@ -689,6 +703,7 @@ export function WorkspaceApp() {
       } else {
         setGroupDrawerOpen(false);
       }
+      return created;
     },
     [activeProjectId, isOrgSpace, modal, navigateTo, openGroupDrawer, projects, queryClient, refetchGroups, session],
   );
@@ -704,34 +719,55 @@ export function WorkspaceApp() {
     navigateTo({ kind: "chat-new" });
   }, [modal, navigateTo, refetchProjects, session]);
 
+  const resetTransientTenantState = useCallback(() => {
+    for (const { ctrl } of streams.current.values()) {
+      ctrl.abort();
+    }
+    streams.current.clear();
+    setInspectedArtifact(null);
+    setInspectedCitation(null);
+    setProjectDrawerId(null);
+    setWorkflowDrawer(null);
+    setGroupDrawerOpen(false);
+    setPendingGroupAttachment(null);
+    setPendingWorkflowPrompt(null);
+    setFailedUserSend(null);
+    setNoticeError(null);
+    clearAttachments();
+    setKnowledge(null);
+    queryClient.clear();
+    lastSequencesRef.current = {};
+    chatDraftsRef.current.clear();
+  }, [clearAttachments, queryClient, setInspectedArtifact, setInspectedCitation]);
+
+  const handleLogout = useCallback(() => {
+    const token = session?.token ?? null;
+    setNavOpen(false);
+    modal.closeAll();
+    resetTransientTenantState();
+    setActiveProjectId(null);
+    setExpandedProjectIds({});
+    clearSession();
+    void logoutSession(token);
+    router.replace("/login");
+  }, [clearSession, modal, resetTransientTenantState, router, session?.token]);
+
   const handleSwitchSpace = useCallback(
     (targetSpace: TenantSpace) => {
       if (!session || targetSpace.tenant_id === session.tenantId) return;
       try {
         window.localStorage.setItem(
-          `dap.spacePos.${session.tenantId}`,
+          `dap.spacePos.${session.principalId}.${session.tenantId}`,
           JSON.stringify({
             routeUrl: workspaceRouteToUrl(route),
             projectId: activeProjectId,
           }),
         );
-        window.localStorage.setItem("dap.activeSpaceId", targetSpace.tenant_id);
+        setStoredActiveSpaceId(session.principalId, targetSpace.tenant_id);
       } catch {
         // Ignore storage quota errors.
       }
-      // Abort active SSE streams so old-space events never cross-wire (does NOT cancel background server runs).
-      for (const { ctrl } of streams.current.values()) {
-        ctrl.abort();
-      }
-      streams.current.clear();
-      setInspectedArtifact(null);
-      setInspectedCitation(null);
-      setProjectDrawerId(null);
-      setWorkflowDrawer(null);
-      setGroupDrawerOpen(false);
-      clearAttachments();
-      setKnowledge(null);
-      queryClient.clear();
+      resetTransientTenantState();
 
       const existingSpaces = session.spaces ?? [];
       const spacesWithTarget = existingSpaces.some((s) => s.tenant_id === targetSpace.tenant_id)
@@ -746,12 +782,12 @@ export function WorkspaceApp() {
         role: targetSpace.role,
       };
       setSession(nextSession);
-      lastSequencesRef.current = {};
-      chatDraftsRef.current.clear();
 
       let restored = false;
       try {
-        const raw = window.localStorage.getItem(`dap.spacePos.${targetSpace.tenant_id}`);
+        const raw = window.localStorage.getItem(
+          `dap.spacePos.${session.principalId}.${targetSpace.tenant_id}`,
+        );
         if (raw) {
           const parsed = JSON.parse(raw) as {
             routeUrl?: string;
@@ -773,14 +809,11 @@ export function WorkspaceApp() {
     },
     [
       activeProjectId,
-      clearAttachments,
       navigateTo,
-      queryClient,
+      resetTransientTenantState,
       route,
       router,
       session,
-      setInspectedArtifact,
-      setInspectedCitation,
       setSession,
     ],
   );
@@ -1071,12 +1104,70 @@ export function WorkspaceApp() {
     }
   }
 
+  const redirectToLogin = useCallback(() => {
+    const current =
+      typeof window !== "undefined"
+        ? `${window.location.pathname}${window.location.search}`
+        : "/chat/new";
+    const next = current && current !== "/" && !current.startsWith("/login")
+      ? `?next=${encodeURIComponent(current)}`
+      : "";
+    router.replace(`/login${next}`);
+  }, [router]);
+
   useEffect(() => {
     if (session) return;
-    bootstrapDevSession()
-      .then((s) => { setSession(s); setConnectionFailed(false); })
-      .catch(() => setConnectionFailed(true));
+    let cancelled = false;
+    refreshSessionFromCookie()
+      .then((s) => {
+        if (cancelled) return;
+        setSession(s);
+        setConnectionFailed(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) {
+          clearStoredAuthToken();
+          redirectToLogin();
+        } else {
+          setConnectionFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [redirectToLogin, session, setSession]);
+
+  // Proactively rotate the HttpOnly refresh cookie and refresh the short-lived in-memory access token every 45m.
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setInterval(() => {
+      void refreshSessionFromCookie()
+        .then((refreshed) => {
+          setSession(refreshed);
+        })
+        .catch(() => {
+          // If refresh fails, next API 401 will cleanly trigger AUTH_EXPIRED_EVENT -> /login.
+        });
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(timer);
   }, [session, setSession]);
+
+  // Redirect to /login cleanly whenever an authenticated request returns HTTP 401.
+  useEffect(() => {
+    const onAuthExpired = () => {
+      clearStoredAuthToken();
+      modal.closeAll();
+      resetTransientTenantState();
+      setActiveProjectId(null);
+      setExpandedProjectIds({});
+      clearSession();
+      redirectToLogin();
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+  }, [clearSession, modal, redirectToLogin, resetTransientTenantState]);
 
   // Auto-recover cleanly if the active org was deleted or current user's membership was revoked (HTTP 403).
   const recoveringTenantRef = useRef(false);
@@ -1085,22 +1176,30 @@ export function WorkspaceApp() {
       const revokedTid = (ev as CustomEvent<{ tenantId?: string | null }>).detail?.tenantId ?? null;
       if (recoveringTenantRef.current) return;
       if (revokedTid && session && revokedTid !== session.tenantId) return;
-      recoveringTenantRef.current = true;
-      try {
-        window.localStorage.removeItem("dap.activeSpaceId");
-      } catch {
-        // Ignore storage errors.
+      const token = session?.token ?? null;
+      if (!token) {
+        redirectToLogin();
+        return;
       }
-      bootstrapDevSession()
+      recoveringTenantRef.current = true;
+      if (session) clearStoredActiveSpaceId(session.principalId);
+      restoreSessionFromToken(token)
         .then((fresh) => {
-          queryClient.clear();
+          resetTransientTenantState();
           setActiveProjectId(null);
           setExpandedProjectIds({});
           setSession(fresh);
           navigateTo({ kind: "chat-new" }, true);
         })
-        .catch(() => {
-          setConnectionFailed(true);
+        .catch((err) => {
+          const status = (err as { status?: number } | null)?.status;
+          if (status === 401) {
+            clearStoredAuthToken();
+            clearSession();
+            redirectToLogin();
+          } else {
+            setConnectionFailed(true);
+          }
         })
         .finally(() => {
           recoveringTenantRef.current = false;
@@ -1108,7 +1207,7 @@ export function WorkspaceApp() {
     };
     window.addEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
     return () => window.removeEventListener(TENANT_ACCESS_REVOKED_EVENT, onTenantRevoked);
-  }, [navigateTo, queryClient, session, setSession]);
+  }, [clearSession, navigateTo, redirectToLogin, resetTransientTenantState, session, setSession]);
 
   useEffect(() => {
     if (!commandOpen && commandReturnFocus.current) {
@@ -1610,6 +1709,48 @@ export function WorkspaceApp() {
     });
   }, [session, modal, addAttachment]);
 
+  const handleAddFileToConversation = useCallback(
+    async (file: LibraryFile) => {
+      const choice = await modal.open(AddFileToConversationModal, { file, conversations });
+      if (!choice) return;
+      if (choice.kind === "new") {
+        startNewConversation();
+      } else {
+        navigateTo({
+          kind: "chat",
+          conversationId: choice.conversation.conversation_id,
+          branchId: choice.conversation.default_branch_id,
+        });
+      }
+      addAttachment({
+        localId: `lib_${file.file_id}`,
+        fileId: file.file_id,
+        filename: file.filename,
+        contentType: file.content_type,
+        sizeBytes: file.size_bytes,
+        status: "ready",
+      });
+    },
+    [modal, conversations, startNewConversation, navigateTo, addAttachment],
+  );
+
+  const handleAddFileToGroup = useCallback(
+    async (file: LibraryFile) => {
+      const choice = await modal.open(AddFileToGroupModal, { file, groups });
+      if (!choice) return;
+      if (choice.kind === "new") {
+        const created = await handleCreateGroup();
+        if (created) {
+          setPendingGroupAttachment({ groupId: created.group_id, file });
+        }
+      } else {
+        setPendingGroupAttachment({ groupId: choice.group.group_id, file });
+        navigateTo({ kind: "group", groupId: choice.group.group_id });
+      }
+    },
+    [modal, groups, handleCreateGroup, navigateTo],
+  );
+
   const handleSend = useCallback(
     async (
       text: string,
@@ -1835,6 +1976,19 @@ export function WorkspaceApp() {
   );
 
   const archived = branches.find(b => b.branch_id === activeBranchId)?.archived;
+
+  const handleOpenQuoteComment = useCallback(
+    (ctx: SelectionQuoteContext) => {
+      if (!session || archived) return;
+      void modal.open(QuoteCommentModal, {
+        quoteText: ctx.text,
+        onSend: async (formatted: string) => {
+          await handleSend(formatted);
+        },
+      });
+    },
+    [session, archived, modal, handleSend],
+  );
 
   const handleRunControlCommand = useCallback(
     async (command: "pause" | "continue" | "cancel") => {
@@ -2414,6 +2568,10 @@ export function WorkspaceApp() {
                         onArchive={handleArchiveConversation}
                         onDelete={handleDeleteConversation}
                         onCreateProject={() => void handleCreateProject()}
+                        onViewDocuments={(cid) => {
+                          setNavOpen(false);
+                          navigateTo({ kind: "library", conversationId: cid });
+                        }}
                       />
                     );
                   })}
@@ -2441,13 +2599,31 @@ export function WorkspaceApp() {
             setNavOpen(false);
             void modal.open(AboutModal, {});
           }}
-          onLogout={() => {
-            setNavOpen(false);
-            window.location.reload();
-          }}
+          onLogout={handleLogout}
         />
       </aside>
   );
+
+  if (!session) {
+    return (
+      <div className="flex h-dvh w-full items-center justify-center bg-background text-foreground">
+        {connectionFailed ? (
+          <div className="space-y-3 text-center">
+            <p className="text-sm text-muted-foreground">无法连接服务，请稍后重试。</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="cursor-pointer rounded-xl bg-foreground px-4 py-2 text-sm font-medium text-background"
+            >
+              重试
+            </button>
+          </div>
+        ) : (
+          <Loader2 className="size-5 animate-spin text-muted-foreground" />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -2477,10 +2653,38 @@ export function WorkspaceApp() {
               </DialogContent>
             </Dialog>
             <span className="text-lg font-bold tracking-tight text-foreground">Deep Agent</span>
-            <button aria-label="新建对话" className="grid size-10 place-items-center rounded-lg hover:bg-muted"
-              onClick={startNewConversation}>
-              <MessageSquarePlus className="size-5" />
-            </button>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                aria-label="切换主题"
+                onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                className="grid size-10 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-[18px]"
+                >
+                  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+                  <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+                  <path d="M12 3l0 18" />
+                  <path d="M12 9l4.65 -4.65" />
+                  <path d="M12 14.3l7.37 -7.37" />
+                  <path d="M12 19.6l8.85 -8.85" />
+                </svg>
+              </button>
+              <button aria-label="新建对话" className="grid size-10 place-items-center rounded-lg hover:bg-muted"
+                onClick={startNewConversation}>
+                <MessageSquarePlus className="size-5" />
+              </button>
+            </div>
           </header>
         )}
         <div className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-[#ebebeb] p-2 dark:bg-muted/60 lg:rounded-[36px] lg:p-4">
@@ -2511,23 +2715,8 @@ export function WorkspaceApp() {
                   const spaces = await fetchMySpaces(session.token);
                   const targetSpace = spaces.find((s) => s.tenant_id === result.tenant_id);
                   if (targetSpace) {
-                    try {
-                      window.localStorage.setItem("dap.activeSpaceId", targetSpace.tenant_id);
-                    } catch {
-                      // ignore storage quota errors
-                    }
-                    for (const { ctrl } of streams.current.values()) {
-                      ctrl.abort();
-                    }
-                    streams.current.clear();
-                    setInspectedArtifact(null);
-                    setInspectedCitation(null);
-                    setProjectDrawerId(null);
-                    setWorkflowDrawer(null);
-                    setGroupDrawerOpen(false);
-                    clearAttachments();
-                    setKnowledge(null);
-                    queryClient.clear();
+                    setStoredActiveSpaceId(session.principalId, targetSpace.tenant_id);
+                    resetTransientTenantState();
                     setSession({
                       ...session,
                       spaces,
@@ -2554,6 +2743,10 @@ export function WorkspaceApp() {
           <GroupChatView
             session={session}
             groupId={route.groupId}
+            pendingAttachment={
+              pendingGroupAttachment?.groupId === route.groupId ? pendingGroupAttachment.file : null
+            }
+            onConsumePendingAttachment={() => setPendingGroupAttachment(null)}
             onOpenDrawer={openGroupDrawer}
             onBackToGroups={() => navigateTo({ kind: "groups" })}
             onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
@@ -2606,18 +2799,21 @@ export function WorkspaceApp() {
             isError={libraryIsError}
             error={libraryError}
             projects={projects}
+            conversationFilter={
+              route.conversationId
+                ? {
+                    conversationId: route.conversationId,
+                    title: conversations.find((c) => c.conversation_id === route.conversationId)?.title,
+                  }
+                : null
+            }
+            onClearConversationFilter={() => navigateTo({ kind: "library" })}
             deleting={deleting}
             deleteFailed={deleteFailed}
             onRefresh={() => refetchLibrary()}
             onDelete={(f) => handleDelete(f)}
-            onAskInChat={(sp) => {
-              navigateTo({ kind: "chat-new" });
-              if (sp) {
-                setKnowledge({ ...sp, scope: draftScope });
-              } else {
-                setKnowledge(null);
-              }
-            }}
+            onAddToConversation={(f) => void handleAddFileToConversation(f)}
+            onAddToGroup={(f) => void handleAddFileToGroup(f)}
           />
         ) : (
           <>
@@ -2766,7 +2962,7 @@ export function WorkspaceApp() {
                   <MessageScrollerViewport
                     ref={chatViewportRef}
                     onScroll={handleChatViewportScroll}
-                    className="px-3 pt-[80px] pb-6 sm:px-6 sm:pb-8"
+                    className="dap-chat-selectable px-3 pt-[80px] pb-6 sm:px-6 sm:pb-8"
                     aria-label="对话消息"
                   >
                   <MessageScrollerContent className="mx-auto w-full max-w-3xl">
@@ -3132,6 +3328,11 @@ export function WorkspaceApp() {
                 </MessageScrollerViewport>
               </MessageScroller>
             </MessageScrollerProvider>
+            <ChatSelectionToolbar
+              containerRef={chatViewportRef}
+              onComment={handleOpenQuoteComment}
+              disabled={!session || Boolean(archived)}
+            />
             </div>
 
             <ManagedTakeoverOverlay

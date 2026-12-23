@@ -3,8 +3,13 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ModalHostProvider } from "@/components/modal/ModalHost";
 import { SettingsModal } from "@/features/settings/SettingsModal";
 import type { AuthSession } from "@/lib/api";
+
+if (typeof window !== "undefined" && typeof window.PointerEvent === "undefined") {
+  (window as unknown as { PointerEvent: typeof MouseEvent }).PointerEvent = MouseEvent;
+}
 
 const SESSION: AuthSession = {
   token: "tok",
@@ -15,9 +20,13 @@ const SESSION: AuthSession = {
   displayName: "QA User",
 };
 
-function renderWithQuery(ui: React.ReactElement) {
+function renderWithProviders(ui: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={qc}>
+      <ModalHostProvider>{ui}</ModalHostProvider>
+    </QueryClientProvider>,
+  );
 }
 
 describe("Capability Center tabs inside SettingsModal", () => {
@@ -83,6 +92,17 @@ describe("Capability Center tabs inside SettingsModal", () => {
         return new Response(
           JSON.stringify([
             {
+              skill_id: "sk_builtin",
+              scope: "builtin",
+              slug: "docx-ooxml-author",
+              name: "docx-ooxml-author",
+              description: "生成与修订可编辑 DOCX 文档",
+              allowed_tools: [],
+              active_version: "sha256:0000111122223333",
+              enabled: true,
+              source_type: "builtin",
+            },
+            {
               skill_id: "sk_1",
               scope: "personal",
               slug: "release-notes",
@@ -91,10 +111,30 @@ describe("Capability Center tabs inside SettingsModal", () => {
               allowed_tools: [],
               active_version: "sha256:abcdef1234567890",
               enabled: true,
+              source_type: "zip",
             },
           ]),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
+      }
+      if (url.endsWith("/skills/sk_1") && method === "PATCH") {
+        return new Response(
+          JSON.stringify({
+            skill_id: "sk_1",
+            scope: "personal",
+            slug: "release-notes",
+            name: "release-notes",
+            description: "整理发布说明",
+            allowed_tools: [],
+            active_version: "sha256:abcdef1234567890",
+            enabled: false,
+            source_type: "zip",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/skills/sk_1/versions") && method === "GET") {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (url.endsWith("/skills/sk_1/test") && method === "POST") {
         return new Response(
@@ -106,6 +146,42 @@ describe("Capability Center tabs inside SettingsModal", () => {
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
+      }
+      if (url.endsWith("/connectors/catalog") && method === "GET") {
+        return new Response(
+          JSON.stringify([
+            {
+              template_id: "tpl_ticketops",
+              slug: "ticketops",
+              display_name: "TicketOps MCP",
+              description: "已安装模板应被排除",
+              category: "mcp",
+              category_label: "通用协议接入",
+              brand_key: "mcp",
+              source_badge: "HTTP",
+              transport: "streamable_http",
+              auth_type: "bearer",
+              default_endpoint_url: "https://mcp.example.com/mcp",
+            },
+            {
+              template_id: "tpl_parallel",
+              slug: "parallel_web",
+              display_name: "Parallel 联网检索",
+              description: "接入 Parallel MCP 实时网页搜索与内容提取能力",
+              category: "search",
+              category_label: "联网与检索",
+              brand_key: "parallel",
+              source_badge: "MCP",
+              transport: "streamable_http",
+              auth_type: "bearer",
+              default_endpoint_url: "https://mcp.parallel.ai/mcp",
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/connectors/definitions") && method === "GET") {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (url.endsWith("/connectors/installations") && method === "GET") {
         return new Response(
@@ -160,25 +236,70 @@ describe("Capability Center tabs inside SettingsModal", () => {
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (url.includes("/connectors/installations/cinst_1/grants") && method === "GET") {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
     });
 
-    renderWithQuery(<SettingsModal session={SESSION} resolve={() => {}} dismiss={() => {}} />);
+    renderWithProviders(<SettingsModal session={SESSION} resolve={() => {}} dismiss={() => {}} />);
 
-    // 1. Extensions tab -> Skills (hides sha256 by default, reveals in 详情)
+    // 1. Extensions tab -> Skills (card grid hides raw sha256, switch calls PATCH, detail modal shows sha256 & sandbox test)
     fireEvent.click(screen.getByRole("tab", { name: "扩展能力" }));
     await waitFor(() => expect(screen.getByText("release-notes")).toBeInTheDocument());
+    expect(screen.getByText("docx-ooxml-author")).toBeInTheDocument();
     expect(screen.queryByText(/sha256:/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "详情 release-notes" }));
+    expect(screen.getByTestId("skill-import-card-zip")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-import-card-git")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-import-card-upload")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("switch", { name: "停用 release-notes" }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringMatching(/\/skills\/sk_1$/),
+        expect.objectContaining({ method: "PATCH" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("skill-card-release-notes"));
+    await waitFor(() => expect(screen.getByTestId("skill-detail-modal")).toBeInTheDocument());
+    expect(screen.getByText(/sha256:abcdef/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "沙箱校验" }));
     await waitFor(() => expect(screen.getByText(/沙箱只读校验通过/)).toBeInTheDocument());
+    fireEvent.keyDown(document.body, { key: "Escape" });
 
-    // 2. Extensions -> Connectors sub-tab (shows authorized tools without CLI approval tags)
-    fireEvent.click(screen.getByRole("button", { name: "连接的服务" }));
-    await waitFor(() => expect(screen.getByText("TicketOps MCP")).toBeInTheDocument());
-    expect(screen.getByText("lookup_ticket")).toBeInTheDocument();
+    // Open AddSkillModal via toolbar button
+    fireEvent.click(screen.getByRole("button", { name: "添加技能" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "ZIP 技能包" })).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: "Git 仓库" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "编写规范" })).toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 2. Extensions -> Connectors sub-tab (no raw tool chips on card surface, detail modal reveals tools, catalog filters installed slugs)
+    fireEvent.click(screen.getByRole("tab", { name: "连接的服务" }));
+    await waitFor(() => expect(screen.getByTestId("connector-card-ticketops")).toBeInTheDocument());
+    expect(screen.queryByText("lookup_ticket")).not.toBeInTheDocument();
+    expect(screen.getByTestId("connector-template-parallel_web")).toBeInTheDocument();
+    expect(screen.queryByTestId("connector-template-ticketops")).not.toBeInTheDocument();
+
+    // Open detail modal -> reveals tools
+    fireEvent.click(screen.getByTestId("connector-card-ticketops"));
+    await waitFor(() => expect(screen.getByText("lookup_ticket")).toBeInTheDocument());
     expect(screen.getByText("create_ticket")).toBeInTheDocument();
     expect(screen.queryByText(/需审批/)).not.toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // Search filters catalog
+    fireEvent.change(screen.getByLabelText("搜索连接器"), { target: { value: "parallel" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("connector-template-parallel_web")).toBeInTheDocument();
+      expect(screen.queryByTestId("connector-card-ticketops")).not.toBeInTheDocument();
+    });
+
+    // Click 连接 opens connect modal
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await waitFor(() => expect(screen.getByText("保存并连接")).toBeInTheDocument());
+    fireEvent.keyDown(document.body, { key: "Escape" });
 
     // 3. Advanced & Admin tab -> Models & Credentials
     fireEvent.click(screen.getByRole("tab", { name: "高级与管理" }));

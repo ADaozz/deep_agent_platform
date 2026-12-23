@@ -12,6 +12,10 @@ export interface SkillItem {
   allowed_tools: string[];
   active_version: string;
   enabled: boolean;
+  source_type?: string | null;
+  source_ref?: string | null;
+  file_count?: number | null;
+  size_bytes?: number | null;
   created_at?: string;
   updated_at?: string;
 }

@@ -18,7 +18,7 @@ function HtmlArtifactPreviewModal({
       </div>
       <iframe
         title={title}
-        sandbox="allow-scripts"
+        sandbox=""
         srcDoc={html}
         className="min-h-0 flex-1 rounded-xl border border-border bg-white"
       />

@@ -967,6 +967,14 @@ class GroupService:
                     False,
                     False,
                 )
+            if group.scope == "project" and group.project_id:
+                return (
+                    bundle,
+                    False,
+                    "该群聊属于特定项目，请联系组织及项目管理员先将你加入对应组织与项目",
+                    False,
+                    False,
+                )
             if inviter_role not in {TenantRole.ORG_OWNER.value, TenantRole.ORG_ADMIN.value}:
                 return (
                     bundle,
@@ -1041,26 +1049,35 @@ class GroupService:
                 principal_id=invite.created_by,
                 role=inviter_role,
             )
+            # Consume the invite atomically BEFORE granting organization membership so concurrent
+            # max_uses exhaustion or revocation never leaves an orphaned tenant membership.
+            consumed = self._repo.consume_invite(inviter_ctx, invite.invite_id)
+            if consumed is None:
+                raise ValueError("该邀请链接已失效或达到使用上限")
             membership, _ = self._tenancy.add_member(
                 inviter_ctx,
                 target_principal_id=principal.principal_id,
                 role=TenantRole.MEMBER,
             )
             role_for_ctx = membership.role
+            joiner_ctx = TenantContext(
+                tenant_id=invite.tenant_id,
+                principal_id=principal.principal_id,
+                role=role_for_ctx,
+            )
         else:
             tenants_repo = getattr(self._tenancy, "_tenants", None)
             mem = tenants_repo.get_membership(invite.tenant_id, principal.principal_id) if tenants_repo else None
             if mem is not None:
                 role_for_ctx = mem.role
-
-        joiner_ctx = TenantContext(
-            tenant_id=invite.tenant_id,
-            principal_id=principal.principal_id,
-            role=role_for_ctx,
-        )
-        consumed = self._repo.consume_invite(joiner_ctx, invite.invite_id)
-        if consumed is None:
-            raise ValueError("该邀请链接已失效或达到使用上限")
+            joiner_ctx = TenantContext(
+                tenant_id=invite.tenant_id,
+                principal_id=principal.principal_id,
+                role=role_for_ctx,
+            )
+            consumed = self._repo.consume_invite(joiner_ctx, invite.invite_id)
+            if consumed is None:
+                raise ValueError("该邀请链接已失效或达到使用上限")
 
         self._repo.add_member(
             joiner_ctx,

@@ -26,6 +26,19 @@ class RedisCacheAdapter:
     def delete_value(self, key: str) -> None:
         self._client.delete(key)
 
+    def pop_value(self, key: str) -> str | None:
+        val = self._client.getdel(key)
+        return str(val) if val is not None else None
+
+    def increment_with_ttl(self, key: str, *, ttl_seconds: int) -> int:
+        pipe = self._client.pipeline()
+        pipe.incr(key)
+        pipe.ttl(key)
+        count, current_ttl = pipe.execute()
+        if int(current_ttl) < 0:
+            self._client.expire(key, ttl_seconds)
+        return int(count)
+
     def ping(self) -> bool:
         return bool(self._client.ping())
 

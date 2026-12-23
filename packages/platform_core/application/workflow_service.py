@@ -1899,17 +1899,34 @@ class WorkflowService:
                 import inspect
 
                 wf_out = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
+                target_workspace_id = run.workspace_id
+                shared_workflow = wf_out is not None and wf_out.visibility in {"project", "tenant"}
+                if self._tenancy is not None:
+                    try:
+                        ws_check = self._tenancy.get_workspace(
+                            ctx, target_workspace_id, write=not shared_workflow,
+                        )
+                        if ws_check.kind.value == "personal" and ws_check.owner_principal_id != ctx.principal_id:
+                            raise AuthorizationError("Cannot write into another user's personal workspace")
+                    except (ResourceNotFoundError, AuthorizationError):
+                        workspaces = self._tenancy.list_workspaces(ctx)
+                        writable = next(
+                            (w for w in workspaces if w.owner_principal_id == ctx.principal_id),
+                            workspaces[0] if workspaces else None,
+                        )
+                        if writable is not None:
+                            target_workspace_id = writable.workspace_id
                 upload_kwargs: dict[str, Any] = {
-                    "workspace_id": run.workspace_id,
+                    "workspace_id": target_workspace_id,
                     "filename": fname,
                     "content_type": ctype,
                     "data": raw_bytes,
                     "source": "artifact",
                 }
                 if (
-                    wf_out is not None
-                    and wf_out.visibility == "project"
-                    and wf_out.workspace_id == run.workspace_id
+                    shared_workflow
+                    and wf_out is not None
+                    and wf_out.workspace_id == target_workspace_id
                     and "authorized_project_write" in inspect.signature(self._files.upload_file).parameters
                 ):
                     upload_kwargs["authorized_project_write"] = True

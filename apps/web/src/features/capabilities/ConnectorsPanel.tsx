@@ -1,549 +1,526 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, ChevronDown, Link2, Loader2, Play, Plug, Plus, Trash2, Unplug, XCircle } from "lucide-react";
-import React, { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plug, Search } from "lucide-react";
+import React, { useMemo, useState } from "react";
 
-import { SelectMenu } from "@/components/ui/select-menu";
+import { useModalHost } from "@/components/modal/ModalHost";
+import { Switch } from "@/components/ui/switch";
+import {
+  ConnectorConnectModal,
+  ConnectorDetailModal,
+  deriveConnectorStatus,
+} from "@/features/capabilities/ConnectorModals";
+import {
+  BrandIconTile,
+  ExtensionFeedbackBanner,
+  ExtensionGrid,
+  ExtensionSectionHeader,
+  ExtensionSkeletonGrid,
+  ExtensionToolbar,
+  SourceBadge,
+  StatusDotLine,
+  resolveConnectorBrandKey,
+  scopeLabel,
+} from "@/features/capabilities/ExtensionChrome";
+import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
 import {
   type AuthSession,
   type ConnectorBundleItem,
+  type ConnectorCatalogTemplateItem,
   type ConnectorDefinitionItem,
-  type ConnectorInstallationItem,
   connectorsApi,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
-function autoSlug(displayName: string): string {
-  const cleaned = displayName
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/__+/g, "_")
-    .replace(/^[^a-z]+/, "")
-    .slice(0, 24);
-  if (cleaned && /^[a-z][a-z0-9_-]{0,31}$/.test(cleaned)) return cleaned;
-  return `svc_${Date.now().toString(36).slice(-6)}`;
+const CATEGORY_PREVIEW_LIMIT = 6;
+
+const REPEATABLE_TEMPLATE_SLUGS = new Set(["custom_smtp", "custom_http_mcp", "custom_stdio_mcp"]);
+
+function matchQuery(query: string, fields: Array<string | null | undefined>): boolean {
+  if (!query) return true;
+  const hay = fields.filter(Boolean).join(" ").toLowerCase();
+  return hay.includes(query);
 }
-
-import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
 
 export function ConnectorsPanel({
   session,
   scopeContext,
+  headerTabs,
 }: {
   session: AuthSession | null;
   scopeContext?: PanelScopeContext;
+  headerTabs?: React.ReactNode;
 }) {
-  const [creating, setCreating] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [scope, setScope] = useState<"personal" | "project" | "organization">(
-    scopeContext?.scopeType ?? "personal",
-  );
-  const [slug, setSlug] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [description, setDescription] = useState("");
-  const [transport, setTransport] = useState<ConnectorDefinitionItem["transport"]>("streamable_http");
-  const [endpointUrl, setEndpointUrl] = useState("");
-  const [stdioCommand, setStdioCommand] = useState("");
-  const [authType, setAuthType] = useState<ConnectorDefinitionItem["auth_type"]>("bearer");
-  const [initialToken, setInitialToken] = useState("");
-  const [smtpUsername, setSmtpUsername] = useState("");
-  const [connectingId, setConnectingId] = useState<string | null>(null);
-  const [connectToken, setConnectToken] = useState("");
-  const [accountLabel, setAccountLabel] = useState("");
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const modal = useModalHost();
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [activeCategory, setActiveCategory] = useState<string>("all");
+  const [expandedCats, setExpandedCats] = useState<Set<string>>(() => new Set());
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "success" | "error" | "neutral"; message: string } | null>(null);
 
-  const effectiveScope: "personal" | "project" | "organization" = scopeContext?.scopeType ?? scope;
   const effectiveProjectId = scopeContext?.scopeType === "project" ? (scopeContext.projectId ?? null) : null;
   const canManage = scopeContext?.canManage ?? true;
 
-  const { data: rawBundles = [], isLoading, refetch } = useQuery({
+  const {
+    data: rawBundles = [],
+    isLoading: bundlesLoading,
+    error: bundlesError,
+    refetch: refetchBundles,
+  } = useQuery({
     queryKey: ["connectors", session?.tenantId],
     queryFn: () => connectorsApi(session!).listInstallations(),
     enabled: !!session,
   });
 
-  const bundles = scopeContext
-    ? rawBundles.filter((b) => {
-        if (scopeContext.scopeType === "project") {
-          return b.installation.scope === "project" && b.installation.project_id === effectiveProjectId;
-        }
-        return b.installation.scope === scopeContext.scopeType;
-      })
-    : rawBundles;
+  const { data: catalog = [], isLoading: catalogLoading } = useQuery({
+    queryKey: ["connectors-catalog", session?.tenantId],
+    queryFn: () => connectorsApi(session!).catalog(),
+    enabled: !!session,
+    staleTime: 300_000,
+  });
 
-  if (!session) return <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>;
+  const { data: definitions = [], refetch: refetchDefinitions } = useQuery({
+    queryKey: ["connectors-definitions", session?.tenantId],
+    queryFn: () => connectorsApi(session!).listDefinitions(),
+    enabled: !!session,
+  });
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const effectiveAuthType: ConnectorDefinitionItem["auth_type"] =
-        transport === "smtp" ? "api_key" : authType;
-      const def = await connectorsApi(session).createDefinition({
-        scope: effectiveScope,
-        project_id: effectiveProjectId,
-        slug: slug.trim() || autoSlug(displayName.trim()),
-        display_name: displayName.trim(),
-        description: description.trim(),
-        transport,
-        endpoint_url: transport === "streamable_http" || transport === "smtp" ? endpointUrl.trim() : null,
-        stdio_command: transport === "stdio" ? stdioCommand.trim() : null,
-        auth_type: effectiveAuthType,
-      });
-      const effectiveMode: ConnectorInstallationItem["auth_mode"] =
-        effectiveAuthType === "none"
-          ? "none"
-          : effectiveScope === "organization" || effectiveScope === "project"
-            ? "member_personal"
-            : "personal_secret";
-      const inst = await connectorsApi(session).createInstallation({
-        definition_id: def.definition_id,
-        scope: effectiveScope,
-        project_id: effectiveProjectId,
-        auth_mode: effectiveMode,
-      });
-      if (initialToken.trim() && effectiveAuthType !== "none") {
-        if (transport === "smtp") {
-          await connectorsApi(session).connectPersonal(inst.installation_id, {
-            secret_payload: {
-              username: smtpUsername.trim(),
-              password: initialToken.trim(),
-            },
-            account_label: smtpUsername.trim() || "个人邮箱",
-          });
-        } else {
-          const keyField = effectiveAuthType === "api_key" ? "api_key" : "token";
-          await connectorsApi(session).connectPersonal(inst.installation_id, {
-            secret_payload: { [keyField]: initialToken.trim() },
-            account_label: "个人账户",
-          });
-        }
-      }
-      // Auto-test HTTP / SMTP connectors right after save so tools are discovered immediately.
-      let testSummary = "已连接服务，任务需要时会自动按需调用";
-      if (
-        (transport === "streamable_http" && (effectiveAuthType === "none" || initialToken.trim())) ||
-        (transport === "smtp" && smtpUsername.trim() && initialToken.trim())
-      ) {
-        try {
-          const t = await connectorsApi(session).testInstallation(inst.installation_id);
-          if (t.ok) {
-            testSummary = `已连接服务，发现 ${t.tool_count ?? t.tools.length} 项可用能力`;
-          } else if (t.error) {
-            testSummary = `已保存服务（测试未通过：${t.error}）`;
+  const refreshAll = async () => {
+    await Promise.all([
+      refetchBundles(),
+      refetchDefinitions(),
+      queryClient.invalidateQueries({ queryKey: ["connectors", session?.tenantId] }),
+    ]);
+  };
+
+  const bundles = useMemo(() => {
+    const scoped = scopeContext
+      ? rawBundles.filter((b) => {
+          if (scopeContext.scopeType === "project") {
+            return b.installation.scope === "project" && b.installation.project_id === effectiveProjectId;
           }
-        } catch {
-          testSummary = "已保存服务（暂未连通，稍后可点击测试）";
+          return b.installation.scope === scopeContext.scopeType;
+        })
+      : rawBundles;
+
+    return [...scoped].sort((a, b) => {
+      const rank = (item: ConnectorBundleItem) => {
+        const s = deriveConnectorStatus(item);
+        if (s.tone === "connected") return 0;
+        if (s.tone === "warning") return 1;
+        if (s.tone === "error") return 2;
+        return 3;
+      };
+      const diff = rank(a) - rank(b);
+      if (diff !== 0) return diff;
+      return a.definition.display_name.localeCompare(b.definition.display_name, "zh-CN");
+    });
+  }, [rawBundles, scopeContext, effectiveProjectId]);
+
+  const query = search.trim().toLowerCase();
+
+  const filteredBundles = useMemo(
+    () =>
+      bundles.filter((b) =>
+        matchQuery(query, [
+          b.definition.display_name,
+          b.definition.slug,
+          b.definition.description,
+          b.definition.transport,
+          b.my_connection?.account_label,
+          ...b.installation.cached_tools.map((t) => t.remote_name),
+        ]),
+      ),
+    [bundles, query],
+  );
+
+  // Real uninstalled definitions in the current tenant that are eligible for this scope.
+  const uninstalledDefinitions = useMemo(() => {
+    const installedDefIds = new Set(bundles.map((b) => b.installation.definition_id));
+    return definitions.filter((def) => {
+      if (installedDefIds.has(def.definition_id)) return false;
+      if (scopeContext) {
+        if (scopeContext.scopeType !== "personal" && def.scope === "personal") return false;
+        if (scopeContext.scopeType === "project" && def.scope === "project" && def.project_id !== effectiveProjectId) {
+          return false;
         }
       }
-      setCreating(false);
-      setShowAdvanced(false);
-      setSlug("");
-      setDisplayName("");
-      setDescription("");
-      setEndpointUrl("");
-      setStdioCommand("");
-      setInitialToken("");
-      setSmtpUsername("");
-      await refetch();
-      setFeedback(testSummary);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "添加失败");
-    } finally {
-      setBusy(false);
+      return matchQuery(query, [def.display_name, def.slug, def.description, def.transport]);
+    });
+  }, [definitions, bundles, scopeContext, effectiveProjectId, query]);
+
+  // Real protocol-backed catalog templates excluding single-instance slugs already installed.
+  const availableTemplates = useMemo(() => {
+    const installedSlugs = new Set(bundles.map((b) => b.definition.slug.toLowerCase()));
+    return catalog.filter((tpl) => {
+      if (!REPEATABLE_TEMPLATE_SLUGS.has(tpl.slug) && installedSlugs.has(tpl.slug.toLowerCase())) {
+        return false;
+      }
+      if (scopeContext && scopeContext.scopeType !== "personal" && tpl.transport === "http_session") {
+        return false;
+      }
+      return matchQuery(query, [tpl.display_name, tpl.slug, tpl.description, tpl.category_label, tpl.transport]);
+    });
+  }, [catalog, bundles, scopeContext, query]);
+
+  const categories = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; templates: ConnectorCatalogTemplateItem[] }>();
+    for (const tpl of availableTemplates) {
+      const existing = map.get(tpl.category);
+      if (existing) {
+        existing.templates.push(tpl);
+      } else {
+        map.set(tpl.category, { id: tpl.category, label: tpl.category_label, templates: [tpl] });
+      }
+    }
+    return Array.from(map.values());
+  }, [availableTemplates]);
+
+  const visibleCategories = useMemo(
+    () =>
+      activeCategory === "all" ? categories : categories.filter((c) => c.id === activeCategory),
+    [categories, activeCategory],
+  );
+
+  const discoverCount = uninstalledDefinitions.length + availableTemplates.length;
+
+  const openConnectCustom = async () => {
+    if (!session) return;
+    const res = await modal.open(ConnectorConnectModal, { session, scopeContext });
+    if (res?.changed) {
+      await refreshAll();
+      setFeedback({ tone: res.tone, message: res.feedback });
     }
   };
 
-  const handleConnect = async (bundle: ConnectorBundleItem) => {
-    if (!connectToken.trim()) return;
-    setBusy(true);
+  const openConnectTemplate = async (template: ConnectorCatalogTemplateItem) => {
+    if (!session) return;
+    const res = await modal.open(ConnectorConnectModal, { session, scopeContext, template });
+    if (res?.changed) {
+      await refreshAll();
+      setFeedback({ tone: res.tone, message: res.feedback });
+    }
+  };
+
+  const openInstallDefinition = async (existingDefinition: ConnectorDefinitionItem) => {
+    if (!session) return;
+    const res = await modal.open(ConnectorConnectModal, { session, scopeContext, existingDefinition });
+    if (res?.changed) {
+      await refreshAll();
+      setFeedback({ tone: res.tone, message: res.feedback });
+    }
+  };
+
+  const openDetail = async (bundle: ConnectorBundleItem) => {
+    if (!session) return;
+    await modal.open(ConnectorDetailModal, {
+      session,
+      bundle,
+      canManage,
+      onChanged: refreshAll,
+    });
+  };
+
+  const handleToggle = async (bundle: ConnectorBundleItem, nextEnabled: boolean) => {
+    if (!session) return;
+    setTogglingId(bundle.installation.installation_id);
     setFeedback(null);
     try {
-      const payload: Record<string, string> =
-        bundle.definition.transport === "smtp"
-          ? { username: accountLabel.trim(), password: connectToken.trim() }
-          : { [bundle.definition.auth_type === "api_key" ? "api_key" : "token"]: connectToken.trim() };
-      await connectorsApi(session).connectPersonal(bundle.installation.installation_id, {
-        secret_payload: payload,
-        account_label: accountLabel.trim() || "个人账户",
+      await connectorsApi(session).updateInstallation(bundle.installation.installation_id, {
+        enabled: nextEnabled,
       });
-      setConnectingId(null);
-      setConnectToken("");
-      setAccountLabel("");
-      await refetch();
-      setFeedback("账户已连接");
+      await refreshAll();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "连接失败");
+      setFeedback({ tone: "error", message: err instanceof Error ? err.message : "状态切换失败" });
     } finally {
-      setBusy(false);
+      setTogglingId(null);
     }
   };
 
-  const handleTest = async (installationId: string) => {
-    setTestingId(installationId);
-    setFeedback(null);
-    try {
-      const res = await connectorsApi(session).testInstallation(installationId);
-      await refetch();
-      setFeedback(
-        res.ok ? `连接正常，可用 ${res.tool_count ?? res.tools.length} 项能力` : `连接异常：${res.error || "请检查配置"}`,
-      );
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "测试失败");
-    } finally {
-      setTestingId(null);
-    }
-  };
-
-  const handleDisconnect = async (connectionId: string) => {
-    setFeedback(null);
-    try {
-      await connectorsApi(session).revokeConnection(connectionId);
-      await refetch();
-      setFeedback("已断开个人连接");
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "断开失败");
-    }
-  };
-
-  const handleRevokeInstall = async (installationId: string) => {
-    setFeedback(null);
-    try {
-      await connectorsApi(session).revokeInstallation(installationId);
-      await refetch();
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "移除失败");
-    }
-  };
+  if (!session) {
+    return <div className="py-10 text-center text-xs text-muted-foreground">请先登录</div>;
+  }
 
   return (
-    <div className="space-y-3" data-testid="connectors-panel">
-      {canManage && (
-        <div className="flex items-center justify-end">
-          <button
-            type="button"
-            onClick={() => setCreating((v) => !v)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
-          >
-            <Plus className="size-3.5" />
-            {creating ? "取消" : "添加服务"}
-          </button>
-        </div>
-      )}
+    <div className="@container min-w-0 space-y-5 pb-1" data-testid="connectors-panel">
+      <ExtensionToolbar
+        left={headerTabs}
+        searchQuery={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="搜索连接器"
+        actionLabel={canManage ? "手动添加" : undefined}
+        onAction={canManage ? () => void openConnectCustom() : undefined}
+      />
 
       {feedback && (
-        <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">
-          {feedback}
-        </div>
+        <ExtensionFeedbackBanner
+          tone={feedback.tone}
+          message={feedback.message}
+          onDismiss={() => setFeedback(null)}
+        />
       )}
 
-      {canManage && creating && (
-        <form onSubmit={handleCreate} className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <input
-              required
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="服务名称（如 GitHub、工单系统）"
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-            />
-            {transport === "streamable_http" ? (
-              <input
-                required
-                value={endpointUrl}
-                onChange={(e) => setEndpointUrl(e.target.value)}
-                placeholder="服务地址（https://...）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-            ) : transport === "smtp" ? (
-              <input
-                required
-                value={endpointUrl}
-                onChange={(e) => setEndpointUrl(e.target.value)}
-                placeholder="SMTP 服务器（如 smtps://smtp.163.com:465）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
+      {bundlesError && (
+        <ExtensionFeedbackBanner
+          tone="error"
+          message={bundlesError instanceof Error ? bundlesError.message : "无法加载连接器列表"}
+          onRetry={() => void refetchBundles()}
+        />
+      )}
+
+      {/* Section 1: Installed / Added Connectors */}
+      <section className="space-y-2.5" aria-label="已添加的连接器">
+        <ExtensionSectionHeader title="已添加" count={filteredBundles.length} />
+
+        {bundlesLoading ? (
+          <ExtensionSkeletonGrid count={3} />
+        ) : filteredBundles.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-black/[0.12] bg-card/50 px-4 py-7 text-center dark:border-white/[0.12] dark:bg-white/[0.02]">
+            {query ? (
+              <>
+                <Search className="size-4 text-muted-foreground/60" />
+                <p className="text-xs text-muted-foreground">未找到匹配的已添加连接器</p>
+              </>
             ) : (
-              <input
-                required
-                value={stdioCommand}
-                onChange={(e) => setStdioCommand(e.target.value)}
-                placeholder="可执行命令（仅隔离 Worker 沙箱运行）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
+              <>
+                <Plug className="size-4 text-muted-foreground/60" />
+                <p className="text-xs text-muted-foreground">
+                  {canManage ? "尚未添加外部连接器，可从下方目录快速连接" : "当前作用域暂无可用连接器"}
+                </p>
+              </>
             )}
           </div>
-          <input
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="用途说明（可选，帮助助手识别何时调用，如：发送审批提醒邮件）"
-            className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-          />
+        ) : (
+          <ExtensionGrid>
+            {filteredBundles.map((bundle) => {
+              const { installation: inst, definition: defn } = bundle;
+              const status = deriveConnectorStatus(bundle);
+              const brandKey = resolveConnectorBrandKey(defn.slug, defn.display_name, defn.transport);
+              const showScopeBadge = !scopeContext && inst.scope !== "personal";
+              return (
+                <div
+                  key={inst.installation_id}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`connector-card-${defn.slug}`}
+                  onClick={() => void openDetail(bundle)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void openDetail(bundle);
+                    }
+                  }}
+                  className={cn(
+                    "group flex min-h-[84px] cursor-pointer items-center gap-3 rounded-xl border border-black/[0.07] bg-card p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:border-white/[0.08] dark:bg-white/[0.04]",
+                    "hover:border-black/[0.16] hover:bg-white dark:hover:border-white/[0.18] dark:hover:bg-white/[0.07]",
+                    !inst.enabled && "bg-card/70 dark:bg-white/[0.025]",
+                  )}
+                >
+                  <BrandIconTile
+                    brandKey={brandKey}
+                    label={defn.display_name}
+                    dimmed={!inst.enabled}
+                  />
 
-          {transport === "smtp" ? (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <input
-                required
-                type="email"
-                value={smtpUsername}
-                onChange={(e) => setSmtpUsername(e.target.value)}
-                placeholder="发件邮箱账号（如 name@163.com）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-              <input
-                required
-                type="password"
-                value={initialToken}
-                onChange={(e) => setInitialToken(e.target.value)}
-                placeholder="SMTP 授权码（加密存入保险库）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <SelectMenu
-                ariaLabel="认证方式"
-                value={authType}
-                onChange={(v) => setAuthType(v as ConnectorDefinitionItem["auth_type"])}
-                options={[
-                  { value: "bearer", label: "访问令牌（Token）" },
-                  { value: "api_key", label: "API Key" },
-                  { value: "none", label: "无需认证" },
-                  { value: "oauth", label: "OAuth 授权" },
-                ]}
-              />
-              {authType !== "none" && authType !== "oauth" && (
-                <input
-                  type="password"
-                  value={initialToken}
-                  onChange={(e) => setInitialToken(e.target.value)}
-                  placeholder="密钥 / Token（加密存储）"
-                  className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                />
-              )}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowAdvanced((v) => !v)}
-            className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            <ChevronDown className={`size-3 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
-            高级连接设置
-          </button>
-
-          {showAdvanced && (
-            <div className={`grid grid-cols-1 gap-2 ${scopeContext ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
-              {!scopeContext && (
-                <SelectMenu
-                  ariaLabel="作用域"
-                  value={scope}
-                  onChange={(v) => setScope(v as "personal" | "organization")}
-                  options={[
-                    { value: "personal", label: "仅本人" },
-                    { value: "organization", label: "组织安装" },
-                  ]}
-                />
-              )}
-              <SelectMenu
-                ariaLabel="连接协议"
-                value={transport}
-                onChange={(v) => setTransport(v as ConnectorDefinitionItem["transport"])}
-                options={[
-                  { value: "streamable_http", label: "远程 HTTP MCP" },
-                  { value: "smtp", label: "邮箱 SMTP（163 / QQ / 企业邮）" },
-                  { value: "stdio", label: "受控本地 Stdio" },
-                ]}
-              />
-              <input
-                value={slug}
-                onChange={(e) => setSlug(e.target.value)}
-                placeholder="自定义标识（留空自动生成）"
-                className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-            </div>
-          )}
-
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-1 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
-            >
-              {busy && <Loader2 className="size-3.5 animate-spin" />}
-              保存并连接
-            </button>
-          </div>
-        </form>
-      )}
-
-      {isLoading ? (
-        <div className="py-6 text-center text-xs text-muted-foreground">加载中...</div>
-      ) : bundles.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-          暂未连接外部服务
-        </div>
-      ) : (
-        <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-          {bundles.map((b) => {
-            const { installation: inst, definition: defn, my_connection: conn } = b;
-            const connected = conn && conn.status === "active" && !conn.revoked_at;
-            return (
-              <div key={inst.installation_id} className="space-y-2 rounded-xl border border-border/80 px-3 py-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Plug className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="truncate text-sm font-medium">{defn.display_name}</span>
-                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {inst.scope === "organization" ? "组织" : inst.scope === "project" ? "项目" : "个人"}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "truncate text-[13.5px] font-semibold leading-snug",
+                          inst.enabled ? "text-foreground" : "text-muted-foreground",
+                        )}
+                      >
+                        {defn.display_name}
                       </span>
-                      {connected && (
-                        <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                          已连接{conn.account_label ? ` · ${conn.account_label}` : ""}
-                        </span>
-                      )}
-                      {conn && (conn.status === "expired" || conn.status === "error") && (
-                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-                          需重新授权
-                        </span>
-                      )}
-                      {inst.last_test_status === "ok" && <CheckCircle2 className="size-3.5 text-emerald-500" />}
-                      {inst.last_test_status === "error" && <XCircle className="size-3.5 text-destructive" />}
+                      {showScopeBadge && <SourceBadge>{scopeLabel(inst.scope)}</SourceBadge>}
                     </div>
-                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                    <StatusDotLine tone={status.tone} label={status.label} muted={!inst.enabled} />
+                    <p className="line-clamp-1 text-[11.5px] leading-snug text-muted-foreground/85">
                       {defn.description || "外部扩展服务"}
-                      {inst.cached_tools.length > 0 && ` · ${inst.cached_tools.length} 项能力`}
-                    </div>
+                    </p>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {defn.auth_type === "oauth" && !connected && (
+
+                  <div
+                    className="shrink-0 pl-1"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    {status.needsAuth && inst.enabled ? (
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          try {
-                            const redirectUri = `${window.location.origin}/oauth/callback`;
-                            const started = await connectorsApi(session).startOAuth(inst.installation_id, redirectUri);
-                            window.sessionStorage.setItem(
-                              "dap.oauth.pending",
-                              JSON.stringify({
-                                installationId: inst.installation_id,
-                                state: started.state,
-                                tenantId: session.tenantId,
-                                token: session.token,
-                                principalId: session.principalId,
-                                workspaceId: session.workspaceId,
-                                displayName: session.displayName,
-                                email: session.email,
-                              }),
-                            );
-                            window.location.assign(started.authorization_url);
-                          } catch (err) {
-                            setFeedback(err instanceof Error ? err.message : "OAuth 授权启动失败");
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted disabled:opacity-50"
+                        onClick={() => void openDetail(bundle)}
+                        className="inline-flex h-7 items-center rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-2.5 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/[0.14] dark:text-amber-300"
                       >
-                        <Link2 className="size-3" />
-                        OAuth 授权
+                        {bundle.my_connection ? "重连" : "授权"}
                       </button>
-                    )}
-                    {defn.auth_type !== "none" && defn.auth_type !== "oauth" && !connected && (
-                      <button
-                        type="button"
-                        onClick={() => setConnectingId(connectingId === inst.installation_id ? null : inst.installation_id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted"
-                      >
-                        <Link2 className="size-3" />
-                        连接账户
-                      </button>
-                    )}
-                    {connected && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDisconnect(conn.connection_id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
-                      >
-                        <Unplug className="size-3" />
-                        断开
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={testingId === inst.installation_id}
-                      onClick={() => void handleTest(inst.installation_id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted disabled:opacity-50"
-                    >
-                      {testingId === inst.installation_id ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : (
-                        <Play className="size-3" />
-                      )}
-                      测试
-                    </button>
-                    {canManage && (
-                      <button
-                        type="button"
-                        aria-label={`移除 ${defn.display_name}`}
-                        onClick={() => void handleRevokeInstall(inst.installation_id)}
-                        className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
-                    )}
+                    ) : canManage ? (
+                      <Switch
+                        aria-label={`${inst.enabled ? "停用" : "启用"} ${defn.display_name}`}
+                        checked={inst.enabled}
+                        disabled={togglingId === inst.installation_id}
+                        onCheckedChange={(checked) => void handleToggle(bundle, checked)}
+                      />
+                    ) : null}
                   </div>
                 </div>
+              );
+            })}
+          </ExtensionGrid>
+        )}
+      </section>
 
-                {inst.cached_tools.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {inst.cached_tools.slice(0, 8).map((t) => (
-                      <span
-                        key={t.name}
-                        className="rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
-                      >
-                        {t.remote_name}
-                      </span>
-                    ))}
-                    {inst.cached_tools.length > 8 && (
-                      <span className="text-[10px] text-muted-foreground">+{inst.cached_tools.length - 8}</span>
+      {/* Section 2: Discoverable Real Connectors & Uninstalled Definitions */}
+      {canManage && (
+        <section
+          className="space-y-4 border-t border-black/[0.07] pt-5 dark:border-white/[0.08]"
+          aria-label="可以添加的连接器"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <ExtensionSectionHeader title="可以添加" count={discoverCount} />
+
+            {categories.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="连接器分类">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeCategory === "all"}
+                  onClick={() => setActiveCategory("all")}
+                  className={cn(
+                    "h-6 rounded-md px-2 text-[11.5px] font-medium transition-colors",
+                    activeCategory === "all"
+                      ? "bg-foreground/[0.08] text-foreground"
+                      : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+                  )}
+                >
+                  全部
+                </button>
+                {categories.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === cat.id}
+                    onClick={() => setActiveCategory(cat.id)}
+                    className={cn(
+                      "h-6 rounded-md px-2 text-[11.5px] font-medium transition-colors",
+                      activeCategory === cat.id
+                        ? "bg-foreground/[0.08] text-foreground"
+                        : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
                     )}
-                  </div>
-                )}
-
-                {connectingId === inst.installation_id && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <input
-                      value={accountLabel}
-                      onChange={(e) => setAccountLabel(e.target.value)}
-                      placeholder="账户备注（如 alice@corp）"
-                      className="w-36 rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:ring-1 focus:ring-ring"
-                    />
-                    <input
-                      type="password"
-                      value={connectToken}
-                      onChange={(e) => setConnectToken(e.target.value)}
-                      placeholder="输入个人访问令牌 / API Key"
-                      className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:ring-1 focus:ring-ring"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy || !connectToken.trim()}
-                      onClick={() => void handleConnect(b)}
-                      className="rounded-lg bg-foreground px-2.5 py-1 text-xs font-medium text-background disabled:opacity-50"
-                    >
-                      确认连接
-                    </button>
-                  </div>
-                )}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
               </div>
-            );
-          })}
-        </div>
+            )}
+          </div>
+
+          {catalogLoading && discoverCount === 0 ? (
+            <ExtensionSkeletonGrid count={3} />
+          ) : discoverCount === 0 ? (
+            <div className="rounded-xl border border-dashed border-black/[0.1] px-4 py-6 text-center text-xs text-muted-foreground dark:border-white/[0.1]">
+              {query ? "未找到匹配的可添加连接器，可点击右上角「手动添加」自定义接入" : "当前目录内服务均已添加"}
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Uninstalled existing tenant definitions (if any) */}
+              {uninstalledDefinitions.length > 0 && (
+                <div className="space-y-2.5">
+                  <ExtensionSectionHeader title="已定义待安装" count={uninstalledDefinitions.length} />
+                  <ExtensionGrid>
+                    {uninstalledDefinitions.map((def) => {
+                      const brandKey = resolveConnectorBrandKey(def.slug, def.display_name, def.transport);
+                      return (
+                        <div
+                          key={def.definition_id}
+                          className="flex min-h-[84px] items-center gap-3 rounded-xl border border-black/[0.07] bg-card p-3.5 transition-colors hover:border-black/[0.14] dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:border-white/[0.16]"
+                        >
+                          <BrandIconTile brandKey={brandKey} label={def.display_name} />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate text-[13.5px] font-semibold text-foreground">
+                                {def.display_name}
+                              </span>
+                              <SourceBadge>{scopeLabel(def.scope)}</SourceBadge>
+                            </div>
+                            <p className="line-clamp-2 text-[11.5px] leading-[1.45] text-muted-foreground">
+                              {def.description || "已注册的连接器定义，点击安装到当前作用域"}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void openInstallDefinition(def)}
+                            className="h-7 shrink-0 rounded-lg border border-black/[0.12] bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted dark:border-white/[0.14] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
+                          >
+                            安装
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </ExtensionGrid>
+                </div>
+              )}
+
+              {/* Grouped Real Protocol Templates */}
+              {visibleCategories.map((cat) => {
+                const isExpanded = expandedCats.has(cat.id);
+                const list = isExpanded ? cat.templates : cat.templates.slice(0, CATEGORY_PREVIEW_LIMIT);
+                const hasMore = cat.templates.length > CATEGORY_PREVIEW_LIMIT;
+                return (
+                  <div key={cat.id} className="space-y-2.5">
+                    <ExtensionSectionHeader
+                      title={cat.label}
+                      count={activeCategory === "all" ? cat.templates.length : undefined}
+                      actionLabel={hasMore ? (isExpanded ? "收起" : `全部 ${cat.templates.length}`) : undefined}
+                      onAction={
+                        hasMore
+                          ? () =>
+                              setExpandedCats((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(cat.id)) next.delete(cat.id);
+                                else next.add(cat.id);
+                                return next;
+                              })
+                          : undefined
+                      }
+                    />
+                    <ExtensionGrid>
+                      {list.map((tpl) => (
+                        <div
+                          key={tpl.template_id}
+                          data-testid={`connector-template-${tpl.slug}`}
+                          className="flex min-h-[84px] items-center gap-3 rounded-xl border border-black/[0.07] bg-card p-3.5 transition-colors hover:border-black/[0.14] dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:border-white/[0.16]"
+                        >
+                          <BrandIconTile brandKey={tpl.brand_key} label={tpl.display_name} />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate text-[13.5px] font-semibold text-foreground">
+                                {tpl.display_name}
+                              </span>
+                              <SourceBadge>{tpl.source_badge}</SourceBadge>
+                            </div>
+                            <p className="line-clamp-2 text-[11.5px] leading-[1.45] text-muted-foreground">
+                              {tpl.description}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void openConnectTemplate(tpl)}
+                            className="h-7 shrink-0 rounded-lg border border-black/[0.12] bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted dark:border-white/[0.14] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
+                          >
+                            连接
+                          </button>
+                        </div>
+                      ))}
+                    </ExtensionGrid>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

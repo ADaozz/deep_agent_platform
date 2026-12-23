@@ -4,6 +4,8 @@ export interface LibraryFile {
   file_id: string;
   workspace_id: string;
   project_id?: string | null;
+  owner_principal_id?: string;
+  participated?: boolean;
   filename: string;
   content_type: string;
   size_bytes: number;
@@ -40,8 +42,18 @@ export async function uploadLibraryFile(session: AuthSession, file: File, signal
   return apiClient(session).post("/files/uploads", form, signal);
 }
 
-export function fetchLibraryFiles(session: AuthSession, query = "", limit = 500): Promise<LibraryFile[]> {
-  return apiClient(session).get("/files", { workspace_id: session.workspaceId, q: query.trim(), limit });
+export function fetchLibraryFiles(
+  session: AuthSession,
+  query = "",
+  limit = 500,
+  conversationId?: string | null,
+): Promise<LibraryFile[]> {
+  return apiClient(session).get("/files", {
+    workspace_id: session.workspaceId,
+    q: query.trim(),
+    conversation_id: conversationId ?? undefined,
+    limit,
+  });
 }
 
 export function deleteLibraryFile(session: AuthSession, fileId: string): Promise<void> {

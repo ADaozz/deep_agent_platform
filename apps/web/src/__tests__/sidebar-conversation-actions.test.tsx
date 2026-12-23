@@ -57,6 +57,7 @@ describe("SidebarConversationItem", () => {
     const onMoveToProject = vi.fn();
     const onArchive = vi.fn();
     const onDelete = vi.fn();
+    const onViewDocuments = vi.fn();
 
     render(
       <SidebarConversationItem
@@ -71,6 +72,7 @@ describe("SidebarConversationItem", () => {
         onMoveToProject={onMoveToProject}
         onArchive={onArchive}
         onDelete={onDelete}
+        onViewDocuments={onViewDocuments}
       />,
     );
 
@@ -81,9 +83,17 @@ describe("SidebarConversationItem", () => {
     expect(menu).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /取消置顶/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /重命名/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /看这个会话的文档/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /移至项目/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /归档/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /删除/ })).toBeInTheDocument();
+
+    // Click 看这个会话的文档
+    fireEvent.click(screen.getByRole("menuitem", { name: /看这个会话的文档/ }));
+    expect(onViewDocuments).toHaveBeenCalledWith("conv_demo_1");
+
+    // Re-open menu for remaining actions
+    fireEvent.click(moreBtn);
 
     // Open project submenu and move to proj_b
     fireEvent.click(screen.getByRole("menuitem", { name: /移至项目/ }));

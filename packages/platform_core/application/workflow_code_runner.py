@@ -1,16 +1,20 @@
 """Sandboxed deterministic Python execution for workflow `code` nodes.
 
 Clean Architecture invariant: ZERO imports from SQLAlchemy, FastAPI, or external adapters.
-Runs validated user Python code in an isolated subprocess (`python -I`) with a strict
-import/builtin whitelist, hard timeout, and JSON-only I/O boundary.
+Runs validated user Python code inside a mandatory Bubblewrap (`bwrap`) OS sandbox
+(`--unshare-all`, read-only system runtime, zero network, zero host workspace access)
+with `python -I`, strict import/builtin whitelist, CPU/memory/FD rlimits, hard timeout,
+and JSON-only I/O boundary. Fails closed if `bwrap` is unavailable.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from packages.platform_core.domain.workflows import UnsafeCodeError, validate_safe_python_code
@@ -23,6 +27,8 @@ import sys
 try:
     import resource
     resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
 except Exception:
     pass
 
@@ -105,6 +111,36 @@ sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _CODE_LOGS}, 
 """
 
 
+def _build_bwrap_python_command() -> list[str]:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise RuntimeError("Bubblewrap (bwrap) is required for isolated workflow code execution")
+
+    # Resolve symlink so virtualenv python points to system /usr/bin/python3.x available inside ro-bind /usr.
+    resolved_py = Path(sys.executable).resolve()
+    py_path = str(resolved_py) if resolved_py.is_relative_to(Path("/usr")) else "/usr/bin/python3"
+
+    cmd: list[str] = [
+        bwrap,
+        "--die-with-parent",
+        "--unshare-all",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/lib", "/lib",
+        "--tmpfs", "/tmp",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--chdir", "/tmp",
+        "--clearenv",
+        "--setenv", "PYTHONIOENCODING", "utf-8",
+        "--setenv", "LANG", "C.UTF-8",
+    ]
+    if Path("/lib64").exists():
+        cmd.extend(["--ro-bind", "/lib64", "/lib64"])
+    cmd.extend(["--", py_path, "-I", "-c", _CHILD_HARNESS])
+    return cmd
+
+
 def execute_safe_python_code(
     code: str,
     *,
@@ -113,7 +149,7 @@ def execute_safe_python_code(
     state: Mapping[str, Any],
     timeout_seconds: int = 5,
 ) -> tuple[str, dict[str, Any]]:
-    """Validate and execute a deterministic workflow `code` node safely in an isolated subprocess."""
+    """Validate and execute a deterministic workflow `code` node safely inside Bubblewrap (`bwrap`)."""
     validate_safe_python_code(code)
 
     payload = json.dumps(
@@ -126,14 +162,15 @@ def execute_safe_python_code(
         ensure_ascii=False,
         default=str,
     )
+    cmd = _build_bwrap_python_command()
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", _CHILD_HARNESS],
+            cmd,
             input=payload,
             capture_output=True,
             text=True,
             timeout=max(1, min(int(timeout_seconds), 15)),
-            env={"PYTHONIOENCODING": "utf-8", "LANG": "C.UTF-8"},
+            env={},
             check=False,
         )
     except subprocess.TimeoutExpired as exc:

@@ -235,6 +235,25 @@ class PostgresSkillRepository(PostgresRepository):
         """, sid=skill_id)
         return [_to_version(r) for r in rows]
 
+    def list_active_version_meta(self, ctx: TenantContext) -> dict[tuple[str, str], dict[str, Any]]:
+        rows = self._db.rows(ctx, """
+            SELECT v.skill_id, v.version_sha256, v.source_type, v.source_ref, v.size_bytes, v.file_list
+            FROM capability.skill_versions v
+            JOIN capability.skills s
+              ON s.skill_id = v.skill_id AND s.active_version = v.version_sha256
+            WHERE s.deleted_at IS NULL
+        """)
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            files = r.get("file_list") or ()
+            out[(str(r["skill_id"]), str(r["version_sha256"]))] = {
+                "source_type": str(r["source_type"] or "upload"),
+                "source_ref": str(r["source_ref"]) if r.get("source_ref") else None,
+                "size_bytes": int(r.get("size_bytes") or 0),
+                "file_count": len(files) if isinstance(files, (list, tuple)) else 0,
+            }
+        return out
+
     def update_skill(
         self,
         ctx: TenantContext,

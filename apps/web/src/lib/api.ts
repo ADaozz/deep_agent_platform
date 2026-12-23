@@ -1,5 +1,5 @@
 /** Public API for the workspace. */
-export { type AuthSession, type TenantSpace, TENANT_ACCESS_REVOKED_EVENT } from "./api/transport";
+export { AUTH_EXPIRED_EVENT, type AuthSession, type TenantSpace, TENANT_ACCESS_REVOKED_EVENT } from "./api/transport";
 export * from "./api/events";
 export * from "./api/projects";
 export * from "./api/governance";

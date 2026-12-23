@@ -14,6 +14,7 @@ from apps.api.composition import PlatformContainer, build_container
 from apps.api.routers import (
     accounts,
     attention,
+    auth,
     connectors,
     conversations,
     credentials,
@@ -67,8 +68,8 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Tenant-Id", "Last-Event-ID", "X-Requested-With"],
         )
 
     def error_response(status: int):
@@ -83,7 +84,7 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
         app.add_exception_handler(error, error_response(code))
 
     for tag, modules in (
-        ("v1", (accounts, tenants, governance, projects, credentials, resource_links)),
+        ("v1", (accounts, auth, tenants, governance, projects, credentials, resource_links)),
         ("capabilities", (model_configs, skills, connectors)),
     ):
         for module in modules:

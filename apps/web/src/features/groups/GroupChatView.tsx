@@ -2,8 +2,10 @@
 
 import { ArrowLeft, ArrowUp, AtSign, Bot, ChevronRight, Loader2, Paperclip, Plus, Square, Users, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChatSelectionToolbar, QuoteCommentModal, type SelectionQuoteContext } from "@/components/chat/ChatSelectionActions";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import type { CitationRef } from "@/components/citation/types";
+import { useOptionalModalHost } from "@/components/modal/ModalHost";
 import { ScrollToBottomButton } from "@/components/ui/scroll-to-bottom-button";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { buildParticipantToneMap, getAgentAvatarTone } from "@/features/groups/agentAvatar";
@@ -30,6 +32,8 @@ function formatTaskError(raw: string): string {
 interface GroupChatProps {
   session: AuthSession;
   groupId: string;
+  pendingAttachment?: LibraryFile | null;
+  onConsumePendingAttachment?: () => void;
   onOpenDrawer: () => void;
   onBackToGroups?: () => void;
   onOpenModelSettings?: () => void;
@@ -46,6 +50,8 @@ export function GroupChatView(props: GroupChatProps) {
 function GroupChatSession({
   session,
   groupId,
+  pendingAttachment,
+  onConsumePendingAttachment,
   onOpenDrawer,
   onBackToGroups,
   onOpenModelSettings,
@@ -53,6 +59,7 @@ function GroupChatSession({
   onOpenManagedSession,
   onSelectCitation,
 }: GroupChatProps) {
+  const modal = useOptionalModalHost();
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -67,6 +74,15 @@ function GroupChatSession({
   const [replyTo, setReplyTo] = useState<GroupMessageItem | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<LibraryFile[]>([]);
   const [uploading, setUploading] = useState(false);
+
+  useEffect(() => {
+    if (!pendingAttachment) return;
+    setAttachedFiles((prev) =>
+      prev.some((f) => f.file_id === pendingAttachment.file_id) ? prev : [...prev, pendingAttachment],
+    );
+    onConsumePendingAttachment?.();
+    inputRef.current?.focus();
+  }, [pendingAttachment, onConsumePendingAttachment]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -168,10 +184,8 @@ function GroupChatSession({
   const agents = detail?.agents ?? [];
   const agentToneMap = useMemo(() => buildParticipantToneMap(agents, members), [agents, members]);
 
-  const mentionCandidates = useMemo(() => {
-    if (mentionQuery === null) return [];
-    const q = mentionQuery.trim().toLowerCase();
-    const list: Array<{ id: string; name: string; subtitle: string; kind: "agent" | "user" }> = [
+  const allMentionCandidates = useMemo(
+    () => [
       ...agents
         .filter((a) => a.enabled)
         .map((a) => ({
@@ -188,10 +202,16 @@ function GroupChatSession({
           subtitle: m.email || "成员",
           kind: "user" as const,
         })),
-    ];
-    if (!q) return list;
-    return list.filter((item) => item.name.toLowerCase().includes(q));
-  }, [agents, members, mentionQuery, session.principalId]);
+    ],
+    [agents, members, session.principalId],
+  );
+
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.trim().toLowerCase();
+    if (!q) return allMentionCandidates;
+    return allMentionCandidates.filter((item) => item.name.toLowerCase().includes(q));
+  }, [allMentionCandidates, mentionQuery]);
 
   const handleInputChange = (val: string) => {
     setInput(val);
@@ -269,6 +289,46 @@ function GroupChatSession({
     setComposerFocused(true);
     inputRef.current?.focus();
   }, []);
+
+  const handleOpenQuoteComment = useCallback(
+    (ctx: SelectionQuoteContext) => {
+      if (!modal || group?.archived) return;
+      void modal.open(QuoteCommentModal, {
+        quoteText: ctx.text,
+        mentionCandidates: allMentionCandidates,
+        currentUserPrincipalId: session.principalId,
+        agentToneMap,
+        onSend: async (formatted: string) => {
+          setError(null);
+          setErrorIsModelMissing(false);
+          const res = await groupsApi(session).postMessage(groupId, {
+            content: formatted,
+            reply_to_node_id: ctx.nodeId ?? null,
+            attachment_ids: [],
+            trigger_agents: true,
+          });
+          const failedTask = res.tasks?.find((t) => t.status === "FAILED" && t.error_message);
+          if (failedTask?.error_message) {
+            setErrorIsModelMissing(/model is not configured/i.test(failedTask.error_message));
+            setError(formatTaskError(failedTask.error_message));
+          }
+          await Promise.all([refetchMessages(), refetchTasks()]);
+          scrollToLatest("smooth");
+        },
+      });
+    },
+    [
+      modal,
+      group?.archived,
+      allMentionCandidates,
+      session,
+      agentToneMap,
+      groupId,
+      refetchMessages,
+      refetchTasks,
+      scrollToLatest,
+    ],
+  );
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -490,7 +550,7 @@ function GroupChatSession({
       <div
         ref={scrollContainerRef}
         onScroll={handleTimelineScroll}
-        className="size-full overflow-x-hidden overflow-y-auto px-3 pt-[128px] pb-12 sm:px-6"
+        className="dap-chat-selectable size-full overflow-x-hidden overflow-y-auto px-3 pt-[128px] pb-12 sm:px-6"
         aria-label="群组消息"
       >
         <GroupTimeline
@@ -503,6 +563,11 @@ function GroupChatSession({
           handleJumpToMessage={handleJumpToMessage} setError={setError} onOpenDrawer={onOpenDrawer}
         />
       </div>
+      <ChatSelectionToolbar
+        containerRef={scrollContainerRef}
+        onComment={handleOpenQuoteComment}
+        disabled={Boolean(group?.archived)}
+      />
       </div>
 
       <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6">

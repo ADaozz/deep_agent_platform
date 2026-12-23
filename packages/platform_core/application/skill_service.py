@@ -218,13 +218,13 @@ class SkillService:
         results: list[dict[str, Any]] = []
         if scope is None and project_id is None:
             for pin in self._builtin_skills:
-                desc = ""
+                parsed_meta: dict[str, Any] = {}
                 skill_md = pin.source_dir / "SKILL.md"
                 if skill_md.is_file():
                     try:
-                        desc = parse_agentskills_markdown(skill_md.read_text(encoding="utf-8"))["description"]
+                        parsed_meta = parse_agentskills_markdown(skill_md.read_text(encoding="utf-8"))
                     except ValueError:
-                        desc = "内置技能"
+                        parsed_meta = {}
                 results.append(
                     {
                         "skill_id": f"builtin:{pin.skill_id}",
@@ -232,18 +232,29 @@ class SkillService:
                         "project_id": None,
                         "slug": pin.skill_id,
                         "name": pin.skill_id,
-                        "description": desc,
+                        "description": parsed_meta.get("description") or "内置技能",
+                        "license": parsed_meta.get("license"),
+                        "compatibility": parsed_meta.get("compatibility"),
+                        "allowed_tools": list(parsed_meta.get("allowed_tools") or ()),
+                        "metadata": dict(parsed_meta.get("metadata") or {}),
                         "active_version": pin.version,
                         "enabled": True,
-                        "allowed_tools": [],
-                        "metadata": {},
+                        "source_type": "builtin",
+                        "source_ref": None,
+                        "file_count": None,
+                        "size_bytes": None,
                     }
                 )
-        for s in self._repo.list_skills(ctx):
+        skills = self._repo.list_skills(ctx)
+        meta_map: dict[tuple[str, str], dict[str, Any]] = {}
+        if skills and hasattr(self._repo, "list_active_version_meta"):
+            meta_map = self._repo.list_active_version_meta(ctx)
+        for s in skills:
             if scope is not None and s.scope is not scope:
                 continue
             if project_id is not None and s.project_id != project_id:
                 continue
+            ver_meta = meta_map.get((s.skill_id, s.active_version), {})
             results.append(
                 {
                     "skill_id": s.skill_id,
@@ -258,6 +269,10 @@ class SkillService:
                     "metadata": dict(s.metadata),
                     "active_version": s.active_version,
                     "enabled": s.enabled,
+                    "source_type": ver_meta.get("source_type"),
+                    "source_ref": ver_meta.get("source_ref"),
+                    "file_count": ver_meta.get("file_count"),
+                    "size_bytes": ver_meta.get("size_bytes"),
                     "created_at": s.created_at.isoformat(),
                     "updated_at": s.updated_at.isoformat(),
                 }

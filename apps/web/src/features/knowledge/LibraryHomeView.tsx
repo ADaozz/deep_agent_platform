@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpDown, FolderOpen, Upload, X } from "lucide-react";
+import { ArrowUpDown, FolderOpen, MessageSquare, Upload, X } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -19,19 +19,19 @@ import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
   type IndexedDocument,
-  type KnowledgeSpace,
   type LibraryFile,
   type ProjectItem,
+  fetchLibraryFiles,
   knowledgeApi,
   uploadLibraryFile,
 } from "@/lib/api";
 import { getListViewMemory, setListViewMemory } from "@/lib/navigation";
 import { FilePreviewModal } from "./FilePreviewModal";
-import { KnowledgePanel } from "./KnowledgePanel";
 import { LibraryFileRow } from "./LibraryFileRow";
 import { type LibraryFileCategory, classifyLibraryFile } from "./fileTypeMeta";
 
 type LibraryTypeFilter = "all" | LibraryFileCategory;
+type LibraryScopeFilter = "all" | "participated" | "uploaded";
 type LibrarySort = "newest" | "oldest" | "name_asc" | "size_desc";
 
 export interface LibraryHomeViewProps {
@@ -41,11 +41,14 @@ export interface LibraryHomeViewProps {
   isError?: boolean;
   error?: unknown;
   projects?: ProjectItem[];
+  conversationFilter?: { conversationId: string; title?: string } | null;
+  onClearConversationFilter?: () => void;
   deleting: boolean;
   deleteFailed: boolean;
   onRefresh: () => Promise<unknown> | void;
   onDelete: (file: LibraryFile) => Promise<void> | void;
-  onAskInChat: (space: KnowledgeSpace | null) => void;
+  onAddToConversation?: (file: LibraryFile) => void;
+  onAddToGroup?: (file: LibraryFile) => void;
 }
 
 /**
@@ -60,11 +63,14 @@ export function LibraryHomeView({
   isError = false,
   error,
   projects = [],
+  conversationFilter = null,
+  onClearConversationFilter,
   deleting,
   deleteFailed,
   onRefresh,
   onDelete,
-  onAskInChat,
+  onAddToConversation,
+  onAddToGroup,
 }: LibraryHomeViewProps) {
   const memoryKey = session
     ? `library:${session.tenantId}:${session.principalId}:${session.workspaceId}`
@@ -75,7 +81,11 @@ export function LibraryHomeView({
   const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>(
     (initialMemory.filter as LibraryTypeFilter) || "all",
   );
-  const [sourceFilter, setSourceFilter] = useState<string>(initialMemory.secondaryFilter ?? "all");
+  const [sourceFilter, setSourceFilter] = useState<LibraryScopeFilter>(
+    initialMemory.secondaryFilter === "participated" || initialMemory.secondaryFilter === "uploaded"
+      ? initialMemory.secondaryFilter
+      : "all",
+  );
   const [sortBy, setSortBy] = useState<LibrarySort>(
     initialMemory.sort === "oldest" ||
       initialMemory.sort === "name_asc" ||
@@ -91,7 +101,31 @@ export function LibraryHomeView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const restoredScrollRef = useRef(false);
 
-  const fileVersion = useMemo(() => files.map((f) => f.file_id).join(":"), [files]);
+  const {
+    data: conversationFiles,
+    isLoading: convFilesLoading,
+    isError: convFilesIsError,
+    error: convFilesError,
+    refetch: refetchConvFiles,
+  } = useQuery<LibraryFile[]>({
+    queryKey: [
+      "library-conversation-files",
+      session?.tenantId,
+      session?.principalId,
+      session?.workspaceId,
+      conversationFilter?.conversationId ?? "",
+    ],
+    enabled: Boolean(session && conversationFilter?.conversationId),
+    queryFn: () => fetchLibraryFiles(session!, "", 500, conversationFilter!.conversationId),
+    staleTime: 10_000,
+  });
+
+  const activeFiles = conversationFilter ? (conversationFiles ?? []) : files;
+  const effectiveLoading = conversationFilter ? convFilesLoading : isLoading;
+  const effectiveError = conversationFilter ? convFilesIsError : isError;
+  const effectiveErrorObj = conversationFilter ? convFilesError : error;
+
+  const fileVersion = useMemo(() => activeFiles.map((f) => f.file_id).join(":"), [activeFiles]);
 
   // Fetch base index status to surface real parse/indexing status on file rows
   const { data: baseDocs = [] } = useQuery<IndexedDocument[]>({
@@ -135,13 +169,15 @@ export function LibraryHomeView({
 
   const filteredFiles = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = files.filter((file) => {
+    const list = activeFiles.filter((file) => {
       if (typeFilter !== "all" && classifyLibraryFile(file) !== typeFilter) return false;
-      if (sourceFilter.startsWith("project:")) {
-        const pid = sourceFilter.slice("project:".length);
-        if (file.project_id !== pid) return false;
-      } else if (sourceFilter !== "all") {
-        if ((file.source || "upload").toLowerCase() !== sourceFilter) return false;
+      if (sourceFilter === "participated") {
+        if (!file.participated) return false;
+      } else if (sourceFilter === "uploaded") {
+        const isMyUpload = file.owner_principal_id
+          ? file.owner_principal_id === session?.principalId
+          : (file.source || "upload").toLowerCase() === "upload";
+        if (!isMyUpload) return false;
       }
       if (!q) return true;
       return file.filename.toLowerCase().includes(q);
@@ -159,16 +195,18 @@ export function LibraryHomeView({
       }
       return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
     });
-  }, [files, query, typeFilter, sourceFilter, sortBy]);
+  }, [activeFiles, query, typeFilter, sourceFilter, sortBy, session?.principalId]);
 
-  const prevFilterSigRef = useRef(`${query}|${typeFilter}|${sourceFilter}|${sortBy}|${pageSize}`);
+  const prevFilterSigRef = useRef(
+    `${query}|${typeFilter}|${sourceFilter}|${sortBy}|${pageSize}|${conversationFilter?.conversationId ?? ""}`,
+  );
   useEffect(() => {
-    const sig = `${query}|${typeFilter}|${sourceFilter}|${sortBy}|${pageSize}`;
+    const sig = `${query}|${typeFilter}|${sourceFilter}|${sortBy}|${pageSize}|${conversationFilter?.conversationId ?? ""}`;
     if (prevFilterSigRef.current !== sig) {
       prevFilterSigRef.current = sig;
       setPage(1);
     }
-  }, [query, typeFilter, sourceFilter, sortBy, pageSize]);
+  }, [query, typeFilter, sourceFilter, sortBy, pageSize, conversationFilter?.conversationId]);
 
   const totalPages = Math.max(1, Math.ceil(filteredFiles.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -177,19 +215,14 @@ export function LibraryHomeView({
     [filteredFiles, safePage, pageSize],
   );
 
-  // Only list projects that the user actually has access to and that have files (or available projects)
-  const sourceOptions = useMemo(() => {
-    const opts = [
-      { value: "all", label: "全部来源" },
-      { value: "upload", label: "手动上传" },
-      { value: "artifact", label: "任务产物" },
-      { value: "knowledge", label: "知识库" },
-    ];
-    for (const p of projects) {
-      opts.push({ value: `project:${p.project_id}`, label: `项目 · ${p.name}` });
-    }
-    return opts;
-  }, [projects]);
+  const sourceOptions = useMemo(
+    () => [
+      { value: "all", label: "全部" },
+      { value: "participated", label: "我参与的" },
+      { value: "uploaded", label: "我上传的" },
+    ],
+    [],
+  );
 
   const handleUploadChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files?.length || !session) return;
@@ -213,7 +246,7 @@ export function LibraryHomeView({
         <div className="mx-auto flex w-full max-w-[900px] flex-col">
           <CollectionPageHeader
             title="资料"
-            description="集中管理已上传文件与任务产物，支持多格式在线预览与知识库检索"
+            description="集中管理已上传文件，支持多格式在线预览与知识库检索"
             action={
               <label
                 data-testid="library-upload-btn"
@@ -263,7 +296,7 @@ export function LibraryHomeView({
                     variant="pill"
                     ariaLabel="按来源或项目筛选资料"
                     value={sourceFilter}
-                    onChange={setSourceFilter}
+                    onChange={(v) => setSourceFilter(v as LibraryScopeFilter)}
                     options={sourceOptions}
                     className="w-full"
                   />
@@ -289,15 +322,28 @@ export function LibraryHomeView({
             }
           />
 
-          {session && (
-            <KnowledgePanel
-              key={[session.tenantId, session.principalId].join(":")}
-              version={fileVersion}
-              session={session}
-              refresh={() => void onRefresh()}
-              className="mt-3 mb-0 rounded-none border-0 border-t border-border/50 bg-transparent px-0 pt-3 pb-0"
-              onAskInChat={onAskInChat}
-            />
+          {conversationFilter && (
+            <div
+              data-testid="library-conversation-filter-bar"
+              className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/70 px-3 py-2 text-xs text-foreground"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">
+                  会话文档：{conversationFilter.title || conversationFilter.conversationId}
+                </span>
+              </div>
+              {onClearConversationFilter && (
+                <button
+                  type="button"
+                  onClick={onClearConversationFilter}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <X className="size-3" />
+                  <span>查看全部</span>
+                </button>
+              )}
+            </div>
           )}
 
           {(uploadFailures > 0 || deleteFailed) && (
@@ -338,26 +384,33 @@ export function LibraryHomeView({
           });
         }}
       >
-        {isLoading ? (
+        {effectiveLoading ? (
           <CollectionLoadingState label="正在加载资料…" />
-        ) : isError ? (
+        ) : effectiveError ? (
           <CollectionErrorState
             title="无法加载资料列表"
-            detail={error instanceof Error ? error.message : "请检查网络连接后重试"}
-            onRetry={() => void onRefresh()}
+            detail={effectiveErrorObj instanceof Error ? effectiveErrorObj.message : "请检查网络连接后重试"}
+            onRetry={() => {
+              if (conversationFilter) void refetchConvFiles();
+              else void onRefresh();
+            }}
           />
         ) : filteredFiles.length === 0 ? (
           <CollectionEmptyState
             icon={<FolderOpen className="size-7" />}
             title={
-              query.trim() || typeFilter !== "all" || sourceFilter !== "all"
-                ? "未找到匹配的资料"
-                : "暂无文件"
+              conversationFilter
+                ? "该会话暂无关联文档"
+                : query.trim() || typeFilter !== "all" || sourceFilter !== "all"
+                  ? "未找到匹配的资料"
+                  : "暂无文件"
             }
             description={
-              query.trim() || typeFilter !== "all" || sourceFilter !== "all"
-                ? "换个关键词试试，或清空筛选条件。"
-                : "上传文档、表格、图片或音视频文件，支持在线预览与知识库检索。"
+              conversationFilter
+                ? "此会话中还没有附加过文档。"
+                : query.trim() || typeFilter !== "all" || sourceFilter !== "all"
+                  ? "换个关键词试试，或清空筛选条件。"
+                  : "上传文档、表格、图片或音视频文件，支持在线预览与知识库检索。"
             }
           />
         ) : (
@@ -372,6 +425,8 @@ export function LibraryHomeView({
                 active={previewFile?.file_id === file.file_id}
                 deleting={deleting}
                 onPreviewDocument={(f) => setPreviewFile(f)}
+                onAddToConversation={onAddToConversation}
+                onAddToGroup={onAddToGroup}
                 onDelete={(f) => void onDelete(f)}
               />
             ))}
@@ -379,7 +434,7 @@ export function LibraryHomeView({
         )}
       </CollectionScrollArea>
 
-      {!isLoading && !isError && filteredFiles.length > 0 && (
+      {!effectiveLoading && !effectiveError && filteredFiles.length > 0 && (
         <div className="shrink-0 px-4 pt-3 pb-4 sm:px-8 sm:pb-6">
           <div className="mx-auto w-full max-w-[900px]">
             <ListPagination

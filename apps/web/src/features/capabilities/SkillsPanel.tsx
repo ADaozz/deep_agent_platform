@@ -1,21 +1,26 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { Boxes, ChevronDown, FileArchive, GitBranch, Loader2, ShieldCheck, Trash2, Upload } from "lucide-react";
-import React, { useRef, useState } from "react";
+import { Boxes, FileArchive, FileCode2, GitBranch, Search } from "lucide-react";
+import React, { useMemo, useState } from "react";
 
-import { SelectMenu } from "@/components/ui/select-menu";
-import { type AuthSession, skillsApi } from "@/lib/api";
-
-const SAMPLE_SKILL_MD = `---
-name: release-notes
-description: 按规范整理发布说明并检查遗漏项
----
-
-# 执行步骤
-1. 核对变更条目。
-2. 按影响范围分组输出简明结论。
-`;
+import { useModalHost } from "@/components/modal/ModalHost";
+import { Switch } from "@/components/ui/switch";
+import {
+  ExtensionFeedbackBanner,
+  ExtensionGrid,
+  ExtensionSectionHeader,
+  ExtensionSkeletonGrid,
+  ExtensionToolbar,
+  SkillMonogramTile,
+  SourceBadge,
+  StatusDotLine,
+  scopeLabel,
+  skillSourceLabel,
+} from "@/features/capabilities/ExtensionChrome";
+import { AddSkillModal, type AddSkillMode, SkillDetailModal } from "@/features/capabilities/SkillModals";
+import { type AuthSession, type SkillItem, skillsApi } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 export interface PanelScopeContext {
   scopeType: "organization" | "personal" | "project";
@@ -23,32 +28,68 @@ export interface PanelScopeContext {
   canManage?: boolean;
 }
 
+const IMPORT_METHODS: Array<{
+  mode: AddSkillMode;
+  title: string;
+  description: string;
+  action: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    mode: "zip",
+    title: "导入 ZIP 技能包",
+    description: "上传符合 Agent Skills 规范的压缩包，自动验证并只读挂载",
+    action: "导入",
+    icon: FileArchive,
+  },
+  {
+    mode: "git",
+    title: "从 Git 仓库导入",
+    description: "绑定仓库地址与固定 Commit 或 Tag，支持指定子目录导入",
+    action: "导入",
+    icon: GitBranch,
+  },
+  {
+    mode: "upload",
+    title: "编写技能规范",
+    description: "在线编写 SKILL.md 前置元数据与执行步骤，即时发布版本",
+    action: "创建",
+    icon: FileCode2,
+  },
+];
+
+function matchSkill(query: string, skill: SkillItem): boolean {
+  if (!query) return true;
+  const hay = [skill.name, skill.slug, skill.description, skill.source_type, skill.source_ref]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(query);
+}
+
 export function SkillsPanel({
   session,
   scopeContext,
+  headerTabs,
 }: {
   session: AuthSession | null;
   scopeContext?: PanelScopeContext;
+  headerTabs?: React.ReactNode;
 }) {
-  const [mode, setMode] = useState<"none" | "zip" | "upload" | "git">("none");
-  const [scope, setScope] = useState<"personal" | "project" | "organization">(
-    scopeContext?.scopeType ?? "personal",
-  );
-  const [skillMd, setSkillMd] = useState(SAMPLE_SKILL_MD);
-  const [repoUrl, setRepoUrl] = useState("");
-  const [gitRef, setGitRef] = useState("");
-  const [subpath, setSubpath] = useState("");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const zipInputRef = useRef<HTMLInputElement>(null);
+  const modal = useModalHost();
+  const [search, setSearch] = useState("");
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "success" | "error" | "neutral"; message: string } | null>(null);
 
-  const effectiveScope: "personal" | "project" | "organization" = scopeContext?.scopeType ?? scope;
   const effectiveProjectId = scopeContext?.scopeType === "project" ? (scopeContext.projectId ?? null) : null;
   const canManage = scopeContext?.canManage ?? true;
 
-  const { data: rawSkills = [], isLoading, refetch } = useQuery({
+  const {
+    data: rawSkills = [],
+    isLoading,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ["skills", session?.tenantId, scopeContext?.scopeType ?? "all", effectiveProjectId ?? "none"],
     queryFn: () =>
       skillsApi(session!).list(
@@ -59,338 +100,242 @@ export function SkillsPanel({
     enabled: !!session,
   });
 
-  const skills = scopeContext
-    ? rawSkills.filter((s) => {
-        if (scopeContext.scopeType === "project") {
-          return s.scope === "project" && s.project_id === effectiveProjectId;
-        }
-        return s.scope === scopeContext.scopeType;
-      })
-    : rawSkills;
+  const skills = useMemo(() => {
+    const scoped = scopeContext
+      ? rawSkills.filter((s) => {
+          if (scopeContext.scopeType === "project") {
+            return s.scope === "project" && s.project_id === effectiveProjectId;
+          }
+          return s.scope === scopeContext.scopeType;
+        })
+      : rawSkills;
 
-  if (!session) return <div className="py-6 text-center text-xs text-muted-foreground">请先登录</div>;
+    return [...scoped].sort((a, b) => {
+      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      const scopeRank = (s: string) => (s === "builtin" ? 0 : s === "organization" ? 1 : s === "project" ? 2 : 3);
+      const sd = scopeRank(a.scope) - scopeRank(b.scope);
+      if (sd !== 0) return sd;
+      return a.name.localeCompare(b.name, "zh-CN");
+    });
+  }, [rawSkills, scopeContext, effectiveProjectId]);
 
-  const autoSandboxVerify = async (skillId: string, label: string) => {
-    try {
-      const check = await skillsApi(session).test(skillId);
-      setFeedback(check.ok ? `${label}已就绪` : `${label}已导入，但沙箱校验未通过`);
-    } catch {
-      setFeedback(`${label}已导入`);
+  const query = search.trim().toLowerCase();
+  const filteredSkills = useMemo(() => skills.filter((s) => matchSkill(query, s)), [skills, query]);
+  const filteredImportMethods = useMemo(
+    () =>
+      query
+        ? IMPORT_METHODS.filter((m) => `${m.title} ${m.description} ${m.mode}`.toLowerCase().includes(query))
+        : IMPORT_METHODS,
+    [query],
+  );
+
+  const openAddSkill = async (initialMode: AddSkillMode = "zip") => {
+    if (!session) return;
+    const res = await modal.open(AddSkillModal, { session, scopeContext, initialMode });
+    if (res?.changed) {
+      await refetch();
+      setFeedback({ tone: res.tone, message: res.feedback });
     }
   };
 
-  const handleUploadMd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
+  const openSkillDetail = async (skill: SkillItem) => {
+    if (!session) return;
+    await modal.open(SkillDetailModal, {
+      session,
+      skill,
+      canManage,
+      onChanged: async () => {
+        await refetch();
+      },
+    });
+  };
+
+  const handleToggle = async (skill: SkillItem, nextEnabled: boolean) => {
+    if (!session) return;
+    setTogglingId(skill.skill_id);
     setFeedback(null);
     try {
-      const res = await skillsApi(session).upload({
-        scope: effectiveScope,
-        project_id: effectiveProjectId,
-        files: { "SKILL.md": skillMd },
-      });
-      setMode("none");
+      await skillsApi(session).update(skill.skill_id, { enabled: nextEnabled });
       await refetch();
-      await autoSandboxVerify(res.skill.skill_id, `技能「${res.skill.name}」`);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "上传失败");
+      setFeedback({ tone: "error", message: err instanceof Error ? err.message : "状态更新失败" });
     } finally {
-      setBusy(false);
+      setTogglingId(null);
     }
   };
 
-  const handleImportZip = async (file: File | null) => {
-    if (!file) return;
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await skillsApi(session).importZip(file, effectiveScope, effectiveProjectId);
-      setMode("none");
-      await refetch();
-      await autoSandboxVerify(res.skill.skill_id, `技能「${res.skill.name}」`);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "导入失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleImportGit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const res = await skillsApi(session).importGit({
-        scope: effectiveScope,
-        project_id: effectiveProjectId,
-        repo_url: repoUrl.trim(),
-        ref: gitRef.trim(),
-        subpath: subpath.trim(),
-      });
-      setMode("none");
-      setRepoUrl("");
-      setGitRef("");
-      setSubpath("");
-      await refetch();
-      await autoSandboxVerify(res.skill.skill_id, `技能「${res.skill.name}」`);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "导入失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleToggle = async (skillId: string, nextEnabled: boolean) => {
-    setFeedback(null);
-    try {
-      await skillsApi(session).update(skillId, { enabled: nextEnabled });
-      await refetch();
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "更新失败");
-    }
-  };
-
-  const handleTest = async (skillId: string) => {
-    setTestingId(skillId);
-    setFeedback(null);
-    try {
-      const res = await skillsApi(session).test(skillId);
-      setFeedback(res.ok ? "沙箱只读校验通过" : "沙箱校验未通过，请检查技能包内容");
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "沙箱测试失败");
-    } finally {
-      setTestingId(null);
-    }
-  };
-
-  const handleDelete = async (skillId: string) => {
-    setFeedback(null);
-    try {
-      await skillsApi(session).remove(skillId);
-      await refetch();
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "删除失败");
-    }
-  };
+  if (!session) {
+    return <div className="py-10 text-center text-xs text-muted-foreground">请先登录</div>;
+  }
 
   return (
-    <div className="min-w-0 space-y-3" data-testid="skills-panel">
-      {canManage && (
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMode(mode === "zip" ? "none" : "zip")}
-              className="inline-flex items-center gap-1 rounded-lg bg-foreground px-2.5 py-1.5 text-xs font-medium text-background"
-            >
-              <FileArchive className="size-3.5" />
-              导入技能包
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode(mode === "upload" ? "none" : "upload")}
-              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
-            >
-              <Upload className="size-3.5" />
-              编写规范
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode(mode === "git" ? "none" : "git")}
-              className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-muted"
-            >
-              <GitBranch className="size-3.5" />
-              Git
-            </button>
-        </div>
-      )}
+    <div className="@container min-w-0 space-y-5 pb-1" data-testid="skills-panel">
+      <ExtensionToolbar
+        left={headerTabs}
+        searchQuery={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="搜索技能"
+        actionLabel={canManage ? "添加技能" : undefined}
+        onAction={canManage ? () => void openAddSkill("zip") : undefined}
+      />
 
       {feedback && (
-        <div className="rounded-lg border border-border bg-muted/60 px-3 py-1.5 text-xs text-foreground">
-          {feedback}
-        </div>
+        <ExtensionFeedbackBanner
+          tone={feedback.tone}
+          message={feedback.message}
+          onDismiss={() => setFeedback(null)}
+        />
       )}
 
-      {canManage && mode !== "none" && (
-        <div className="space-y-2.5 rounded-xl border border-border bg-muted/20 p-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium">
-              {mode === "zip" ? "导入 ZIP 技能包" : mode === "upload" ? "编写技能说明" : "从 Git 固定版本导入"}
-            </span>
-            {!scopeContext ? (
-              <div className="flex shrink-0 justify-end">
-                <SelectMenu
-                  ariaLabel="技能作用域"
-                  value={scope}
-                  onChange={(v) => setScope(v as "personal" | "organization")}
-                  options={[
-                    { value: "personal", label: "仅本人" },
-                    { value: "organization", label: "组织共享" },
-                  ]}
-                />
-              </div>
+      {error && (
+        <ExtensionFeedbackBanner
+          tone="error"
+          message={error instanceof Error ? error.message : "无法加载技能列表"}
+          onRetry={() => void refetch()}
+        />
+      )}
+
+      {/* Section 1: Installed Skills */}
+      <section className="space-y-2.5" aria-label="已添加的技能">
+        <ExtensionSectionHeader title="已添加" count={filteredSkills.length} />
+
+        {isLoading ? (
+          <ExtensionSkeletonGrid count={3} />
+        ) : filteredSkills.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-black/[0.12] bg-card/50 px-4 py-7 text-center dark:border-white/[0.12] dark:bg-white/[0.02]">
+            {query ? (
+              <>
+                <Search className="size-4 text-muted-foreground/60" />
+                <p className="text-xs text-muted-foreground">未找到匹配的技能</p>
+              </>
             ) : (
-              <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                {scopeContext.scopeType === "organization"
-                  ? "组织作用域"
-                  : scopeContext.scopeType === "project"
-                    ? "项目作用域"
-                    : "个人作用域"}
-              </span>
+              <>
+                <Boxes className="size-4 text-muted-foreground/60" />
+                <p className="text-xs text-muted-foreground">
+                  {canManage ? "当前作用域暂无技能，可通过下方方式导入或创建" : "当前作用域暂无可用技能"}
+                </p>
+              </>
             )}
           </div>
+        ) : (
+          <ExtensionGrid>
+            {filteredSkills.map((skill) => {
+              const isBuiltin = skill.scope === "builtin";
+              const sourceTag = skillSourceLabel(skill.source_type, skill.scope);
+              const badgeText = isBuiltin
+                ? "内置"
+                : !scopeContext && skill.scope !== "personal"
+                  ? scopeLabel(skill.scope)
+                  : sourceTag && sourceTag !== "自定义"
+                    ? sourceTag
+                    : null;
 
-          {mode === "zip" && (
-            <div className="flex items-center gap-2">
-              <input
-                ref={zipInputRef}
-                type="file"
-                accept=".zip"
-                onChange={(e) => void handleImportZip(e.target.files?.[0] ?? null)}
-                className="text-xs file:mr-2 file:rounded-lg file:border file:border-border file:bg-background file:px-2.5 file:py-1 file:text-xs"
-              />
-              {busy && <Loader2 className="size-4 animate-spin text-muted-foreground" />}
-            </div>
-          )}
-
-          {mode === "upload" && (
-            <form onSubmit={handleUploadMd} className="space-y-2">
-              <textarea
-                rows={6}
-                value={skillMd}
-                onChange={(e) => setSkillMd(e.target.value)}
-                className="w-full rounded-lg border border-border bg-background p-2 font-mono text-xs outline-none focus:ring-1 focus:ring-ring"
-              />
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
+              return (
+                <div
+                  key={skill.skill_id}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`skill-card-${skill.slug}`}
+                  onClick={() => void openSkillDetail(skill)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void openSkillDetail(skill);
+                    }
+                  }}
+                  className={cn(
+                    "group flex min-h-[84px] cursor-pointer items-center gap-3 rounded-xl border border-black/[0.07] bg-card p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 dark:border-white/[0.08] dark:bg-white/[0.04]",
+                    "hover:border-black/[0.16] hover:bg-white dark:hover:border-white/[0.18] dark:hover:bg-white/[0.07]",
+                    !skill.enabled && "bg-card/70 dark:bg-white/[0.025]",
+                  )}
                 >
-                  {busy && <Loader2 className="size-3.5 animate-spin" />}
-                  保存
-                </button>
-              </div>
-            </form>
-          )}
+                  <SkillMonogramTile
+                    name={skill.name}
+                    slug={skill.slug}
+                    dimmed={!skill.enabled}
+                  />
 
-          {mode === "git" && (
-            <form onSubmit={handleImportGit} className="space-y-2">
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <input
-                  required
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
-                  placeholder="仓库地址（https://...）"
-                  className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                />
-                <input
-                  required
-                  value={gitRef}
-                  onChange={(e) => setGitRef(e.target.value)}
-                  placeholder="固定 Commit / Tag"
-                  className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                />
-                <input
-                  value={subpath}
-                  onChange={(e) => setSubpath(e.target.value)}
-                  placeholder="子目录（可选）"
-                  className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                />
-              </div>
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50"
-                >
-                  {busy && <Loader2 className="size-3.5 animate-spin" />}
-                  导入
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      )}
-
-      {isLoading ? (
-        <div className="py-6 text-center text-xs text-muted-foreground">加载中...</div>
-      ) : skills.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-          当前作用域暂无技能
-        </div>
-      ) : (
-        <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-          {skills.map((skill) => {
-            const isExpanded = expandedId === skill.skill_id;
-            return (
-              <div key={skill.skill_id} className="rounded-xl border border-border/80 px-3 py-2.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Boxes className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="truncate text-sm font-medium">{skill.name}</span>
-                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {skill.scope === "builtin"
-                          ? "内置"
-                          : skill.scope === "organization"
-                            ? "组织"
-                            : skill.scope === "project"
-                              ? "项目"
-                              : "个人"}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "truncate text-[13.5px] font-semibold leading-snug",
+                          skill.enabled ? "text-foreground" : "text-muted-foreground",
+                        )}
+                      >
+                        {skill.name}
                       </span>
+                      {badgeText && <SourceBadge>{badgeText}</SourceBadge>}
                     </div>
-                    <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{skill.description}</div>
+                    {!skill.enabled && (
+                      <StatusDotLine tone="muted" label="已停用" muted />
+                    )}
+                    <p
+                      className={cn(
+                        "text-[11.5px] leading-[1.45] text-muted-foreground",
+                        skill.enabled ? "line-clamp-2" : "line-clamp-1",
+                      )}
+                    >
+                      {skill.description || "未提供技能说明"}
+                    </p>
                   </div>
-                  {skill.scope !== "builtin" && canManage && (
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggle(skill.skill_id, !skill.enabled)}
-                        className="rounded-lg border border-border px-2 py-1 text-xs hover:bg-muted"
-                      >
-                        {skill.enabled ? "已启用" : "已停用"}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`详情 ${skill.name}`}
-                        onClick={() => setExpandedId(isExpanded ? null : skill.skill_id)}
-                        className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                      >
-                        <ChevronDown className={`size-3.5 transition-transform ${isExpanded ? "rotate-180" : ""}`} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`删除 ${skill.name}`}
-                        onClick={() => void handleDelete(skill.skill_id)}
-                        className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
+
+                  {!isBuiltin && canManage && (
+                    <div
+                      className="shrink-0 pl-1"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <Switch
+                        aria-label={`${skill.enabled ? "停用" : "启用"} ${skill.name}`}
+                        checked={skill.enabled}
+                        disabled={togglingId === skill.skill_id}
+                        onCheckedChange={(checked) => void handleToggle(skill, checked)}
+                      />
                     </div>
                   )}
                 </div>
-                {isExpanded && skill.scope !== "builtin" && (
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
-                    <span className="font-mono">版本：{skill.active_version.slice(0, 18)}</span>
-                    <button
-                      type="button"
-                      disabled={testingId === skill.skill_id}
-                      onClick={() => void handleTest(skill.skill_id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs text-foreground hover:bg-muted disabled:opacity-50"
-                    >
-                      {testingId === skill.skill_id ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : (
-                        <ShieldCheck className="size-3" />
-                      )}
-                      沙箱校验
-                    </button>
-                  </div>
-                )}
+              );
+            })}
+          </ExtensionGrid>
+        )}
+      </section>
+
+      {/* Section 2: Real Skill Addition / Import Entry Points */}
+      {canManage && filteredImportMethods.length > 0 && (
+        <section
+          className="space-y-3 border-t border-black/[0.07] pt-5 dark:border-white/[0.08]"
+          aria-label="添加与导入技能"
+        >
+          <ExtensionSectionHeader title="可以添加" count={filteredImportMethods.length} />
+
+          <ExtensionGrid>
+            {filteredImportMethods.map(({ mode, title, description, action, icon: Icon }) => (
+              <div
+                key={mode}
+                data-testid={`skill-import-card-${mode}`}
+                className="flex min-h-[84px] items-center gap-3 rounded-xl border border-black/[0.07] bg-card p-3.5 transition-colors hover:border-black/[0.14] dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:border-white/[0.16]"
+              >
+                <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] border border-black/[0.06] bg-muted/60 text-foreground/75 dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-foreground/85">
+                  <Icon className="size-4.5" />
+                </div>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="truncate text-[13.5px] font-semibold text-foreground">{title}</div>
+                  <p className="line-clamp-2 text-[11.5px] leading-[1.45] text-muted-foreground">
+                    {description}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void openAddSkill(mode)}
+                  className="h-7 shrink-0 rounded-lg border border-black/[0.12] bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted dark:border-white/[0.14] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]"
+                >
+                  {action}
+                </button>
               </div>
-            );
-          })}
-        </div>
+            ))}
+          </ExtensionGrid>
+        </section>
       )}
     </div>
   );

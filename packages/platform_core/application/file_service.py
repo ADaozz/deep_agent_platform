@@ -138,11 +138,28 @@ class LibraryFileService:
         *,
         workspace_id: str | None = None,
         query: str | None = None,
+        conversation_id: str | None = None,
         limit: int = 100,
     ) -> list[StoredFile]:
         if workspace_id is not None:
             self._tenancy.get_workspace(ctx, workspace_id, write=False)
-        return self._files.list_files(ctx, workspace_id=workspace_id, query=query, limit=limit)
+        return self._files.list_files(
+            ctx,
+            workspace_id=workspace_id,
+            query=query,
+            conversation_id=conversation_id,
+            limit=limit,
+        )
+
+    def list_participated_file_ids(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str | None = None,
+    ) -> set[str]:
+        if workspace_id is not None:
+            self._tenancy.get_workspace(ctx, workspace_id, write=False)
+        return self._files.list_participated_file_ids(ctx, workspace_id=workspace_id)
 
     def list_project_file_ids(self, ctx: TenantContext, project_id: str, *, limit: int = 30) -> list[str]:
         return self._files.list_project_file_ids(ctx, project_id, limit=limit)

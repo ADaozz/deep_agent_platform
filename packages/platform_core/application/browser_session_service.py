@@ -317,7 +317,7 @@ def fetch_chrome_cdp_cookies(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Connect to a local loopback Chrome CDP endpoint and capture ONLY whitelisted domain cookies."""
     base_url = _validate_loopback_cdp_url(cdp_url)
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
         ver_resp = client.get(f"{base_url}/json/version")
         ver_resp.raise_for_status()
         ver_data = ver_resp.json()
@@ -408,10 +408,12 @@ class BrowserSessionService:
         vault_service: CredentialVaultService,
         connector_service: Any = None,
         audits: AuditRepository | None = None,
+        allow_chrome_cdp: bool = False,
     ) -> None:
         self._vault_service = vault_service
         self._connector_service = connector_service
         self._audits = audits
+        self._allow_chrome_cdp = allow_chrome_cdp
 
     def set_connector_service(self, connector_service: Any) -> None:
         self._connector_service = connector_service
@@ -539,6 +541,10 @@ class BrowserSessionService:
         connector_slug: str | None = None,
         base_url: str | None = None,
     ) -> BrowserSessionSummary:
+        if not self._allow_chrome_cdp:
+            raise AuthorizationError(
+                "Server-side Chrome CDP cookie sync is disabled; use client-side session import instead"
+            )
         if not user_confirmed:
             raise AuthorizationError("Explicit user authorization (user_confirmed=true) is required before syncing Chrome cookies")
         domains = normalize_allowed_domains(allowed_domains)

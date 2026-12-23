@@ -1,6 +1,6 @@
 "use client";
 
-import { Boxes, Brain, Cpu, KeyRound, Plug, RotateCcw, Settings, Shield, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Brain, Cpu, KeyRound, RotateCcw, Settings, Shield, SlidersHorizontal, Sparkles } from "lucide-react";
 import React, { useState } from "react";
 
 import type { ModalComponentProps } from "@/components/modal/ModalHost";
@@ -205,37 +205,49 @@ export function SettingsModal({
         </div>
       )}
 
-      {tab === "extensions" && (
-        <div role="tabpanel" className="space-y-3">
-          <div className="inline-flex rounded-lg bg-black/[0.06] p-0.5 text-xs dark:bg-muted">
+      {tab === "extensions" && (() => {
+        const subTabs = (
+          <div className="flex items-center gap-5" role="tablist" aria-label="扩展能力分类">
             <button
               type="button"
-              aria-pressed={extTab === "skills"}
+              role="tab"
+              aria-selected={extTab === "skills"}
               onClick={() => setExtTab("skills")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
-                extTab === "skills" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                "relative -mb-px border-b-2 pt-1 pb-3.5 text-[13px] font-medium transition-colors",
+                extTab === "skills"
+                  ? "border-foreground text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
               )}
             >
-              <Boxes className="size-3.5" />
               技能
             </button>
             <button
               type="button"
-              aria-pressed={extTab === "connectors"}
+              role="tab"
+              aria-selected={extTab === "connectors"}
               onClick={() => setExtTab("connectors")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors",
-                extTab === "connectors" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                "relative -mb-px border-b-2 pt-1 pb-3.5 text-[13px] font-medium transition-colors",
+                extTab === "connectors"
+                  ? "border-foreground text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
               )}
             >
-              <Plug className="size-3.5" />
               连接的服务
             </button>
           </div>
-          {extTab === "skills" ? <SkillsPanel session={session} /> : <ConnectorsPanel session={session} />}
-        </div>
-      )}
+        );
+        return (
+          <div role="tabpanel" className="pt-0.5">
+            {extTab === "skills" ? (
+              <SkillsPanel session={session} headerTabs={subTabs} />
+            ) : (
+              <ConnectorsPanel session={session} headerTabs={subTabs} />
+            )}
+          </div>
+        );
+      })()}
 
       {tab === "advanced" && (
         <div role="tabpanel" className="space-y-3">

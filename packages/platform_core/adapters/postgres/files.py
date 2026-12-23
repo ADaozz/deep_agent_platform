@@ -35,9 +35,11 @@ class PostgresFileRepository(PostgresRepository):
         *,
         workspace_id: str | None = None,
         query: str | None = None,
+        conversation_id: str | None = None,
         limit: int = 100,
     ) -> list[StoredFile]:
-        clauses = [_VISIBLE]
+        # Task artifacts are scoped to their conversation/run and must not pollute Library listings.
+        clauses = [_VISIBLE, "source <> 'artifact'"]
         params: dict[str, Any] = {"lim": limit}
         if workspace_id is not None:
             clauses.append("workspace_id = :wid")
@@ -45,12 +47,61 @@ class PostgresFileRepository(PostgresRepository):
         if query:
             clauses.append("filename ILIKE :q")
             params["q"] = f"%{query.strip()}%"
+        if conversation_id:
+            clauses.append(
+                """
+                EXISTS (
+                    SELECT 1
+                    FROM conversation.message_nodes mn
+                    CROSS JOIN LATERAL jsonb_array_elements(mn.attachments) AS att
+                    WHERE mn.conversation_id = :cid
+                      AND att->>'file_id' = artifact.files.file_id
+                )
+                """
+            )
+            params["cid"] = conversation_id
         where_sql = " AND ".join(clauses)
         rows = self._db.rows(ctx, f"""
             SELECT * FROM artifact.files WHERE {where_sql}
             ORDER BY created_at DESC, file_id LIMIT :lim
         """, **params)
         return [record(StoredFile, row) for row in rows]
+
+    def list_participated_file_ids(
+        self,
+        ctx: TenantContext,
+        *,
+        workspace_id: str | None = None,
+    ) -> set[str]:
+        clauses = [_VISIBLE, "f.source <> 'artifact'"]
+        params: dict[str, Any] = {"pid": ctx.principal_id}
+        if workspace_id is not None:
+            clauses.append("f.workspace_id = :wid")
+            params["wid"] = workspace_id
+        where_sql = " AND ".join(clauses)
+        rows = self._db.rows(ctx, f"""
+            SELECT DISTINCT f.file_id
+            FROM artifact.files f
+            WHERE {where_sql}
+              AND EXISTS (
+                  SELECT 1
+                  FROM conversation.message_nodes mn
+                  JOIN conversation.conversations c ON c.conversation_id = mn.conversation_id
+                  CROSS JOIN LATERAL jsonb_array_elements(mn.attachments) AS att
+                  WHERE att->>'file_id' = f.file_id
+                    AND (
+                        c.owner_principal_id = :pid
+                        OR EXISTS (
+                            SELECT 1
+                            FROM collab.groups g
+                            JOIN collab.group_members gm ON gm.group_id = g.group_id
+                            WHERE g.conversation_id = c.conversation_id
+                              AND gm.principal_id = :pid
+                        )
+                    )
+              )
+        """, **params)
+        return {row.file_id for row in rows}
 
     def list_project_files(self, ctx: TenantContext, project_id: str) -> list[StoredFile]:
         rows = self._db.rows(ctx, f"""

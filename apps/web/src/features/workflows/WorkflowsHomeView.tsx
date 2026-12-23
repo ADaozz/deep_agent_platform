@@ -652,11 +652,7 @@ export function WorkflowsHomeView({
                     ) : null}
                   </div>
 
-                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                    {wf.description || "暂无描述"}
-                  </p>
-
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground/80">
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground/80">
                     <span>{nodeCount} 个节点</span>
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1">

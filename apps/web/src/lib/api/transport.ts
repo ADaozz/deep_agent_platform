@@ -29,6 +29,7 @@ export function authHeaders(session: Pick<AuthSession, "token" | "tenantId">): H
 }
 
 export const TENANT_ACCESS_REVOKED_EVENT = "dap:tenant-access-revoked";
+export const AUTH_EXPIRED_EVENT = "dap:auth-expired";
 
 function extractApiErrorMessage(raw: string, status: number): string {
   const trimmed = raw.trim();
@@ -65,6 +66,13 @@ export async function request(url: string, init?: RequestInit): Promise<Response
   if (!resp.ok) {
     const body = await resp.text().catch(() => "");
     const message = extractApiErrorMessage(body, resp.status);
+    if (
+      resp.status === 401 &&
+      typeof window !== "undefined" &&
+      new Headers(init?.headers).has("Authorization")
+    ) {
+      window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+    }
     if (
       resp.status === 403 &&
       typeof window !== "undefined" &&

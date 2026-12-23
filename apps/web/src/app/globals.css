@@ -154,6 +154,19 @@
   }
 }
 
+/* Custom text selection highlight for 1:1 chat and group chat message areas */
+.dap-chat-selectable ::selection,
+.dap-chat-selectable::selection {
+  background-color: rgba(245, 158, 11, 0.28);
+  color: inherit;
+}
+
+.dark .dap-chat-selectable ::selection,
+.dark .dap-chat-selectable::selection {
+  background-color: rgba(251, 191, 36, 0.30);
+  color: #fef3c7;
+}
+
 /* Message Spotlight: 150ms fade-in (9.68%) -> 600ms hold (48.39%) -> 800ms fade-out (100%) = 1550ms total.
  * Two identical keyframes allow rapid repeated clicks to reset cleanly without forced reflow or remounting. */
 @keyframes dap-msg-spotlight-a {

@@ -3,7 +3,7 @@
 export type WorkspaceRoute =
   | { kind: "chat-new" }
   | { kind: "chat"; conversationId: string; branchId: string | null }
-  | { kind: "library" }
+  | { kind: "library"; conversationId?: string | null }
   | { kind: "groups" }
   | { kind: "group"; groupId: string }
   | { kind: "group-join"; token: string }
@@ -38,7 +38,8 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
   }
 
   if (cleanPath === "/library") {
-    return { kind: "library" };
+    const conversationId = params.get("conversation");
+    return conversationId ? { kind: "library", conversationId } : { kind: "library" };
   }
 
   if (cleanPath === "/groups") {
@@ -84,7 +85,9 @@ export function workspaceRouteToUrl(route: WorkspaceRoute): string {
       return `/chat/${encodeURIComponent(route.conversationId)}${qs}`;
     }
     case "library":
-      return "/library";
+      return route.conversationId
+        ? `/library?conversation=${encodeURIComponent(route.conversationId)}`
+        : "/library";
     case "groups":
       return "/groups";
     case "group":

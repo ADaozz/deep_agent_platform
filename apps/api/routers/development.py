@@ -22,7 +22,8 @@ class DevTokenRequest(BaseModel):
 def issue_dev_token(body: DevTokenRequest, container: ContainerDep) -> dict[str, str]:
     """Dev-only OIDC-compatible JWT issuer (disabled whenever external OIDC JWKS is configured)."""
     cfg = container.settings
-    if not cfg.dev_token_enabled or not cfg.oidc_hmac_secret:
+    secret = cfg.resolved_oidc_hmac_secret()
+    if not cfg.dev_token_enabled or not secret:
         raise HTTPException(status_code=403, detail="Dev token endpoint is disabled in OIDC JWKS mode")
     now = datetime.now(UTC)
     sub = f"dev:{body.email.strip().lower()}"
@@ -36,7 +37,7 @@ def issue_dev_token(body: DevTokenRequest, container: ContainerDep) -> dict[str,
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(hours=24)).timestamp()),
         },
-        cfg.oidc_hmac_secret,
+        secret,
         algorithm="HS256",
     )
     return {"access_token": token, "token_type": "bearer"}

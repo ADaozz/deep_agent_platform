@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import Depends, Header, Request
 
 from apps.api.composition import PlatformContainer
-from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, Principal
+from packages.platform_core.domain.identity import AuthClaims, AuthenticationError, AuthorizationError, Principal
 from packages.platform_core.domain.tenancy import TenantContext
 
 
@@ -18,14 +18,25 @@ def get_container(request: Request) -> PlatformContainer:
 ContainerDep = Annotated[PlatformContainer, Depends(get_container)]
 
 
-def get_current_principal(
+def get_authenticated_session(
     container: ContainerDep,
     authorization: Annotated[str | None, Header()] = None,
-) -> Principal:
+) -> tuple[Principal, AuthClaims]:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise AuthenticationError("Missing Bearer Authorization header")
     token = authorization[7:].strip()
-    return container.identity_service.authenticate(token)
+    principal, claims = container.identity_service.authenticate_with_claims(token)
+    jti = claims.raw_claims.get("jti")
+    if isinstance(jti, str) and jti and container.redis.get_value(f"auth:revoked:{jti}"):
+        raise AuthenticationError("Token has been revoked")
+    return principal, claims
+
+
+AuthenticatedSessionDep = Annotated[tuple[Principal, AuthClaims], Depends(get_authenticated_session)]
+
+
+def get_current_principal(auth_session: AuthenticatedSessionDep) -> Principal:
+    return auth_session[0]
 
 
 PrincipalDep = Annotated[Principal, Depends(get_current_principal)]

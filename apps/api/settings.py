@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from pathlib import Path
 from typing import Literal
 
@@ -54,18 +55,22 @@ class PlatformSettings(BaseSettings):
     builtin_skills_dir: str = "skills/builtin"
     cors_origins: str = "http://localhost:23000,http://127.0.0.1:23000"
     environment: Literal["development", "production"] = "development"
-    enable_dev_auth: bool = True
+    enable_dev_auth: bool = False
+    allow_server_chrome_cdp: bool = False
 
     # OIDC / JWT
     oidc_issuer: str = "https://auth.deep-agent.local"
     oidc_audience: str = "deep-agent-platform"
     oidc_jwks_url: str | None = None
-    oidc_hmac_secret: str | None = "dap-local-dev-oidc-hmac-secret-change-in-prod"
+    oidc_hmac_secret: str | None = Field(default=None, repr=False)
+    oidc_hmac_secret_file: str = "/home/neo/project/deep_agent_platform/.platform/secrets/jwt-hmac.secret"
     oidc_algorithms: str = "HS256"
 
     @model_validator(mode="after")
     def validate_production_identity(self) -> PlatformSettings:
         if self.environment == "production":
+            if self.enable_dev_auth:
+                raise ValueError("Production cannot enable dev_auth")
             if not self.oidc_jwks_url or not self.oidc_jwks_url.startswith("https://"):
                 raise ValueError("Production requires an HTTPS JWKS endpoint")
             algorithms = {alg.strip() for alg in self.oidc_algorithms.split(",")}
@@ -73,10 +78,37 @@ class PlatformSettings(BaseSettings):
                 raise ValueError("Production requires asymmetric OIDC signatures")
         return self
 
+    def resolved_oidc_hmac_secret(self) -> str | None:
+        if self.oidc_jwks_url:
+            return None
+        if self.oidc_hmac_secret and len(self.oidc_hmac_secret.strip()) >= 32:
+            return self.oidc_hmac_secret.strip()
+        if self.oidc_hmac_secret and self.oidc_hmac_secret.strip():
+            return self.oidc_hmac_secret.strip()
+        secret_path = Path(self.oidc_hmac_secret_file)
+        if secret_path.is_file():
+            existing = secret_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing
+        if self.environment != "development":
+            return None
+        secret_path.parent.mkdir(parents=True, exist_ok=True)
+        generated = secrets.token_urlsafe(48)
+        fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (generated + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return generated
+
     @property
     def dev_token_enabled(self) -> bool:
-        return bool(self.environment == "development" and self.enable_dev_auth
-                    and not self.oidc_jwks_url and self.oidc_hmac_secret)
+        return bool(
+            self.environment == "development"
+            and self.enable_dev_auth
+            and not self.oidc_jwks_url
+            and self.resolved_oidc_hmac_secret()
+        )
 
     def resolved_deepseek_api_key(self) -> str:
         if self.deepseek_api_key and self.deepseek_api_key.strip():

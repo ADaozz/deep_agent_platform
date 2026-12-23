@@ -57,12 +57,24 @@ def list_library_files(
     container: ContainerDep,
     workspace_id: str | None = None,
     q: str | None = None,
+    conversation_id: str | None = None,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
     bounded_limit = max(1, min(limit, 500))
-    items = container.file_service.list_files(ctx, workspace_id=workspace_id, query=q, limit=bounded_limit)
+    items = container.file_service.list_files(
+        ctx,
+        workspace_id=workspace_id,
+        query=q,
+        conversation_id=conversation_id,
+        limit=bounded_limit,
+    )
+    participated_ids = container.file_service.list_participated_file_ids(ctx, workspace_id=workspace_id)
     return [
-        public_fields(f, "file_id workspace_id project_id filename content_type size_bytes source created_at")
+        public_fields(
+            f,
+            "file_id workspace_id project_id owner_principal_id filename content_type size_bytes source created_at",
+            participated=f.file_id in participated_ids,
+        )
         for f in items
     ]
 

@@ -61,6 +61,7 @@ interface WorkspaceState {
   inspectedCitation: { active: CitationRef; siblings: CitationRef[]; nonce: number } | null;
 
   setSession: (session: AuthSession) => void;
+  clearSession: () => void;
   setActiveView: (view: WorkspaceViewKind) => void;
   setActiveConversation: (conversationId: string | null, branchId: string | null, preserveDraft?: boolean) => void;
   setSelectedModelId: (modelId: string) => void;
@@ -100,9 +101,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
         Boolean(session && state.session) &&
         session!.tenantId === state.session!.tenantId &&
         session!.principalId === state.session!.principalId;
-      return sameIdentity
-        ? { session }
-        : { session, runs: {}, inspectedArtifact: null, inspectedCitation: null };
+      if (sameIdentity) return { session };
+      state.attachments.forEach(releaseAttachment);
+      return {
+        session,
+        activeConversationId: null,
+        activeBranchId: null,
+        runs: {},
+        attachments: [],
+        inspectedArtifact: null,
+        inspectedCitation: null,
+      };
+    }),
+  clearSession: () =>
+    set((state) => {
+      state.attachments.forEach(releaseAttachment);
+      return {
+        session: null,
+        activeView: "chat",
+        activeConversationId: null,
+        activeBranchId: null,
+        runs: {},
+        attachments: [],
+        inspectedArtifact: null,
+        inspectedCitation: null,
+      };
     }),
   setActiveView: (activeView) => set({ activeView, inspectedArtifact: null, inspectedCitation: null }),
   setActiveConversation: (activeConversationId, activeBranchId, preserveDraft = false) =>

@@ -9,8 +9,10 @@ import {
   FileText,
   FileVideo,
   Image as ImageIcon,
+  MessageSquarePlus,
   Presentation,
   Trash2,
+  Users,
 } from "lucide-react";
 import React, { useState } from "react";
 
@@ -90,6 +92,8 @@ export interface LibraryFileRowProps {
   active?: boolean;
   deleting: boolean;
   onPreviewDocument: (file: LibraryFile) => void;
+  onAddToConversation?: (file: LibraryFile) => void;
+  onAddToGroup?: (file: LibraryFile) => void;
   onDelete: (file: LibraryFile) => void;
 }
 
@@ -101,6 +105,8 @@ export function LibraryFileRow({
   active = false,
   deleting,
   onPreviewDocument,
+  onAddToConversation,
+  onAddToGroup,
   onDelete,
 }: LibraryFileRowProps) {
   const image = isImageFile(file.filename, file.content_type);
@@ -185,6 +191,26 @@ export function LibraryFileRow({
               icon: <Eye className="size-4" />,
               onSelect: () => onPreviewDocument(file),
             },
+            ...(onAddToConversation
+              ? [
+                  {
+                    id: "add-to-conversation",
+                    label: "添加到对话",
+                    icon: <MessageSquarePlus className="size-4" />,
+                    onSelect: () => onAddToConversation(file),
+                  },
+                ]
+              : []),
+            ...(onAddToGroup
+              ? [
+                  {
+                    id: "add-to-group",
+                    label: "添加到群聊",
+                    icon: <Users className="size-4" />,
+                    onSelect: () => onAddToGroup(file),
+                  },
+                ]
+              : []),
             {
               id: "download",
               label: downloading ? "下载中…" : "下载原件",

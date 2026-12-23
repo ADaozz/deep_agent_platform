@@ -7,6 +7,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  FileText,
   Folder,
   FolderMinus,
   MoreHorizontal,
@@ -31,10 +32,11 @@ export interface SidebarConversationItemProps {
   onArchive: (conversationId: string) => Promise<void> | void;
   onDelete: (conversationId: string) => Promise<void> | void;
   onCreateProject?: () => void;
+  onViewDocuments?: (conversationId: string) => void;
 }
 
 const MENU_WIDTH = 192;
-const MENU_ESTIMATED_HEIGHT = 232;
+const MENU_ESTIMATED_HEIGHT = 268;
 const SUBMENU_WIDTH = 188;
 
 export function SidebarConversationItem({
@@ -50,6 +52,7 @@ export function SidebarConversationItem({
   onArchive,
   onDelete,
   onCreateProject,
+  onViewDocuments,
 }: SidebarConversationItemProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [projectSubmenuOpen, setProjectSubmenuOpen] = useState(false);
@@ -390,6 +393,25 @@ export function SidebarConversationItem({
                 <span className="flex-1">重命名</span>
                 <span className="text-xs text-muted-foreground">R</span>
               </button>
+
+              {onViewDocuments && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu();
+                    onViewDocuments(conversation.conversation_id);
+                  }}
+                  onMouseEnter={() => {
+                    clearSubmenuTimer();
+                    setProjectSubmenuOpen(false);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+                >
+                  <FileText className="size-4 shrink-0" />
+                  <span className="flex-1">看这个会话的文档</span>
+                </button>
+              )}
 
               <button
                 ref={moveRowRef}

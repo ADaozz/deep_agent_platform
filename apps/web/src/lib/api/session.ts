@@ -1,4 +1,55 @@
-import { type AuthSession, type TenantSpace, API_BASE, apiClient, jsonRequest, segment } from "./transport";
+import { type AuthSession, type TenantSpace, API_BASE, apiClient, jsonRequest, request, segment } from "./transport";
+
+const LEGACY_AUTH_TOKEN_KEY = "dap.authToken";
+
+/** Remove any legacy localStorage token; access tokens are kept in-memory only and refresh tokens live in HttpOnly cookies. */
+export function clearStoredAuthToken(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function getStoredAuthToken(): string | null {
+  return null;
+}
+
+export function setStoredAuthToken(_token: string): void {
+  clearStoredAuthToken();
+}
+
+export function activeSpaceStorageKey(principalId: string): string {
+  return `dap.activeSpaceId.${principalId}`;
+}
+
+export function getStoredActiveSpaceId(principalId: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(activeSpaceStorageKey(principalId));
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredActiveSpaceId(principalId: string, tenantId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(activeSpaceStorageKey(principalId), tenantId);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function clearStoredActiveSpaceId(principalId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(activeSpaceStorageKey(principalId));
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 async function createSpace(token: string, name: string, slug: string, personal: boolean): Promise<TenantSpace> {
   const created = await jsonRequest<{ tenant_id: string; name: string; slug: string; personal_workspace_id: string }>(
@@ -14,13 +65,7 @@ async function createSpace(token: string, name: string, slug: string, personal: 
   };
 }
 
-export async function bootstrapDevSession(email = "dev@deep-agent.local", displayName = "Workspace User"): Promise<AuthSession> {
-  const tokRes = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/dev-token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, display_name: displayName }),
-  });
-  const token = tokRes.access_token;
+export async function restoreSessionFromToken(token: string): Promise<AuthSession> {
   const me = await jsonRequest<{
     principal_id: string;
     email: string;
@@ -46,11 +91,11 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     is_personal: Boolean(m.is_personal),
   }));
 
-  const saved = typeof window === "undefined" ? null : window.localStorage.getItem("dap.activeSpaceId");
+  const saved = getStoredActiveSpaceId(me.principal_id);
   let active = spaces.find((space) => space.tenant_id === saved) ?? spaces[0];
   if (!active) {
     const slug = `ws-${me.principal_id.slice(-8).toLowerCase()}`;
-    active = await createSpace(token, `${me.display_name} Workspace`, slug, true);
+    active = await createSpace(token, `${me.display_name} 的个人空间`, slug, true);
     spaces = [active];
   } else if (!active.workspace_id) {
     const workspaces = await jsonRequest<Array<{ workspace_id: string; kind: string }>>(`${API_BASE}/workspaces`, {
@@ -59,6 +104,7 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     active.workspace_id = (workspaces.find((w) => w.kind === "personal") ?? workspaces[0])?.workspace_id ?? "";
   }
 
+  setStoredActiveSpaceId(me.principal_id, active.tenant_id);
   return {
     token,
     principalId: me.principal_id,
@@ -70,6 +116,64 @@ export async function bootstrapDevSession(email = "dev@deep-agent.local", displa
     role: active.role,
     spaces,
   };
+}
+
+export async function refreshSessionFromCookie(): Promise<AuthSession> {
+  clearStoredAuthToken();
+  const res = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/refresh`, {
+    method: "POST",
+    credentials: "same-origin",
+  });
+  return restoreSessionFromToken(res.access_token);
+}
+
+export async function loginWithPassword(email: string, password: string): Promise<AuthSession> {
+  clearStoredAuthToken();
+  const res = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/login`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email.trim(), password }),
+  });
+  return restoreSessionFromToken(res.access_token);
+}
+
+export async function registerWithPassword(
+  email: string,
+  password: string,
+  displayName: string,
+): Promise<AuthSession> {
+  clearStoredAuthToken();
+  const res = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/register`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email.trim(), password, display_name: displayName.trim() }),
+  });
+  return restoreSessionFromToken(res.access_token);
+}
+
+export async function logoutSession(token?: string | null): Promise<void> {
+  clearStoredAuthToken();
+  if (!token) return;
+  try {
+    await request(`${API_BASE}/auth/logout`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    // Ignore network or already-expired token errors on logout.
+  }
+}
+
+export async function bootstrapDevSession(email = "dev@deep-agent.local", displayName = "Workspace User"): Promise<AuthSession> {
+  const tokRes = await jsonRequest<{ access_token: string }>(`${API_BASE}/auth/dev-token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, display_name: displayName }),
+  });
+  return restoreSessionFromToken(tokRes.access_token);
 }
 
 export async function fetchMySpaces(token: string): Promise<TenantSpace[]> {

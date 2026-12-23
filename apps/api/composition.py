@@ -196,7 +196,7 @@ def build_container(
         issuer=cfg.oidc_issuer,
         audience=cfg.oidc_audience,
         jwks_url=cfg.oidc_jwks_url,
-        hmac_secret=cfg.oidc_hmac_secret if not cfg.oidc_jwks_url else None,
+        hmac_secret=cfg.resolved_oidc_hmac_secret(),
         algorithms=algos,
     )
 
@@ -325,6 +325,7 @@ def build_container(
         vault_service=vault_service,
         connector_service=connector_service,
         audits=audits,
+        allow_chrome_cdp=cfg.allow_server_chrome_cdp,
     )
     connector_service.set_browser_session_service(browser_session_service)
     runtime = CoreRuntime(

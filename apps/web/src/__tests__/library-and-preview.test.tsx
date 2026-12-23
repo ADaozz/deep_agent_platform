@@ -18,6 +18,8 @@ const files: LibraryFile[] = [
   {
     file_id: "fil_md",
     workspace_id: "ws_1",
+    owner_principal_id: "usr_1",
+    participated: true,
     filename: "architecture.md",
     content_type: "text/markdown",
     size_bytes: 2048,
@@ -28,16 +30,20 @@ const files: LibraryFile[] = [
   {
     file_id: "fil_py",
     workspace_id: "ws_1",
+    owner_principal_id: "usr_2",
+    participated: true,
     filename: "pipeline.py",
     content_type: "text/x-python",
     size_bytes: 512,
-    source: "artifact",
+    source: "upload",
     project_id: null,
     created_at: "2026-12-15T09:00:00Z",
   },
   {
     file_id: "fil_img",
     workspace_id: "ws_1",
+    owner_principal_id: "usr_2",
+    participated: false,
     filename: "diagram.png",
     content_type: "image/png",
     size_bytes: 4096,
@@ -100,6 +106,9 @@ describe("LibraryHomeView unified resource layout and centered FilePreviewModal"
       return new Response("", { status: 200 });
     });
 
+    const onAddToConversation = vi.fn();
+    const onAddToGroup = vi.fn();
+
     try {
       const { unmount } = renderWithQuery(
         <LibraryHomeView
@@ -110,13 +119,51 @@ describe("LibraryHomeView unified resource layout and centered FilePreviewModal"
           deleteFailed={false}
           onRefresh={vi.fn()}
           onDelete={vi.fn()}
-          onAskInChat={vi.fn()}
+          onAddToConversation={onAddToConversation}
+          onAddToGroup={onAddToGroup}
         />,
       );
 
       // Header benchmark: title, subtitle, pill CTA
       expect(screen.getByRole("heading", { name: "资料" })).toBeInTheDocument();
       expect(screen.getByTestId("library-upload-btn")).toBeInTheDocument();
+
+      // KnowledgePanel ("默认资料库（自动检索）" / "新建资料集") is removed
+      expect(screen.queryByText("默认资料库（自动检索）")).toBeNull();
+      expect(screen.queryByText("新建资料集")).toBeNull();
+
+      // Source filter has exactly: 全部, 我参与的, 我上传的
+      fireEvent.click(screen.getByLabelText("按来源或项目筛选资料"));
+      expect(screen.getByRole("option", { name: "全部" })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "我参与的" })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "我上传的" })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: "手动上传" })).toBeNull();
+
+      // Filter by 我参与的 -> fil_md & fil_py visible, fil_img hidden
+      fireEvent.click(screen.getByRole("option", { name: "我参与的" }));
+      expect(screen.getByTestId("library-file-row-fil_md")).toBeInTheDocument();
+      expect(screen.getByTestId("library-file-row-fil_py")).toBeInTheDocument();
+      expect(screen.queryByTestId("library-file-row-fil_img")).toBeNull();
+
+      // Filter by 我上传的 -> only fil_md visible
+      fireEvent.click(screen.getByLabelText("按来源或项目筛选资料"));
+      fireEvent.click(screen.getByRole("option", { name: "我上传的" }));
+      expect(screen.getByTestId("library-file-row-fil_md")).toBeInTheDocument();
+      expect(screen.queryByTestId("library-file-row-fil_py")).toBeNull();
+
+      // Reset to 全部
+      fireEvent.click(screen.getByLabelText("按来源或项目筛选资料"));
+      fireEvent.click(screen.getByRole("option", { name: "全部" }));
+
+      // More file actions include 添加到对话 and 添加到群聊
+      const moreButtons = screen.getAllByRole("button", { name: "更多文件操作" });
+      fireEvent.click(moreButtons[0]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "添加到对话" }));
+      expect(onAddToConversation).toHaveBeenCalledWith(files[0]);
+
+      fireEvent.click(moreButtons[0]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "添加到群聊" }));
+      expect(onAddToGroup).toHaveBeenCalledWith(files[0]);
 
       // Search filters rows
       const searchInput = screen.getByLabelText("搜索资料");

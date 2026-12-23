@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
+from packages.platform_core.domain.capability_catalog import list_connector_catalog
 from packages.platform_core.domain.connectors import (
     ConnectorAuthMode,
     ConnectorAuthType,
@@ -111,6 +112,12 @@ class CreateConnectorGrantRequest(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     tool_policies: dict[str, str] = Field(default_factory=dict)
     max_calls_per_run: int = Field(default=12, ge=1, le=200)
+
+
+@router.get("/connectors/catalog")
+def get_connector_catalog(ctx: TenantCtxDep) -> list[dict[str, Any]]:
+    del ctx
+    return list_connector_catalog()
 
 
 @router.get("/connectors/definitions")

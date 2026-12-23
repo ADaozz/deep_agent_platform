@@ -104,3 +104,30 @@ def test_preview_limits_work_to_first_four_hundred_passages_and_rejects_invalid_
         assert len(contents) == 400
         assert contents[-1] == {"ordinal": 399, "location": "399", "text": "text"}
         assert client.get(upload("broken.xlsx") + "/spreadsheet").status_code == 422
+
+
+def test_library_listing_excludes_task_artifacts_while_preserving_direct_content_access():
+    with workspace() as (client, _db, ctx, ws):
+        file_service = client.app.state.container.file_service
+        uploaded = client.post(
+            "/api/v1/files/uploads",
+            data={"workspace_id": ws},
+            files={"file": ("notes.txt", b"manual upload")},
+        ).raise_for_status().json()
+        artifact = file_service.upload_file(
+            ctx,
+            workspace_id=ws,
+            filename="评测结论输出.txt",
+            data=b"generated artifact",
+            content_type="text/plain",
+            source="artifact",
+        )
+
+        listed = client.get("/api/v1/files", params={"workspace_id": ws}).raise_for_status().json()
+        listed_ids = {row["file_id"] for row in listed}
+        assert uploaded["file_id"] in listed_ids
+        assert artifact.file_id not in listed_ids
+
+        # Direct preview/download of the artifact file remains intact.
+        direct = client.get(f"/api/v1/files/{artifact.file_id}/content").raise_for_status()
+        assert direct.content == b"generated artifact"
