@@ -6,8 +6,8 @@ import { SelectMenu } from "@/components/ui/select-menu";
 import { type WorkflowDSL, type WorkflowEdgeSpec, type WorkflowNodeSpec } from "@/lib/api";
 import { fieldClass, Section, smallButton } from "./WorkflowFields";
 import {
-  conditionBranchesOf,
   connectSteps,
+  nodeBranchPorts,
   nodeLabels,
   removeEdge,
   upstreamIds,
@@ -38,8 +38,9 @@ export function LoopBackEdgeEditor({
     [dsl.edges, spec.id],
   );
 
+  const branchPorts = nodeBranchPorts(spec);
   const [targetId, setTargetId] = useState("");
-  const [branchId, setBranchId] = useState(() => (spec.type === "condition" ? conditionBranchesOf(spec)[0]?.id ?? "true" : ""));
+  const [branchId, setBranchId] = useState(() => (branchPorts.length > 0 ? (spec.type === "human_review" ? "rejected" : branchPorts[0].id) : ""));
   const [maxIterations, setMaxIterations] = useState(3);
   const [stagnationKey, setStagnationKey] = useState("");
   const [loopCondition, setLoopCondition] = useState("");
@@ -78,14 +79,14 @@ export function LoopBackEdgeEditor({
                 <X className="size-3" />
               </button>
             </div>
-            {spec.type === "condition" && (
+            {branchPorts.length > 0 && (
               <div className="space-y-1">
                 <span className="text-[10px] text-muted-foreground">触发分支</span>
                 <SelectMenu
                   ariaLabel="循环触发分支"
-                  value={edge.condition_label ?? conditionBranchesOf(spec)[0]?.id ?? "true"}
+                  value={edge.condition_label ?? branchPorts[0]?.id ?? "true"}
                   onChange={(val) => updateEdgeAt(idx, { condition_label: val || null })}
-                  options={conditionBranchesOf(spec).map((p) => ({ value: p.id, label: p.label }))}
+                  options={branchPorts.map((p) => ({ value: p.id, label: p.label }))}
                   className="h-7 w-full text-[11px]"
                 />
               </div>
@@ -159,14 +160,14 @@ export function LoopBackEdgeEditor({
               className="h-7 w-full text-[11px]"
             />
           </div>
-          {spec.type === "condition" && (
+          {branchPorts.length > 0 && (
             <div className="space-y-1">
               <span className="text-[10px] text-muted-foreground">触发分支</span>
               <SelectMenu
                 ariaLabel="循环触发分支"
                 value={branchId}
                 onChange={setBranchId}
-                options={conditionBranchesOf(spec).map((p) => ({ value: p.id, label: p.label }))}
+                options={branchPorts.map((p) => ({ value: p.id, label: p.label }))}
                 className="h-7 w-full text-[11px]"
               />
             </div>
@@ -213,7 +214,12 @@ export function LoopBackEdgeEditor({
             type="button"
             disabled={!targetId}
             onClick={() => {
-              const next = connectSteps(dsl, spec.id, targetId, spec.type === "condition" ? branchId || "true" : undefined, {
+              const next = connectSteps(
+                dsl,
+                spec.id,
+                targetId,
+                branchPorts.length > 0 ? branchId || branchPorts[0].id : undefined,
+                {
                 edge_kind: "loop_back",
                 max_iterations: maxIterations,
                 stagnation_key: stagnationKey || null,

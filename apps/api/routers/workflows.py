@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
+from packages.platform_core.domain.workflow_wire import short_version_hash, version_invoke_path, version_ref_slug
 from packages.platform_core.domain.workflows import WorkflowScheduleType, WorkflowTriggerType
 
 router = APIRouter(prefix="/api/v1", tags=["workflows"])
@@ -43,6 +44,12 @@ class StartWorkflowRunRequest(BaseModel):
     execute_inline: bool = False
 
 
+class RunSingleNodeRequest(BaseModel):
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    dsl: dict[str, Any] | None = None
+    source_run_id: str | None = None
+
+
 class HumanReviewResponseRequest(BaseModel):
     approved: bool = True
     action: str | None = None
@@ -55,6 +62,12 @@ class HumanReviewResponseRequest(BaseModel):
 
 class ResumeWorkflowRunRequest(BaseModel):
     retry_failed: bool = True
+    execute_inline: bool = False
+
+
+class RecoverNodeCredentialRequest(BaseModel):
+    connector_id: str | None = None
+    save_to_draft: bool = False
     execute_inline: bool = False
 
 
@@ -92,6 +105,13 @@ class ArchiveWorkflowRequest(BaseModel):
     archived: bool = True
 
 
+class CreateWorkflowApiKeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    pinned_version_id: str | None = None
+    scopes: list[str] | None = None
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
 def _ser_workflow(wf: Any) -> dict[str, Any]:
     return public_fields(
         wf,
@@ -102,7 +122,23 @@ def _ser_workflow(wf: Any) -> dict[str, Any]:
 
 
 def _ser_version(ver: Any) -> dict[str, Any]:
-    return public_fields(ver, "version_id workflow_id version_num name dsl dsl_hash created_by created_at")
+    return public_fields(
+        ver,
+        "version_id workflow_id version_num name dsl dsl_hash created_by created_at",
+        short_hash=short_version_hash(ver.dsl_hash),
+        version_ref=version_ref_slug(ver.version_num, ver.dsl_hash),
+        endpoint_path=version_invoke_path(ver.workflow_id, ver.version_num, ver.dsl_hash),
+    )
+
+
+def _ser_api_key(rec: Any, *, raw_key: str | None = None) -> dict[str, Any]:
+    data = public_fields(
+        rec,
+        "api_key_id workflow_id pinned_version_id name key_prefix scopes created_by expires_at last_used_at revoked_at created_at",
+    )
+    if raw_key is not None:
+        data["api_key"] = raw_key
+    return data
 
 
 def _ser_run(run: Any) -> dict[str, Any]:
@@ -151,6 +187,12 @@ def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
         metrics["page_count"] = raw_metrics["page_count"]
     if isinstance(raw_metrics.get("sheet_count"), int):
         metrics["sheet_count"] = raw_metrics["sheet_count"]
+    if isinstance(raw_metrics.get("http_status"), int):
+        metrics["http_status"] = raw_metrics["http_status"]
+    elif nr.node_type == "http_request" and isinstance(raw_out.get("status_code"), int):
+        metrics["http_status"] = raw_out["status_code"]
+    if isinstance(raw_metrics.get("response_bytes"), int):
+        metrics["response_bytes"] = raw_metrics["response_bytes"]
     if isinstance(raw_metrics.get("model"), str) and raw_metrics["model"]:
         metrics["model"] = raw_metrics["model"]
     if isinstance(raw_metrics.get("usage"), dict) and raw_metrics["usage"]:
@@ -279,7 +321,18 @@ def _ser_node_logs(nr: Any, metrics: dict[str, Any] | None) -> list[dict[str, An
             }
         )
     elif nr.status.value in {"WAITING_APPROVAL", "WAITING_INPUT"}:
-        logs.append({"ts": end_ts, "level": "warn", "message": "节点已挂起，等待人工处理"})
+        pi = nr.pending_interaction if isinstance(nr.pending_interaction, dict) else {}
+        if pi.get("kind") == "credential_recovery":
+            logs.append(
+                {
+                    "ts": end_ts,
+                    "level": "warn",
+                    "message": "节点已暂停，等待添加或刷新连接凭证",
+                    **({"detail": str(pi.get("message"))} if pi.get("message") else {}),
+                }
+            )
+        else:
+            logs.append({"ts": end_ts, "level": "warn", "message": "节点已挂起，等待人工处理"})
     elif nr.status.value == "CANCELLED":
         logs.append(
             {
@@ -432,6 +485,40 @@ def rename_workflow_version(
     return _ser_version(ver)
 
 
+@router.get("/workflows/{workflow_id}/api-keys")
+def list_workflow_api_keys(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_ser_api_key(k) for k in container.workflow_service.list_api_keys(ctx, workflow_id)]
+
+
+@router.post("/workflows/{workflow_id}/api-keys", status_code=201)
+def create_workflow_api_key(
+    workflow_id: str,
+    body: CreateWorkflowApiKeyRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    rec, raw_key = container.workflow_service.create_api_key(
+        ctx,
+        workflow_id,
+        name=body.name,
+        pinned_version_id=body.pinned_version_id,
+        scopes=body.scopes,
+        expires_in_days=body.expires_in_days,
+    )
+    return _ser_api_key(rec, raw_key=raw_key)
+
+
+@router.delete("/workflows/{workflow_id}/api-keys/{api_key_id}")
+def revoke_workflow_api_key(
+    workflow_id: str,
+    api_key_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    rec = container.workflow_service.revoke_api_key(ctx, workflow_id, api_key_id)
+    return _ser_api_key(rec)
+
+
 @router.post("/workflows/{workflow_id}/archive")
 def archive_workflow(
     workflow_id: str,
@@ -473,6 +560,25 @@ def start_workflow_run(workflow_id: str, body: StartWorkflowRunRequest, ctx: Ten
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
 
 
+@router.post("/workflows/{workflow_id}/nodes/{node_id}/run")
+def run_single_workflow_node(
+    workflow_id: str,
+    node_id: str,
+    body: RunSingleNodeRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    nr = container.workflow_service.run_single_node(
+        ctx,
+        workflow_id,
+        node_id,
+        inputs=body.inputs,
+        dsl_override=body.dsl,
+        source_run_id=body.source_run_id,
+    )
+    return _ser_node_run(nr)
+
+
 @router.get("/workflows/{workflow_id}/runs")
 def list_workflow_runs(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep, limit: int = 30) -> list[dict[str, Any]]:
     return [_ser_run(r) for r in container.workflow_service.list_runs(ctx, workflow_id, limit=limit)]
@@ -508,6 +614,24 @@ def respond_workflow_human_review(
     run = container.workflow_service.respond_human_review(ctx, workflow_run_id, node_id, **body.model_dump())
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
+
+
+@router.post("/workflow-runs/{workflow_run_id}/nodes/{node_id}/recover-credential")
+def recover_workflow_node_credential(
+    workflow_run_id: str,
+    node_id: str,
+    body: RecoverNodeCredentialRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    res = container.workflow_service.recover_node_credential(ctx, workflow_run_id, node_id, **body.model_dump())
+    _, nodes = container.workflow_service.get_run_detail(ctx, res["run"].workflow_run_id)
+    return {
+        **_ser_run(res["run"]),
+        "nodes": [_ser_node_run(n) for n in nodes],
+        "connector_id": res["connector_id"],
+        "test_result": res["test_result"],
+    }
 
 
 @router.post("/workflows/{workflow_id}/schedules", status_code=201)

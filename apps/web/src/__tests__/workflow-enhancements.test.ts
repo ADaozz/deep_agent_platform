@@ -5,8 +5,11 @@ import {
   buildWorkflowGraph,
   canDeleteNode,
   cloneNodeSpec,
+  computeEdgePathRoles,
   computeHoverHighlight,
   connectSteps,
+  nodeBranchPorts,
+  nodeNextSteps,
   nodeOutputFields,
   variablesFor,
 } from "@/features/workflows/workflowGraph";
@@ -160,5 +163,39 @@ describe("Canvas Clone, Delete Guards, Loop Condition & Subworkflow", () => {
     );
     const val = buildWorkflowValidationSummary(withSub, undefined, true);
     expect(val.byNode.get("n_sub")?.some((i) => i.code === "missing_subworkflow")).toBe(true);
+  });
+
+  it("exposes dual approved/rejected ports, fallback edge roles, and auto approval.* variables", () => {
+    const reviewNode = sampleDsl.nodes.find((n) => n.id === "n_review")!;
+    expect(nodeBranchPorts(reviewNode).map((p) => p.id)).toEqual(["approved", "rejected"]);
+
+    const dualDsl: WorkflowDSL = {
+      ...sampleDsl,
+      edges: [
+        ...sampleDsl.edges.filter((e) => e.source !== "n_review"),
+        { source: "n_review", target: "n_out", condition_label: "approved" },
+        { source: "n_review", target: "n_fix", condition_label: "rejected" },
+      ],
+    };
+    const graph = buildWorkflowGraph(dualDsl);
+    const nextSteps = nodeNextSteps(dualDsl, reviewNode, graph);
+    expect(nextSteps.map((g) => g.branchId)).toEqual(["approved", "rejected"]);
+    expect(nextSteps[0].targets.map((t) => t.node.id)).toEqual(["n_out"]);
+    expect(nextSteps[1].targets.map((t) => t.node.id)).toEqual(["n_fix"]);
+
+    const roles = computeEdgePathRoles(dualDsl, graph);
+    const rejectEdgeIdx = dualDsl.edges.findIndex((e) => e.condition_label === "rejected");
+    expect(roles.get(rejectEdgeIdx)).toBe("fallback");
+
+    const outVars = variablesFor(dualDsl, "n_out", graph).map((v) => v.path);
+    expect(outVars).toEqual(
+      expect.arrayContaining([
+        "approval.final_decision",
+        "approval.approved",
+        "approval.approval_level",
+        "approval.audit_trail",
+        "approval.summary",
+      ]),
+    );
   });
 });

@@ -20,6 +20,7 @@ from packages.platform_core.domain.connectors import (
     ConnectorScope,
     ConnectorTransport,
 )
+from packages.platform_core.domain.http_scenarios import HttpEntryGroup, list_http_scenarios
 
 router = APIRouter()
 
@@ -114,10 +115,37 @@ class CreateConnectorGrantRequest(BaseModel):
     max_calls_per_run: int = Field(default=12, ge=1, le=200)
 
 
+class HttpPreflightRequest(BaseModel):
+    scenario_id: str | None = None
+    target_url: str | None = Field(default=None, max_length=2048)
+    connector_id: str | None = None
+    workflow_visibility: str = "personal"
+    project_id: str | None = None
+    run_live_test: bool = True
+
+
 @router.get("/connectors/catalog")
 def get_connector_catalog(ctx: TenantCtxDep) -> list[dict[str, Any]]:
     del ctx
     return list_connector_catalog()
+
+
+@router.get("/connectors/http-scenarios")
+def get_http_scenarios(
+    ctx: TenantCtxDep,
+    entry_group: HttpEntryGroup | None = None,
+) -> list[dict[str, Any]]:
+    del ctx
+    return list_http_scenarios(entry_group=entry_group)
+
+
+@router.post("/connectors/http-preflight")
+def preflight_http_connector(
+    body: HttpPreflightRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return container.connector_service.preflight_http_access(ctx, **body.model_dump())
 
 
 @router.get("/connectors/definitions")

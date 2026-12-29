@@ -230,7 +230,10 @@ class PostgresConversationRepository(PostgresRepository):
         clauses = ["c.status != 'deleted'" if include_archived else "c.status = 'active'"]
         params: dict[str, Any] = {"lim": limit}
         if workspace_id is not None:
-            clauses.append("c.workspace_id = :wid")
+            if include_managed:
+                clauses.append("(c.workspace_id = :wid OR (c.manager_kind = 'group_agent' AND c.project_id IS NOT NULL))")
+            else:
+                clauses.append("c.workspace_id = :wid")
             params["wid"] = workspace_id
         if not include_managed:
             clauses.append("c.manager_kind = 'user'")

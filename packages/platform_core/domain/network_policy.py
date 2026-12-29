@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import os
 import socket
+from collections.abc import Sequence
 from urllib.parse import urlparse
 
 from packages.platform_core.domain.identity import AuthorizationError
@@ -46,7 +48,56 @@ def _allow_local_git_file() -> bool:
     return not _is_prod_env()
 
 
-def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool, allow_private: bool) -> None:
+def host_matches_private_allowlist(
+    host: str,
+    resolved_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    allowed_private_hosts: Sequence[str] | None,
+) -> bool:
+    """Extensible enterprise intranet allowlist check (hostname/glob or CIDR).
+
+    Never overrides cloud metadata, link-local, multicast, unspecified, or reserved IP blocks.
+    """
+    if not allowed_private_hosts:
+        return False
+    clean_host = (host or "").strip().lower().rstrip(".")
+    for raw in allowed_private_hosts:
+        entry = str(raw or "").strip().lower()
+        if not entry:
+            continue
+        if "/" in entry:
+            if resolved_ip is None:
+                continue
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+                if resolved_ip in net:
+                    return True
+            except ValueError:
+                continue
+            continue
+        try:
+            entry_ip = ipaddress.ip_address(entry)
+            if resolved_ip is not None and resolved_ip == entry_ip:
+                return True
+            continue
+        except ValueError:
+            pass
+        entry_host = entry.lstrip(".").rstrip(".")
+        if "*" in entry_host or "?" in entry_host:
+            if fnmatch.fnmatch(clean_host, entry_host):
+                return True
+        elif clean_host == entry_host or clean_host.endswith(f".{entry_host}"):
+            return True
+    return False
+
+
+def _check_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+    allow_private: bool,
+    host: str = "",
+    allowed_private_hosts: Sequence[str] | None = None,
+) -> None:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
@@ -56,9 +107,9 @@ def _check_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopba
             raise AuthorizationError("Outbound loopback URLs are forbidden in this environment")
         return
     if ip.is_private:
-        if not allow_private:
-            raise AuthorizationError("Outbound private-network URLs are forbidden (SSRF protection)")
-        return
+        if allow_private or host_matches_private_allowlist(host, ip, allowed_private_hosts):
+            return
+        raise AuthorizationError("Outbound private-network URLs are forbidden (SSRF protection)")
     if not ip.is_global:
         raise AuthorizationError(f"Blocked non-public outbound target IP (SSRF protection): {ip}")
 
@@ -69,6 +120,7 @@ def validate_outbound_http_url(
     purpose: str = "endpoint",
     allow_query: bool = False,
     require_resolution: bool = False,
+    allowed_private_hosts: Sequence[str] | None = None,
 ) -> str:
     """Validate an outbound http(s) URL against SSRF, cloud metadata, and private IP ranges."""
     clean = (url or "").strip()
@@ -96,7 +148,13 @@ def validate_outbound_http_url(
         literal_ip = None
 
     if literal_ip is not None:
-        _check_ip(literal_ip, allow_loopback=allow_lb, allow_private=allow_priv)
+        _check_ip(
+            literal_ip,
+            allow_loopback=allow_lb,
+            allow_private=allow_priv,
+            host=host,
+            allowed_private_hosts=allowed_private_hosts,
+        )
         return clean
 
     if host == "localhost":
@@ -121,7 +179,13 @@ def validate_outbound_http_url(
         except ValueError:
             continue
         resolved_any = True
-        _check_ip(resolved_ip, allow_loopback=allow_lb, allow_private=allow_priv)
+        _check_ip(
+            resolved_ip,
+            allow_loopback=allow_lb,
+            allow_private=allow_priv,
+            host=host,
+            allowed_private_hosts=allowed_private_hosts,
+        )
     if require_resolution and not resolved_any:
         raise AuthorizationError(f"Outbound hostname resolved to no usable IP addresses: {host}")
     return clean

@@ -1,6 +1,6 @@
 import type { WorkflowDSL } from "@/lib/api";
 import { buildWorkflowGraph, type WorkflowGraph } from "./workflowBindings";
-import { branchOf, conditionBranchesOf, reachable } from "./workflowTopology";
+import { branchOf, nodeBranchPorts, reachable } from "./workflowTopology";
 
 export type WorkflowHoverFocus =
   | { kind: "node"; nodeId: string }
@@ -87,7 +87,7 @@ export function computeHoverHighlight(
       handleKeys: new Set([handleKey]),
     };
     const node = graph.byId.get(source);
-    const fallback = node ? conditionBranchesOf(node)[0]?.id ?? "true" : "true";
+    const fallback = node ? nodeBranchPorts(node)[0]?.id ?? "true" : "true";
     for (const { edge, idx } of graph.outgoing.get(source) ?? []) {
       if ((branchOf(edge.condition_label) ?? fallback) !== focus.branchId) continue;
       highlight.edgeIndices.add(idx);

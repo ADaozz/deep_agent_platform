@@ -188,6 +188,7 @@ export type ManagedSessionStatus =
 export interface ManagedSessionItem {
   conversation_id: string;
   branch_id: string;
+  project_id?: string | null;
   title: string;
   manager_kind: "group_agent";
   manager_group_id: string;

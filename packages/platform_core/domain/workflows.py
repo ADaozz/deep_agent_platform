@@ -20,12 +20,15 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.platform_core.domain.workflow_masking import validate_custom_regex
+from packages.platform_core.domain.workflow_wire import validate_xml_tag
 
 WorkflowNodeType = Literal[
     "input",
     "file_parse",
     "llm",
     "tool",
+    "http_request",
     "knowledge",
     "code",
     "condition",
@@ -37,9 +40,14 @@ WorkflowNodeType = Literal[
 ]
 
 WorkflowVisibility = Literal["personal", "project", "tenant"]
-WorkflowTriggerType = Literal["manual", "schedule", "test"]
+WorkflowTriggerType = Literal["manual", "schedule", "test", "api"]
 WorkflowScheduleType = Literal["once", "cron", "interval"]
 WorkflowEdgeKind = Literal["normal", "loop_back"]
+WorkflowWireFormat = Literal["json", "xml"]
+WorkflowFileTransferMode = Literal["multipart", "base64", "file_id", "download_url"]
+MaskingScope = Literal["input_to_llm", "node_output", "logs_and_trace", "api_response"]
+MaskingStrategy = Literal["mask_partial", "redact", "placeholder_token"]
+MaskingPreset = Literal["phone_cn", "id_card_cn", "bank_card", "email", "ipv4", "secret_key"]
 
 
 class WorkflowRunStatus(StrEnum):
@@ -68,10 +76,50 @@ TERMINAL_WORKFLOW_STATUSES = frozenset(
 class WorkflowInputSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["string", "number", "boolean", "date_range", "file", "json"] = "string"
+    type: Literal["string", "number", "boolean", "date_range", "file", "json", "array"] = "string"
     required: bool = False
     default: Any = None
     description: str = Field(default="", max_length=300)
+
+
+class WorkflowIOContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: WorkflowWireFormat = "json"
+    xml_root: str = Field(default="payload", max_length=64)
+    carry_files: bool = False
+    file_transfer_mode: WorkflowFileTransferMode = "multipart"
+    max_files: int = Field(default=5, ge=1, le=20)
+    accepted_file_types: list[str] = Field(default_factory=list, max_length=20)
+
+
+class WorkflowResponseFieldSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["string", "number", "boolean", "array", "object", "file"] = "string"
+    description: str = Field(default="", max_length=300)
+    required: bool = True
+    value_template: str = Field(default="", max_length=2000)
+    default: Any = None
+
+
+class MaskingCustomPattern(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=48)
+    pattern: str = Field(min_length=1, max_length=200)
+    replacement: str = Field(default="***", max_length=64)
+
+
+class NodeMaskingPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    apply_to: list[MaskingScope] = Field(default_factory=lambda: ["input_to_llm", "logs_and_trace"])
+    strategy: MaskingStrategy = "mask_partial"
+    presets: list[MaskingPreset] = Field(default_factory=list, max_length=12)
+    target_fields: list[str] = Field(default_factory=list, max_length=40)
+    custom_patterns: list[MaskingCustomPattern] = Field(default_factory=list, max_length=12)
 
 
 class WorkflowOutputFieldSpec(BaseModel):
@@ -171,6 +219,17 @@ class WorkflowNodeSpec(BaseModel):
     tool_name: str | None = Field(default=None, max_length=128)
     tool_args: dict[str, Any] = Field(default_factory=dict)
     credential_slot: str | None = Field(default=None, max_length=128)
+    http_entry_kind: Literal["web_collect", "api_request"] | None = None
+    http_scenario: str | None = Field(default=None, max_length=64)
+    http_auth_mode: Literal["none", "connector"] = "connector"
+    http_method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] = "GET"
+    http_url: str = Field(default="", max_length=2048)
+    http_headers: dict[str, str] = Field(default_factory=dict)
+    http_query_params: dict[str, Any] = Field(default_factory=dict)
+    http_body_type: Literal["none", "json", "text"] = "none"
+    http_body: Any = None
+    http_parse_mode: Literal["auto", "json", "html_text", "raw"] = "auto"
+    http_expected_domains: list[str] = Field(default_factory=list, max_length=12)
     query: str = Field(default="", max_length=1000)
     file_source: str = Field(default="", max_length=1000)
     file_ids: list[str] = Field(default_factory=list, max_length=10)
@@ -181,6 +240,10 @@ class WorkflowNodeSpec(BaseModel):
     code_language: Literal["python"] = "python"
     artifact_type: Literal["text", "markdown", "json", "html", "docx", "xlsx", "pptx"] | None = None
     artifact_filename: str | None = Field(default=None, max_length=180)
+    output_fields: dict[str, WorkflowResponseFieldSpec] = Field(default_factory=dict)
+    output_contract: WorkflowIOContract | None = None
+    output_file_sources: list[str] = Field(default_factory=list, max_length=12)
+    masking_policy: NodeMaskingPolicy | None = None
     review_prompt: str = Field(default="", max_length=1000)
     review_fields: list[dict[str, Any]] = Field(default_factory=list)
     allow_skip: bool = False
@@ -233,9 +296,12 @@ class WorkflowDSL(BaseModel):
     name: str = Field(min_length=1, max_length=140)
     description: str = Field(default="", max_length=1000)
     inputs: dict[str, WorkflowInputSpec] = Field(default_factory=dict)
+    input_contract: WorkflowIOContract = Field(
+        default_factory=lambda: WorkflowIOContract(format="json", xml_root="request", file_transfer_mode="multipart")
+    )
     state_schema: dict[str, WorkflowStateFieldSpec] = Field(default_factory=dict)
-    nodes: list[WorkflowNodeSpec] = Field(min_length=1, max_length=50)
-    edges: list[WorkflowEdgeSpec] = Field(default_factory=list, max_length=150)
+    nodes: list[WorkflowNodeSpec] = Field(min_length=1, max_length=100)
+    edges: list[WorkflowEdgeSpec] = Field(default_factory=list, max_length=300)
     budget: WorkflowResourceBudget = Field(default_factory=WorkflowResourceBudget)
     default_trigger: Literal["manual", "schedule"] = "manual"
     schedule_cron: str | None = Field(default=None, max_length=100)
@@ -584,6 +650,19 @@ class WorkflowValidationReport:
 
 
 _CRON_FIVE_FIELD_RE = re.compile(r"^\s*(\S+\s+){4}\S+\s*$")
+_FORBIDDEN_HTTP_NODE_HEADERS = frozenset(
+    {
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "host",
+        "x-api-key",
+        "private-token",
+    }
+)
+_HTTP_URL_SECRET_QUERY_RE = re.compile(
+    r"(?i)(?:[?&])(token|access_token|api_key|apikey|password|secret|private_token|bearer)=([^&{}\s]+)"
+)
 
 
 class WorkflowGraph:
@@ -749,6 +828,44 @@ def validate_workflow_dsl(
             )
         if node.type == "tool" and not node.tool_name:
             issues.append(WorkflowValidationIssue("missing_tool_name", "error", "Tool node requires tool_name", node.id))
+        if node.type == "http_request":
+            issues.append(
+                WorkflowValidationIssue(
+                    "disabled_node_type",
+                    "error",
+                    "数据接口请求与网页采集节点当前已禁用，无法发布或运行，请先移除该节点",
+                    node.id,
+                )
+            )
+        if node.type == "output":
+            if node.output_contract is not None and node.output_contract.format == "xml":
+                try:
+                    validate_xml_tag(node.output_contract.xml_root, fallback="response")
+                except ValueError as exc:
+                    issues.append(WorkflowValidationIssue("invalid_xml_root", "error", str(exc), node.id))
+            for fname in node.output_fields:
+                if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$", fname):
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "invalid_output_field_name",
+                            "error",
+                            f"输出字段名 '{fname}' 不合法：必须以字母或下划线开头，仅支持字母、数字、下划线和连字符",
+                            node.id,
+                        )
+                    )
+        if node.masking_policy is not None and node.masking_policy.enabled:
+            for cpat in node.masking_policy.custom_patterns:
+                try:
+                    validate_custom_regex(cpat.pattern)
+                except ValueError as exc:
+                    issues.append(
+                        WorkflowValidationIssue(
+                            "invalid_masking_regex",
+                            "error",
+                            f"脱敏规则「{cpat.name}」：{exc}",
+                            node.id,
+                        )
+                    )
         if node.type == "subworkflow" and not (node.subworkflow_id or "").strip():
             issues.append(
                 WorkflowValidationIssue(
@@ -832,7 +949,17 @@ def validate_workflow_dsl(
                 for v in ch.tool_args.values()
             ),
             *node.input_mapping.values(),
+            *(f.value_template for f in node.output_fields.values() if f.value_template),
+            *node.output_file_sources,
             *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.tool_args.values()),
+            node.http_url,
+            *node.http_headers.values(),
+            *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.http_query_params.values()),
+            *(
+                [node.http_body if isinstance(node.http_body, str) else json.dumps(node.http_body, ensure_ascii=False)]
+                if node.http_body is not None
+                else []
+            ),
         ]
         state_update_texts = [
             v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.state_updates.values()
@@ -908,6 +1035,12 @@ def validate_workflow_dsl(
                         )
                     )
 
+    if dsl.input_contract.format == "xml":
+        try:
+            validate_xml_tag(dsl.input_contract.xml_root, fallback="request")
+        except ValueError as exc:
+            issues.append(WorkflowValidationIssue("invalid_input_xml_root", "error", str(exc)))
+
     if dsl.default_trigger == "schedule" and dsl.schedule_cron and not _CRON_FIVE_FIELD_RE.match(dsl.schedule_cron):
         issues.append(WorkflowValidationIssue("invalid_cron", "error", f"Invalid 5-field cron expression: {dsl.schedule_cron!r}"))
 
@@ -935,6 +1068,8 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
         kind = str(op.get("op") or "").strip().lower()
         if kind == "add_node":
             node_spec = dict(op.get("node") or {})
+            if str(node_spec.get("type") or "").strip() == "http_request":
+                raise ValueError("数据接口请求与网页采集节点当前已禁用，不可新增")
             nid = str(node_spec.get("id") or "")
             if any(n["id"] == nid for n in nodes):
                 raise ValueError(f"Node '{nid}' already exists")
@@ -943,6 +1078,8 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
         elif kind == "update_node":
             nid = str(op.get("node_id") or op.get("id") or "")
             patch = dict(op.get("patch") or {})
+            if str(patch.get("type") or "").strip() == "http_request":
+                raise ValueError("数据接口请求与网页采集节点当前已禁用")
             matched = next((n for n in nodes if n["id"] == nid), None)
             if matched is None:
                 raise ValueError(f"Node '{nid}' not found")
@@ -986,7 +1123,12 @@ def apply_workflow_patch(dsl: WorkflowDSL, operations: Sequence[Mapping[str, Any
             changes.append(f"更新触发规则（{op.get('cron') or '手动'}）")
         elif kind == "set_inputs":
             data["inputs"] = dict(op.get("inputs") or {})
+            if "input_contract" in op and op["input_contract"] is not None:
+                data["input_contract"] = dict(op["input_contract"])
             changes.append("更新工作流输入参数")
+        elif kind == "set_input_contract":
+            data["input_contract"] = dict(op.get("input_contract") or {})
+            changes.append("更新工作流输入报文协议")
         elif kind == "set_state_schema":
             data["state_schema"] = dict(op.get("state_schema") or {})
             changes.append("更新工作流共享状态定义")
@@ -1164,6 +1306,23 @@ class WorkflowActivity:
     schedule_last_run_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class WorkflowApiKeyRecord:
+    api_key_id: str
+    tenant_id: str
+    workflow_id: str
+    pinned_version_id: str | None
+    name: str
+    key_prefix: str
+    key_hash: str
+    scopes: list[str]
+    created_by: str
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
 class WorkflowRepositoryPort(Protocol):
     def list_activity(self, ctx: TenantContext, workflow_ids: Sequence[str]) -> dict[str, WorkflowActivity]: ...
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord: ...
@@ -1174,7 +1333,13 @@ class WorkflowRepositoryPort(Protocol):
     def publish_version(self, ctx: TenantContext, workflow_id: str, version: WorkflowVersionRecord) -> WorkflowVersionRecord: ...
     def update_version_name(self, ctx: TenantContext, version_id: str, *, name: str) -> WorkflowVersionRecord: ...
     def get_version(self, ctx: TenantContext, version_id: str) -> WorkflowVersionRecord | None: ...
+    def get_version_by_num(self, ctx: TenantContext, workflow_id: str, version_num: int) -> WorkflowVersionRecord | None: ...
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]: ...
+    def create_api_key(self, ctx: TenantContext, key: WorkflowApiKeyRecord) -> WorkflowApiKeyRecord: ...
+    def list_api_keys(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowApiKeyRecord]: ...
+    def revoke_api_key(self, ctx: TenantContext, workflow_id: str, api_key_id: str) -> WorkflowApiKeyRecord: ...
+    def lookup_api_key_by_hash(self, key_hash: str) -> WorkflowApiKeyRecord | None: ...
+    def touch_api_key_used(self, api_key_id: str, used_at: datetime) -> None: ...
     def create_run(
         self, ctx: TenantContext, run: WorkflowRunRecord, *, occurrence: ScheduleOccurrence | None = None
     ) -> WorkflowRunRecord:

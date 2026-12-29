@@ -381,6 +381,9 @@ def build_container(
     )
     agent_run_service.set_workflow_service(workflow_service)
 
+    attention_repo = PostgresAttentionInbox(db)
+    attention_service = AttentionService(repo=attention_repo, event_bus=event_bus, audits=audits)
+
     groups_repo = PostgresGroupRepository(db)
     group_dispatch = TemporalGroupDispatch(cfg.temporal_target, cfg.agent_queue)
     group_service = GroupService(
@@ -396,6 +399,7 @@ def build_container(
             web_search_mcp_url=cfg.web_search_mcp_url,
             web_search_api_key_resolver=lambda _ctx: (cfg.parallel_api_key or "").strip() or None,
             web_search_trust_env=cfg.web_search_trust_env,
+            attention=attention_service,
         ),
         audits=audits,
         knowledge=knowledge,
@@ -413,8 +417,6 @@ def build_container(
         audits=audits,
     )
     agent_run_service.set_skill_builder_service(skill_builder_service)
-    attention_repo = PostgresAttentionInbox(db)
-    attention_service = AttentionService(repo=attention_repo, event_bus=event_bus, audits=audits)
     agent_run_service.set_attention_notifier(attention_service)
     workflow_service.set_attention_notifier(attention_service)
     connector_service.set_attention_notifier(attention_service)

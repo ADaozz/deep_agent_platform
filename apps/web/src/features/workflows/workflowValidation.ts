@@ -27,6 +27,17 @@ const issues: Record<string, [message: string, fieldLabel?: string, field?: stri
   missing_query: ["请填写检索内容或插入上游变量", "查询内容", "query"],
   missing_file_source: ["请选择输入文件变量或绑定资料库文件", "文件来源", "file_source"],
   missing_tool_name: ["请选择或填写要调用的工具", "调用工具", "tool_name"],
+  disabled_node_type: ["数据接口请求与网页采集节点当前已禁用，无法发布或运行，请先移除该节点", "节点类型"],
+  invalid_xml_root: ["XML 根节点标签名不合法，须以字母或下划线开头", "XML 根节点"],
+  invalid_input_xml_root: ["输入协议 XML 根节点标签名不合法", "XML 根节点"],
+  invalid_output_field_name: ["输出字段名不合法，须以字母或下划线开头", "输出字段"],
+  invalid_masking_regex: ["数据脱敏自定义正则表达式语法无效或存在性能风险", "数据脱敏"],
+  missing_http_url: ["请填写目标网址或接口地址（http:// 或 https://）", "目标地址", "http_url"],
+  invalid_http_url: ["目标地址必须以 http://、https:// 或模板变量 {{...}} 开头", "目标地址", "http_url"],
+  embedded_http_secret: ["禁止在网址参数中明文写入 token/api_key/password，请通过凭证连接器注入", "目标地址", "http_url"],
+  forbidden_http_secret_header: ["禁止在请求头明文填写 Cookie / Authorization / API Key，请改用凭证连接器", "自定义请求头", "http_headers"],
+  missing_http_connector: ["当前节点尚未绑定可用凭证连接器，请先检测/添加凭证，或切换为免认证", "连接凭证", "connector_id"],
+  connector_auth_warning: ["所选连接器尚未连接凭证或登录态已失效，运行前建议先刷新并测试", "连接凭证", "connector_id"],
   missing_subworkflow: ["请选择要引用的已有工作流", "目标工作流", "subworkflow_id"],
   unavailable_subworkflow: ["引用的子工作流不存在或已归档，请重新选择", "目标工作流", "subworkflow_id"],
   unauthorized_subworkflow: ["当前空间或账号无权调用所选子工作流", "目标工作流", "subworkflow_id"],
@@ -82,6 +93,10 @@ function checkRequired(node: WorkflowNodeSpec, push: (item: LocalizedNodeIssue) 
     case "tool":
       if (!node.tool_name?.trim()) missing("missing_tool_name");
       break;
+    case "http_request": {
+      missing("disabled_node_type");
+      break;
+    }
     case "subworkflow":
       if (!node.subworkflow_id?.trim()) missing("missing_subworkflow");
       break;
@@ -146,6 +161,8 @@ function checkGraph(dsl: WorkflowDSL, graph: WorkflowTopology, push: (item: Loca
       node.file_source,
       node.review_prompt,
       ...(node.review_attachment_sources ?? []),
+      ...Object.values(node.output_fields ?? {}).map((f) => f.value_template),
+      ...(node.output_file_sources ?? []),
       ...(node.notify_channels ?? []).flatMap((ch) => [
         ch.title_template,
         ch.message_template,
@@ -153,6 +170,10 @@ function checkGraph(dsl: WorkflowDSL, graph: WorkflowTopology, push: (item: Loca
       ]),
       ...Object.values(node.input_mapping ?? {}),
       ...Object.values(node.tool_args ?? {}),
+      node.http_url,
+      ...Object.values(node.http_headers ?? {}),
+      ...Object.values(node.http_query_params ?? {}),
+      node.http_body,
     ]) scan(value);
     for (const value of Object.values(node.state_updates ?? {})) scan(value, true);
   }

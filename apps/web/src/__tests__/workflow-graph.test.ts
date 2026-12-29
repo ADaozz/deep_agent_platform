@@ -66,7 +66,7 @@ describe("manual workflow graph operations", () => {
     };
     const inserted = addStep(dsl, { type: "human_review", id: "review", edgeIndex: 1 });
     expect(inserted.edges).toContainEqual({ ...dsl.edges[1], target: "review" });
-    expect(inserted.edges).toContainEqual({ source: "review", target: "a" });
+    expect(inserted.edges).toContainEqual({ source: "review", target: "a", condition_label: "approved" });
     expect(inserted.edges).toContainEqual(dsl.edges[2]);
     expect(branchOf("yes")).toBe("true");
     expect(branchOf(null)).toBeUndefined();

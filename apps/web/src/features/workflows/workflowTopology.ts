@@ -1,7 +1,13 @@
 import type { WorkflowDSL, WorkflowEdgeKind, WorkflowEdgeSpec, WorkflowNodeSpec } from "@/lib/api";
 
 export type Branch = string;
-export const branchLabels: Record<string, string> = { true: "满足", false: "否则", else: "否则" };
+export const branchLabels: Record<string, string> = {
+  true: "满足",
+  false: "否则",
+  else: "否则",
+  approved: "通过",
+  rejected: "驳回",
+};
 
 export function branchOf(label?: string | null): Branch | undefined {
   if (label == null) return undefined;
@@ -11,6 +17,8 @@ export function branchOf(label?: string | null): Branch | undefined {
   if (["true", "yes", "1", "match"].includes(lower)) return "true";
   if (["false", "no", "0"].includes(lower)) return "false";
   if (lower === "else") return "else";
+  if (["approved", "approve", "pass"].includes(lower)) return "approved";
+  if (["rejected", "reject"].includes(lower)) return "rejected";
   return clean;
 }
 
@@ -19,6 +27,11 @@ export interface ConditionBranchPort {
   label: string;
   isElse: boolean;
 }
+
+export const HUMAN_REVIEW_BRANCHES: ConditionBranchPort[] = [
+  { id: "approved", label: "通过", isElse: false },
+  { id: "rejected", label: "驳回", isElse: true },
+];
 
 export function conditionBranchesOf(node: WorkflowNodeSpec): ConditionBranchPort[] {
   if (node.cases && node.cases.length > 0) {
@@ -35,6 +48,12 @@ export function conditionBranchesOf(node: WorkflowNodeSpec): ConditionBranchPort
     { id: "true", label: "满足", isElse: false },
     { id: "false", label: "否则", isElse: true },
   ];
+}
+
+export function nodeBranchPorts(node: WorkflowNodeSpec): ConditionBranchPort[] {
+  if (node.type === "condition") return conditionBranchesOf(node);
+  if (node.type === "human_review") return HUMAN_REVIEW_BRANCHES;
+  return [];
 }
 
 export function branchLabelFor(node: WorkflowNodeSpec | undefined, rawLabel?: string | null): string | undefined {
@@ -113,7 +132,13 @@ export function canConnect(
   if (!from || !to || source === target || to.type === "input") return false;
   const isAncestor = upstreamIds(dsl, source, graph).has(target);
   if (isAncestor !== (edgeKind === "loop_back")) return false;
-  if (from.type === "condition" ? !branch : Boolean(branch)) return false;
+  if (from.type === "condition") {
+    if (!branch) return false;
+  } else if (from.type === "human_review") {
+    if (branch && branch !== "approved" && branch !== "rejected") return false;
+  } else if (branch) {
+    return false;
+  }
   return !dsl.edges.some(
     (e) =>
       e.source === source &&
@@ -138,7 +163,7 @@ export interface NextStepBranchGroup {
 }
 
 export function nodeNextSteps(dsl: WorkflowDSL, spec: WorkflowNodeSpec, graph = buildTopology(dsl)): NextStepBranchGroup[] {
-  const ports = spec.type === "condition" ? conditionBranchesOf(spec) : [];
+  const ports = nodeBranchPorts(spec);
   const groups: NextStepBranchGroup[] = ports.length
     ? ports.map(({ id, label, isElse }) => ({ branchId: id, branchLabel: label, isElse, targets: [] }))
     : [{ targets: [] }];

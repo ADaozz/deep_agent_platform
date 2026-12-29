@@ -129,7 +129,11 @@ export interface RunItem {
 }
 
 export function fetchConversations(session: AuthSession): Promise<ConversationItem[]> {
-  return apiClient(session).get("/conversations", { workspace_id: session.workspaceId });
+  return apiClient(session).get("/conversations", {
+    workspace_id: session.workspaceId,
+    include_managed: true,
+    limit: 100,
+  });
 }
 
 export function fetchConversation(session: AuthSession, conversationId: string): Promise<ConversationItem> {

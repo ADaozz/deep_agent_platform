@@ -173,10 +173,11 @@ class ManagedSessionCapabilityProvider:
                 return {"error": str(exc)}
 
         @tool
-        def list_managed_sessions(status_filter: str = "all") -> list[dict[str, Any]]:
-            """列出当前角色在本群组下托管的所有独立会话及状态。status_filter 可选 all / active / completed。"""
+        def list_managed_sessions(status_filter: str = "all", scope_filter: str = "mine") -> list[dict[str, Any]]:
+            """列出本群组下的托管 Agent 任务会话及状态。status_filter 可选 all / active / completed；scope_filter 可选 mine（仅当前 Bot）/ group（群内全部）。"""
             ctx = resolve_ctx(scope.principal_id, scope.tenant_id)
-            items = service.list_managed_sessions(ctx, group_id, agent_id=agent_id)
+            filter_aid = None if str(scope_filter).strip().lower() == "group" else agent_id
+            items = service.list_managed_sessions(ctx, group_id, agent_id=filter_aid)
             if status_filter == "active":
                 items = [i for i in items if i.get("session_status") in {"running", "waiting", "paused"}]
             elif status_filter == "completed":
@@ -185,10 +186,10 @@ class ManagedSessionCapabilityProvider:
 
         @tool
         def inspect_managed_session(conversation_id: str) -> dict[str, Any]:
-            """查看指定托管会话的状态、控制权归属、摘要和近期消息。"""
+            """查看本群组下指定托管会话的状态、控制权归属、摘要和近期消息。"""
             ctx = resolve_ctx(scope.principal_id, scope.tenant_id)
             try:
-                return service.inspect_managed_session(ctx, group_id, conversation_id, expected_agent_id=agent_id)
+                return service.inspect_managed_session(ctx, group_id, conversation_id, expected_agent_id=None)
             except (AuthorizationError, ResourceNotFoundError, RunConflictError, ValueError) as exc:
                 return {"error": str(exc)}
 

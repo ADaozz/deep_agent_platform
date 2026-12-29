@@ -1,19 +1,8 @@
 "use client";
 
-import { Handle, Position, useStore, type Node, type NodeProps } from "@xyflow/react";
-import {
-  AlertCircle,
-  AlertTriangle,
-  ArrowRight,
-  Ban,
-  CheckCircle2,
-  Clock,
-  Loader2,
-  PauseCircle,
-  Plus,
-  SkipForward,
-} from "lucide-react";
-import React, { createContext, memo, useContext } from "react";
+import { useStore, type Node, type NodeProps } from "@xyflow/react";
+import { AlertCircle, ArrowRight, UserCheck } from "lucide-react";
+import React, { createContext, memo, useContext, useEffect, useState } from "react";
 
 import type {
   WorkflowDSL,
@@ -21,31 +10,39 @@ import type {
   WorkflowNodeSpec,
   WorkflowRunItem,
 } from "@/lib/api";
-import { nodeTypeIcon } from "./WorkflowCard";
+import { nodeSpecIcon } from "./WorkflowCard";
 import { isActiveWorkflowRunStatus, isWaitingWorkflowRunStatus } from "./workflowRunStatus";
 import {
   conditionBranchesOf,
-  incomingNodes,
   formatConditionPreview,
   formatDurationMs,
   formatNodeMetricSummary,
   formatTokenCount,
+  HUMAN_REVIEW_BRANCHES,
+  incomingNodes,
+  nodeDisplayLabel,
   nodeLabels,
-  NODE_ICON_TONES,
-  NODE_TOP_BORDER_TONES,
-  type WorkflowGraph,
   type StepLocation,
   type VariableBinding,
+  type WorkflowGraph,
   type WorkflowHighlightSet,
   type WorkflowHoverFocus,
 } from "./workflowGraph";
 import type { LocalizedNodeIssue } from "./workflowValidation";
+import { BaseWorkflowNode } from "./nodes/BaseWorkflowNode";
+import { NodeHeader } from "./nodes/NodeHeader";
+import { NodePortRow } from "./nodes/NodePortRow";
+import { NodeStatusFooter } from "./nodes/NodeStatusFooter";
+import { nodeIconTokenFor, resolveNodeRuntimeChrome } from "./nodes/workflowNodeTokens";
 
 /** Zoom threshold below which nodes & edges switch to high-contrast overview LOD. */
 export const WORKFLOW_OVERVIEW_ZOOM_THRESHOLD = 0.62;
 
 /** Decoupled hover-highlight context so hovering variables/branches never calls setRfNodes/setRfEdges. */
 export const WorkflowHighlightContext = createContext<WorkflowHighlightSet | null>(null);
+
+const EMPTY_CONSUMER_MAP = new Map<string, Array<{ targetNodeId: string; targetNodeTitle: string }>>();
+const EMPTY_HANDLE_SET = new Set<string>();
 
 export interface FlowNodeData extends Record<string, unknown> {
   spec: WorkflowNodeSpec;
@@ -61,19 +58,32 @@ export interface FlowNodeData extends Record<string, unknown> {
   highlightedHandles?: string[];
   modelNameMap?: Record<string, string>;
   spaceNameMap?: Record<string, string>;
+  memberNameMap?: Record<string, string>;
   onQuickAdd?: (location: StepLocation) => void;
   onFocusNode?: (nodeId: string) => void;
   onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }
 
 const OUTPUT_FORMAT_LABELS: Record<string, string> = {
-  html: "HTML 表单 / 报告",
+  html: "HTML",
   markdown: "Markdown",
-  docx: "Word (.docx)",
-  xlsx: "Excel (.xlsx)",
-  pptx: "PPT (.pptx)",
+  docx: "Word",
+  xlsx: "Excel",
+  pptx: "PPT",
   json: "JSON",
   text: "纯文本",
+};
+
+const HTTP_SCENARIO_SHORT_LABELS: Record<string, string> = {
+  xiaohongshu: "小红书",
+  x_twitter: "X",
+  douyin: "抖音",
+  web_traffic: "网站流量",
+  ecommerce: "电商行情",
+  maps_reviews: "地图点评",
+  custom_web: "自定义网页",
+  github_public: "GitHub",
+  custom_api: "HTTP API",
 };
 
 const PARSE_MODE_LABELS: Record<string, string> = {
@@ -83,19 +93,87 @@ const PARSE_MODE_LABELS: Record<string, string> = {
   text: "纯文本",
 };
 
+function formatLiveElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (mins < 60) return `${mins}m${String(sec).padStart(2, "0")}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return `${hours}h${String(remMins).padStart(2, "0")}m`;
+  const days = Math.floor(hours / 24);
+  return `${days}d${hours % 24}h`;
+}
+
+/**
+ * Ticks strictly once per second ONLY while the node is actively RUNNING with a valid started_at timestamp.
+ * Immediately cleans up on unmount or status change.
+ */
+function useLiveElapsedMs(active: boolean, startedAt: string | null | undefined): number | null {
+  const startMs = active && startedAt ? Date.parse(startedAt) : Number.NaN;
+  const validStart = Number.isFinite(startMs);
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!active || !validStart) return;
+    const id = window.setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [active, validStart, startMs]);
+
+  if (!active || !validStart) return null;
+  return Math.max(0, now - startMs);
+}
+
+function ConfigMetaRow({
+  left,
+  right,
+  monoLeft = false,
+}: {
+  left: React.ReactNode;
+  right?: React.ReactNode;
+  monoLeft?: boolean;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2 text-[11px]">
+      <span className={`min-w-0 truncate text-foreground/90 ${monoLeft ? "font-mono" : "font-medium"}`}>
+        {left}
+      </span>
+      {right !== undefined && right !== null && (
+        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{right}</span>
+      )}
+    </div>
+  );
+}
+
+function InlineConfigError({ text, testId }: { text: string; testId?: string }) {
+  return (
+    <div
+      data-testid={testId}
+      className="flex items-center gap-1.5 rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1 text-[10.5px] text-destructive"
+    >
+      <AlertCircle className="size-3 shrink-0" />
+      <span className="truncate">{text}</span>
+    </div>
+  );
+}
+
 function BindingRow({
   binding,
   consumerNodeId,
+  index,
   onHoverFocus,
 }: {
   binding: VariableBinding;
   consumerNodeId: string;
-  onFocusNode?: (nodeId: string) => void;
+  index: number;
   onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }) {
   return (
     <div
-      data-testid={`wf-var-binding-${consumerNodeId}`}
+      data-testid={index === 0 ? `wf-var-binding-${consumerNodeId}` : `wf-var-binding-${consumerNodeId}-${index}`}
       onMouseEnter={() =>
         onHoverFocus?.({
           kind: "var",
@@ -106,16 +184,12 @@ function BindingRow({
       }
       onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: consumerNodeId })}
       title={binding.sourceNodeTitle ? `来源：${binding.sourceNodeTitle} (${binding.path})` : binding.path}
-      className="flex min-w-0 items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors hover:bg-muted/85"
+      className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-muted/45 px-2 py-1 text-[10.5px] transition-colors duration-150 ease-out hover:bg-muted/75 motion-reduce:transition-none"
     >
-      {binding.paramName ? (
-        <span className="shrink-0 truncate font-mono text-muted-foreground max-w-[74px]">{binding.paramName}</span>
-      ) : (
-        <span className="shrink-0 font-mono text-muted-foreground/75">{`{x}`}</span>
-      )}
-      <span className="flex min-w-0 items-center truncate text-foreground/90">
-        <span className="truncate font-medium">{binding.displaySource}</span>
+      <span className="max-w-[78px] shrink-0 truncate font-mono text-[10px] text-muted-foreground">
+        {binding.paramName || "{x}"}
       </span>
+      <span className="min-w-0 truncate text-foreground/85">{binding.displaySource}</span>
     </div>
   );
 }
@@ -129,15 +203,14 @@ function OutputChipsRow({
   nodeId: string;
   fields: Array<{ name: string; type: string }>;
   consumerMap: Map<string, Array<{ targetNodeId: string; targetNodeTitle: string }>>;
-  onFocusNode?: (nodeId: string) => void;
   onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }) {
   if (fields.length === 0) return null;
   const visible = fields.slice(0, 3);
   const overflow = fields.length - visible.length;
   return (
-    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-      <span className="text-[10px] text-muted-foreground/80">输出</span>
+    <div className="flex flex-wrap items-center gap-1">
+      <span className="text-[10px] text-muted-foreground">输出</span>
       {visible.map((f) => {
         const consumers = consumerMap.get(f.name) ?? [];
         const hasConsumers = consumers.length > 0;
@@ -151,7 +224,7 @@ function OutputChipsRow({
                 ? `被 ${consumers.map((c) => c.targetNodeTitle).join("、")} 引用`
                 : `${f.name} (${f.type})`
             }
-            className="inline-flex max-w-[116px] items-center gap-1 rounded bg-muted/65 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 transition-colors hover:bg-muted"
+            className="inline-flex max-w-[112px] items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 transition-colors duration-150 ease-out hover:bg-muted motion-reduce:transition-none"
           >
             <span className="truncate">{f.name}</span>
             {hasConsumers && (
@@ -166,10 +239,8 @@ function OutputChipsRow({
 }
 
 /**
- * Dify & Coze inspired calm, information-dense workflow node card:
- * - Recognizable colored icon + unified neutral surface & selected accent ring
- * - Type-specific body surfacing inputs, bindings, model/spaces/code keys, and neutral IF/ELIF/ELSE ports
- * - Compact real execution metrics footer (duration, tokens, hits, wait vs exec) strictly for executed nodes
+ * Unified enterprise workflow node card built on BaseWorkflowNode + 4 conditional zones
+ * (Header / Configuration / Outputs / Runtime Status).
  */
 export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected }: NodeProps<Node<FlowNodeData>>) {
   const {
@@ -183,8 +254,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     readOnly,
     modelNameMap,
     spaceNameMap,
+    memberNameMap,
     onQuickAdd,
-    onFocusNode,
     onHoverFocus,
   } = data;
 
@@ -193,61 +264,64 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
   const highlighted = Boolean(highlightSet && highlightSet.nodeIds.has(spec.id));
   const dimmed = Boolean(highlightSet && !highlightSet.nodeIds.has(spec.id));
   const status = nodeRun?.status;
-  const Icon = nodeTypeIcon(spec.type);
+  const isRunning = status === "RUNNING";
+  const elapsedMs = useLiveElapsedMs(isRunning, nodeRun?.started_at);
+  const elapsedLabel = elapsedMs !== null ? formatLiveElapsed(elapsedMs) : null;
+
+  const Icon = nodeSpecIcon(spec.type, spec.http_entry_kind);
+  const iconTokenClass = nodeIconTokenFor(spec.type, spec.http_entry_kind);
+  const nodeTitle = spec.title || nodeLabels[spec.type];
+
   const isCondition = spec.type === "condition";
+  const isHumanReview = spec.type === "human_review";
   const isInput = spec.type === "input";
   const isOutput = spec.type === "output";
-  const conditionPorts = isCondition ? conditionBranchesOf(spec) : [];
-  const errorIssues = (issues ?? []).filter((i) => i.severity === "error");
-  const issueTooltip = errorIssues
-    .map((i) => `${i.fieldLabel ? `${i.fieldLabel}：` : ""}${i.message}`)
-    .join("\n");
+  const isBranched = isCondition || isHumanReview;
 
-  const bindings = graph.bindings.get(spec.id) ?? [];
-  const outputFields = graph.outputs.get(spec.id) ?? [];
-  const consumerMap = graph.byField.get(spec.id)!;
-
-  const metricSummary = formatNodeMetricSummary(nodeRun);
-  const metrics = nodeRun?.metrics;
-  const highlightedHandleSet = highlightSet?.handleKeys ?? new Set<string>();
-
-  const isDisconnected = errorIssues.some((i) => i.code === "disconnected_node");
+  const isCredentialRecoveryWait =
+    status === "WAITING_INPUT" && nodeRun?.pending_interaction?.kind === "credential_recovery";
   const isActiveRun = isActiveWorkflowRunStatus(runStatus);
   const isWaitingStatus = isWaitingWorkflowRunStatus(status);
 
-  const borderClass =
-    status === "RUNNING"
-      ? "border-indigo-500 ring-2 ring-indigo-500/30"
-      : status === "FAILED"
-        ? "border-destructive ring-2 ring-destructive/25"
-        : isWaitingStatus
-          ? "border-amber-500 ring-2 ring-amber-500/25"
-          : selected
-            ? "border-indigo-500 ring-2 ring-indigo-500/30"
-            : highlighted
-              ? "border-indigo-500/85 ring-1 ring-indigo-500/30"
-              : status === "SKIPPED"
-                ? "border-dashed border-[var(--wf-node-border)]"
-                : isDisconnected
-                  ? "border-dashed border-amber-500/75"
-                  : isOverview
-                    ? "border-[var(--wf-node-border-overview)] hover:border-[var(--wf-node-border-hover)]"
-                    : "border-[var(--wf-node-border)] hover:border-[var(--wf-node-border-hover)]";
+  const conditionPorts = isCondition ? conditionBranchesOf(spec) : [];
+  const reviewPorts = isHumanReview ? HUMAN_REVIEW_BRANCHES : [];
+  const approverLabels = isHumanReview
+    ? (spec.reviewer_principal_ids ?? []).map((pid) => memberNameMap?.[pid] || pid)
+    : [];
 
-  const statusDotClass =
-    status === "COMPLETED"
-      ? "bg-emerald-500"
-      : status === "RUNNING"
-        ? "animate-pulse bg-indigo-500"
-        : isWaitingStatus
-          ? "animate-pulse bg-amber-500"
-          : status === "FAILED"
-            ? "bg-destructive"
-            : status === "CANCELLED" || status === "CANCELLING"
-              ? "bg-rose-400"
-              : "bg-muted-foreground/50";
+  const errorIssues = (issues ?? []).filter((i) => i.severity === "error");
+  const warningIssues = (issues ?? []).filter((i) => i.severity === "warning");
+  const errorTooltip = errorIssues
+    .map((i) => `${i.fieldLabel ? `${i.fieldLabel}：` : ""}${i.message}`)
+    .join("\n");
+  const warningTooltip = warningIssues
+    .map((i) => `${i.fieldLabel ? `${i.fieldLabel}：` : ""}${i.message}`)
+    .join("\n");
+  const isDisconnected = errorIssues.some((i) => i.code === "disconnected_node");
 
-  // Build hover breakdown tooltip for the execution metrics footer
+  const maskingRuleCount = spec.masking_policy?.enabled
+    ? (spec.masking_policy.presets?.length ?? 0) +
+      (spec.masking_policy.target_fields?.length ?? 0) +
+      (spec.masking_policy.custom_patterns?.length ?? 0)
+    : 0;
+
+  const chrome = resolveNodeRuntimeChrome({
+    status,
+    selected,
+    highlighted,
+    dimmed,
+    hasConfigErrors: errorIssues.length > 0,
+    isDisconnected,
+    isOverview,
+  });
+
+  const bindings = graph.bindings.get(spec.id) ?? [];
+  const outputFields = graph.outputs.get(spec.id) ?? [];
+  const consumerMap = graph.byField.get(spec.id) ?? EMPTY_CONSUMER_MAP;
+  const highlightedHandleSet = highlightSet?.handleKeys ?? EMPTY_HANDLE_SET;
+
+  const metricSummary = formatNodeMetricSummary(nodeRun);
+  const metrics = nodeRun?.metrics;
   const metricDetailLines: string[] = [];
   if (nodeRun && metricSummary) {
     const head = [
@@ -276,723 +350,537 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     if (typeof metrics?.result_count === "number") {
       metricDetailLines.push(`检索命中：${metrics.result_count} 条`);
     }
+    if (typeof metrics?.http_status === "number" && metrics.http_status > 0) {
+      metricDetailLines.push(`HTTP 状态码：${metrics.http_status}`);
+    }
   }
 
-  const incomingSources =
-    spec.type === "merge" || spec.type === "parallel"
-      ? incomingNodes(graph, spec.id)
-      : [];
+  // Concise active wait/running note for Zone 4 when no finished metrics exist yet
+  const activeStatusNote =
+    status === "WAITING_APPROVAL"
+      ? approverLabels.length > 0
+        ? `等待 ${approverLabels.slice(0, 2).join("、")} 审批`
+        : "等待人工审批"
+      : status === "WAITING_INPUT"
+        ? isCredentialRecoveryWait
+          ? "等待修复连接器凭证"
+          : "等待人工输入"
+        : status === "RUNNING"
+          ? elapsedLabel
+            ? `正在执行 · ${elapsedLabel}`
+            : "正在执行"
+          : null;
 
-  const handleSizeClass = isOverview ? "!size-3" : "!size-2.5";
-  const handlePositionY = isOverview ? "!top-[32px]" : "!top-[28px]";
+  const hasRuntimeFooter =
+    !isOverview &&
+    Boolean(
+      (nodeRun?.status === "FAILED" && nodeRun.error_message) ||
+        (metricSummary && nodeRun) ||
+        activeStatusNote,
+    );
+
+  // Zone 1: Unified Header
+  const headerNode = (
+    <NodeHeader
+      nodeId={spec.id}
+      Icon={Icon}
+      iconTokenClass={iconTokenClass}
+      title={nodeTitle}
+      subtitle={nodeDisplayLabel(spec)}
+      isOverview={isOverview}
+      status={status}
+      isActiveRun={isActiveRun}
+      isCredentialRecoveryWait={isCredentialRecoveryWait}
+      elapsedLabel={elapsedLabel}
+      errorCount={errorIssues.length}
+      errorTooltip={errorTooltip}
+      errorAriaLabel={`待完善配置：${errorIssues.map((i) => i.fieldLabel || i.message).join("、")}`}
+      warningCount={warningIssues.length}
+      warningTooltip={warningTooltip}
+      warningAriaLabel={`配置提醒：${warningIssues.map((i) => i.fieldLabel || i.message).join("、")}`}
+      maskingRuleCount={maskingRuleCount}
+    />
+  );
+
+  // Branch port rows (shared across both Overview LOD and Detail LOD for pixel-exact handle anchors)
+  const renderConditionPorts = () => (
+    <>
+      {conditionPorts.map((port, idx) => {
+        const caseSpec =
+          spec.cases && spec.cases.length > 0
+            ? spec.cases.find((c) => c.id === port.id)
+            : idx === 0
+              ? { id: "true", label: "IF", expression: spec.expression ?? "" }
+              : null;
+        const logicTag = port.isElse ? "ELSE" : idx === 0 ? "IF" : `ELIF ${idx}`;
+        const hasCustomLabel =
+          !port.isElse &&
+          Boolean(port.label) &&
+          port.label !== "满足" &&
+          port.label !== "IF" &&
+          !port.label.startsWith("ELIF");
+        const missingExpr = !port.isElse && !caseSpec?.expression?.trim();
+        const exprPreview =
+          port.isElse || missingExpr ? null : formatConditionPreview(dsl, caseSpec?.expression, graph);
+        const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
+        const isLast = idx === conditionPorts.length - 1;
+
+        return (
+          <NodePortRow
+            key={port.id}
+            handleId={port.id}
+            testId={`wf-cond-case-${spec.id}-${port.id}`}
+            label={port.isElse ? null : hasCustomLabel ? port.label : `CASE ${idx + 1}`}
+            tag={logicTag}
+            detail={exprPreview}
+            detailTitle={caseSpec?.expression || exprPreview || undefined}
+            errorText={missingExpr ? "未配置条件" : null}
+            rightAlignOnly={port.isElse}
+            muted={port.isElse}
+            roundedBottom={isLast && !hasRuntimeFooter}
+            isOverview={isOverview}
+            active={handleActive}
+            selected={selected}
+            readOnly={readOnly}
+            quickAddTitle={`在「${port.label}」分支添加节点`}
+            quickAddAriaLabel={`在 ${nodeTitle} ${port.label}分支添加节点`}
+            onQuickAdd={onQuickAdd ? () => onQuickAdd({ source: spec.id, branch: port.id }) : undefined}
+            onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
+            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
+          />
+        );
+      })}
+    </>
+  );
+
+  const renderHumanReviewPorts = () => (
+    <>
+      {reviewPorts.map((port, idx) => {
+        const isReject = port.id === "rejected";
+        const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
+        const isLast = idx === reviewPorts.length - 1;
+        return (
+          <NodePortRow
+            key={port.id}
+            handleId={port.id}
+            testId={`wf-review-branch-${spec.id}-${port.id}`}
+            label={port.label}
+            tag={isReject ? "REJECT" : "PASS"}
+            muted={isReject}
+            roundedBottom={isLast && !hasRuntimeFooter}
+            isOverview={isOverview}
+            active={handleActive}
+            selected={selected}
+            readOnly={readOnly}
+            quickAddTitle={`在「${port.label}」出口添加节点`}
+            quickAddAriaLabel={`在 ${nodeTitle} ${port.label}出口添加节点`}
+            onQuickAdd={onQuickAdd ? () => onQuickAdd({ source: spec.id, branch: port.id }) : undefined}
+            onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
+            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
+          />
+        );
+      })}
+    </>
+  );
+
+  // Overview LOD: compact header + branch ports (only for branched nodes)
+  if (isOverview) {
+    return (
+      <BaseWorkflowNode
+        nodeId={spec.id}
+        nodeTitle={nodeTitle}
+        chrome={chrome}
+        selected={selected}
+        highlighted={highlighted}
+        dimmed={dimmed}
+        isOverview
+        isDisconnected={isDisconnected}
+        hasTargetHandle={!isInput}
+        hasDefaultSourceHandle={!isBranched && !isOutput}
+        readOnly={readOnly}
+        onMouseEnter={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
+        onMouseLeave={() => onHoverFocus?.(null)}
+        header={headerNode}
+        outputs={isCondition ? renderConditionPorts() : isHumanReview ? renderHumanReviewPorts() : null}
+        fullBleedOutputs={isBranched}
+      />
+    );
+  }
+
+  // Detail LOD: Build Zone 2 (Configuration) and Zone 3 (Outputs) strictly on demand
+  let configurationNode: React.ReactNode = null;
+  let outputsNode: React.ReactNode = null;
+  let fullBleedOutputs = false;
+
+  const hasDownstreamConsumer = outputFields.some((f) => (consumerMap.get(f.name)?.length ?? 0) > 0);
+
+  if (spec.type === "input") {
+    const inputFmt = (dsl.input_contract?.format ?? "json").toUpperCase();
+    const inputMeta =
+      dsl.input_contract?.format === "xml"
+        ? `${inputFmt} <${dsl.input_contract.xml_root || "request"}>`
+        : inputFmt;
+    configurationNode = (
+      <>
+        <ConfigMetaRow left={inputMeta} right={dsl.input_contract?.carry_files ? "携带文件" : "纯报文"} monoLeft />
+        {outputFields.length === 0 ? (
+          <div className="text-[10.5px] text-muted-foreground">点击配置运行时输入字段</div>
+        ) : (
+          <div className="space-y-1">
+            {outputFields.slice(0, 4).map((f) => (
+              <div
+                key={f.name}
+                onMouseEnter={() => onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: f.name })}
+                onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
+                className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-2 py-0.5 text-[10.5px]"
+              >
+                <span className="truncate font-mono text-foreground/90">{f.name}</span>
+                <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">
+                  {f.required ? "必填 · " : ""}
+                  {f.type}
+                </span>
+              </div>
+            ))}
+            {outputFields.length > 4 && (
+              <div className="px-0.5 text-[10px] text-muted-foreground">+{outputFields.length - 4} 个字段</div>
+            )}
+          </div>
+        )}
+      </>
+    );
+  } else if (spec.type === "human_review") {
+    // Strictly show ONLY approver, compact rule summary (when present), and dual output ports —
+    // never render truncated approval prompt template strings on the canvas card.
+    const ruleSummaryParts: string[] = [];
+    if (spec.require_reason_on_reject) ruleSummaryParts.push("驳回必填原因");
+    if ((spec.review_attachment_sources?.length ?? 0) > 0) ruleSummaryParts.push("带附件审核");
+    if ((spec.notify_channels?.length ?? 0) > 0) ruleSummaryParts.push(`${spec.notify_channels!.length} 项外部通知`);
+    if ((spec.review_fields?.length ?? 0) > 0) ruleSummaryParts.push(`${spec.review_fields!.length} 项审核表单`);
+    if (spec.allow_skip) ruleSummaryParts.push("允许跳过");
+
+    const approverDisplay =
+      approverLabels.length > 0
+        ? approverLabels.length <= 2
+          ? approverLabels.join("、")
+          : `${approverLabels.slice(0, 2).join("、")} +${approverLabels.length - 2}`
+        : "任意有权限成员";
+
+    configurationNode = (
+      <>
+        <div className="flex items-center gap-1.5 text-[11px] text-foreground/90">
+          <UserCheck className="size-3 shrink-0 text-muted-foreground" />
+          <span className="truncate font-medium" title={approverLabels.join("、") || "任意有权限成员"}>
+            {approverDisplay}
+          </span>
+        </div>
+        {ruleSummaryParts.length > 0 && (
+          <div className="truncate text-[10px] text-muted-foreground" title={ruleSummaryParts.join(" · ")}>
+            {ruleSummaryParts.slice(0, 3).join(" · ")}
+          </div>
+        )}
+      </>
+    );
+    outputsNode = renderHumanReviewPorts();
+    fullBleedOutputs = true;
+  } else if (spec.type === "condition") {
+    // Dynamic height driven strictly by actual branch rows; local inline error on empty branches.
+    outputsNode = renderConditionPorts();
+    fullBleedOutputs = true;
+  } else if (spec.type === "llm") {
+    const modelLabel =
+      (spec.model_id && modelNameMap?.[spec.model_id]) ||
+      (spec.model_id && spec.model_id !== "default" ? spec.model_id : "默认模型");
+    const missingInstruction = !spec.instruction?.trim();
+    configurationNode = (
+      <>
+        <ConfigMetaRow left={modelLabel} right={spec.response_format === "json_schema" ? "JSON" : "TEXT"} />
+        {missingInstruction && <InlineConfigError text="未配置提示词" testId={`wf-inline-error-${spec.id}`} />}
+        {bindings.slice(0, 2).map((b, i) => (
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+        ))}
+        {bindings.length > 2 && (
+          <div className="text-[10px] text-muted-foreground">+{bindings.length - 2} 个变量引用</div>
+        )}
+      </>
+    );
+    if (spec.response_format === "json_schema" || hasDownstreamConsumer) {
+      outputsNode = (
+        <OutputChipsRow nodeId={spec.id} fields={outputFields} consumerMap={consumerMap} onHoverFocus={onHoverFocus} />
+      );
+    }
+  } else if (spec.type === "code") {
+    const missingCode = !spec.code?.trim() || !/\bdef\s+main\s*\(/.test(spec.code);
+    configurationNode = (
+      <>
+        <ConfigMetaRow left="Python" right={bindings.length > 0 ? `${bindings.length} 项输入` : "沙箱执行"} monoLeft />
+        {missingCode && <InlineConfigError text="未配置 def main() 代码" testId={`wf-inline-error-${spec.id}`} />}
+        {bindings.slice(0, 2).map((b, i) => (
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+        ))}
+      </>
+    );
+    if (outputFields.length > 0 && (outputFields[0]?.name !== "output" || hasDownstreamConsumer)) {
+      outputsNode = (
+        <OutputChipsRow nodeId={spec.id} fields={outputFields} consumerMap={consumerMap} onHoverFocus={onHoverFocus} />
+      );
+    }
+  } else if (spec.type === "knowledge") {
+    const spaceLabel =
+      (spec.knowledge_space_ids ?? []).length > 0
+        ? (spec.knowledge_space_ids ?? [])
+            .slice(0, 2)
+            .map((id) => spaceNameMap?.[id] || (id === "base" ? "默认知识库" : id))
+            .join("、")
+        : "全部可见知识库";
+    const missingQuery = !spec.query?.trim() && !spec.instruction?.trim();
+    configurationNode = (
+      <>
+        <ConfigMetaRow
+          left={spaceLabel}
+          right={(spec.knowledge_space_ids?.length ?? 0) > 2 ? `+${spec.knowledge_space_ids!.length - 2}` : undefined}
+        />
+        {missingQuery ? (
+          <InlineConfigError text="未配置查询内容" testId={`wf-inline-error-${spec.id}`} />
+        ) : bindings.length > 0 ? (
+          bindings
+            .slice(0, 2)
+            .map((b, i) => (
+              <BindingRow
+                key={`${b.path}-${i}`}
+                binding={b}
+                consumerNodeId={spec.id}
+                index={i}
+                onHoverFocus={onHoverFocus}
+              />
+            ))
+        ) : spec.query ? (
+          <div className="truncate font-mono text-[10px] text-muted-foreground">{spec.query}</div>
+        ) : null}
+      </>
+    );
+    if (hasDownstreamConsumer) {
+      outputsNode = (
+        <OutputChipsRow
+          nodeId={spec.id}
+          fields={outputFields.slice(0, 2)}
+          consumerMap={consumerMap}
+          onHoverFocus={onHoverFocus}
+        />
+      );
+    }
+  } else if (spec.type === "file_parse") {
+    const missingSource = !spec.file_source?.trim() && !(spec.file_ids?.length ?? 0);
+    configurationNode = (
+      <>
+        <ConfigMetaRow
+          left={PARSE_MODE_LABELS[spec.parse_mode ?? "auto"] ?? "自动识别"}
+          right={(spec.file_ids?.length ?? 0) > 0 ? `${spec.file_ids!.length} 个固定文件` : undefined}
+        />
+        {missingSource ? (
+          <InlineConfigError text="未配置来源文件" testId={`wf-inline-error-${spec.id}`} />
+        ) : bindings.length > 0 ? (
+          bindings
+            .slice(0, 2)
+            .map((b, i) => (
+              <BindingRow
+                key={`${b.path}-${i}`}
+                binding={b}
+                consumerNodeId={spec.id}
+                index={i}
+                onHoverFocus={onHoverFocus}
+              />
+            ))
+        ) : spec.file_source ? (
+          <div className="truncate font-mono text-[10px] text-muted-foreground">{spec.file_source}</div>
+        ) : null}
+      </>
+    );
+    if (hasDownstreamConsumer) {
+      outputsNode = (
+        <OutputChipsRow
+          nodeId={spec.id}
+          fields={outputFields.slice(0, 3)}
+          consumerMap={consumerMap}
+          onHoverFocus={onHoverFocus}
+        />
+      );
+    }
+  } else if (spec.type === "tool") {
+    const missingTool = !spec.tool_name?.trim();
+    configurationNode = (
+      <>
+        {missingTool ? (
+          <InlineConfigError text="未选择工具" testId={`wf-inline-error-${spec.id}`} />
+        ) : (
+          <ConfigMetaRow left={spec.tool_name!} right={spec.has_side_effect ? "写操作" : undefined} monoLeft />
+        )}
+        {bindings.slice(0, 2).map((b, i) => (
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+        ))}
+      </>
+    );
+    if (hasDownstreamConsumer) {
+      outputsNode = (
+        <OutputChipsRow
+          nodeId={spec.id}
+          fields={outputFields.slice(0, 2)}
+          consumerMap={consumerMap}
+          onHoverFocus={onHoverFocus}
+        />
+      );
+    }
+  } else if (spec.type === "subworkflow") {
+    const missingSub = !spec.subworkflow_id?.trim();
+    configurationNode = (
+      <>
+        {missingSub ? (
+          <InlineConfigError text="未选择目标子工作流" testId={`wf-inline-error-${spec.id}`} />
+        ) : (
+          <ConfigMetaRow left={spec.subworkflow_name || spec.subworkflow_id!} right="子流程" />
+        )}
+        {bindings.slice(0, 2).map((b, i) => (
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+        ))}
+      </>
+    );
+    if (hasDownstreamConsumer) {
+      outputsNode = (
+        <OutputChipsRow
+          nodeId={spec.id}
+          fields={outputFields.slice(0, 2)}
+          consumerMap={consumerMap}
+          onHoverFocus={onHoverFocus}
+        />
+      );
+    }
+  } else if (spec.type === "http_request") {
+    const scenarioLabel =
+      (spec.http_scenario && HTTP_SCENARIO_SHORT_LABELS[spec.http_scenario]) || nodeDisplayLabel(spec);
+    configurationNode = (
+      <>
+        <ConfigMetaRow left={`${spec.http_method || "GET"} · ${scenarioLabel}`} right="已禁用" monoLeft />
+        {spec.http_url && (
+          <div title={spec.http_url} className="truncate font-mono text-[10px] text-muted-foreground">
+            {spec.http_url}
+          </div>
+        )}
+      </>
+    );
+  } else if (spec.type === "output") {
+    const outEntries = Object.entries(spec.output_fields ?? {});
+    const outFmt = (spec.output_contract?.format ?? "json").toUpperCase();
+    const outHead =
+      spec.output_contract?.format === "xml"
+        ? `${outFmt} <${spec.output_contract.xml_root || "response"}>`
+        : outEntries.length > 0
+          ? `${outFmt} · ${outEntries.length} 字段`
+          : `${outFmt} · ${OUTPUT_FORMAT_LABELS[spec.artifact_type ?? "markdown"] ?? spec.artifact_type ?? "文本"}`;
+    configurationNode = (
+      <ConfigMetaRow
+        left={outHead}
+        right={spec.output_contract?.carry_files ? "含文件" : spec.artifact_filename || "响应体"}
+        monoLeft
+      />
+    );
+    if (outEntries.length > 0) {
+      outputsNode = (
+        <div className="space-y-1">
+          {outEntries.slice(0, 4).map(([fname, fspec]) => (
+            <div
+              key={fname}
+              className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-2 py-0.5 text-[10.5px]"
+            >
+              <span className="truncate font-mono text-foreground/90">{fname}</span>
+              <span className="max-w-[110px] truncate font-mono text-[9.5px] text-muted-foreground">
+                {fspec.type || "string"}
+              </span>
+            </div>
+          ))}
+          {outEntries.length > 4 && (
+            <div className="px-0.5 text-[10px] text-muted-foreground">+{outEntries.length - 4} 个输出字段</div>
+          )}
+        </div>
+      );
+    } else if (bindings.length > 0) {
+      outputsNode = (
+        <div className="space-y-1">
+          {bindings.slice(0, 3).map((b, i) => (
+            <BindingRow
+              key={`${b.path}-${i}`}
+              binding={b}
+              consumerNodeId={spec.id}
+              index={i}
+              onHoverFocus={onHoverFocus}
+            />
+          ))}
+          {bindings.length > 3 && (
+            <div className="text-[10px] text-muted-foreground">+{bindings.length - 3} 个来源变量</div>
+          )}
+        </div>
+      );
+    } else {
+      outputsNode = (
+        <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
+          <ArrowRight className="size-3 shrink-0" />
+          <span className="truncate">汇总直接上游节点输出</span>
+        </div>
+      );
+    }
+  } else if (spec.type === "merge") {
+    const incomingSources = incomingNodes(graph, spec.id);
+    if (incomingSources.length > 0) {
+      configurationNode = (
+        <div className="truncate text-[10.5px] text-muted-foreground">
+          汇总 {incomingSources.length} 条分支：{incomingSources.map((s) => s.title || s.id).join("、")}
+        </div>
+      );
+    }
+  } else if (spec.type === "parallel") {
+    const outgoingTargets = (graph.outgoing.get(spec.id) ?? [])
+      .filter(({ edge }) => edge.edge_kind !== "loop_back")
+      .map(({ edge }) => graph.byId.get(edge.target))
+      .filter((n): n is WorkflowNodeSpec => Boolean(n));
+    if (outgoingTargets.length > 0) {
+      configurationNode = (
+        <div className="truncate text-[10.5px] text-muted-foreground">
+          并行 {outgoingTargets.length} 条分支：{outgoingTargets.map((t) => t.title || t.id).join("、")}
+        </div>
+      );
+    }
+  }
+
+  const runtimeFooterNode = hasRuntimeFooter ? (
+    <NodeStatusFooter
+      nodeId={spec.id}
+      nodeRun={nodeRun}
+      statusDotClass={chrome.statusDotClass}
+      metricSummary={metricSummary}
+      metricDetailLines={metricDetailLines}
+      activeStatusNote={activeStatusNote}
+      errorMessage={nodeRun?.error_message}
+    />
+  ) : null;
 
   return (
-    <div
-      data-testid={`wf-node-${spec.id}`}
-      data-highlighted={highlighted ? "true" : "false"}
-      data-dimmed={dimmed ? "true" : "false"}
-      data-zoom-lod={isOverview ? "overview" : "detail"}
+    <BaseWorkflowNode
+      nodeId={spec.id}
+      nodeTitle={nodeTitle}
+      chrome={chrome}
+      selected={selected}
+      highlighted={highlighted}
+      dimmed={dimmed}
+      isDisconnected={isDisconnected}
+      hasTargetHandle={!isInput}
+      hasDefaultSourceHandle={!isBranched && !isOutput}
+      readOnly={readOnly}
+      onQuickAdd={onQuickAdd ? () => onQuickAdd({ source: spec.id }) : undefined}
       onMouseEnter={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
       onMouseLeave={() => onHoverFocus?.(null)}
-      className={`group/wfnode relative w-[264px] cursor-pointer rounded-2xl bg-[var(--wf-node-bg)] text-card-foreground transition-[border-color,box-shadow,opacity] duration-150 ${
-        isOverview
-          ? "border-[1.5px] border-t-[4px] shadow-[var(--wf-node-shadow-overview)]"
-          : "border border-t-[3px] shadow-[var(--wf-node-shadow)]"
-      } ${borderClass} ${status !== "FAILED" ? NODE_TOP_BORDER_TONES[spec.type] : ""} ${
-        dimmed ? "opacity-35" : status === "SKIPPED" ? "opacity-60" : status === "CANCELLED" ? "opacity-65" : ""
-      }`}
-    >
-      {/* Left incoming handle (all non-input nodes) */}
-      {!isInput && (
-        <Handle
-          type="target"
-          position={Position.Left}
-          className={`!-left-[6.5px] ${handlePositionY} ${handleSizeClass} !border-2 !border-[var(--wf-node-bg)] transition-all hover:!scale-125 hover:!bg-indigo-500 ${
-            isDisconnected ? "!bg-amber-500" : isOverview ? "!bg-slate-500 dark:!bg-slate-300" : "!bg-muted-foreground/75"
-          }`}
-        />
-      )}
-
-      {/* Default right outgoing handle (all non-condition nodes) */}
-      {!isCondition && (
-        <>
-          <Handle
-            type="source"
-            position={Position.Right}
-            className={`!-right-[6.5px] ${handlePositionY} ${handleSizeClass} !border-2 !border-[var(--wf-node-bg)] transition-all hover:!scale-125 hover:!bg-indigo-500 ${
-              selected || highlighted
-                ? "!bg-indigo-500"
-                : isOverview
-                  ? "!bg-slate-500 dark:!bg-slate-300"
-                  : "!bg-muted-foreground/75"
-            }`}
-          />
-          {!readOnly && onQuickAdd && !isOutput && !isOverview && (
-            <button
-              type="button"
-              title="添加下游分支节点"
-              aria-label={`在 ${spec.title || spec.id} 后添加节点`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onQuickAdd({ source: spec.id });
-              }}
-              className="nodrag nopan absolute -right-7 top-[28px] flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground opacity-0 shadow-xs transition-opacity hover:border-indigo-500 hover:bg-indigo-500 hover:text-white group-hover/wfnode:opacity-100"
-            >
-              <Plus className="size-3" />
-            </button>
-          )}
-        </>
-      )}
-
-      {/* Zoomed-out Overview Mode: high-legibility title, type color & key status without micro-text clutter */}
-      {isOverview ? (
-        <div className="px-3.5 pt-4 pb-3">
-          <div className="flex items-start gap-3">
-            <div
-              className={`flex size-9 shrink-0 items-center justify-center rounded-xl shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
-            >
-              <Icon className="size-4.5" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="line-clamp-2 text-[15.5px] font-semibold leading-snug text-foreground">
-                {spec.title || nodeLabels[spec.type]}
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] font-medium text-muted-foreground">
-                <span>{nodeLabels[spec.type]}</span>
-                {errorIssues.length > 0 && (
-                  <span
-                    data-testid={`wf-node-issue-${spec.id}`}
-                    title={issueTooltip}
-                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
-                  >
-                    <AlertTriangle className="size-3" /> {errorIssues.length}
-                  </span>
-                )}
-                {status === "RUNNING" ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-indigo-600 dark:text-indigo-300"
-                  >
-                    <Loader2 className="size-3 animate-spin" /> 运行中
-                  </span>
-                ) : isWaitingStatus ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
-                  >
-                    <PauseCircle className="size-3" /> {status === "WAITING_INPUT" ? "待输入" : "待确认"}
-                  </span>
-                ) : status === "FAILED" ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-1 rounded-full bg-destructive/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-destructive"
-                  >
-                    <AlertCircle className="size-3" /> 失败
-                  </span>
-                ) : status === "COMPLETED" ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 px-1.5 py-0.25 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
-                  >
-                    <CheckCircle2 className="size-3" /> 完成
-                  </span>
-                ) : status === "SKIPPED" ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="rounded-full bg-muted px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
-                  >
-                    已跳过
-                  </span>
-                ) : status === "CANCELLED" || status === "CANCELLING" ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
-                  >
-                    <Ban className="size-3" /> {status === "CANCELLING" ? "取消中" : "已取消"}
-                  </span>
-                ) : (status === "PENDING" || status === "READY") && isActiveRun ? (
-                  <span
-                    data-testid={`wf-node-status-${spec.id}`}
-                    data-status={status}
-                    className="inline-flex items-center gap-0.5 rounded-full bg-muted/70 px-1.5 py-0.25 text-[10.5px] text-muted-foreground"
-                  >
-                    <Clock className="size-3" /> 待执行
-                  </span>
-                ) : null}
-              </div>
-            </div>
-          </div>
-
-          {/* Preserve anchored per-branch source handles for Condition nodes in overview mode */}
-          {isCondition && (
-            <div className="mt-2.5 space-y-1.5">
-              {conditionPorts.map((port, idx) => {
-                const logicTag = port.isElse ? "ELSE" : idx === 0 ? "IF" : `ELIF ${idx}`;
-                const branchText = port.isElse ? "其余" : port.label || `CASE ${idx + 1}`;
-                const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
-                return (
-                  <div
-                    key={port.id}
-                    data-testid={`wf-cond-case-${spec.id}-${port.id}`}
-                    className={`relative flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12px] ${
-                      port.isElse ? "bg-muted/45" : "bg-muted/70"
-                    } ${handleActive ? "ring-1 ring-indigo-500/50" : ""}`}
-                  >
-                    <span className="truncate font-medium text-foreground/90">{branchText}</span>
-                    <span className="shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">
-                      {logicTag}
-                    </span>
-                    <Handle
-                      id={port.id}
-                      type="source"
-                      position={Position.Right}
-                      className={`!-right-[20.5px] !top-1/2 !size-3 !border-2 !border-[var(--wf-node-bg)] ${
-                        handleActive || selected ? "!bg-indigo-500" : "!bg-slate-500 dark:!bg-slate-300"
-                      }`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          {/* Zone A: Unified Node Header */}
-          <div className="flex items-center gap-2.5 px-3 pt-3 pb-2.5">
-        <div
-          className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${NODE_ICON_TONES[spec.type]}`}
-        >
-          <Icon className="size-3.5" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-semibold leading-tight text-foreground">
-            {spec.title || nodeLabels[spec.type]}
-          </div>
-          {spec.title && spec.title !== nodeLabels[spec.type] && isInput && outputFields.length === 0 && (
-            <div className="truncate text-[10.5px] text-muted-foreground">{nodeLabels[spec.type]}</div>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {errorIssues.length > 0 && (
-            <span
-              data-testid={`wf-node-issue-${spec.id}`}
-              title={issueTooltip}
-              aria-label={`待完善配置：${errorIssues.map((i) => i.fieldLabel || i.message).join("、")}`}
-              className="inline-flex size-5 items-center justify-center rounded-full bg-amber-500/14 text-amber-600 dark:text-amber-400"
-            >
-              <AlertTriangle className="size-3.5" />
-            </span>
-          )}
-          {status === "RUNNING" ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              className="inline-flex items-center gap-1 rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300"
-            >
-              <Loader2 className="size-3 animate-spin" /> 运行中
-            </span>
-          ) : isWaitingStatus ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-            >
-              <PauseCircle className="size-3" /> {status === "WAITING_INPUT" ? "待输入" : "待确认"}
-            </span>
-          ) : status === "FAILED" ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              className="inline-flex items-center gap-1 rounded-full bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
-            >
-              <AlertCircle className="size-3" /> 失败
-            </span>
-          ) : status === "COMPLETED" ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              title="已完成"
-              className="inline-flex size-5 items-center justify-center rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-            >
-              <CheckCircle2 className="size-3.5" aria-label="已完成" />
-            </span>
-          ) : status === "SKIPPED" ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              <SkipForward className="size-2.5" /> 已跳过
-            </span>
-          ) : status === "CANCELLED" || status === "CANCELLING" ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              <Ban className="size-2.5" /> {status === "CANCELLING" ? "取消中" : "已取消"}
-            </span>
-          ) : (status === "PENDING" || status === "READY") && isActiveRun ? (
-            <span
-              data-testid={`wf-node-status-${spec.id}`}
-              data-status={status}
-              title="等待上游节点执行"
-              className="inline-flex items-center gap-0.5 rounded-full bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              <Clock className="size-2.5" /> 待执行
-            </span>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Zone B: Type-Specific Structured Body */}
-      <div className="space-y-1.5 px-3 pb-2.5 text-[11px]">
-        {/* INPUT NODE */}
-        {spec.type === "input" && (
-          <>
-            {outputFields.length === 0 ? (
-              <div className="rounded-md bg-muted/45 px-2 py-1 text-[10.5px] text-muted-foreground">
-                暂无输入参数（点击配置）
-              </div>
-            ) : (
-              <>
-                {outputFields.slice(0, 4).map((field) => {
-                  const usedBy = consumerMap.get(field.name) ?? [];
-                  return (
-                    <div
-                      key={field.name}
-                      onMouseEnter={() =>
-                        onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: field.name })
-                      }
-                      onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
-                      title={
-                        usedBy.length
-                          ? `被 ${usedBy.map((u) => u.targetNodeTitle).join("、")} 引用`
-                          : `${field.name} (${field.type})`
-                      }
-                      className="flex items-center justify-between gap-2 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] transition-colors hover:bg-muted/85"
-                    >
-                      <span className="flex min-w-0 items-center gap-1 truncate font-mono text-foreground">
-                        <span className="text-muted-foreground/75">{`{x}`}</span>
-                        <span className="truncate">{field.name}</span>
-                      </span>
-                      <span className="flex shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground">
-                        {field.required && <span className="font-medium text-foreground/70">必填</span>}
-                        <span>{field.type}</span>
-                      </span>
-                    </div>
-                  );
-                })}
-                {outputFields.length > 4 && (
-                  <div className="px-1 text-[10px] text-muted-foreground">+{outputFields.length - 4} 个输入变量</div>
-                )}
-              </>
-            )}
-          </>
-        )}
-
-        {/* LLM NODE */}
-        {spec.type === "llm" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-medium text-foreground/90">
-                {(spec.model_id && modelNameMap?.[spec.model_id]) ||
-                  (spec.model_id && spec.model_id !== "default" ? spec.model_id : "默认模型")}
-              </span>
-              <span className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
-                {spec.response_format === "json_schema" ? "JSON" : "TEXT"}
-              </span>
-            </div>
-            {bindings.slice(0, 2).map((b, i) => (
-              <BindingRow
-                key={`${b.path}-${i}`}
-                binding={b}
-                consumerNodeId={spec.id}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            ))}
-            {bindings.length > 2 && (
-              <div className="px-1 text-[10px] text-muted-foreground">+{bindings.length - 2} 个变量引用</div>
-            )}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* CONDITION NODE (Neutral IF / ELIF / ELSE with pixel-aligned per-row source handles) */}
-        {spec.type === "condition" && (
-          <div className="space-y-1.5">
-            {conditionPorts.map((port, idx) => {
-              const caseSpec =
-                spec.cases && spec.cases.length > 0
-                  ? spec.cases.find((c) => c.id === port.id)
-                  : idx === 0
-                    ? { id: "true", label: "IF", expression: spec.expression ?? "" }
-                    : null;
-              const logicTag = port.isElse ? "ELSE" : idx === 0 ? "IF" : `ELIF ${idx}`;
-              const hasCustomLabel =
-                !port.isElse &&
-                port.label &&
-                port.label !== "满足" &&
-                port.label !== "IF" &&
-                !port.label.startsWith("ELIF");
-              const exprPreview = port.isElse ? null : formatConditionPreview(dsl, caseSpec?.expression, graph);
-              const handleActive = highlightedHandleSet.has(`${spec.id}:${port.id}`);
-
-              return (
-                <div
-                  key={port.id}
-                  data-testid={`wf-cond-case-${spec.id}-${port.id}`}
-                  onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
-                  onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
-                  className={`relative rounded-lg px-2 py-1.5 transition-colors ${
-                    port.isElse
-                      ? "flex items-center justify-between bg-muted/35"
-                      : "space-y-1 bg-muted/55"
-                  } ${handleActive ? "ring-1 ring-indigo-500/45" : ""}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[10px] text-muted-foreground">
-                      {port.isElse ? "其余情况" : hasCustomLabel ? port.label : `CASE ${idx + 1}`}
-                    </span>
-                    <span className="shrink-0 font-mono text-[10.5px] font-semibold text-foreground/85">
-                      {logicTag}
-                    </span>
-                  </div>
-                  {!port.isElse && exprPreview && (
-                    <div
-                      title={caseSpec?.expression || exprPreview}
-                      className="truncate font-mono text-[10px] text-foreground/80"
-                    >
-                      {exprPreview}
-                    </div>
-                  )}
-
-                  {/* Right-aligned source Handle pinned directly to this CASE row */}
-                  <Handle
-                    id={port.id}
-                    type="source"
-                    position={Position.Right}
-                    className={`!-right-[18px] !top-1/2 !size-2.5 !border-2 !border-card transition-all hover:!scale-125 hover:!bg-indigo-500 dark:!border-[#252629] ${
-                      handleActive || selected ? "!bg-indigo-500" : "!bg-muted-foreground/65"
-                    }`}
-                  />
-                  {!readOnly && onQuickAdd && (
-                    <button
-                      type="button"
-                      title={`在「${port.label}」分支添加节点`}
-                      aria-label={`在 ${spec.title || spec.id} ${port.label}分支添加节点`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onQuickAdd({ source: spec.id, branch: port.id });
-                      }}
-                      className="nodrag nopan absolute -right-[38px] top-1/2 flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground opacity-0 shadow-xs transition-opacity hover:border-indigo-500 hover:bg-indigo-500 hover:text-white group-hover/wfnode:opacity-100"
-                    >
-                      <Plus className="size-3" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* FILE PARSE NODE */}
-        {spec.type === "file_parse" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-medium text-foreground/90">
-                {PARSE_MODE_LABELS[spec.parse_mode ?? "auto"] ?? "自动识别"}
-              </span>
-              {(spec.file_ids?.length ?? 0) > 0 && (
-                <span className="shrink-0 text-[10px] text-muted-foreground">
-                  {spec.file_ids!.length} 个固定文件
-                </span>
-              )}
-            </div>
-            {bindings.length > 0 ? (
-              bindings.slice(0, 2).map((b, i) => (
-                <BindingRow
-                  key={`${b.path}-${i}`}
-                  binding={b}
-                  consumerNodeId={spec.id}
-                  onFocusNode={onFocusNode}
-                  onHoverFocus={onHoverFocus}
-                />
-              ))
-            ) : spec.file_source ? (
-              <div className="truncate rounded-md bg-muted/45 px-2 py-1 font-mono text-[10px] text-muted-foreground">
-                {spec.file_source}
-              </div>
-            ) : null}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields.slice(0, 3)}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* KNOWLEDGE NODE */}
-        {spec.type === "knowledge" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-medium text-foreground/90">
-                {(spec.knowledge_space_ids ?? []).length > 0
-                  ? (spec.knowledge_space_ids ?? [])
-                      .slice(0, 2)
-                      .map((id) => spaceNameMap?.[id] || (id === "base" ? "默认知识库" : id))
-                      .join("、")
-                  : "全部可见知识库"}
-              </span>
-              {(spec.knowledge_space_ids ?? []).length > 2 && (
-                <span className="shrink-0 text-[10px] text-muted-foreground">
-                  +{(spec.knowledge_space_ids ?? []).length - 2}
-                </span>
-              )}
-            </div>
-            {bindings.length > 0 ? (
-              bindings.slice(0, 2).map((b, i) => (
-                <BindingRow
-                  key={`${b.path}-${i}`}
-                  binding={b}
-                  consumerNodeId={spec.id}
-                  onFocusNode={onFocusNode}
-                  onHoverFocus={onHoverFocus}
-                />
-              ))
-            ) : spec.query ? (
-              <div className="truncate rounded-md bg-muted/45 px-2 py-1 text-[10.5px] text-muted-foreground">
-                query: {spec.query}
-              </div>
-            ) : null}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields.slice(0, 2)}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* TOOL NODE */}
-        {spec.type === "tool" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-mono font-medium text-foreground/90">
-                {spec.tool_name || "未选择工具"}
-              </span>
-              {spec.has_side_effect && (
-                <span className="shrink-0 text-[9.5px] text-muted-foreground">写操作</span>
-              )}
-            </div>
-            {bindings.slice(0, 2).map((b, i) => (
-              <BindingRow
-                key={`${b.path}-${i}`}
-                binding={b}
-                consumerNodeId={spec.id}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            ))}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields.slice(0, 1)}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* CODE NODE */}
-        {spec.type === "code" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="font-mono font-medium text-foreground/90">Python</span>
-              <span className="text-[10px] text-muted-foreground">
-                {bindings.length > 0 ? `${bindings.length} 项输入` : "沙箱执行"}
-              </span>
-            </div>
-            {bindings.slice(0, 2).map((b, i) => (
-              <BindingRow
-                key={`${b.path}-${i}`}
-                binding={b}
-                consumerNodeId={spec.id}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            ))}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* HUMAN REVIEW NODE */}
-        {spec.type === "human_review" && (
-          <>
-            <div className="line-clamp-2 rounded-md bg-muted/55 px-2 py-1 text-[10.5px] leading-snug text-foreground/85">
-              {spec.review_prompt || "等待人工审批确认"}
-            </div>
-            {bindings.slice(0, 1).map((b, i) => (
-              <BindingRow
-                key={`${b.path}-${i}`}
-                binding={b}
-                consumerNodeId={spec.id}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            ))}
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] text-muted-foreground">
-              {(spec.notify_channels?.length ?? 0) > 0 && (
-                <span className="rounded bg-muted/70 px-1.5 py-0.5 text-foreground/80">
-                  +{spec.notify_channels!.length} 外部通知
-                </span>
-              )}
-              {(spec.review_attachment_sources?.length ?? 0) > 0 && <span>带附件审核</span>}
-              {spec.on_reject === "continue" && <span>拒绝走分支</span>}
-              {(spec.review_fields?.length ?? 0) > 0 && <span>{spec.review_fields!.length} 项表单</span>}
-              {spec.allow_skip && <span>可跳过</span>}
-              <OutputChipsRow
-                nodeId={spec.id}
-                fields={outputFields.slice(0, 2)}
-                consumerMap={consumerMap}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            </div>
-          </>
-        )}
-
-        {/* SUBWORKFLOW NODE */}
-        {spec.type === "subworkflow" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-medium text-foreground/90">
-                {spec.subworkflow_name || spec.subworkflow_id || "未选择子工作流"}
-              </span>
-              {spec.subworkflow_id && (
-                <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">子流程</span>
-              )}
-            </div>
-            {bindings.slice(0, 2).map((b, i) => (
-              <BindingRow
-                key={`${b.path}-${i}`}
-                binding={b}
-                consumerNodeId={spec.id}
-                onFocusNode={onFocusNode}
-                onHoverFocus={onHoverFocus}
-              />
-            ))}
-            <OutputChipsRow
-              nodeId={spec.id}
-              fields={outputFields.slice(0, 2)}
-              consumerMap={consumerMap}
-              onFocusNode={onFocusNode}
-              onHoverFocus={onHoverFocus}
-            />
-          </>
-        )}
-
-        {/* OUTPUT NODE */}
-        {spec.type === "output" && (
-          <>
-            <div className="flex items-center justify-between gap-1.5 rounded-md bg-muted/55 px-2 py-1 text-[10.5px]">
-              <span className="truncate font-medium text-foreground/90">
-                {OUTPUT_FORMAT_LABELS[spec.artifact_type ?? "markdown"] ?? spec.artifact_type ?? "Markdown"}
-              </span>
-              {spec.artifact_filename && (
-                <span className="truncate max-w-[120px] font-mono text-[10px] text-muted-foreground">
-                  {spec.artifact_filename}
-                </span>
-              )}
-            </div>
-            {bindings.length > 0 ? (
-              <>
-                {bindings.slice(0, 3).map((b, i) => (
-                  <BindingRow
-                    key={`${b.path}-${i}`}
-                    binding={b}
-                    consumerNodeId={spec.id}
-                    onFocusNode={onFocusNode}
-                    onHoverFocus={onHoverFocus}
-                  />
-                ))}
-                {bindings.length > 3 && (
-                  <div className="px-1 text-[10px] text-muted-foreground">+{bindings.length - 3} 个来源变量</div>
-                )}
-              </>
-            ) : (
-              <div className="flex items-center gap-1 px-1 text-[10px] text-muted-foreground">
-                <ArrowRight className="size-3 shrink-0" />
-                <span className="truncate">汇总直接上游节点输出</span>
-              </div>
-            )}
-          </>
-        )}
-
-        {/* MERGE / PARALLEL NODE */}
-        {(spec.type === "merge" || spec.type === "parallel") && (
-          <div className="rounded-md bg-muted/55 px-2 py-1 text-[10.5px] text-muted-foreground">
-            {incomingSources.length > 0
-              ? `汇总 ${incomingSources.length} 条分支：${incomingSources.map((s) => s.title || s.id).join("、")}`
-              : nodeLabels[spec.type]}
-          </div>
-        )}
-      </div>
-
-      {/* Zone C: Compact Real Execution Metrics Footer (strictly hidden for un-run nodes) */}
-      {metricSummary && nodeRun && (
-        <div
-          data-testid={`wf-node-metrics-${spec.id}`}
-          title={metricDetailLines.join("\n")}
-          className="group/metrics relative flex items-center justify-between gap-2 border-t border-border/55 px-3 py-1.5 text-[10.5px] text-muted-foreground"
-        >
-          <span className="flex min-w-0 items-center gap-1.5 truncate">
-            <span className={`size-1.5 shrink-0 rounded-full ${statusDotClass}`} />
-            <span className="truncate tabular-nums">{metricSummary}</span>
-          </span>
-          {nodeRun.attempt > 1 && (
-            <span className="shrink-0 rounded bg-muted px-1 py-0.25 text-[9.5px] tabular-nums text-muted-foreground">
-              第 {nodeRun.attempt} 轮
-            </span>
-          )}
-
-          {/* Hover breakdown popover (zero visual clutter at rest) */}
-          {metricDetailLines.length > 1 && (
-            <div className="pointer-events-none absolute bottom-full left-2 z-30 mb-1.5 hidden w-56 rounded-xl border border-border bg-popover p-2.5 text-[10.5px] leading-relaxed text-popover-foreground shadow-md group-hover/metrics:block">
-              {metricDetailLines.map((line, i) => (
-                <div key={i} className={i === 0 ? "mb-1 font-medium text-foreground" : "tabular-nums text-muted-foreground"}>
-                  {line}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-        </>
-      )}
-    </div>
+      header={headerNode}
+      configuration={configurationNode}
+      outputs={outputsNode}
+      fullBleedOutputs={fullBleedOutputs}
+      runtimeStatus={runtimeFooterNode}
+    />
   );
 });

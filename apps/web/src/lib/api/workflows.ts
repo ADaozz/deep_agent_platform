@@ -5,6 +5,7 @@ export type WorkflowNodeType =
   | "file_parse"
   | "llm"
   | "tool"
+  | "http_request"
   | "knowledge"
   | "code"
   | "condition"
@@ -14,7 +15,48 @@ export type WorkflowNodeType =
   | "subworkflow"
   | "output";
 
+export type HttpEntryKind = "web_collect" | "api_request";
+export type HttpAuthMode = "connector" | "none";
+export type HttpParseMode = "auto" | "json" | "html_text" | "raw";
+
 export type WorkflowEdgeKind = "normal" | "loop_back";
+export type WorkflowWireFormat = "json" | "xml";
+export type WorkflowFileTransferMode = "multipart" | "base64" | "file_id" | "download_url";
+export type MaskingScope = "input_to_llm" | "node_output" | "logs_and_trace" | "api_response";
+export type MaskingStrategy = "mask_partial" | "redact" | "placeholder_token";
+export type MaskingPreset = "phone_cn" | "id_card_cn" | "bank_card" | "email" | "ipv4" | "secret_key";
+
+export interface WorkflowIOContract {
+  format: WorkflowWireFormat;
+  xml_root?: string;
+  carry_files?: boolean;
+  file_transfer_mode?: WorkflowFileTransferMode;
+  max_files?: number;
+  accepted_file_types?: string[];
+}
+
+export interface WorkflowResponseFieldSpec {
+  type?: "string" | "number" | "boolean" | "array" | "object" | "file";
+  description?: string;
+  required?: boolean;
+  value_template?: string;
+  default?: unknown;
+}
+
+export interface MaskingCustomPattern {
+  name: string;
+  pattern: string;
+  replacement?: string;
+}
+
+export interface NodeMaskingPolicy {
+  enabled: boolean;
+  apply_to?: MaskingScope[];
+  strategy?: MaskingStrategy;
+  presets?: MaskingPreset[];
+  target_fields?: string[];
+  custom_patterns?: MaskingCustomPattern[];
+}
 
 export interface WorkflowHumanNotifyChannel {
   id?: string;
@@ -87,6 +129,17 @@ export interface WorkflowNodeSpec {
   tool_name?: string | null;
   tool_args?: Record<string, unknown>;
   credential_slot?: string | null;
+  http_entry_kind?: HttpEntryKind;
+  http_scenario?: string | null;
+  http_auth_mode?: HttpAuthMode;
+  http_method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
+  http_url?: string;
+  http_headers?: Record<string, string>;
+  http_query_params?: Record<string, unknown>;
+  http_body_type?: "none" | "json" | "text" | "form";
+  http_body?: unknown;
+  http_parse_mode?: HttpParseMode;
+  http_expected_domains?: string[];
   has_side_effect?: boolean;
   review_prompt?: string;
   review_fields?: Array<Record<string, unknown>>;
@@ -105,6 +158,10 @@ export interface WorkflowNodeSpec {
   subworkflow_name?: string;
   artifact_type?: string | null;
   artifact_filename?: string | null;
+  output_fields?: Record<string, WorkflowResponseFieldSpec>;
+  output_contract?: WorkflowIOContract | null;
+  output_file_sources?: string[];
+  masking_policy?: NodeMaskingPolicy | null;
   input_mapping?: Record<string, string>;
   state_updates?: Record<string, string>;
   position?: { x: number; y: number } | null;
@@ -123,7 +180,7 @@ export interface WorkflowTool {
 }
 
 export interface WorkflowInputSpec {
-  type?: "string" | "number" | "boolean" | "date_range" | "file" | "json";
+  type?: "string" | "number" | "boolean" | "date_range" | "file" | "json" | "array";
   description?: string;
   required?: boolean;
   default?: unknown;
@@ -145,6 +202,7 @@ export interface WorkflowDSL {
   name: string;
   description?: string;
   inputs?: Record<string, WorkflowInputSpec>;
+  input_contract?: WorkflowIOContract;
   state_schema?: Record<string, WorkflowStateFieldSpec>;
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
@@ -200,7 +258,7 @@ export interface WorkflowItem {
   schedule_timezone?: string | null;
   schedule_last_run_at?: string | null;
   trigger_type?: "manual" | "schedule";
-  latest_trigger_type?: "manual" | "test" | "schedule" | null;
+  latest_trigger_type?: "manual" | "test" | "schedule" | "api" | null;
   cron_expr?: string | null;
   next_run_at?: string | null;
   latest_run_id?: string | null;
@@ -217,8 +275,55 @@ export interface WorkflowVersionItem {
   name?: string;
   dsl: WorkflowDSL;
   dsl_hash: string;
+  short_hash?: string;
+  version_ref?: string;
+  endpoint_path?: string;
   created_by: string;
   created_at: string;
+}
+
+export interface WorkflowApiKeyItem {
+  api_key_id: string;
+  workflow_id: string;
+  pinned_version_id: string | null;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  created_by: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  api_key?: string;
+}
+
+export interface WorkflowVersionContractSchema {
+  workflow_id: string;
+  workflow_name: string;
+  version_id: string;
+  version_num: number;
+  version_name: string;
+  dsl_hash: string;
+  short_hash: string;
+  version_ref: string;
+  endpoint_path: string;
+  run_status_path: string;
+  review_respond_path: string;
+  input_contract: WorkflowIOContract;
+  inputs: Record<string, WorkflowInputSpec>;
+  output_contract: WorkflowIOContract;
+  output_fields: Record<string, WorkflowResponseFieldSpec>;
+  masking_nodes: Array<{
+    node_id: string;
+    title: string;
+    node_type: string;
+    apply_to: MaskingScope[];
+    strategy: MaskingStrategy;
+    presets: MaskingPreset[];
+    target_fields: string[];
+  }>;
+  sample_request: string;
+  sample_response: string;
 }
 
 export interface WorkflowNodeTokenUsage {
@@ -238,6 +343,8 @@ export interface WorkflowNodeRunMetrics {
   row_count?: number;
   page_count?: number;
   sheet_count?: number;
+  http_status?: number;
+  response_bytes?: number;
   model?: string;
   usage?: WorkflowNodeTokenUsage;
   rounds?: Array<{ attempt: number; metrics?: Omit<WorkflowNodeRunMetrics, "rounds"> }>;
@@ -278,7 +385,7 @@ export interface WorkflowRunItem {
   version_id: string | null;
   workspace_id: string;
   principal_id: string;
-  trigger_type: "manual" | "test" | "schedule";
+  trigger_type: "manual" | "test" | "schedule" | "api";
   schedule_id: string | null;
   status: WorkflowRunStatus;
   inputs: Record<string, unknown>;
@@ -344,6 +451,18 @@ export function workflowsApi(session: AuthSession) {
         `/workflows/${segment(workflowId)}/versions/${segment(versionId)}`,
         { name },
       ),
+    getVersionSchema: (workflowId: string, versionRef: string) =>
+      http.get<WorkflowVersionContractSchema>(
+        `/workflows/${segment(workflowId)}/versions/${segment(versionRef)}/schema`,
+      ),
+    listApiKeys: (workflowId: string) =>
+      http.get<WorkflowApiKeyItem[]>(`/workflows/${segment(workflowId)}/api-keys`),
+    createApiKey: (
+      workflowId: string,
+      body: { name: string; pinned_version_id?: string | null; scopes?: string[]; expires_in_days?: number | null },
+    ) => http.post<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys`, body),
+    revokeApiKey: (workflowId: string, apiKeyId: string) =>
+      http.delete<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys/${segment(apiKeyId)}`),
     archive: (workflowId: string, archived = true) =>
       http.post<WorkflowItem>(`/workflows/${segment(workflowId)}/archive?archived=${archived ? "true" : "false"}`, { archived }),
     ensureConversation: (workflowId: string) =>
@@ -352,6 +471,11 @@ export function workflowsApi(session: AuthSession) {
       workflowId: string,
       body: { trigger_type?: "manual" | "test"; version_id?: string | null; inputs?: Record<string, unknown>; execute_inline?: boolean } = {},
     ) => http.post<WorkflowRunItem>(`/workflows/${segment(workflowId)}/runs`, body),
+    runNode: (
+      workflowId: string,
+      nodeId: string,
+      body: { inputs?: Record<string, unknown>; dsl?: WorkflowDSL | null; source_run_id?: string | null } = {},
+    ) => http.post<WorkflowNodeRunItem>(`/workflows/${segment(workflowId)}/nodes/${segment(nodeId)}/run`, body),
     listRuns: (workflowId: string, limit = 20) =>
       http.get<WorkflowRunItem[]>(`/workflows/${segment(workflowId)}/runs`, { limit }),
     getRun: (workflowRunId: string) => http.get<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}`),
@@ -369,6 +493,19 @@ export function workflowsApi(session: AuthSession) {
       },
     ) =>
       http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/nodes/${segment(nodeId)}/respond`, body),
+    recoverCredential: (
+      workflowRunId: string,
+      nodeId: string,
+      body: {
+        connector_id?: string | null;
+        save_to_draft?: boolean;
+        execute_inline?: boolean;
+      } = {},
+    ) =>
+      http.post<WorkflowRunItem & { connector_id?: string; test_result?: Record<string, unknown> }>(
+        `/workflow-runs/${segment(workflowRunId)}/nodes/${segment(nodeId)}/recover-credential`,
+        body,
+      ),
     resumeRun: (workflowRunId: string, body: { retry_node_id?: string | null; replay_downstream?: boolean; execute_inline?: boolean } = {}) =>
       http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/resume`, body),
     cancelRun: (workflowRunId: string) => http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/cancel`),

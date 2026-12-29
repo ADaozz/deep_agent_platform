@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
@@ -46,12 +48,26 @@ def list_credentials(
     scope: CredentialScope | None = None,
     project_id: str | None = None,
 ) -> list[dict[str, object]]:
+    creds = container.vault_service.list_credentials(ctx, scope=scope, project_id=project_id)
+    browser_meta_map: dict[str, dict[str, object]] = {}
+    if any(c.credential_type is CredentialType.BROWSER_SESSION for c in creds):
+        try:
+            browser_meta_map = container.browser_session_service.list_personal_session_summaries(ctx)
+        except Exception:  # noqa: BLE001
+            browser_meta_map = {}
+    bindings_map: dict[str, list[dict[str, object]]] = {}
+    try:
+        bindings_map = container.connector_service.list_credential_bindings(ctx)
+    except Exception:  # noqa: BLE001
+        bindings_map = {}
     return [
         public_fields(
             c, "credential_id name credential_type scope project_id version rotated_at created_at",
             revoked=c.is_revoked,
+            browser_meta=browser_meta_map.get(c.credential_id),
+            bindings=bindings_map.get(c.credential_id, []),
         )
-        for c in container.vault_service.list_credentials(ctx, scope=scope, project_id=project_id)
+        for c in creds
     ]
 
 
@@ -94,7 +110,12 @@ def rotate_credential(
         credential_id,
         secret_payload=body.secret_payload,
     )
-    return public_fields(rotated, "credential_id version rotated_at")
+    reactivated = 0
+    try:
+        reactivated = container.connector_service.reactivate_connections_for_credential(ctx, credential_id)
+    except Exception:  # noqa: BLE001
+        reactivated = 0
+    return public_fields(rotated, "credential_id version rotated_at", reactivated_connections=reactivated)
 
 
 @router.post("/credentials/{credential_id}/grants", status_code=201)
@@ -180,6 +201,66 @@ def import_browser_session(
 ) -> dict[str, object]:
     summary = container.browser_session_service.import_session(ctx, **body.model_dump())
     return summary.to_dict()
+
+
+class RefreshBrowserSessionRequest(BaseModel):
+    mode: Literal["cdp", "import"] = "cdp"
+    credential_id: str | None = None
+    installation_id: str | None = None
+    allowed_domains: list[str] | None = None
+    cdp_url: str = Field(default="http://127.0.0.1:9222", max_length=256)
+    source_format: str | None = Field(default=None, pattern="^(cookie_header|curl|storage_state)$")
+    payload: str | None = Field(default=None, max_length=200000)
+    user_confirmed: bool = False
+    run_test: bool = True
+
+
+@router.get("/credentials/browser-session/cdp-status")
+def get_browser_session_cdp_status(
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    cdp_url: str = "http://127.0.0.1:9222",
+) -> dict[str, object]:
+    del ctx
+    return container.browser_session_service.probe_cdp_status(cdp_url=cdp_url)
+
+
+@router.post("/credentials/browser-session/refresh")
+def refresh_browser_session(
+    body: RefreshBrowserSessionRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, object]:
+    if body.mode == "cdp":
+        summary = container.browser_session_service.refresh_session_from_cdp(
+            ctx,
+            credential_id=body.credential_id,
+            installation_id=body.installation_id,
+            allowed_domains=body.allowed_domains,
+            cdp_url=body.cdp_url,
+            user_confirmed=body.user_confirmed,
+        )
+    else:
+        if not body.source_format or not body.payload:
+            raise HTTPException(status_code=400, detail="import mode requires source_format and payload")
+        summary = container.browser_session_service.refresh_session_from_import(
+            ctx,
+            credential_id=body.credential_id,
+            installation_id=body.installation_id,
+            allowed_domains=body.allowed_domains,
+            source_format=body.source_format,
+            payload=body.payload,
+            user_confirmed=body.user_confirmed,
+        )
+
+    test_result: dict[str, object] | None = None
+    target_inst_id = summary.installation_id or body.installation_id
+    if body.run_test and target_inst_id:
+        try:
+            test_result = container.connector_service.test_installation(ctx, target_inst_id)
+        except Exception as exc:  # noqa: BLE001
+            test_result = {"ok": False, "installation_id": target_inst_id, "error": str(exc)[:240]}
+    return {"summary": summary.to_dict(), "test_result": test_result}
 
 
 @router.get("/credentials/{credential_id}/browser-session/meta")

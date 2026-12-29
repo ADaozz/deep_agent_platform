@@ -7,12 +7,12 @@ export interface ConnectorDefinitionItem {
   slug: string;
   display_name: string;
   description: string;
-  transport: "streamable_http" | "stdio" | "http_session" | "smtp";
+  transport: "streamable_http" | "stdio" | "http_session" | "http_api" | "smtp";
   endpoint_url: string | null;
   stdio_command: string | null;
   stdio_args: string[];
   stdio_env_allowlist: string[];
-  auth_type: "none" | "api_key" | "bearer" | "oauth" | "browser_session";
+  auth_type: "none" | "api_key" | "bearer" | "basic" | "oauth" | "browser_session";
   api_key_header: string;
   oauth_config: Record<string, unknown>;
   enabled: boolean;
@@ -86,10 +86,121 @@ export interface ConnectorGrantItem {
   revoked_at: string | null;
 }
 
+export interface HttpScenarioPresetItem {
+  scenario_id: string;
+  entry_group: "web_collect" | "api_request";
+  category: string;
+  category_label: string;
+  display_name: string;
+  short_label: string;
+  description: string;
+  brand_key: string;
+  recommended_auth_mode: "browser_session" | "http_api" | "none";
+  supported_auth_modes: string[];
+  default_domains: string[];
+  login_url: string | null;
+  default_probe_url: string | null;
+  default_method: string;
+  default_url_template: string;
+  default_parse_mode: "auto" | "json" | "html_text" | "raw";
+  spa_warning_hint?: string | null;
+  default_api_key_header?: string;
+  supports_shared_scope: boolean;
+}
+
+export interface HttpPreflightCandidate {
+  installation_id: string;
+  definition_id: string;
+  slug: string;
+  display_name: string;
+  transport: "http_session" | "http_api";
+  auth_type: ConnectorDefinitionItem["auth_type"];
+  auth_mode: ConnectorInstallationItem["auth_mode"];
+  scope: "personal" | "project" | "organization";
+  project_id: string | null;
+  endpoint_url: string | null;
+  probe_url: string | null;
+  allowed_domains: string[];
+  scenario_id: string | null;
+  connection_id: string | null;
+  credential_id: string | null;
+  connection_status: "active" | "expired" | "missing" | "service_active" | "none" | "error" | "revoked";
+  last_test_status: string | null;
+  last_test_error: string | null;
+  last_tested_at: string | null;
+  browser_meta?: {
+    credential_id: string;
+    allowed_domains: string[];
+    cookie_count: number;
+    synced_at: string;
+    expires_at: string | null;
+  } | null;
+  matches_target: boolean;
+  scope_allowed: boolean;
+  restriction_reason?: string;
+}
+
+export interface ConnectorTestResult {
+  ok: boolean;
+  installation_id?: string;
+  slug?: string;
+  status_code?: number;
+  latency_ms?: number;
+  diagnosis?: string;
+  session_expired?: boolean;
+  auth_expired?: boolean;
+  warnings?: string[];
+  tool_count?: number;
+  error?: string;
+  tools: ConnectorInstallationItem["cached_tools"];
+}
+
+export interface HttpPreflightResult {
+  status:
+    | "ready"
+    | "public_ready"
+    | "missing_connector"
+    | "missing_credential"
+    | "session_expired"
+    | "auth_failed"
+    | "forbidden"
+    | "network_error";
+  recommended_action: "none" | "add_credential" | "refresh_chrome_session" | "reconnect_credential" | "check_network";
+  message: string;
+  scenario_id: string | null;
+  target_host: string | null;
+  target_domains: string[];
+  login_url: string | null;
+  recommended_auth_mode: "browser_session" | "http_api" | "none";
+  forbid_personal: boolean;
+  cdp_status: {
+    enabled: boolean;
+    reachable: boolean;
+    cdp_url?: string;
+    browser?: string | null;
+    detail?: string;
+  };
+  selected_connector: HttpPreflightCandidate | null;
+  test_result: ConnectorTestResult | null;
+  warnings: string[];
+  candidates: HttpPreflightCandidate[];
+  scope_restricted_candidates: HttpPreflightCandidate[];
+}
+
 export function connectorsApi(session: AuthSession) {
   const http = apiClient(session);
   return {
     catalog: () => http.get<ConnectorCatalogTemplateItem[]>("/connectors/catalog"),
+    httpScenarios: (entryGroup?: "web_collect" | "api_request") =>
+      http.get<HttpScenarioPresetItem[]>("/connectors/http-scenarios", entryGroup ? { entry_group: entryGroup } : undefined),
+    httpPreflight: (body: {
+      scenario_id?: string | null;
+      target_url?: string | null;
+      connector_id?: string | null;
+      workflow_visibility?: "personal" | "project" | "tenant";
+      project_id?: string | null;
+      run_live_test?: boolean;
+    }) => http.post<HttpPreflightResult>("/connectors/http-preflight", body),
     listDefinitions: () => http.get<ConnectorDefinitionItem[]>("/connectors/definitions"),
     listInstallations: () => http.get<ConnectorBundleItem[]>("/connectors/installations"),
     createDefinition: (body: {
@@ -98,12 +209,12 @@ export function connectorsApi(session: AuthSession) {
       slug: string;
       display_name: string;
       description?: string;
-      transport: "streamable_http" | "stdio" | "http_session" | "smtp";
+      transport: ConnectorDefinitionItem["transport"];
       endpoint_url?: string | null;
       stdio_command?: string | null;
       stdio_args?: string[];
       stdio_env_allowlist?: string[];
-      auth_type: "none" | "api_key" | "bearer" | "oauth" | "browser_session";
+      auth_type: ConnectorDefinitionItem["auth_type"];
       api_key_header?: string;
       oauth_config?: Record<string, unknown>;
     }) => http.post<ConnectorDefinitionItem>("/connectors/definitions", body),
@@ -121,7 +232,7 @@ export function connectorsApi(session: AuthSession) {
       http.patch<ConnectorInstallationItem>(`/connectors/installations/${segment(installationId)}`, body),
     revokeInstallation: (installationId: string) => http.delete<void>(`/connectors/installations/${segment(installationId)}`),
     testInstallation: (installationId: string) =>
-      http.post<{ ok: boolean; tool_count?: number; error?: string; tools: ConnectorInstallationItem["cached_tools"] }>(`/connectors/installations/${segment(installationId)}/test`),
+      http.post<ConnectorTestResult>(`/connectors/installations/${segment(installationId)}/test`),
     connectPersonal: (
       installationId: string,
       body: { credential_id?: string | null; secret_payload?: Record<string, string>; account_label?: string },

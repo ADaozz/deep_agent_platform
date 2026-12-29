@@ -62,6 +62,7 @@ class CoreRuntime:
         providers: Sequence[DynamicToolCapabilityProvider], event_sink: RunEventSink | None,
         instructions: str = "", on_archive: Callable[[ContextArchiveRecord], None] | None = None,
         on_summary: Callable[[Any], None] | None = None,
+        extra_tools: Sequence[Any] | None = None,
     ) -> ScopedAgentRunner:
         is_chat = scope.execution_source == ExecutionSource.CHAT
         is_group = scope.execution_source == ExecutionSource.GROUP
@@ -83,6 +84,7 @@ class CoreRuntime:
             scope=scope, model=model.client, settings=model.settings, event_sink=event_sink, instructions=base,
             checkpointer=saver,
             archive_sink=self.archives(ctx, scope.project_id, on_archive) if is_chat else None,
+            extra_tools=list(extra_tools) if extra_tools else None,
             extra_middleware=[DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None,
             extra_read_only_mounts=self.toolchain_mounts, sandbox_env_set=self.sandbox_env,
             on_session_summary_requested=on_summary,

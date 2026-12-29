@@ -34,6 +34,12 @@ from agent.redaction import SecretRef
 
 from packages.platform_core.adapters.email.smtp_client import send_smtp_email, verify_smtp_connection
 from packages.platform_core.application.audit import audit
+from packages.platform_core.application.http_connector_client import (
+    BLOCKED_CALLER_HEADERS,
+    execute_guarded_http_request,
+    host_matches_domains,
+    normalize_domains,
+)
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
 from packages.platform_core.domain.audit import AuditOutcome
@@ -50,6 +56,7 @@ from packages.platform_core.domain.connectors import (
     ConnectorTransport,
 )
 from packages.platform_core.domain.credentials import CredentialScope, CredentialType
+from packages.platform_core.domain.http_scenarios import get_http_scenario
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.network_policy import validate_outbound_http_url, validate_outbound_smtp_url
 from packages.platform_core.domain.ports import AuditRepository, CredentialVaultPort
@@ -117,6 +124,32 @@ _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _URL_SECRET_RE = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
 _OAUTH_STATE_RE = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 _OAUTH_STATE_TTL = timedelta(minutes=10)
+_SECRET_DEFAULT_HEADERS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "private-token",
+        "x-auth-token",
+    }
+)
+
+
+def _extract_static_host(url_or_template: str | None) -> str | None:
+    """Return lowercase hostname if the URL/template has a static (non-templated) host."""
+    raw = (url_or_template or "").strip()
+    if not raw or not raw.lower().startswith(("http://", "https://")):
+        return None
+    rest = raw.split("://", 1)[1]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not authority or "{" in authority or "}" in authority:
+        return None
+    parsed = urlparse(f"http://{authority}")
+    host = (parsed.hostname or "").strip().lower().lstrip(".").rstrip(".")
+    return host or None
 
 
 @dataclass(frozen=True)
@@ -288,7 +321,13 @@ class ConnectorService:
         clean_cmd: str | None = None
         clean_args: list[str] = []
         clean_env: list[str] = []
-        if transport in {ConnectorTransport.STREAMABLE_HTTP, ConnectorTransport.HTTP_SESSION}:
+        if transport is ConnectorTransport.HTTP_API and auth_type is ConnectorAuthType.BROWSER_SESSION:
+            raise ValueError("HTTP API connector cannot use browser_session auth_type; use http_session transport instead")
+        if transport in {
+            ConnectorTransport.STREAMABLE_HTTP,
+            ConnectorTransport.HTTP_SESSION,
+            ConnectorTransport.HTTP_API,
+        }:
             clean_url = validate_outbound_http_url(
                 endpoint_url or "", purpose="Connector endpoint_url", allow_query=True
             )
@@ -312,6 +351,63 @@ class ConnectorService:
             raise ValueError("Invalid API key header name")
 
         oauth_cfg = dict(oauth_config or {})
+        if transport is ConnectorTransport.HTTP_API:
+            parsed_ep = urlparse(clean_url or "")
+            default_host = (parsed_ep.hostname or "").strip().lower()
+            raw_domains = oauth_cfg.get("allowed_domains")
+            if isinstance(raw_domains, (list, tuple)) and raw_domains:
+                norm_domains = list(normalize_domains([str(d) for d in raw_domains], allow_empty=False))
+            elif default_host:
+                norm_domains = list(normalize_domains([default_host], allow_empty=False))
+            else:
+                norm_domains = []
+            oauth_cfg["allowed_domains"] = norm_domains
+
+            raw_probe = str(oauth_cfg.get("probe_url") or "").strip()
+            if raw_probe:
+                clean_probe = validate_outbound_http_url(
+                    raw_probe, purpose="HTTP API probe_url", allow_query=True
+                )
+                probe_parsed = urlparse(clean_probe)
+                if _URL_SECRET_RE.search(probe_parsed.query or ""):
+                    raise ValueError("Do not embed secrets in probe_url query parameters")
+                probe_host = (probe_parsed.hostname or "").strip().lower()
+                if norm_domains and not host_matches_domains(probe_host, norm_domains):
+                    raise ValueError(
+                        f"probe_url host '{probe_host}' must match allowed_domains {norm_domains}"
+                    )
+                oauth_cfg["probe_url"] = clean_probe
+            else:
+                oauth_cfg.pop("probe_url", None)
+
+            raw_probe_method = str(oauth_cfg.get("probe_method") or "GET").strip().upper()
+            if raw_probe_method not in {"GET", "HEAD"}:
+                raise ValueError("HTTP API probe_method must be 'GET' or 'HEAD'")
+            oauth_cfg["probe_method"] = raw_probe_method
+
+            raw_default_headers = oauth_cfg.get("default_headers")
+            if raw_default_headers is not None:
+                if not isinstance(raw_default_headers, Mapping):
+                    raise ValueError("http_api default_headers must be a key-value object")
+                clean_default_headers: dict[str, str] = {}
+                for hk, hv in raw_default_headers.items():
+                    hname = str(hk or "").strip()
+                    if not hname or not _HEADER_NAME_RE.fullmatch(hname):
+                        raise ValueError(f"Invalid default header name: {hk!r}")
+                    hlow = hname.lower()
+                    if hlow in _SECRET_DEFAULT_HEADERS or hlow == clean_header.lower():
+                        raise ValueError(
+                            f"Do not place secret-bearing header '{hname}' in connector metadata; bind a credential instead"
+                        )
+                    clean_default_headers[hname] = str(hv or "").strip()
+                oauth_cfg["default_headers"] = clean_default_headers
+
+            raw_scenario = str(oauth_cfg.get("scenario_id") or "").strip().lower()
+            if raw_scenario:
+                oauth_cfg["scenario_id"] = raw_scenario
+            else:
+                oauth_cfg.pop("scenario_id", None)
+
         if auth_type is ConnectorAuthType.OAUTH:
             for req in ("authorize_url", "token_url", "client_id"):
                 if not str(oauth_cfg.get(req) or "").strip():
@@ -534,11 +630,14 @@ class ConnectorService:
         if bound_cred_id:
             self._vault_service.authorize_binding(ctx, bound_cred_id)
         elif secret_payload:
-            ctype = (
-                CredentialType.OAUTH_TOKEN
-                if defn.auth_type is ConnectorAuthType.OAUTH
-                else CredentialType.API_KEY
-            )
+            if defn.auth_type is ConnectorAuthType.OAUTH:
+                ctype = CredentialType.OAUTH_TOKEN
+            elif defn.auth_type is ConnectorAuthType.BEARER:
+                ctype = CredentialType.BEARER_TOKEN
+            elif defn.auth_type is ConnectorAuthType.BASIC:
+                ctype = CredentialType.USERNAME_PASSWORD
+            else:
+                ctype = CredentialType.API_KEY
             created_cred = self._vault_service.create_credential(
                 ctx,
                 name=f"connector:{defn.slug}:{ctx.principal_id[:10]}",
@@ -568,6 +667,93 @@ class ConnectorService:
 
     def list_connections(self, ctx: TenantContext, *, installation_id: str | None = None) -> list[ConnectorConnection]:
         return self._repo.list_connections(ctx, installation_id=installation_id)
+
+    def reactivate_connections_for_credential(
+        self,
+        ctx: TenantContext,
+        credential_id: str,
+        *,
+        installation_id: str | None = None,
+        scopes: Sequence[str] | None = None,
+    ) -> int:
+        """Flip caller's expired/error connections bound to `credential_id` back to ACTIVE after rotation/refresh."""
+        updated_count = 0
+        for conn in self._repo.list_connections(ctx):
+            if conn.revoked_at is not None or conn.principal_id != ctx.principal_id:
+                continue
+            if conn.credential_id != credential_id:
+                continue
+            if installation_id and conn.installation_id != installation_id and conn.status is ConnectionStatus.ACTIVE:
+                continue
+            if scopes is not None and (installation_id is None or conn.installation_id == installation_id):
+                self._repo.upsert_connection(
+                    ctx,
+                    installation_id=conn.installation_id,
+                    credential_id=credential_id,
+                    status=ConnectionStatus.ACTIVE,
+                    account_label=conn.account_label,
+                    scopes=list(scopes),
+                    token_expires_at=conn.token_expires_at,
+                )
+                updated_count += 1
+            elif conn.status is not ConnectionStatus.ACTIVE:
+                self._repo.update_connection_status(
+                    ctx,
+                    conn.connection_id,
+                    status=ConnectionStatus.ACTIVE,
+                )
+                updated_count += 1
+        if updated_count > 0:
+            self._notify_attention(ctx)
+        return updated_count
+
+    def list_credential_bindings(self, ctx: TenantContext) -> dict[str, list[dict[str, Any]]]:
+        """Return a mapping of credential_id -> list of visible connector installations bound to it."""
+        bindings: dict[str, list[dict[str, Any]]] = {}
+        seen: set[tuple[str, str, str]] = set()
+        for row in self.list_installations(ctx):
+            inst: ConnectorInstallation = row["installation"]
+            defn: ConnectorDefinition = row["definition"]
+            my_conn: ConnectorConnection | None = row["my_connection"]
+            if inst.service_credential_id:
+                key = (inst.service_credential_id, inst.installation_id, "service")
+                if key not in seen:
+                    seen.add(key)
+                    bindings.setdefault(inst.service_credential_id, []).append(
+                        {
+                            "installation_id": inst.installation_id,
+                            "definition_id": defn.definition_id,
+                            "slug": defn.slug,
+                            "display_name": defn.display_name,
+                            "transport": defn.transport.value,
+                            "scope": inst.scope.value,
+                            "auth_mode": inst.auth_mode.value,
+                            "binding_kind": "service",
+                            "status": "active" if inst.enabled else "disabled",
+                            "last_test_status": inst.last_test_status,
+                        }
+                    )
+            if my_conn is not None and my_conn.credential_id and my_conn.revoked_at is None:
+                key = (my_conn.credential_id, inst.installation_id, "personal")
+                if key not in seen:
+                    seen.add(key)
+                    bindings.setdefault(my_conn.credential_id, []).append(
+                        {
+                            "installation_id": inst.installation_id,
+                            "definition_id": defn.definition_id,
+                            "slug": defn.slug,
+                            "display_name": defn.display_name,
+                            "transport": defn.transport.value,
+                            "scope": inst.scope.value,
+                            "auth_mode": inst.auth_mode.value,
+                            "binding_kind": "personal",
+                            "connection_id": my_conn.connection_id,
+                            "status": my_conn.status.value,
+                            "account_label": my_conn.account_label,
+                            "last_test_status": inst.last_test_status,
+                        }
+                    )
+        return bindings
 
     def revoke_connection(self, ctx: TenantContext, connection_id: str) -> bool:
         existing = self._repo.get_connection(ctx, connection_id)
@@ -1219,11 +1405,12 @@ class ConnectorService:
                     "description": f"使用个人浏览器登录态向 {defn.display_name} 白名单域名发送写入/变更 HTTP 请求",
                 },
             ]
+            probe_url = defn.http_config.get("probe_url") or defn.endpoint_url or ""
             try:
                 probe = self._browser_session_service.execute_http_session_request(
                     ctx,
                     credential_id=auth_ctx.credential_id,
-                    url=defn.endpoint_url or "",
+                    url=probe_url,
                     method="GET",
                     connection_id=auth_ctx.connection.connection_id if auth_ctx.connection else None,
                 )
@@ -1232,15 +1419,20 @@ class ConnectorService:
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:240]
                 self._repo.record_test_result(ctx, installation_id, status="error", error=err)
-                return {"ok": False, "installation_id": installation_id, "error": err, "tools": []}
+                return {"ok": False, "installation_id": installation_id, "error": err, "diagnosis": "network_error", "tools": []}
             if not probe.get("ok"):
                 err = str(probe.get("message") or f"HTTP {probe.get('status_code')}")[:240]
                 self._repo.record_test_result(ctx, installation_id, status="error", error=err, cached_tools=discovered)
                 return {
                     "ok": False,
                     "installation_id": installation_id,
+                    "slug": defn.slug,
                     "session_expired": bool(probe.get("session_expired")),
+                    "auth_expired": bool(probe.get("auth_expired")),
                     "status_code": probe.get("status_code"),
+                    "latency_ms": probe.get("latency_ms"),
+                    "diagnosis": probe.get("diagnosis"),
+                    "warnings": probe.get("warnings") or [],
                     "error": err,
                     "tools": discovered,
                 }
@@ -1254,6 +1446,77 @@ class ConnectorService:
                 "installation_id": installation_id,
                 "slug": defn.slug,
                 "status_code": probe.get("status_code"),
+                "latency_ms": probe.get("latency_ms"),
+                "diagnosis": probe.get("diagnosis", "ok"),
+                "warnings": probe.get("warnings") or [],
+                "tool_count": len(discovered),
+                "tools": discovered,
+            }
+
+        if defn.transport is ConnectorTransport.HTTP_API:
+            discovered = [
+                {
+                    "name": external_tool_name(defn.slug, "http_api_get"),
+                    "remote_name": "http_api_get",
+                    "description": f"向 {defn.display_name} 发送带认证的 GET HTTP/HTTPS 请求",
+                },
+                {
+                    "name": external_tool_name(defn.slug, "http_api_request"),
+                    "remote_name": "http_api_request",
+                    "description": f"向 {defn.display_name} 发送带认证的通用 HTTP/HTTPS 请求",
+                },
+            ]
+            probe_url = defn.http_config.get("probe_url") or defn.endpoint_url or ""
+            probe_method = defn.http_config.get("probe_method") or "GET"
+            try:
+                probe = self._execute_http_api_request(
+                    ctx,
+                    auth_ctx,
+                    url=probe_url,
+                    method=probe_method,
+                )
+            except AuthorizationError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)[:240]
+                self._repo.record_test_result(ctx, installation_id, status="error", error=err, cached_tools=discovered)
+                return {
+                    "ok": False,
+                    "installation_id": installation_id,
+                    "slug": defn.slug,
+                    "diagnosis": "network_error",
+                    "error": err,
+                    "tools": discovered,
+                }
+            if not probe.get("ok"):
+                err = str(probe.get("message") or f"HTTP {probe.get('status_code')}")[:240]
+                self._repo.record_test_result(ctx, installation_id, status="error", error=err, cached_tools=discovered)
+                return {
+                    "ok": False,
+                    "installation_id": installation_id,
+                    "slug": defn.slug,
+                    "session_expired": False,
+                    "auth_expired": bool(probe.get("auth_expired")),
+                    "status_code": probe.get("status_code"),
+                    "latency_ms": probe.get("latency_ms"),
+                    "diagnosis": probe.get("diagnosis"),
+                    "warnings": probe.get("warnings") or [],
+                    "error": err,
+                    "tools": discovered,
+                }
+            self._repo.record_test_result(ctx, installation_id, status="ok", error=None, cached_tools=discovered)
+            audit(
+                self._audits, ctx, "connector.test", "connector_installation", installation_id,
+                metadata={"tool_count": len(discovered), "transport": "http_api"},
+            )
+            return {
+                "ok": True,
+                "installation_id": installation_id,
+                "slug": defn.slug,
+                "status_code": probe.get("status_code"),
+                "latency_ms": probe.get("latency_ms"),
+                "diagnosis": probe.get("diagnosis", "ok"),
+                "warnings": probe.get("warnings") or [],
                 "tool_count": len(discovered),
                 "tools": discovered,
             }
@@ -1333,6 +1596,460 @@ class ConnectorService:
             "tool_count": len(discovered),
             "tools": discovered,
         }
+
+    @staticmethod
+    def _build_http_api_auth_headers(
+        defn: ConnectorDefinition,
+        secret: Mapping[str, Any],
+    ) -> tuple[dict[str, str], list[SecretRef]]:
+        headers: dict[str, str] = {}
+        extra_refs: list[SecretRef] = []
+        if defn.auth_type is ConnectorAuthType.NONE:
+            return headers, extra_refs
+        if defn.auth_type is ConnectorAuthType.API_KEY:
+            key = str(
+                secret.get("api_key")
+                or secret.get("key")
+                or secret.get("token")
+                or secret.get("private_token")
+                or ""
+            ).strip()
+            if not key:
+                raise AuthorizationError("Missing api_key in bound credential")
+            headers[defn.api_key_header or "X-API-Key"] = key
+            if len(key) >= 4:
+                extra_refs.append(SecretRef(name=f"connector.{defn.slug}.api_key", value=key))
+            return headers, extra_refs
+        if defn.auth_type is ConnectorAuthType.BEARER:
+            tok = str(
+                secret.get("token")
+                or secret.get("bearer_token")
+                or secret.get("access_token")
+                or secret.get("api_key")
+                or ""
+            ).strip()
+            if not tok:
+                raise AuthorizationError("Missing bearer token in bound credential")
+            if tok.lower().startswith("bearer "):
+                headers["Authorization"] = tok
+                raw_tok = tok.split(" ", 1)[1].strip()
+            else:
+                headers["Authorization"] = f"Bearer {tok}"
+                raw_tok = tok
+            if len(raw_tok) >= 4:
+                extra_refs.append(SecretRef(name=f"connector.{defn.slug}.bearer", value=raw_tok))
+            return headers, extra_refs
+        if defn.auth_type is ConnectorAuthType.BASIC:
+            username = str(secret.get("username") or secret.get("email") or secret.get("user") or "").strip()
+            password = str(secret.get("password") or secret.get("token") or secret.get("api_key") or "").strip()
+            if not username and not password:
+                raise AuthorizationError("Missing username/password in bound Basic auth credential")
+            b64 = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {b64}"
+            if len(b64) >= 4:
+                extra_refs.append(SecretRef(name=f"connector.{defn.slug}.basic_auth", value=b64))
+            if len(password) >= 4:
+                extra_refs.append(SecretRef(name=f"connector.{defn.slug}.password", value=password))
+            return headers, extra_refs
+        if defn.auth_type is ConnectorAuthType.OAUTH:
+            tok = str(secret.get("access_token") or "").strip()
+            if not tok:
+                raise AuthorizationError("Missing OAuth access_token in bound credential")
+            headers["Authorization"] = f"Bearer {tok}"
+            if len(tok) >= 4:
+                extra_refs.append(SecretRef(name=f"connector.{defn.slug}.oauth_token", value=tok))
+            return headers, extra_refs
+        return headers, extra_refs
+
+    def _execute_http_api_request(
+        self,
+        ctx: TenantContext,
+        auth_ctx: AuthorizedConnectorContext,
+        *,
+        url: str,
+        method: str = "GET",
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        body: str | None = None,
+        json_body: Any = None,
+        parse_mode: str = "auto",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        defn = auth_ctx.definition
+        secret, secret_refs = self._resolve_secret_material(ctx, auth_ctx)
+        auth_headers, extra_refs = self._build_http_api_auth_headers(defn, secret)
+        all_refs = [*secret_refs, *extra_refs]
+
+        http_cfg = defn.http_config
+        allowed_domains: list[str] = list(http_cfg["allowed_domains"])
+        if not allowed_domains and defn.endpoint_url:
+            ep_host = _extract_static_host(defn.endpoint_url)
+            if ep_host:
+                allowed_domains = [ep_host]
+
+        merged_caller_headers: dict[str, str] = {}
+        for dk, dv in (http_cfg.get("default_headers") or {}).items():
+            if dk.lower() not in BLOCKED_CALLER_HEADERS:
+                merged_caller_headers[dk] = dv
+        if headers:
+            for hk, hv in headers.items():
+                if str(hk).strip().lower() not in BLOCKED_CALLER_HEADERS:
+                    merged_caller_headers[str(hk)] = str(hv)
+
+        res = execute_guarded_http_request(
+            url=url or (defn.endpoint_url or ""),
+            method=method,
+            caller_headers=merged_caller_headers,
+            auth_headers=auth_headers,
+            params=params,
+            body=body,
+            json_body=json_body,
+            timeout=timeout or self._call_timeout,
+            allowed_domains=allowed_domains or None,
+            secret_refs=all_refs,
+            parse_mode=parse_mode,
+            auth_kind="http_api" if defn.auth_type is not ConnectorAuthType.NONE else "none",
+            purpose="HTTP API connector request URL",
+        )
+        if res.get("auth_expired") and auth_ctx.connection is not None:
+            self.mark_connection_status(ctx, auth_ctx.connection.connection_id, status=ConnectionStatus.EXPIRED)
+        elif res.get("ok") and auth_ctx.connection is not None:
+            self._repo.update_connection_status(
+                ctx,
+                auth_ctx.connection.connection_id,
+                status=ConnectionStatus.ACTIVE,
+                touch_used=True,
+            )
+        return res
+
+    def preflight_http_access(
+        self,
+        ctx: TenantContext,
+        *,
+        scenario_id: str | None = None,
+        target_url: str | None = None,
+        connector_id: str | None = None,
+        workflow_visibility: str = "personal",
+        project_id: str | None = None,
+        run_live_test: bool = True,
+    ) -> dict[str, Any]:
+        """Detect existing credentials/connectors for an HTTP scenario & optionally run live connectivity probe."""
+        preset = get_http_scenario(scenario_id)
+        forbid_personal = (workflow_visibility or "personal").strip().lower() in {"project", "tenant"}
+        target_host = _extract_static_host(target_url)
+        preset_domains = list(preset.default_domains) if preset else []
+
+        cdp_status: dict[str, Any] = {"enabled": False, "reachable": False}
+        if self._browser_session_service is not None and hasattr(self._browser_session_service, "probe_cdp_status"):
+            cdp_status = self._browser_session_service.probe_cdp_status()
+
+        browser_summaries: dict[str, dict[str, Any]] = {}
+        if self._browser_session_service is not None and hasattr(
+            self._browser_session_service, "list_personal_session_summaries"
+        ):
+            try:
+                browser_summaries = self._browser_session_service.list_personal_session_summaries(ctx)
+            except Exception:  # noqa: BLE001
+                browser_summaries = {}
+
+        candidates: list[dict[str, Any]] = []
+        scope_restricted: list[dict[str, Any]] = []
+
+        for row in self.list_installations(ctx):
+            inst: ConnectorInstallation = row["installation"]
+            defn: ConnectorDefinition = row["definition"]
+            my_conn: ConnectorConnection | None = row["my_connection"]
+            if not inst.enabled or inst.revoked_at is not None or not defn.enabled:
+                continue
+            if defn.transport not in {ConnectorTransport.HTTP_SESSION, ConnectorTransport.HTTP_API}:
+                continue
+
+            http_cfg = defn.http_config
+            inst_domains: list[str] = []
+            for dom in http_cfg["allowed_domains"]:
+                if dom not in inst_domains:
+                    inst_domains.append(dom)
+            if my_conn is not None:
+                for dom in my_conn.scopes:
+                    clean_dom = str(dom).strip().lower()
+                    if clean_dom and clean_dom not in inst_domains:
+                        inst_domains.append(clean_dom)
+            ep_host = _extract_static_host(defn.endpoint_url)
+            if ep_host and ep_host not in inst_domains:
+                inst_domains.append(ep_host)
+
+            cred_id = my_conn.credential_id if my_conn is not None else inst.service_credential_id
+            browser_meta = browser_summaries.get(cred_id) if cred_id else None
+            if browser_meta:
+                for dom in browser_meta.get("allowed_domains") or []:
+                    clean_dom = str(dom).strip().lower()
+                    if clean_dom and clean_dom not in inst_domains:
+                        inst_domains.append(clean_dom)
+
+            if inst.auth_mode is ConnectorAuthMode.NONE:
+                conn_status = "none"
+            elif inst.auth_mode is ConnectorAuthMode.ORG_SERVICE_IDENTITY:
+                conn_status = "service_active" if inst.service_credential_id else "missing"
+            elif my_conn is None or my_conn.revoked_at is not None:
+                conn_status = "missing"
+            else:
+                conn_status = my_conn.status.value
+
+            matches_target = False
+            if connector_id and inst.installation_id == connector_id:
+                matches_target = True
+            elif target_host:
+                matches_target = bool(inst_domains and host_matches_domains(target_host, inst_domains))
+            elif preset_domains:
+                matches_target = any(
+                    host_matches_domains(pd, inst_domains) or host_matches_domains(id_dom, preset_domains)
+                    for pd in preset_domains
+                    for id_dom in inst_domains
+                ) or (bool(scenario_id) and http_cfg.get("scenario_id") == scenario_id)
+            elif scenario_id:
+                matches_target = http_cfg.get("scenario_id") == scenario_id or True
+            else:
+                matches_target = True
+
+            item = {
+                "installation_id": inst.installation_id,
+                "definition_id": defn.definition_id,
+                "slug": defn.slug,
+                "display_name": defn.display_name,
+                "transport": defn.transport.value,
+                "auth_type": defn.auth_type.value,
+                "auth_mode": inst.auth_mode.value,
+                "scope": inst.scope.value,
+                "project_id": inst.project_id,
+                "endpoint_url": defn.endpoint_url,
+                "probe_url": http_cfg.get("probe_url") or defn.endpoint_url,
+                "allowed_domains": inst_domains,
+                "scenario_id": http_cfg.get("scenario_id"),
+                "connection_id": my_conn.connection_id if my_conn else None,
+                "credential_id": cred_id,
+                "connection_status": conn_status,
+                "last_test_status": inst.last_test_status,
+                "last_test_error": inst.last_test_error,
+                "last_tested_at": inst.last_tested_at.isoformat() if inst.last_tested_at else None,
+                "browser_meta": browser_meta,
+                "matches_target": matches_target,
+            }
+
+            if forbid_personal and (
+                inst.scope is ConnectorScope.PERSONAL or defn.transport is ConnectorTransport.HTTP_SESSION
+            ):
+                if matches_target or (connector_id and inst.installation_id == connector_id):
+                    scope_restricted.append(
+                        {
+                            **item,
+                            "scope_allowed": False,
+                            "restriction_reason": "个人连接器与 Chrome 登录态仅限个人工作流使用；共享工作流请绑定项目或组织级 HTTP API 凭证。",
+                        }
+                    )
+                continue
+
+            if (
+                inst.scope is ConnectorScope.PROJECT
+                and project_id
+                and inst.project_id != project_id
+                and self.authorize_runtime(ctx, inst.installation_id, project_id=project_id) is None
+            ):
+                continue
+
+            candidates.append({**item, "scope_allowed": True})
+
+        def _base_payload(
+            *,
+            status: str,
+            recommended_action: str,
+            message: str,
+            selected: dict[str, Any] | None = None,
+            test_result: dict[str, Any] | None = None,
+            warnings: Sequence[str] = (),
+        ) -> dict[str, Any]:
+            return {
+                "status": status,
+                "recommended_action": recommended_action,
+                "message": message,
+                "scenario_id": preset.scenario_id if preset else scenario_id,
+                "target_host": target_host,
+                "target_domains": ([target_host] if target_host else preset_domains),
+                "login_url": preset.login_url if preset else None,
+                "recommended_auth_mode": preset.recommended_auth_mode if preset else "http_api",
+                "forbid_personal": forbid_personal,
+                "cdp_status": cdp_status,
+                "selected_connector": selected,
+                "test_result": test_result,
+                "warnings": list(warnings),
+                "candidates": candidates,
+                "scope_restricted_candidates": scope_restricted,
+            }
+
+        selected: dict[str, Any] | None = None
+        if connector_id:
+            selected = next((c for c in candidates if c["installation_id"] == connector_id), None)
+            if selected is None:
+                restricted = next((c for c in scope_restricted if c["installation_id"] == connector_id), None)
+                if restricted is not None:
+                    return _base_payload(
+                        status="forbidden",
+                        recommended_action="add_credential",
+                        message=restricted["restriction_reason"],
+                        selected=restricted,
+                    )
+                return _base_payload(
+                    status="missing_connector",
+                    recommended_action="add_credential",
+                    message="未找到指定的连接器，可能已被撤销或当前无权访问，请重新选择或添加凭证。",
+                )
+            if target_host and selected["allowed_domains"] and not host_matches_domains(
+                target_host, selected["allowed_domains"]
+            ):
+                return _base_payload(
+                    status="forbidden",
+                    recommended_action="add_credential",
+                    message=f"所选连接器「{selected['display_name']}」仅允许访问 {', '.join(selected['allowed_domains'])}，不包含目标域名 {target_host}。",
+                    selected=selected,
+                )
+        else:
+            matching = [c for c in candidates if c["matches_target"]]
+            if matching:
+                prefer_browser = (preset is not None and preset.recommended_auth_mode == "browser_session")
+
+                def _rank(c: dict[str, Any]) -> tuple[int, int, int]:
+                    active = 1 if c["connection_status"] in {"active", "service_active", "none"} else 0
+                    tested_ok = 1 if c["last_test_status"] == "ok" else 0
+                    transport_match = (
+                        1
+                        if (prefer_browser and c["transport"] == "http_session")
+                        or (not prefer_browser and c["transport"] == "http_api")
+                        else 0
+                    )
+                    return (active, tested_ok, transport_match)
+
+                matching.sort(key=_rank, reverse=True)
+                selected = matching[0]
+
+        if selected is None:
+            if preset is not None and preset.recommended_auth_mode == "none":
+                return _base_payload(
+                    status="public_ready",
+                    recommended_action="none",
+                    message=f"「{preset.display_name}」支持免凭证直接访问公开数据；如需提升接口配额或读取私有资源，可随时绑定访问令牌。",
+                )
+            if forbid_personal and scope_restricted:
+                return _base_payload(
+                    status="missing_connector",
+                    recommended_action="add_credential",
+                    message="检测到您有个人 Chrome 登录态，但共享工作流不允许使用个人浏览器会话，请添加项目或组织级 HTTP API 凭证。",
+                )
+            if preset is not None and preset.recommended_auth_mode == "browser_session" and not forbid_personal:
+                return _base_payload(
+                    status="missing_connector",
+                    recommended_action="add_credential",
+                    message=f"尚未检测到「{preset.display_name}」的可用 Chrome 登录态或连接凭证，请同步 Chrome 登录态或添加连接器。",
+                )
+            return _base_payload(
+                status="missing_connector",
+                recommended_action="add_credential",
+                message="尚未检测到匹配当前目标站点的连接凭证，请先添加凭证或选择已有连接器。",
+            )
+
+        is_browser = selected["transport"] == "http_session"
+        conn_status = selected["connection_status"]
+        if conn_status == "missing":
+            return _base_payload(
+                status="missing_credential",
+                recommended_action="refresh_chrome_session" if is_browser else "reconnect_credential",
+                message=(
+                    f"连接器「{selected['display_name']}」尚未绑定 Chrome 登录态，请先同步或导入登录态。"
+                    if is_browser
+                    else f"连接器「{selected['display_name']}」尚未配置有效凭证，请补充认证信息。"
+                ),
+                selected=selected,
+            )
+        if conn_status in {"expired", "error", "revoked"}:
+            return _base_payload(
+                status="session_expired" if is_browser else "auth_failed",
+                recommended_action="refresh_chrome_session" if is_browser else "reconnect_credential",
+                message=(
+                    f"「{selected['display_name']}」的 Chrome 登录态已失效，请在 Chrome 重新登录后点击刷新登录态。"
+                    if is_browser
+                    else f"「{selected['display_name']}」的凭证已过期或失效，请更新凭证后重试。"
+                ),
+                selected=selected,
+            )
+
+        if not run_live_test:
+            return _base_payload(
+                status="ready",
+                recommended_action="none",
+                message=f"已检测到可用连接器「{selected['display_name']}」（可点击“测试连接”实时校验）。",
+                selected=selected,
+            )
+
+        try:
+            test_res = self.test_installation(ctx, selected["installation_id"], project_id=project_id)
+        except AuthorizationError as exc:
+            return _base_payload(
+                status="session_expired" if is_browser else "auth_failed",
+                recommended_action="refresh_chrome_session" if is_browser else "reconnect_credential",
+                message=str(exc) or "连接器凭证未授权或已过期，请刷新凭证。",
+                selected=selected,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _base_payload(
+                status="network_error",
+                recommended_action="check_network",
+                message=f"测试连接失败：{str(exc)[:180]}",
+                selected=selected,
+            )
+
+        if test_res.get("ok"):
+            return _base_payload(
+                status="ready",
+                recommended_action="none",
+                message=f"连接测试通过（HTTP {test_res.get('status_code', 200)}，耗时 {test_res.get('latency_ms', 0)} ms）。",
+                selected={**selected, "last_test_status": "ok", "last_test_error": None},
+                test_result=test_res,
+                warnings=test_res.get("warnings") or [],
+            )
+
+        if test_res.get("session_expired") or (is_browser and test_res.get("status_code") in {401, 302}):
+            return _base_payload(
+                status="session_expired",
+                recommended_action="refresh_chrome_session",
+                message=str(test_res.get("error") or "Chrome 登录态已过期，请重新登录后刷新登录态。"),
+                selected={**selected, "connection_status": "expired", "last_test_status": "error"},
+                test_result=test_res,
+                warnings=test_res.get("warnings") or [],
+            )
+        if test_res.get("auth_expired") or test_res.get("status_code") == 401:
+            return _base_payload(
+                status="auth_failed",
+                recommended_action="reconnect_credential",
+                message=str(test_res.get("error") or "接口认证失败（HTTP 401），请更新 API 凭证。"),
+                selected={**selected, "connection_status": "expired", "last_test_status": "error"},
+                test_result=test_res,
+                warnings=test_res.get("warnings") or [],
+            )
+        if test_res.get("status_code") == 403:
+            return _base_payload(
+                status="forbidden",
+                recommended_action="refresh_chrome_session" if is_browser else "reconnect_credential",
+                message=str(test_res.get("error") or "目标站点拒绝访问（HTTP 403），请确认权限或刷新登录态。"),
+                selected={**selected, "last_test_status": "error"},
+                test_result=test_res,
+                warnings=test_res.get("warnings") or [],
+            )
+        return _base_payload(
+            status="network_error",
+            recommended_action="check_network",
+            message=str(test_res.get("error") or "无法连接目标地址，请检查网络与目标 URL。"),
+            selected={**selected, "last_test_status": "error"},
+            test_result=test_res,
+            warnings=test_res.get("warnings") or [],
+        )
 
     def list_runtime_installations(
         self,
@@ -1444,10 +2161,32 @@ class ConnectorService:
                 body=str(args["body"]) if args.get("body") is not None else None,
                 json_body=args.get("json_body"),
                 connection_id=auth_ctx.connection.connection_id if auth_ctx.connection else None,
+                parse_mode=str(args.get("parse_mode") or "auto"),
             )
             audit(
                 self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
                 metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "http_session"},
+            )
+            return result
+
+        if auth_ctx.definition.transport is ConnectorTransport.HTTP_API:
+            args = dict(arguments or {})
+            req_url = str(args.get("url") or auth_ctx.definition.endpoint_url or "").strip()
+            req_method = "GET" if tool_name.endswith("http_api_get") else str(args.get("method") or "GET").upper()
+            result = self._execute_http_api_request(
+                ctx,
+                auth_ctx,
+                url=req_url,
+                method=req_method,
+                headers=args.get("headers") if isinstance(args.get("headers"), Mapping) else None,
+                params=args.get("params") if isinstance(args.get("params"), Mapping) else None,
+                body=str(args["body"]) if args.get("body") is not None else None,
+                json_body=args.get("json_body"),
+                parse_mode=str(args.get("parse_mode") or "auto"),
+            )
+            audit(
+                self._audits, ctx, "connector.tool.invoke", "connector_installation", installation_id,
+                metadata={"tool_name": tool_name, "slug": auth_ctx.definition.slug, "transport": "http_api"},
             )
             return result
 

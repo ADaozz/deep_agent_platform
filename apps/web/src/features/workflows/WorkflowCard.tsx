@@ -1,36 +1,46 @@
 "use client";
 
-import { workflowQueries } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   BookOpen,
-  Check,
   Clock,
   Code2,
   FileOutput,
   FileSearch,
   GitBranch,
   GitMerge,
+  Globe,
   Loader2,
   Play,
   ShieldCheck,
   Sparkles,
   Split,
+  Upload,
+  Webhook,
   Workflow,
   Wrench,
-  ArrowRight,
-  FlaskConical,
-  Upload,
 } from "lucide-react";
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   type AuthSession,
+  type WorkflowNodeRunItem,
   type WorkflowNodeType,
+  type WorkflowRunItem,
+  type WorkflowRunStatus,
   workflowsApi,
 } from "@/lib/api";
-import { isWaitingWorkflowRunStatus, workflowStatusMeta } from "./workflowRunStatus";
+import { formatRelativeActivity } from "@/lib/navigation";
+import { formatDurationMs } from "./workflowMetrics";
+import { analyzeWorkflowTopology } from "./workflowMiniGraph";
+import { WorkflowMiniTopology } from "./WorkflowMiniTopology";
+import { workflowQueries } from "./workflowQueries";
+import {
+  isActiveWorkflowRunStatus,
+  isWaitingWorkflowRunStatus,
+  workflowStatusMeta,
+} from "./workflowRunStatus";
 
 export { workflowStatusMeta };
 
@@ -55,6 +65,8 @@ export function nodeTypeIcon(type: WorkflowNodeType) {
       return BookOpen;
     case "tool":
       return Wrench;
+    case "http_request":
+      return Globe;
     case "condition":
       return GitBranch;
     case "parallel":
@@ -72,10 +84,40 @@ export function nodeTypeIcon(type: WorkflowNodeType) {
   }
 }
 
+export function nodeSpecIcon(type: WorkflowNodeType, httpEntryKind?: "web_collect" | "api_request") {
+  if (type === "http_request") {
+    return httpEntryKind === "api_request" ? Webhook : Globe;
+  }
+  return nodeTypeIcon(type);
+}
+
+function statusDotClass(status: WorkflowRunStatus | null | undefined): string {
+  switch (status) {
+    case "RUNNING":
+      return "bg-sky-500";
+    case "COMPLETED":
+      return "bg-emerald-500";
+    case "WAITING_APPROVAL":
+    case "WAITING_INPUT":
+    case "CANCELLING":
+      return "bg-amber-500";
+    case "FAILED":
+      return "bg-destructive";
+    default:
+      return "bg-muted-foreground/50";
+  }
+}
+
+type CardNotice = {
+  tone: "success" | "error" | "info";
+  text: string;
+};
+
 /**
  * Layer 1 Conversation Workflow Card:
- * Minimal, calm inline summary shown directly inside chat when the Agent creates or edits a workflow.
- * Zero raw JSON, zero internal metrics — full graph & tuning remain behind "查看画布".
+ * Calm, truthful inline workflow summary embedded directly in chat.
+ * Renders real layered DAG topology (preserving branches, parallelism, and loops)
+ * and real execution telemetry — full editing remains behind "查看画布".
  */
 export function WorkflowCard({
   session,
@@ -89,29 +131,118 @@ export function WorkflowCard({
   onWorkflowChanged?: () => void;
 }) {
   const queryClient = useQueryClient();
-  const [busyAction, setBusyAction] = useState<"test" | "run" | "publish" | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<"run" | "publish" | null>(null);
+  const [notice, setNotice] = useState<CardNotice | null>(null);
+  const [observedActiveRunId, setObservedActiveRunId] = useState<string | null>(null);
+
+  const queries = workflowQueries(session, workflowId);
 
   const { data: workflow, isLoading, isError } = useQuery({
-    ...workflowQueries(session, workflowId).detail,
+    ...queries.detail,
     staleTime: 10_000,
   });
 
   const { data: runs = [] } = useQuery({
-    ...workflowQueries(session, workflowId).runs(3),
+    ...queries.runs(3),
     enabled: Boolean(workflow),
     staleTime: 5_000,
+    refetchInterval: (q) => (isActiveWorkflowRunStatus(q.state.data?.[0]?.status) ? 2500 : false),
   });
 
   const { data: schedules = [] } = useQuery({
-    ...workflowQueries(session, workflowId).schedules,
+    ...queries.schedules,
     enabled: Boolean(workflow && !workflow.schedules),
     staleTime: 15_000,
   });
 
+  const latestRun = runs[0];
+  const latestRunIsActive = Boolean(latestRun && isActiveWorkflowRunStatus(latestRun.status));
+
+  useEffect(() => {
+    setObservedActiveRunId(null);
+    setNotice(null);
+    prevDetailStatusRef.current = undefined;
+  }, [session.tenantId, session.principalId, workflowId]);
+
+  useEffect(() => {
+    if (latestRunIsActive && latestRun) {
+      setObservedActiveRunId(latestRun.workflow_run_id);
+    }
+  }, [latestRunIsActive, latestRun]);
+
+  const trackedRunId =
+    latestRun && (latestRunIsActive || observedActiveRunId === latestRun.workflow_run_id)
+      ? latestRun.workflow_run_id
+      : null;
+
+  const { data: activeRunDetail } = useQuery({
+    ...(trackedRunId
+      ? queries.runDetail(trackedRunId)
+      : {
+          queryKey: ["workflow-run-detail", session.tenantId, "idle", session.principalId] as const,
+          queryFn: async () => null as WorkflowRunItem | null,
+        }),
+    enabled: Boolean(workflow && latestRun && latestRunIsActive),
+    refetchInterval: (q) => {
+      const status = q.state.data?.status ?? latestRun?.status;
+      return isActiveWorkflowRunStatus(status) ? 1500 : false;
+    },
+    staleTime: 1_000,
+  });
+
+  const prevDetailStatusRef = useRef<WorkflowRunStatus | undefined>(undefined);
+  useEffect(() => {
+    const nextStatus = activeRunDetail?.status;
+    if (
+      prevDetailStatusRef.current &&
+      isActiveWorkflowRunStatus(prevDetailStatusRef.current) &&
+      nextStatus &&
+      !isActiveWorkflowRunStatus(nextStatus)
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ["workflow-runs", session.tenantId, workflowId] });
+      void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
+    }
+    prevDetailStatusRef.current = nextStatus;
+  }, [activeRunDetail?.status, queryClient, session.tenantId, workflowId]);
+
+  const effectiveRun =
+    activeRunDetail && latestRun && activeRunDetail.workflow_run_id === latestRun.workflow_run_id
+      ? activeRunDetail
+      : latestRun;
+
+  const nodeRunMap = useMemo(() => {
+    const runNodes = effectiveRun?.nodes;
+    if (!runNodes || runNodes.length === 0) return undefined;
+    const map = new Map<string, WorkflowNodeRunItem>();
+    for (const nr of runNodes) {
+      const existing = map.get(nr.node_id);
+      if (!existing || nr.attempt >= existing.attempt) {
+        map.set(nr.node_id, nr);
+      }
+    }
+    return map;
+  }, [effectiveRun?.nodes]);
+
+  const topologySummary = useMemo(
+    () => analyzeWorkflowTopology(workflow?.draft_dsl),
+    [workflow?.draft_dsl],
+  );
+
+  const structureSummaryLine = useMemo(() => {
+    if (topologySummary.nodeCount === 0) return null;
+    const cues: string[] = [];
+    if (topologySummary.hasParallel) cues.push("并行");
+    if (topologySummary.conditionCount > 0) cues.push("条件分支");
+    if (topologySummary.loopCount > 0) cues.push("循环");
+    if (topologySummary.humanReviewCount > 0) cues.push("人工确认");
+    if (topologySummary.subworkflowCount > 0) cues.push("子流程");
+    if (cues.length === 0) return null;
+    return `${topologySummary.nodeCount} 个节点 · ${cues.join(" · ")}`;
+  }, [topologySummary]);
+
   if (isLoading) {
     return (
-      <div className="flex items-center gap-2 rounded-2xl border border-border bg-background/80 px-4 py-3 text-xs text-muted-foreground">
+      <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-card/80 px-4 py-3 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
         正在加载流程卡片…
       </div>
@@ -119,49 +250,40 @@ export function WorkflowCard({
   }
   if (isError || !workflow) return null;
 
-  const rawNodes = workflow.draft_dsl?.nodes ?? [];
-  const rawEdges = workflow.draft_dsl?.edges ?? [];
-  const nodes = (() => {
-    if (rawNodes.length <= 1 || rawEdges.length === 0) return rawNodes;
-    const byId = new Map(rawNodes.map((n) => [n.id, n]));
-    const indeg = new Map(rawNodes.map((n) => [n.id, 0]));
-    const adj = new Map<string, string[]>(rawNodes.map((n) => [n.id, []]));
-    for (const e of rawEdges) {
-      if (byId.has(e.source) && byId.has(e.target)) {
-        adj.get(e.source)!.push(e.target);
-        indeg.set(e.target, (indeg.get(e.target) ?? 0) + 1);
-      }
-    }
-    const queue = rawNodes.filter((n) => (indeg.get(n.id) ?? 0) === 0).map((n) => n.id);
-    const ordered: typeof rawNodes = [];
-    const seen = new Set<string>();
-    while (queue.length > 0) {
-      const id = queue.shift()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const spec = byId.get(id);
-      if (spec) ordered.push(spec);
-      for (const nxt of adj.get(id) ?? []) {
-        const deg = (indeg.get(nxt) ?? 1) - 1;
-        indeg.set(nxt, deg);
-        if (deg === 0) queue.push(nxt);
-      }
-    }
-    for (const n of rawNodes) {
-      if (!seen.has(n.id)) ordered.push(n);
-    }
-    return ordered;
-  })();
-  const visibleNodes = nodes.slice(0, 5);
-  const overflowCount = Math.max(0, nodes.length - visibleNodes.length);
-  const latestRun = runs[0];
   const activeSchedule = (workflow.schedules ?? schedules).find((s) => s.status === "active");
-  const statusInfo = latestRun ? workflowStatusMeta(latestRun.status) : null;
+  const statusInfo = effectiveRun ? workflowStatusMeta(effectiveRun.status) : null;
+  const runIsActive = isActiveWorkflowRunStatus(effectiveRun?.status);
+
+  const stepProgress = (() => {
+    if (!nodeRunMap || nodeRunMap.size === 0) return null;
+    let completed = 0;
+    let skipped = 0;
+    for (const nr of nodeRunMap.values()) {
+      if (nr.status === "COMPLETED") completed += 1;
+      else if (nr.status === "SKIPPED") skipped += 1;
+    }
+    const rawTotal = Math.max(topologySummary.nodeCount, nodeRunMap.size);
+    const total = Math.max(1, rawTotal - skipped);
+    return { completed: Math.min(total, completed), total };
+  })();
+
+  const runDuration = (() => {
+    if (!effectiveRun?.started_at || !effectiveRun?.completed_at) return null;
+    const start = Date.parse(effectiveRun.started_at);
+    const end = Date.parse(effectiveRun.completed_at);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+    return formatDurationMs(end - start);
+  })();
+
+  const runRelativeTime = effectiveRun
+    ? formatRelativeActivity(effectiveRun.completed_at ?? effectiveRun.started_at ?? effectiveRun.created_at)
+    : "";
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] });
     void queryClient.invalidateQueries({ queryKey: ["workflow-runs", session.tenantId, workflowId] });
     void queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] });
+    void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
     void queryClient.invalidateQueries({ queryKey: ["attention"] });
     onWorkflowChanged?.();
   };
@@ -171,36 +293,48 @@ export function WorkflowCard({
     setNotice(null);
     try {
       const ver = await workflowsApi(session).publish(workflowId);
-      setNotice(`已保存 v${ver.version_num}`);
+      setNotice({ tone: "success", text: `已发布 v${ver.version_num}` });
       refresh();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "发布失败");
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "发布失败" });
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleRun = async (triggerType: "test" | "manual") => {
-    setBusyAction(triggerType === "test" ? "test" : "run");
+  const handleRun = async () => {
+    const hasRequiredInputs = Object.values(workflow.draft_dsl?.inputs ?? {}).some((spec) =>
+      Boolean(spec?.required),
+    );
+    if (hasRequiredInputs) {
+      setNotice({ tone: "info", text: "该工作流需要填写输入参数，已在画布打开" });
+      onOpenCanvas(workflowId, null);
+      return;
+    }
+
+    setBusyAction("run");
     setNotice(null);
     try {
       const run = await workflowsApi(session).startRun(workflowId, {
-        trigger_type: triggerType,
-        version_id: triggerType === "manual" ? workflow.published_version_id : null,
+        trigger_type: "manual",
+        version_id: workflow.published_version_id,
       });
+      if (isActiveWorkflowRunStatus(run.status)) {
+        setObservedActiveRunId(run.workflow_run_id);
+      }
       refresh();
       if (isWaitingWorkflowRunStatus(run.status)) {
-        setNotice("流程暂停，等待人工确认");
+        setNotice({ tone: "info", text: "流程暂停，等待人工确认" });
         onOpenCanvas(workflowId, run.workflow_run_id);
       } else if (run.status === "COMPLETED") {
-        setNotice(triggerType === "test" ? "试运行通过" : "运行完成");
+        setNotice({ tone: "success", text: "运行完成" });
       } else if (run.status === "FAILED") {
-        setNotice("运行未完成，可在画布查看详情");
+        setNotice({ tone: "error", text: run.error_message || "运行未完成，可在画布查看详情" });
       } else {
-        setNotice("已启动运行");
+        setNotice({ tone: "info", text: "已启动运行" });
       }
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "启动失败");
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "启动失败" });
     } finally {
       setBusyAction(null);
     }
@@ -209,111 +343,150 @@ export function WorkflowCard({
   return (
     <div
       data-testid={`workflow-card-${workflowId}`}
-      className="max-w-full rounded-2xl border border-border/80 bg-background/90 p-4 shadow-xs transition-colors"
+      className="max-w-full rounded-xl border border-border/80 bg-card/90 p-3.5 transition-colors duration-150 ease-out"
     >
+      {/* Header: Title + Quiet Metadata | Live Telemetry */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Workflow className="size-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <Workflow className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="truncate text-sm font-medium text-foreground">{workflow.name}</span>
-            <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+            <span className="shrink-0 rounded border border-border/70 px-1.5 py-px font-mono text-[10.5px] tabular-nums text-muted-foreground">
               {workflow.latest_version_num > 0 ? `v${workflow.latest_version_num}` : "草稿"}
             </span>
+            {workflow.archived && (
+              <span className="shrink-0 text-[11px] text-muted-foreground">已归档</span>
+            )}
             {activeSchedule && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 text-[11px] text-indigo-600 dark:text-indigo-400">
-                <Clock className="size-3" />
-                定时运行
+              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                <Clock className="size-3" aria-hidden="true" />
+                <span>定时</span>
               </span>
             )}
           </div>
           {workflow.description && (
-            <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{workflow.description}</p>
+            <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">{workflow.description}</p>
           )}
         </div>
 
-        {statusInfo && (
+        {effectiveRun && statusInfo && (
           <button
             type="button"
-            onClick={() => onOpenCanvas(workflowId, latestRun?.workflow_run_id)}
-            className={`inline-flex shrink-0 items-center gap-1 rounded-full bg-muted/70 px-2.5 py-1 text-[11px] font-medium hover:bg-muted ${statusInfo.tone}`}
+            onClick={() => onOpenCanvas(workflowId, effectiveRun.workflow_run_id)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs transition-colors duration-150 ease-out hover:bg-muted/80"
           >
-            {latestRun?.status === "RUNNING" ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : latestRun?.status === "COMPLETED" ? (
-              <Check className="size-3" />
-            ) : latestRun?.status === "FAILED" ? (
-              <AlertCircle className="size-3" />
+            <span
+              aria-hidden="true"
+              className={`size-1.5 shrink-0 rounded-full ${statusDotClass(effectiveRun.status)}`}
+            />
+            <span className={`font-medium ${statusInfo.tone}`}>{statusInfo.label}</span>
+            {stepProgress && (
+              <>
+                <span aria-hidden="true" className="text-muted-foreground/45">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {stepProgress.completed}/{stepProgress.total}
+                </span>
+              </>
+            )}
+            {runDuration ? (
+              <>
+                <span aria-hidden="true" className="text-muted-foreground/45">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {runDuration}
+                </span>
+              </>
+            ) : runRelativeTime ? (
+              <>
+                <span aria-hidden="true" className="text-muted-foreground/45">·</span>
+                <span className="text-[11px] tabular-nums text-muted-foreground">
+                  {runRelativeTime}
+                </span>
+              </>
             ) : null}
-            {statusInfo.label}
           </button>
         )}
       </div>
 
-      {/* Concise step list */}
-      {visibleNodes.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-          {visibleNodes.map((node, idx) => {
-            const Icon = nodeTypeIcon(node.type);
-            return (
-              <React.Fragment key={node.id}>
-                <span className="inline-flex max-w-[160px] items-center gap-1 rounded-lg border border-border/70 bg-muted/40 px-2 py-1 text-[11px] text-foreground/90">
-                  <Icon className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{node.title || node.id}</span>
-                </span>
-                {idx < visibleNodes.length - 1 && (
-                  <ArrowRight className="size-3 shrink-0 text-muted-foreground/60" />
-                )}
-              </React.Fragment>
-            );
-          })}
-          {overflowCount > 0 && (
-            <span className="rounded-lg bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
-              +{overflowCount} 步
-            </span>
+      {/* Truthful Layered DAG Mini Topology */}
+      {topologySummary.nodeCount > 0 && (
+        <div className="mt-2.5 space-y-1">
+          {structureSummaryLine && (
+            <div className="text-[11px] tabular-nums text-muted-foreground">
+              {structureSummaryLine}
+            </div>
           )}
+          <WorkflowMiniTopology
+            dsl={workflow.draft_dsl}
+            nodeRunMap={nodeRunMap}
+            variant="card"
+            onSelectNode={() => onOpenCanvas(workflowId, effectiveRun?.workflow_run_id)}
+          />
         </div>
       )}
 
-      {/* Calm action row */}
-      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+      {/* Compact single-line error telemetry when latest run failed */}
+      {effectiveRun?.status === "FAILED" && effectiveRun.error_message && (
+        <div
+          role="alert"
+          className="mt-2.5 flex items-center gap-1.5 rounded-md border border-destructive/25 bg-destructive/[0.04] px-2.5 py-1.5 text-[11px] text-destructive"
+        >
+          <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{effectiveRun.error_message}</span>
+        </div>
+      )}
+
+      {/* Clean Action Bar */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleRun("test")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+            disabled={workflow.archived || busyAction !== null || runIsActive}
+            onClick={() => void handleRun()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 ease-out hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {busyAction === "test" ? <Loader2 className="size-3.5 animate-spin" /> : <FlaskConical className="size-3.5" />}
-            试运行
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleRun("manual")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200"
-          >
-            {busyAction === "run" ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+            {busyAction === "run" ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Play className="size-3" />
+            )}
             运行
           </button>
           {workflow.latest_version_num === 0 && (
             <button
               type="button"
-              disabled={busyAction !== null}
+              disabled={workflow.archived || busyAction !== null}
               onClick={() => void handlePublish()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 ease-out hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {busyAction === "publish" ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-              保存发布
+              {busyAction === "publish" ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Upload className="size-3" />
+              )}
+              发布
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {notice && <span className="text-[11px] text-muted-foreground">{notice}</span>}
+        <div className="flex min-w-0 items-center gap-2">
+          {notice && (
+            <span
+              className={`max-w-[220px] truncate text-[11px] ${
+                notice.tone === "error"
+                  ? "text-destructive"
+                  : notice.tone === "success"
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-muted-foreground"
+              }`}
+              title={notice.text}
+            >
+              {notice.text}
+            </span>
+          )}
           <button
             type="button"
-            onClick={() => onOpenCanvas(workflowId, latestRun?.workflow_run_id)}
-            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-600 transition-colors hover:bg-indigo-500/10 dark:text-indigo-400"
+            onClick={() => onOpenCanvas(workflowId, effectiveRun?.workflow_run_id)}
+            className="shrink-0 cursor-pointer rounded-lg bg-neutral-900 px-2.5 py-1 text-xs font-medium text-white transition-colors duration-150 ease-out hover:bg-neutral-800 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200"
           >
             查看画布
           </button>

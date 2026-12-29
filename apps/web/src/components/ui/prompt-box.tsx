@@ -87,6 +87,7 @@ export type PromptBoxProps = Omit<React.ComponentProps<'div'>, 'onSubmit' | 'chi
     placeholder?: string | string[]
     hint?: React.ReactNode
     modeBadge?: React.ReactNode
+    headerSlot?: React.ReactNode
     actions?: React.ReactNode
     voiceAction?: React.ReactNode
     plusAction?: React.ReactNode
@@ -113,6 +114,7 @@ function PromptBox({
     placeholder = 'Ask anything',
     hint = 'Hold to think harder',
     modeBadge,
+    headerSlot,
     actions,
     voiceAction,
     plusAction,
@@ -157,7 +159,7 @@ function PromptBox({
     const [placeholderIndex, setPlaceholderIndex] = useState(0)
     const [fieldWidth, setFieldWidth] = useState(0)
 
-    const expanded = focused || value.trim().length > 0 || streaming || charging
+    const expanded = focused || value.trim().length > 0 || streaming || charging || Boolean(headerSlot)
 
     useEffect(() => {
         if (!focused) return
@@ -421,7 +423,7 @@ function PromptBox({
                 setFocused(false)
             }}
             className={cn(
-                'relative flex w-full max-w-[1000px] flex-wrap items-center rounded-[28px] border border-black/[0.08] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.12)] transition-all duration-200 focus-within:border-black/[0.18] dark:border-white/[0.1] dark:bg-[#2a2a2d] dark:text-white dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)] dark:focus-within:border-white/[0.2]',
+                'relative flex w-full max-w-[1000px] flex-wrap items-center rounded-[28px] border border-black/[0.08] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.12)] transition-[border-color,background-color,box-shadow] duration-200 focus-within:border-black/[0.18] dark:border-white/[0.1] dark:bg-[#2a2a2d] dark:text-white dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_12px_28px_-14px_rgba(0,0,0,0.65)] dark:focus-within:border-white/[0.2]',
                 expanded ? 'gap-x-1.5' : 'min-h-[50px] cursor-text gap-1.5 py-1.5 pr-2 pl-2.5',
                 disabled && 'opacity-60',
                 className,
@@ -445,6 +447,11 @@ function PromptBox({
                         : 'order-2 flex min-w-0 flex-1 items-center gap-1.5 py-1',
                 )}
             >
+                {headerSlot && (
+                    <div data-slot="prompt-box-header" className="mb-2 flex flex-wrap items-center gap-1.5">
+                        {headerSlot}
+                    </div>
+                )}
                 {modeBadge && (
                     <div className={cn('flex shrink-0 items-center', expanded && 'mb-2')}>{modeBadge}</div>
                 )}

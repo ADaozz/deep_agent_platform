@@ -44,10 +44,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from agent.redaction import SecretRef, redact_diagnostic_text, replace_known_secrets
+from agent.redaction import SecretRef
 from websockets.sync.client import connect as ws_connect
 
 from packages.platform_core.application.audit import audit
+from packages.platform_core.application.http_connector_client import (
+    execute_guarded_http_request,
+    host_matches_domains,
+    is_login_redirect,
+    normalize_domains,
+)
 from packages.platform_core.application.vault_service import CredentialVaultService
 from packages.platform_core.domain.audit import AuditOutcome
 from packages.platform_core.domain.connectors import (
@@ -66,12 +72,19 @@ from packages.platform_core.domain.tenancy import TenantContext
 logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-_ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
-_BLOCKED_CALLER_HEADERS = frozenset({"cookie", "host", "authorization", "proxy-authorization"})
-_LOGIN_REDIRECT_RE = re.compile(r"(?i)(?:^|/)(?:login|signin|sign-in|sso|oauth|auth/login|accounts/login)(?:/|$|\?)")
-_MAX_RESPONSE_BYTES = 65536
+_SAFE_CURL_CONTEXT_HEADERS = frozenset(
+    {
+        "user-agent",
+        "authorization",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "referer",
+        "origin",
+        "accept",
+        "accept-language",
+    }
+)
 
 
 def _cookie_path_matches(target_path: str, cookie_path: str) -> bool:
@@ -86,57 +99,17 @@ def _cookie_path_matches(target_path: str, cookie_path: str) -> bool:
 
 
 def _is_login_redirect(status_code: int, location: str) -> bool:
-    if status_code not in {301, 302, 303, 307, 308} or not location:
-        return False
-    loc_parsed = urlparse(location.strip())
-    return bool(_LOGIN_REDIRECT_RE.search(loc_parsed.path or ""))
+    return is_login_redirect(status_code, location)
 
 
 def normalize_allowed_domains(domains: Sequence[str]) -> tuple[str, ...]:
     """Normalize and validate explicit domain whitelist (no wildcards, no empty entries)."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in domains:
-        text = str(raw or "").strip().lower()
-        if not text:
-            continue
-        if "*" in text:
-            raise ValueError(f"Wildcard domain is not permitted in allowed_domains: {raw!r}")
-        if "://" in text:
-            parsed = urlparse(text)
-            host = (parsed.hostname or "").strip().lower()
-        elif text.startswith("["):
-            parsed = urlparse(f"http://{text}")
-            host = (parsed.hostname or "").strip().lower()
-        elif text == "::1":
-            host = "::1"
-        else:
-            host = text.split("/", 1)[0].split(":", 1)[0].strip().lower()
-        host = host.lstrip(".").rstrip(".")
-        if not host or (host not in _LOOPBACK_HOSTS and not _DOMAIN_RE.fullmatch(host)):
-            raise ValueError(f"Invalid domain in allowed_domains: {raw!r}")
-        if host not in seen:
-            seen.add(host)
-            out.append(host)
-    if not out:
-        raise ValueError("allowed_domains must contain at least one explicit target domain")
-    return tuple(out)
+    return normalize_domains(domains, allow_empty=False)
 
 
 def host_matches_allowed_domains(host: str, allowed_domains: Sequence[str]) -> bool:
     """Strict host/subdomain check: 'api.github.com' matches 'github.com', 'evilgithub.com' does NOT."""
-    clean = (host or "").strip().lower().lstrip(".").rstrip(".")
-    if not clean:
-        return False
-    for domain in allowed_domains:
-        d = domain.strip().lower().lstrip(".").rstrip(".")
-        if not d:
-            continue
-        if clean == d:
-            return True
-        if d not in _LOOPBACK_HOSTS and clean.endswith(f".{d}"):
-            return True
-    return False
+    return host_matches_domains(host, allowed_domains)
 
 
 def _validate_loopback_cdp_url(cdp_url: str) -> str:
@@ -248,7 +221,7 @@ def parse_curl_snippet(
                 val = v.strip()
                 if kl == "cookie":
                     cookie_strings.append(val)
-                elif kl in {"user-agent", "authorization", "x-csrf-token", "x-xsrf-token"}:
+                elif kl in _SAFE_CURL_CONTEXT_HEADERS:
                     extra_headers[k.strip()] = val
             i += 2
             continue
@@ -601,6 +574,261 @@ class BrowserSessionService:
             base_url=base_url,
         )
 
+    def probe_cdp_status(self, cdp_url: str = "http://127.0.0.1:9222", *, timeout: float = 2.0) -> dict[str, Any]:
+        """Inspect whether local loopback Chrome CDP sync is enabled and currently reachable."""
+        if not self._allow_chrome_cdp:
+            return {
+                "enabled": False,
+                "reachable": False,
+                "cdp_url": cdp_url,
+                "browser": None,
+                "hint": "服务端未启用本机 Chrome CDP 同步（DAP_ALLOW_SERVER_CHROME_CDP=false），可使用「粘贴 Cookie / Copy as cURL」模式。",
+            }
+        try:
+            base_url = _validate_loopback_cdp_url(cdp_url)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "enabled": True,
+                "reachable": False,
+                "cdp_url": cdp_url,
+                "browser": None,
+                "hint": str(exc),
+            }
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+                resp = client.get(f"{base_url}/json/version")
+                resp.raise_for_status()
+                ver = resp.json()
+            return {
+                "enabled": True,
+                "reachable": True,
+                "cdp_url": base_url,
+                "browser": str(ver.get("Browser") or "Chrome"),
+                "hint": "已检测到本地 Chrome 调试端口，可直接一键同步登录态。",
+            }
+        except Exception:  # noqa: BLE001
+            return {
+                "enabled": True,
+                "reachable": False,
+                "cdp_url": base_url,
+                "browser": None,
+                "hint": "未连接到本机 Chrome CDP（需使用 --remote-debugging-port=9222 启动），您也可以直接粘贴 Copy as cURL 或 Cookie 导入。",
+            }
+
+    def _resolve_refresh_target(
+        self,
+        ctx: TenantContext,
+        *,
+        credential_id: str | None,
+        installation_id: str | None,
+        allowed_domains: Sequence[str] | None,
+    ) -> tuple[str | None, str | None, tuple[str, ...]]:
+        """Resolve personal target credential_id / installation_id and effective allowed_domains."""
+        resolved_cred_id = (credential_id or "").strip() or None
+        resolved_inst_id = (installation_id or "").strip() or None
+        existing_domains: list[str] = []
+
+        if resolved_inst_id and self._connector_service is not None:
+            inst = self._connector_service._repo.get_installation(ctx, resolved_inst_id)
+            if inst is None or inst.revoked_at is not None:
+                raise AuthorizationError(f"Connector installation '{resolved_inst_id}' not found")
+            if inst.scope is not ConnectorScope.PERSONAL or inst.owner_principal_id != ctx.principal_id:
+                raise AuthorizationError("Personal browser session connector belongs exclusively to its owner")
+            defn = self._connector_service._repo.get_definition(ctx, inst.definition_id)
+            if defn is None or defn.transport is not ConnectorTransport.HTTP_SESSION:
+                raise ValueError("Target connector is not an http_session browser connector")
+            if defn.http_config.get("allowed_domains"):
+                existing_domains.extend(defn.http_config["allowed_domains"])
+            elif defn.endpoint_url:
+                host = urlparse(defn.endpoint_url).hostname
+                if host:
+                    existing_domains.append(host)
+            my_conn = self._connector_service._repo.get_user_connection(ctx, resolved_inst_id)
+            if my_conn is not None and my_conn.credential_id and not resolved_cred_id:
+                resolved_cred_id = my_conn.credential_id
+
+        if resolved_cred_id:
+            meta = self._vault_service.get_credential(ctx, resolved_cred_id)
+            if meta.credential_type is not CredentialType.BROWSER_SESSION:
+                raise ValueError(f"Credential '{resolved_cred_id}' is not a browser_session credential")
+            if meta.scope is not CredentialScope.PERSONAL or meta.owner_principal_id != ctx.principal_id:
+                raise AuthorizationError("Personal browser session credential belongs exclusively to its owner")
+            if meta.is_revoked:
+                if resolved_inst_id:
+                    resolved_cred_id = None  # Will create a fresh personal credential & re-bind to installation
+                else:
+                    raise AuthorizationError("Cannot refresh a revoked browser session credential")
+            elif not existing_domains:
+                secret = self._vault_service.resolve_for_runtime_use(ctx, resolved_cred_id)
+                existing_domains.extend(json.loads(secret.get("allowed_domains_json") or "[]"))
+
+        if not resolved_cred_id and not resolved_inst_id:
+            raise ValueError("Either credential_id or installation_id is required to refresh a browser session")
+
+        eff_domains = normalize_allowed_domains(allowed_domains if allowed_domains else existing_domains)
+        return resolved_cred_id, resolved_inst_id, eff_domains
+
+    def _rotate_personal_session(
+        self,
+        ctx: TenantContext,
+        *,
+        credential_id: str | None,
+        installation_id: str | None,
+        allowed_domains: tuple[str, ...],
+        cookies: list[dict[str, Any]],
+        extra_headers: dict[str, str],
+        source: str,
+        user_agent: str | None = None,
+    ) -> BrowserSessionSummary:
+        synced_at = datetime.now(UTC).isoformat()
+        expires_at = self._compute_earliest_expiry(cookies)
+        secret_payload = {
+            "allowed_domains_json": json.dumps(list(allowed_domains)),
+            "cookies_json": json.dumps(cookies),
+            "headers_json": json.dumps(extra_headers),
+            "source": source,
+            "synced_at": synced_at,
+            "expires_at": expires_at or "",
+            "user_agent": user_agent or "",
+        }
+        if credential_id:
+            cred = self._vault_service.rotate_credential(ctx, credential_id, secret_payload=secret_payload)
+            if self._connector_service is not None and hasattr(
+                self._connector_service, "reactivate_connections_for_credential"
+            ):
+                self._connector_service.reactivate_connections_for_credential(
+                    ctx,
+                    cred.credential_id,
+                    installation_id=installation_id,
+                    scopes=list(allowed_domains),
+                )
+        else:
+            cred = self._vault_service.create_credential(
+                ctx,
+                name=f"Chrome 会话 · {allowed_domains[0]}",
+                credential_type=CredentialType.BROWSER_SESSION,
+                scope=CredentialScope.PERSONAL,
+                secret_payload=secret_payload,
+            )
+            if installation_id and self._connector_service is not None:
+                self._connector_service.connect_personal(
+                    ctx,
+                    installation_id=installation_id,
+                    credential_id=cred.credential_id,
+                    account_label=f"Chrome · {allowed_domains[0]}",
+                    scopes=list(allowed_domains),
+                )
+
+        cookie_names = tuple(dict.fromkeys(str(c["name"]) for c in cookies))
+        audit(
+            self._audits,
+            ctx,
+            f"browser_session.refresh_{source}",
+            "browser_session",
+            cred.credential_id,
+            metadata={
+                "allowed_domains": list(allowed_domains),
+                "cookie_count": len(cookies),
+                "installation_id": installation_id,
+                "version": cred.version,
+            },
+        )
+        return BrowserSessionSummary(
+            credential_id=cred.credential_id,
+            name=cred.name,
+            scope=cred.scope.value,
+            allowed_domains=allowed_domains,
+            cookie_count=len(cookies),
+            cookie_names=cookie_names,
+            source=source,
+            synced_at=synced_at,
+            expires_at=expires_at,
+            is_revoked=cred.is_revoked,
+            installation_id=installation_id,
+        )
+
+    def refresh_session_from_cdp(
+        self,
+        ctx: TenantContext,
+        *,
+        credential_id: str | None = None,
+        installation_id: str | None = None,
+        allowed_domains: Sequence[str] | None = None,
+        cdp_url: str = "http://127.0.0.1:9222",
+        user_confirmed: bool = False,
+    ) -> BrowserSessionSummary:
+        """In-place refresh of an existing personal browser session from local Chrome CDP."""
+        if not self._allow_chrome_cdp:
+            raise AuthorizationError(
+                "Server-side Chrome CDP cookie sync is disabled; use client-side session import instead"
+            )
+        if not user_confirmed:
+            raise AuthorizationError("Explicit user authorization (user_confirmed=true) is required before syncing Chrome cookies")
+        cred_id, inst_id, domains = self._resolve_refresh_target(
+            ctx, credential_id=credential_id, installation_id=installation_id, allowed_domains=allowed_domains
+        )
+        cookies, user_agent = fetch_chrome_cdp_cookies(cdp_url, allowed_domains=domains)
+        return self._rotate_personal_session(
+            ctx,
+            credential_id=cred_id,
+            installation_id=inst_id,
+            allowed_domains=domains,
+            cookies=cookies,
+            extra_headers={},
+            source="sync_cdp",
+            user_agent=user_agent,
+        )
+
+    def refresh_session_from_import(
+        self,
+        ctx: TenantContext,
+        *,
+        credential_id: str | None = None,
+        installation_id: str | None = None,
+        allowed_domains: Sequence[str] | None = None,
+        source_format: str,
+        payload: str,
+        user_confirmed: bool = False,
+    ) -> BrowserSessionSummary:
+        """In-place refresh of an existing personal browser session via Cookie / cURL / StorageState import."""
+        if not user_confirmed:
+            raise AuthorizationError("Explicit user authorization (user_confirmed=true) is required before importing browser sessions")
+        cred_id, inst_id, domains = self._resolve_refresh_target(
+            ctx, credential_id=credential_id, installation_id=installation_id, allowed_domains=allowed_domains
+        )
+        fmt = (source_format or "").strip().lower()
+        extra_headers: dict[str, str] = {}
+        if fmt == "cookie_header":
+            cookies = parse_cookie_header(payload, allowed_domains=domains)
+        elif fmt == "curl":
+            cookies, extra_headers = parse_curl_snippet(payload, allowed_domains=domains)
+        elif fmt == "storage_state":
+            cookies = parse_storage_state(payload, allowed_domains=domains)
+        else:
+            raise ValueError("source_format must be 'cookie_header', 'curl', or 'storage_state'")
+        return self._rotate_personal_session(
+            ctx,
+            credential_id=cred_id,
+            installation_id=inst_id,
+            allowed_domains=domains,
+            cookies=cookies,
+            extra_headers=extra_headers,
+            source=f"import_{fmt}",
+        )
+
+    def list_personal_session_summaries(self, ctx: TenantContext) -> dict[str, dict[str, Any]]:
+        """Batch return redacted non-secret metadata for the caller's personal browser sessions."""
+        out: dict[str, dict[str, Any]] = {}
+        for meta in self._vault_service.list_credentials(ctx, scope=CredentialScope.PERSONAL):
+            if meta.credential_type is not CredentialType.BROWSER_SESSION or meta.owner_principal_id != ctx.principal_id:
+                continue
+            try:
+                summary = self.get_redacted_metadata(ctx, meta.credential_id)
+                out[meta.credential_id] = summary.to_dict()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("browser_session.summary_skipped: %s", exc)
+        return out
+
     def get_redacted_metadata(self, ctx: TenantContext, credential_id: str) -> BrowserSessionSummary:
         """Return safe non-secret metadata for a personal browser_session credential (NEVER cookie values)."""
         meta = self._vault_service.get_credential(ctx, credential_id)
@@ -651,6 +879,7 @@ class BrowserSessionService:
         json_body: Any = None,
         timeout: float = 15.0,
         connection_id: str | None = None,
+        parse_mode: str = "auto",
     ) -> dict[str, Any]:
         """Execute an authenticated HTTP request using a personal browser session credential with strict domain & redaction guards."""
         meta = self._vault_service.get_credential(ctx, credential_id)
@@ -664,10 +893,6 @@ class BrowserSessionService:
         cookies_raw = json.loads(secret.get("cookies_json") or "[]")
         stored_headers = json.loads(secret.get("headers_json") or "{}")
         user_agent = str(secret.get("user_agent") or "").strip()
-
-        clean_method = (method or "GET").strip().upper()
-        if clean_method not in _ALLOWED_METHODS:
-            raise ValueError(f"Unsupported HTTP method: {clean_method}")
 
         clean_url = validate_outbound_http_url(
             url, purpose="HTTP session request URL", allow_query=True, require_resolution=True
@@ -733,24 +958,19 @@ class BrowserSessionService:
                 continue
             matched_pairs.append(f"{cname}={cval}")
 
-        req_headers: dict[str, str] = {}
+        auth_headers: dict[str, str] = {}
         has_stored_auth = False
         if user_agent:
-            req_headers["User-Agent"] = user_agent
+            auth_headers["User-Agent"] = user_agent
         if isinstance(stored_headers, Mapping):
             for hk, hv in stored_headers.items():
                 val = str(hv)
-                req_headers[str(hk)] = val
+                auth_headers[str(hk)] = val
                 hkl = str(hk).lower()
                 if hkl == "authorization" and val.strip():
                     has_stored_auth = True
                 if hkl in {"authorization", "cookie", "x-csrf-token", "x-xsrf-token"} and len(val) >= 4:
                     secret_refs.append(SecretRef(name=f"browser_header.{hk}", value=val))
-        if headers:
-            for hk, hv in headers.items():
-                if str(hk).lower() in _BLOCKED_CALLER_HEADERS:
-                    continue  # Never allow caller to override/smuggle Cookie, Host, or Authorization
-                req_headers[str(hk)] = str(hv)
 
         # Fail closed before outbound I/O if stored session/cookies have already expired.
         if (session_known_expired and not matched_pairs and not has_stored_auth) or (
@@ -768,6 +988,8 @@ class BrowserSessionService:
             return {
                 "ok": False,
                 "session_expired": True,
+                "auth_expired": True,
+                "diagnosis": "session_expired",
                 "status_code": 401,
                 "url": clean_url,
                 "message": "浏览器登录态已过期，请重新同步或导入会话。",
@@ -775,44 +997,28 @@ class BrowserSessionService:
 
         if matched_pairs:
             cookie_hdr = "; ".join(matched_pairs)
-            req_headers["Cookie"] = cookie_hdr
+            auth_headers["Cookie"] = cookie_hdr
             if len(cookie_hdr) >= 4:
                 secret_refs.append(SecretRef(name="browser_cookie_header", value=cookie_hdr))
 
-        try:
-            with (
-                httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client,
-                client.stream(
-                    clean_method,
-                    clean_url,
-                    headers=req_headers,
-                    params=dict(params) if params else None,
-                    content=body.encode("utf-8") if body is not None else None,
-                    json=json_body,
-                ) as resp,
-            ):
-                    status_code = resp.status_code
-                    resp_headers_raw = dict(resp.headers.items())
-                    chunks: list[bytes] = []
-                    total_bytes = 0
-                    for chunk in resp.iter_bytes():
-                        if not chunk:
-                            continue
-                        remaining = _MAX_RESPONSE_BYTES - total_bytes
-                        if remaining <= 0:
-                            break
-                        chunks.append(chunk[:remaining])
-                        total_bytes += min(len(chunk), remaining)
-                        if total_bytes >= _MAX_RESPONSE_BYTES:
-                            break
-                    raw_body_bytes = b"".join(chunks)
-                    encoding = resp.encoding or "utf-8"
-        except Exception as exc:  # noqa: BLE001
-            safe_err = redact_diagnostic_text(str(exc), secret_refs)
-            raise RuntimeError(f"HTTP session request failed: {safe_err}") from None
+        res = execute_guarded_http_request(
+            url=clean_url,
+            method=method,
+            caller_headers=headers,
+            auth_headers=auth_headers,
+            params=params,
+            body=body,
+            json_body=json_body,
+            timeout=timeout,
+            allowed_domains=allowed_domains,
+            secret_refs=secret_refs,
+            parse_mode=parse_mode,
+            auth_kind="browser_session",
+            purpose="HTTP session request URL",
+        )
 
-        location_hdr = resp_headers_raw.get("location") or resp_headers_raw.get("Location") or ""
-        if status_code == 401 or _is_login_redirect(status_code, location_hdr):
+        status_code = int(res.get("status_code") or 0)
+        if res.get("session_expired"):
             if connection_id and self._connector_service is not None:
                 self._connector_service.mark_connection_status(
                     ctx, connection_id, status=ConnectionStatus.EXPIRED
@@ -822,13 +1028,7 @@ class BrowserSessionService:
                 metadata={"target_host": target_host, "status_code": status_code},
                 outcome=AuditOutcome.DENY,
             )
-            return {
-                "ok": False,
-                "session_expired": True,
-                "status_code": status_code,
-                "url": clean_url,
-                "message": "浏览器登录态已过期，请重新同步本地 Chrome 登录态。",
-            }
+            return res
 
         if status_code == 403:
             audit(
@@ -836,32 +1036,10 @@ class BrowserSessionService:
                 metadata={"target_host": target_host, "status_code": status_code},
                 outcome=AuditOutcome.DENY,
             )
-            return {
-                "ok": False,
-                "session_expired": False,
-                "status_code": status_code,
-                "url": clean_url,
-                "message": "目标资源拒绝访问（HTTP 403），当前会话仍有效但无该资源权限。",
-            }
+            return res
 
-        # Redact every known cookie/header value from returned response text and headers.
-        raw_text = raw_body_bytes.decode(encoding, errors="replace")[:32000]
-        redacted_body = replace_known_secrets(raw_text, secret_refs)
-        safe_resp_headers = {
-            k: replace_known_secrets(v, secret_refs)
-            for k, v in resp_headers_raw.items()
-            if k.lower() not in {"set-cookie"}
-        }
         audit(
             self._audits, ctx, "browser_session.request", "browser_session", credential_id,
-            metadata={"method": clean_method, "target_host": target_host, "status_code": status_code},
+            metadata={"method": res.get("method"), "target_host": target_host, "status_code": status_code},
         )
-        return {
-            "ok": 200 <= status_code < 400,
-            "session_expired": False,
-            "status_code": status_code,
-            "url": clean_url,
-            "content_type": resp_headers_raw.get("content-type", resp_headers_raw.get("Content-Type", "")),
-            "headers": safe_resp_headers,
-            "body": redacted_body,
-        }
+        return res

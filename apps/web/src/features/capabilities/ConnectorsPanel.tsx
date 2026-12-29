@@ -11,6 +11,7 @@ import {
   ConnectorDetailModal,
   deriveConnectorStatus,
 } from "@/features/capabilities/ConnectorModals";
+import { HttpCredentialWizardModal } from "@/features/capabilities/HttpCredentialWizardModal";
 import {
   BrandIconTile,
   ExtensionFeedbackBanner,
@@ -35,7 +36,13 @@ import { cn } from "@/lib/utils";
 
 const CATEGORY_PREVIEW_LIMIT = 6;
 
-const REPEATABLE_TEMPLATE_SLUGS = new Set(["custom_smtp", "custom_http_mcp", "custom_stdio_mcp"]);
+const REPEATABLE_TEMPLATE_SLUGS = new Set([
+  "custom_smtp",
+  "custom_http_mcp",
+  "custom_stdio_mcp",
+  "custom_http_api",
+  "custom_browser_session",
+]);
 
 function matchQuery(query: string, fields: Array<string | null | undefined>): boolean {
   if (!query) return true;
@@ -197,6 +204,19 @@ export function ConnectorsPanel({
 
   const openConnectTemplate = async (template: ConnectorCatalogTemplateItem) => {
     if (!session) return;
+    if (template.transport === "http_session") {
+      const res = await modal.open(HttpCredentialWizardModal, {
+        session,
+        mode: "create_browser" as const,
+        scenarioName: template.display_name,
+        defaultEndpointUrl: template.endpoint_url || undefined,
+      });
+      if (res?.changed) {
+        await refreshAll();
+        setFeedback({ tone: res.testedOk ? "success" : "neutral", message: res.message });
+      }
+      return;
+    }
     const res = await modal.open(ConnectorConnectModal, { session, scopeContext, template });
     if (res?.changed) {
       await refreshAll();

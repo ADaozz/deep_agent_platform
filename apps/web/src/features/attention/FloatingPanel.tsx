@@ -98,7 +98,7 @@ export function FloatingPanel({
     <div
       ref={panelRef}
       role="dialog"
-      aria-label="注意力中心"
+      aria-label="通知中心"
       data-testid="attention-floating-panel"
       data-layout-mode={pos.mode}
       style={
@@ -121,10 +121,10 @@ export function FloatingPanel({
       {/* Sticky Header + 2-Tab Switcher */}
       <div className="shrink-0 border-b border-border/65 px-3.5 pt-3 pb-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[13.5px] font-semibold tracking-tight text-foreground">注意力中心</h2>
+          <h2 className="text-[13.5px] font-semibold tracking-tight text-foreground">通知中心</h2>
           <button
             type="button"
-            aria-label="收起注意力中心"
+            aria-label="收起通知中心"
             onClick={onClose}
             className="cursor-pointer rounded-lg p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
@@ -134,7 +134,7 @@ export function FloatingPanel({
 
         <div
           role="tablist"
-          aria-label="注意力中心视图"
+          aria-label="通知中心视图"
           className="mt-2.5 grid grid-cols-2 gap-1 rounded-xl bg-muted/80 p-1 text-xs font-medium"
         >
           <button

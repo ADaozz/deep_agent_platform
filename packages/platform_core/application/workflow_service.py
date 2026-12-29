@@ -6,12 +6,18 @@ Reuses AgentRunService/PlatformRunnerFactory, KnowledgeService, SkillService, Co
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import io
 import json
+import re
+import secrets
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +35,7 @@ from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
+    ResourceConflictError,
     ResourceNotFoundError,
 )
 from packages.platform_core.domain.ports import AuditRepository
@@ -37,15 +44,30 @@ from packages.platform_core.domain.scope import ResourceType
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 from packages.platform_core.domain.workflow_execution import WavePlanner, upstream_content
 from packages.platform_core.domain.workflow_execution import node_log as _node_log
-from packages.platform_core.domain.workflow_review import decide, review_action
+from packages.platform_core.domain.workflow_masking import mask_text, mask_value
+from packages.platform_core.domain.workflow_review import decide, has_reject_branch, review_action
 from packages.platform_core.domain.workflow_schedule import compute_next_cron_run, next_schedule_time
+from packages.platform_core.domain.workflow_wire import (
+    MAX_INLINE_FILE_BASE64_BYTES,
+    build_sample_request,
+    coerce_field_value,
+    sample_value_for_type,
+    serialize_to_xml,
+    short_version_hash,
+    validate_and_coerce_inputs,
+    version_invoke_path,
+    version_ref_slug,
+)
 from packages.platform_core.domain.workflows import (
     TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
     ScheduleOccurrence,
     StaleScheduleError,
+    WorkflowApiKeyRecord,
     WorkflowDSL,
+    WorkflowIOContract,
     WorkflowNodeSpec,
+    WorkflowProgress,
     WorkflowRecord,
     WorkflowRepositoryPort,
     WorkflowRunRecord,
@@ -565,7 +587,69 @@ class WorkflowService:
                 )
             except Exception:  # noqa: BLE001
                 tools = []
+            forbid_personal = visibility in {"tenant", "project"}
             for node in dsl.nodes:
+                if node.type == "http_request":
+                    if not node.connector_id:
+                        continue
+                    if self._connectors is None or not hasattr(self._connectors, "_repo"):
+                        continue
+                    inst = self._connectors._repo.get_installation(ctx, node.connector_id)
+                    if inst is None or inst.revoked_at is not None or not inst.enabled:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unauthorized_connector",
+                                "error",
+                                "所选 HTTP 连接器不可用或已被撤销，请重新选择",
+                                node.id,
+                            )
+                        )
+                        continue
+                    defn = self._connectors._repo.get_definition(ctx, inst.definition_id)
+                    if defn is None or not defn.enabled:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unauthorized_connector",
+                                "error",
+                                "所选 HTTP 连接器定义已停用",
+                                node.id,
+                            )
+                        )
+                        continue
+                    if defn.transport.value not in {"http_session", "http_api"}:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unauthorized_connector",
+                                "error",
+                                "网络请求节点仅支持绑定 Chrome 登录态或 HTTP API 类型连接器",
+                                node.id,
+                            )
+                        )
+                        continue
+                    if forbid_personal and (
+                        inst.scope.value == "personal"
+                        or defn.transport.value == "http_session"
+                        or defn.auth_type.value == "browser_session"
+                    ):
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "unauthorized_connector",
+                                "error",
+                                "组织或项目共享工作流禁止绑定个人连接器或 Chrome 登录态，请改用项目或组织级 HTTP API 凭证",
+                                node.id,
+                            )
+                        )
+                        continue
+                    if self._connectors.authorize_runtime(ctx, node.connector_id, project_id=project_id) is None:
+                        issues.append(
+                            WorkflowValidationIssue(
+                                "connector_auth_warning",
+                                "warning",
+                                f"连接器「{defn.display_name}」当前未连接凭证或登录态已过期，运行前建议刷新凭证",
+                                node.id,
+                            )
+                        )
+                    continue
                 if node.type == "tool" or node.connector_id:
                     available = [tool for tool in tools if tool["connector_id"] == node.connector_id]
                     if not available:
@@ -639,6 +723,8 @@ class WorkflowService:
         parsed, report = self.validate_dsl(ctx, dsl, visibility=visibility, project_id=clean_pid)
         if parsed is None:
             raise ValueError("; ".join(i.message for i in report.issues if i.severity == "error") or "Invalid workflow DSL")
+        if any(n.type == "http_request" for n in parsed.nodes):
+            raise ValueError("数据接口请求与网页采集节点当前已禁用，不可创建包含该节点的工作流")
         now = datetime.now(UTC)
         rec = WorkflowRecord(
             workflow_id=f"wf_{uuid.uuid4().hex[:20]}",
@@ -789,6 +875,14 @@ class WorkflowService:
         )
         if parsed is None:
             raise ValueError("; ".join(i.message for i in report.issues if i.severity == "error") or "Invalid workflow DSL")
+        existing_http_ids = {
+            str(n.get("id"))
+            for n in ((wf.draft_dsl or {}).get("nodes") or [])
+            if isinstance(n, Mapping) and n.get("type") == "http_request"
+        }
+        for n in parsed.nodes:
+            if n.type == "http_request" and n.id not in existing_http_ids:
+                raise ValueError("数据接口请求与网页采集节点当前已禁用，不可新增")
         updated = self._repo.update_workflow_draft(
             ctx,
             workflow_id,
@@ -907,6 +1001,395 @@ class WorkflowService:
             metadata={"workflow_id": workflow_id, "version_num": updated.version_num, "name": clean_name},
         )
         return updated
+
+    # ------------------------------------------------------------------
+    # Fixed-Version Business API Invocation & Workflow-Scoped API Keys
+    # ------------------------------------------------------------------
+
+    _VERSION_REF_RE = re.compile(r"^v(\d+)-([a-fA-F0-9]{8,64})$")
+    _VALID_API_KEY_SCOPES = frozenset({"invoke", "read_run", "respond_review"})
+
+    def resolve_version_by_ref(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        version_ref: str,
+    ) -> tuple[WorkflowRecord, WorkflowVersionRecord]:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_execute(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
+        match = self._VERSION_REF_RE.match((version_ref or "").strip())
+        if not match:
+            raise ValueError("版本号与哈希格式无效，应为 v{版本号}-{哈希前缀}（例如 v1-a1b2c3d4e5f6）")
+        version_num = int(match.group(1))
+        provided_hash = match.group(2).lower()
+        ver = self._repo.get_version_by_num(ctx, workflow_id, version_num)
+        if ver is None:
+            raise ResourceNotFoundError(f"工作流版本 v{version_num} 不存在")
+        expected_prefix = (ver.dsl_hash or "").strip().lower()[: len(provided_hash)]
+        if not expected_prefix or not hmac.compare_digest(expected_prefix, provided_hash):
+            raise ResourceConflictError(
+                f"版本 v{version_num} 的哈希校验不匹配（期望前缀 {short_version_hash(ver.dsl_hash)}），请核对接入地址"
+            )
+        return wf, ver
+
+    def create_api_key(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        name: str,
+        pinned_version_id: str | None = None,
+        scopes: Sequence[str] | None = None,
+        expires_in_days: int | None = None,
+    ) -> tuple[WorkflowApiKeyRecord, str]:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
+        clean_name = (name or "").strip()[:80]
+        if not clean_name:
+            raise ValueError("API Key 名称不能为空")
+        clean_pvid = (pinned_version_id or "").strip() or None
+        if clean_pvid is not None:
+            ver = self._repo.get_version(ctx, clean_pvid)
+            if ver is None or ver.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Workflow version '{clean_pvid}' not found")
+        resolved_scopes = (
+            [str(s).strip() for s in scopes if str(s).strip() in self._VALID_API_KEY_SCOPES]
+            if scopes is not None
+            else ["invoke", "read_run", "respond_review"]
+        )
+        if not resolved_scopes:
+            raise ValueError("至少需要选择一个有效的接口权限作用域")
+        now = datetime.now(UTC)
+        expires_at = None
+        if expires_in_days is not None:
+            if expires_in_days < 1 or expires_in_days > 3650:
+                raise ValueError("过期天数必须在 1 到 3650 之间")
+            expires_at = now + timedelta(days=int(expires_in_days))
+
+        raw_key = f"dap_wf_{secrets.token_urlsafe(32)}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        rec = WorkflowApiKeyRecord(
+            api_key_id=f"wfk_{uuid.uuid4().hex[:20]}",
+            tenant_id=ctx.tenant_id,
+            workflow_id=workflow_id,
+            pinned_version_id=clean_pvid,
+            name=clean_name,
+            key_prefix=raw_key[:16],
+            key_hash=key_hash,
+            scopes=list(dict.fromkeys(resolved_scopes)),
+            created_by=ctx.principal_id,
+            expires_at=expires_at,
+            last_used_at=None,
+            revoked_at=None,
+            created_at=now,
+        )
+        created = self._repo.create_api_key(ctx, rec)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.api_key.create",
+            "workflow_api_key",
+            created.api_key_id,
+            metadata={
+                "workflow_id": workflow_id,
+                "name": clean_name,
+                "pinned_version_id": clean_pvid,
+                "scopes": created.scopes,
+                "expires_at": expires_at.isoformat() if expires_at else None,
+            },
+        )
+        return created, raw_key
+
+    def list_api_keys(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowApiKeyRecord]:
+        self.get_workflow(ctx, workflow_id)
+        return self._repo.list_api_keys(ctx, workflow_id)
+
+    def revoke_api_key(self, ctx: TenantContext, workflow_id: str, api_key_id: str) -> WorkflowApiKeyRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        revoked = self._repo.revoke_api_key(ctx, workflow_id, api_key_id)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.api_key.revoke",
+            "workflow_api_key",
+            api_key_id,
+            metadata={"workflow_id": workflow_id},
+        )
+        return revoked
+
+    def authenticate_api_key(
+        self,
+        raw_key: str,
+        *,
+        workflow_id: str,
+        required_scope: str = "invoke",
+    ) -> tuple[TenantContext, WorkflowApiKeyRecord]:
+        clean = (raw_key or "").strip()
+        if not clean.startswith("dap_wf_"):
+            raise AuthenticationError("无效的工作流 API Key 格式")
+        key_hash = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        rec = self._repo.lookup_api_key_by_hash(key_hash)
+        if rec is None:
+            raise AuthenticationError("工作流 API Key 无效或不存在")
+        if rec.revoked_at is not None:
+            raise AuthenticationError("工作流 API Key 已被吊销")
+        now = datetime.now(UTC)
+        if rec.expires_at is not None and rec.expires_at <= now:
+            raise AuthenticationError("工作流 API Key 已过期")
+        if rec.workflow_id != workflow_id:
+            raise AuthorizationError("该 API Key 无权调用此工作流")
+        if required_scope and required_scope not in rec.scopes:
+            raise AuthorizationError(f"该 API Key 缺少所需权限作用域 '{required_scope}'")
+        if not self._resolve_context:
+            raise AuthenticationError("No execution context resolver configured")
+        ctx = self._resolve_context(rec.created_by, rec.tenant_id)
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_execute(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
+        try:
+            self._repo.touch_api_key_used(rec.api_key_id, now)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("workflow.api_key_touch_failed", api_key_id=rec.api_key_id, error=str(exc))
+        return ctx, rec
+
+    def upload_api_input_file(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        filename: str,
+        content_type: str,
+        data: bytes,
+    ) -> dict[str, Any]:
+        if self._files is None:
+            raise RuntimeError("File service is unavailable")
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_execute(ctx, wf)
+        import inspect
+
+        shared_workflow = wf.visibility in {"project", "tenant"}
+        upload_kwargs: dict[str, Any] = {
+            "workspace_id": wf.workspace_id,
+            "filename": (filename or "upload.bin")[:180],
+            "content_type": content_type or "application/octet-stream",
+            "data": data,
+            "source": "upload",
+        }
+        if shared_workflow and "authorized_project_write" in inspect.signature(self._files.upload_file).parameters:
+            upload_kwargs["authorized_project_write"] = True
+        stored = self._files.upload_file(ctx, **upload_kwargs)
+        return {
+            "file_id": stored.file_id,
+            "filename": stored.filename,
+            "content_type": stored.content_type,
+            "size_bytes": stored.size_bytes,
+        }
+
+    def build_version_contract_schema(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        version_ref: str,
+    ) -> dict[str, Any]:
+        wf, ver = self.resolve_version_by_ref(ctx, workflow_id, version_ref)
+        dsl = WorkflowDSL.model_validate(ver.dsl)
+        output_nodes = [n for n in dsl.nodes if n.type == "output"]
+        primary_out = output_nodes[-1] if output_nodes else None
+        out_contract = (
+            primary_out.output_contract
+            if (primary_out is not None and primary_out.output_contract is not None)
+            else WorkflowIOContract(format="json", xml_root="response", carry_files=False, file_transfer_mode="file_id")
+        )
+        output_fields = primary_out.output_fields if primary_out is not None else {}
+        ref_slug = version_ref_slug(ver.version_num, ver.dsl_hash)
+        endpoint_path = version_invoke_path(workflow_id, ver.version_num, ver.dsl_hash)
+
+        sample_data = (
+            {
+                fname: sample_value_for_type(fspec.type, fname, fspec.default)
+                for fname, fspec in output_fields.items()
+            }
+            if output_fields
+            else {"output": "执行完成结果"}
+        )
+        sample_envelope: dict[str, Any] = {
+            "run_id": "wfr_example000000000001",
+            "workflow_id": workflow_id,
+            "version": f"v{ver.version_num}",
+            "dsl_hash": short_version_hash(ver.dsl_hash),
+            "status": "COMPLETED",
+            "data": sample_data,
+        }
+        if out_contract.carry_files:
+            sample_envelope["files"] = [
+                {
+                    "file_id": "fil_example001",
+                    "filename": "result.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": 10240,
+                    "download_url": "/api/v1/files/fil_example001/download",
+                }
+            ]
+        sample_response = (
+            serialize_to_xml(sample_envelope, root_tag=out_contract.xml_root or "response")
+            if out_contract.format == "xml"
+            else json.dumps(sample_envelope, ensure_ascii=False, indent=2)
+        )
+        masking_nodes = [
+            {
+                "node_id": n.id,
+                "title": n.title or n.id,
+                "node_type": n.type,
+                "apply_to": list(n.masking_policy.apply_to),
+                "strategy": n.masking_policy.strategy,
+                "presets": list(n.masking_policy.presets),
+                "target_fields": list(n.masking_policy.target_fields),
+            }
+            for n in dsl.nodes
+            if n.masking_policy is not None and n.masking_policy.enabled
+        ]
+        return {
+            "workflow_id": workflow_id,
+            "workflow_name": wf.name,
+            "version_id": ver.version_id,
+            "version_num": ver.version_num,
+            "version_name": ver.name,
+            "dsl_hash": ver.dsl_hash,
+            "short_hash": short_version_hash(ver.dsl_hash),
+            "version_ref": ref_slug,
+            "endpoint_path": endpoint_path,
+            "run_status_path": f"/api/v1/workflows/{workflow_id}/versions/{ref_slug}/runs/{{run_id}}",
+            "review_respond_path": f"/api/v1/workflows/{workflow_id}/versions/{ref_slug}/runs/{{run_id}}/nodes/{{node_id}}/respond",
+            "input_contract": dsl.input_contract.model_dump(mode="json"),
+            "inputs": {k: v.model_dump(mode="json") for k, v in dsl.inputs.items()},
+            "output_contract": out_contract.model_dump(mode="json"),
+            "output_fields": {k: v.model_dump(mode="json") for k, v in output_fields.items()},
+            "masking_nodes": masking_nodes,
+            "sample_request": build_sample_request(
+                dsl.inputs, fmt=dsl.input_contract.format, xml_root=dsl.input_contract.xml_root or "request"
+            ),
+            "sample_response": sample_response,
+        }
+
+    def build_api_run_envelope(
+        self,
+        ver: WorkflowVersionRecord,
+        run: WorkflowRunRecord,
+        node_runs: Sequence[NodeRunRecord],
+    ) -> tuple[dict[str, Any], str, str]:
+        dsl = WorkflowDSL.model_validate(ver.dsl)
+        output_nodes = [n for n in dsl.nodes if n.type == "output"]
+        primary_out = output_nodes[-1] if output_nodes else None
+        fallback_contract = (
+            primary_out.output_contract
+            if (primary_out is not None and primary_out.output_contract is not None)
+            else WorkflowIOContract(format="json", xml_root="response", carry_files=False, file_transfer_mode="file_id")
+        )
+        outs = run.outputs if isinstance(run.outputs, Mapping) else {}
+        resp_fmt = str(outs.get("response_format") or fallback_contract.format or "json")
+        resp_xml_root = str(outs.get("response_xml_root") or fallback_contract.xml_root or "response")
+
+        envelope: dict[str, Any] = {
+            "run_id": run.workflow_run_id,
+            "workflow_id": run.workflow_id,
+            "version": f"v{ver.version_num}",
+            "dsl_hash": short_version_hash(ver.dsl_hash),
+            "status": run.status.value,
+        }
+        if run.status == WorkflowRunStatus.COMPLETED:
+            if isinstance(outs.get("response"), Mapping):
+                envelope["data"] = dict(outs["response"])
+            else:
+                completed_outs = [n for n in node_runs if n.node_type == "output" and n.status == WorkflowRunStatus.COMPLETED]
+                envelope["data"] = {"output": completed_outs[-1].output_text if completed_outs else ""}
+            files = outs.get("response_files")
+            if isinstance(files, list) and files:
+                envelope["files"] = files
+        elif run.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
+            waiting = next(
+                (n for n in node_runs if n.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}),
+                None,
+            )
+            if waiting is not None:
+                waiting_spec = next((n for n in dsl.nodes if n.id == waiting.node_id), None)
+                pi = dict(waiting.pending_interaction or {})
+                envelope["pending_interaction"] = {
+                    "node_id": waiting.node_id,
+                    "kind": pi.get("kind") or "approval",
+                    "title": pi.get("title") or waiting.node_id,
+                    "prompt": pi.get("prompt") or "",
+                    "fields": pi.get("fields") or [],
+                    "allow_skip": bool(pi.get("allow_skip", False)),
+                    "require_reason_on_reject": bool(pi.get("require_reason_on_reject", False)),
+                    "reviewer_principal_ids": list(waiting_spec.reviewer_principal_ids) if waiting_spec else [],
+                    "reviewer_roles": list(waiting_spec.reviewer_roles) if waiting_spec else [],
+                }
+        elif run.status in {WorkflowRunStatus.FAILED, WorkflowRunStatus.CANCELLED}:
+            envelope["error"] = run.error_message or f"Workflow run {run.status.value}"
+        return envelope, resp_fmt, resp_xml_root
+
+    def invoke_published_version(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        version_ref: str,
+        *,
+        raw_inputs: Mapping[str, Any],
+        mode: str = "sync",
+        wait_seconds: int = 30,
+        api_key: WorkflowApiKeyRecord | None = None,
+    ) -> tuple[WorkflowVersionRecord, WorkflowRunRecord, list[NodeRunRecord]]:
+        _wf, ver = self.resolve_version_by_ref(ctx, workflow_id, version_ref)
+        if api_key is not None and api_key.pinned_version_id and api_key.pinned_version_id != ver.version_id:
+            raise AuthorizationError("该 API Key 已锁定至其他固定版本，无权调用当前版本")
+        dsl = WorkflowDSL.model_validate(ver.dsl)
+        coerced_inputs = validate_and_coerce_inputs(raw_inputs, dsl.inputs)
+
+        clean_mode = (mode or "sync").strip().lower()
+        if clean_mode not in {"sync", "async"}:
+            raise ValueError("mode 参数仅支持 'sync' 或 'async'")
+        run_inline = clean_mode == "sync" and self._dispatch_workflow is None
+        run = self.start_run(
+            ctx,
+            workflow_id,
+            inputs=coerced_inputs,
+            version_id=ver.version_id,
+            trigger_type="api",
+            execute_inline=run_inline,
+        )
+        if clean_mode == "sync" and not run_inline:
+            deadline = time.monotonic() + min(max(int(wait_seconds or 30), 1), 60)
+            settle_states = set(TERMINAL_WORKFLOW_STATUSES) | {
+                WorkflowRunStatus.WAITING_APPROVAL,
+                WorkflowRunStatus.WAITING_INPUT,
+            }
+            while run.status not in settle_states and time.monotonic() < deadline:
+                time.sleep(0.15)
+                run = self.get_run(ctx, run.workflow_run_id)
+
+        run, nodes = self.get_run_detail(ctx, run.workflow_run_id)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.api.invoke",
+            "workflow_run",
+            run.workflow_run_id,
+            metadata={
+                "workflow_id": workflow_id,
+                "version_num": ver.version_num,
+                "short_hash": short_version_hash(ver.dsl_hash),
+                "mode": clean_mode,
+                "status": run.status.value,
+                "api_key_id": api_key.api_key_id if api_key is not None else None,
+            },
+        )
+        return ver, run, nodes
 
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
         self.get_workflow(ctx, workflow_id)
@@ -1318,8 +1801,28 @@ class WorkflowService:
                 )
             else:
                 resolved_attachments.append({"file_id": fid, "filename": fid})
-        needs_continuation = decision != "reject" or spec.on_reject == "continue"
+        needs_continuation = decision != "reject" or spec.on_reject == "continue" or has_reject_branch(dsl, spec.id)
         actor = self._execution_context(ctx, run, wf) if needs_continuation else ctx
+        reviewer_label: str | None = None
+        if self._tenancy is not None and hasattr(self._tenancy, "list_members"):
+            try:
+                member = next(
+                    (
+                        m
+                        for m in self._tenancy.list_members(ctx)
+                        if getattr(m, "principal_id", None) == ctx.principal_id
+                    ),
+                    None,
+                )
+                if member is not None:
+                    dname = str(getattr(member, "display_name", "") or "").strip()
+                    email = str(getattr(member, "email", "") or "").strip()
+                    if dname and email:
+                        reviewer_label = f"{dname} ({email})"
+                    elif dname or email:
+                        reviewer_label = dname or email
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.reviewer_label_lookup_failed", principal_id=ctx.principal_id, error=str(exc))
         with self._repo.edit_run(ctx, workflow_run_id) as progress:
             if progress.expired(run.fencing_token):
                 raise RunConflictError("Review is no longer active")
@@ -1331,6 +1834,7 @@ class WorkflowService:
                 values or {},
                 comment,
                 reviewer_principal_id=ctx.principal_id,
+                reviewer_label=reviewer_label,
                 reason=reason,
                 attachments=resolved_attachments,
             )
@@ -1349,6 +1853,160 @@ class WorkflowService:
         resumed = self._dispatch_run(actor, progress.run, execute_inline)
         self._notify_attention(ctx)
         return resumed
+
+    def recover_node_credential(
+        self,
+        ctx: TenantContext,
+        workflow_run_id: str,
+        node_id: str,
+        *,
+        connector_id: str | None = None,
+        save_to_draft: bool = False,
+        execute_inline: bool = False,
+    ) -> dict[str, Any]:
+        """Verify refreshed/selected credential via live probe and resume a paused `http_request` node in place."""
+        if self._connectors is None:
+            raise RuntimeError("Connector service is unavailable")
+        run = self.get_run(ctx, workflow_run_id)
+        wf = self.get_workflow(ctx, run.workflow_id)
+        self._authorize_run_control(ctx, run)
+        dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
+        spec = next((n for n in dsl.nodes if n.id == node_id), None)
+        if spec is None:
+            raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow run '{workflow_run_id}'")
+        if spec.type != "http_request":
+            raise ValueError("仅支持对网络请求节点（http_request）执行凭证修复续跑")
+
+        progress_view = self._repo.progress(ctx, workflow_run_id)
+        cur_node = progress_view.nodes.get(node_id)
+        if (
+            cur_node is None
+            or cur_node.status != WorkflowRunStatus.WAITING_INPUT
+            or not isinstance(cur_node.pending_interaction, Mapping)
+            or cur_node.pending_interaction.get("kind") != "credential_recovery"
+        ):
+            raise RunConflictError("该节点当前不处于等待凭证修复状态")
+
+        target_connector_id = (
+            (connector_id or "").strip()
+            or str(cur_node.pending_interaction.get("connector_id") or "").strip()
+            or (spec.connector_id or "").strip()
+        )
+        if not target_connector_id:
+            raise ValueError("请先添加或选择一个可用的连接器凭证后再续跑")
+
+        exec_auth = self._get_execution_auth(run)
+        forbid_personal = bool(
+            exec_auth.get("forbid_personal_resources", False)
+            or wf.visibility != "personal"
+            or ctx.principal_id != wf.owner_principal_id
+            or exec_auth.get("execution_source") == "group"
+        )
+        inst = self._connectors._repo.get_installation(ctx, target_connector_id)
+        if inst is None or inst.revoked_at is not None or not inst.enabled:
+            raise ResourceNotFoundError(f"Connector installation '{target_connector_id}' not found or disabled")
+        defn = self._connectors._repo.get_definition(ctx, inst.definition_id)
+        if defn is None or not defn.enabled:
+            raise ResourceNotFoundError("Connector definition unavailable")
+        if defn.transport.value not in {"http_session", "http_api"}:
+            raise ValueError("仅支持绑定 Chrome 登录态（http_session）或 HTTP API（http_api）连接器")
+        if forbid_personal and (
+            inst.scope.value == "personal"
+            or defn.transport.value == "http_session"
+            or defn.auth_type.value == "browser_session"
+        ):
+            raise AuthorizationError("组织、项目、群聊或定时工作流严禁绑定个人连接器或 Chrome 登录态")
+
+        if self._connectors.authorize_runtime(ctx, target_connector_id, project_id=wf.project_id) is None:
+            raise AuthorizationError("连接器尚未绑定有效凭证或登录态仍处于失效状态，请先刷新凭证")
+
+        test_res = self._connectors.test_installation(ctx, target_connector_id, project_id=wf.project_id)
+        if not test_res.get("ok"):
+            raise ValueError(f"连接测试仍未通过：{test_res.get('error') or '请确认登录状态或凭证后重试'}")
+
+        if save_to_draft:
+            self._authorize_workflow_write(ctx, wf)
+            try:
+                draft_nodes = (wf.draft_dsl or {}).get("nodes") or []
+                if any(isinstance(n, Mapping) and n.get("id") == node_id for n in draft_nodes):
+                    self.patch_workflow(
+                        ctx,
+                        wf.workflow_id,
+                        [
+                            {
+                                "op": "update_node",
+                                "node_id": node_id,
+                                "patch": {
+                                    "http_auth_mode": "connector",
+                                    "connector_id": target_connector_id,
+                                },
+                            }
+                        ],
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.recover_save_draft_skipped", workflow_id=wf.workflow_id, error=str(exc))
+
+        actor = self._execution_context(ctx, run, wf)
+        now = datetime.now(UTC)
+        with self._repo.edit_run(ctx, workflow_run_id) as progress:
+            if progress.expired(run.fencing_token):
+                raise RunConflictError("Workflow run state changed concurrently; refresh and retry")
+            locked_node = progress.nodes.get(node_id)
+            if (
+                locked_node is None
+                or locked_node.status != WorkflowRunStatus.WAITING_INPUT
+                or not isinstance(locked_node.pending_interaction, Mapping)
+                or locked_node.pending_interaction.get("kind") != "credential_recovery"
+            ):
+                raise RunConflictError("该节点已不再处于等待凭证修复状态")
+            new_outputs = dict(progress.run.outputs or {})
+            overrides = dict(new_outputs.get("_connector_overrides") or {})
+            overrides[node_id] = target_connector_id
+            new_outputs["_connector_overrides"] = overrides
+            logs = list(locked_node.output_data.get("_logs") or [])
+            logs.append(
+                _node_log(
+                    "success",
+                    f"连接器「{defn.display_name}」连通性校验通过，正在原地恢复执行",
+                    detail=f"HTTP {test_res.get('status_code', 200)} · {test_res.get('latency_ms', 0)}ms",
+                    ts=now,
+                )
+            )
+            progress.change_node(
+                node_id,
+                status=WorkflowRunStatus.PENDING,
+                pending_interaction=None,
+                error_message=None,
+                completed_at=None,
+                output_data={**locked_node.output_data, "_logs": logs[-40:]},
+            )
+            progress.update(
+                status=WorkflowRunStatus.RUNNING,
+                outputs=new_outputs,
+                error_message=None,
+                completed_at=None,
+                fencing_token=progress.run.fencing_token + 1,
+            )
+
+        audit(
+            self._audits,
+            ctx,
+            "workflow.node.recover_credential",
+            "workflow_run",
+            workflow_run_id,
+            metadata={
+                "node_id": node_id,
+                "connector_id": target_connector_id,
+                "save_to_draft": save_to_draft,
+            },
+        )
+        resumed = self._dispatch_run(actor, progress.run, execute_inline)
+        self._notify_attention(ctx)
+        return {
+            "run": resumed,
+            "connector_id": target_connector_id,
+            "test_result": test_res,
+        }
 
     def resume_run(
         self, ctx: TenantContext, workflow_run_id: str, *, retry_failed: bool = True, execute_inline: bool = False,
@@ -1461,6 +2119,118 @@ class WorkflowService:
             response["error"] = committed.error_message
         return response
 
+    def run_single_node(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        node_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        dsl_override: Mapping[str, Any] | None = None,
+        source_run_id: str | None = None,
+    ) -> NodeRunRecord:
+        """Execute a single workflow node standalone in an ephemeral test context without creating a persistent run."""
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_execute(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow has been archived")
+        raw_dsl = dsl_override if dsl_override is not None else wf.draft_dsl
+        dsl = WorkflowDSL.model_validate(raw_dsl)
+        spec = next((n for n in dsl.nodes if n.id == node_id), None)
+        if spec is None:
+            raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow")
+        if spec.type == "http_request":
+            raise ValueError("数据接口请求与网页采集节点当前已禁用，无法单独运行")
+
+        now = datetime.now(UTC)
+        seeded_inputs: dict[str, Any] = {}
+        for key, fspec in dsl.inputs.items():
+            if fspec.default is not None:
+                seeded_inputs[key] = fspec.default
+        seeded_state: dict[str, Any] = {
+            key: fspec.default for key, fspec in dsl.state_schema.items() if fspec.default is not None
+        }
+        prior_nodes: dict[str, NodeRunRecord] = {}
+
+        ref_run: WorkflowRunRecord | None = None
+        if source_run_id:
+            candidate = self._repo.get_run(ctx, source_run_id)
+            if candidate and candidate.workflow_id == workflow_id:
+                ref_run = candidate
+        if ref_run is None:
+            recent = self._repo.list_runs(ctx, workflow_id, limit=1)
+            if recent:
+                ref_run = recent[0]
+        if ref_run is not None:
+            try:
+                prev_progress = self._repo.progress(ctx, ref_run.workflow_run_id)
+                seeded_inputs.update(dict(prev_progress.run.inputs or {}))
+                prev_state = (prev_progress.run.outputs or {}).get("_state")
+                if isinstance(prev_state, Mapping):
+                    seeded_state.update(dict(prev_state))
+                for nid, nr in prev_progress.nodes.items():
+                    if nid != node_id:
+                        prior_nodes[nid] = nr
+            except ResourceNotFoundError:
+                pass
+
+        if inputs:
+            seeded_inputs.update(dict(inputs))
+
+        synthetic_run_id = f"wfr_single_{uuid.uuid4().hex[:12]}"
+        synthetic_run = WorkflowRunRecord(
+            workflow_run_id=synthetic_run_id,
+            tenant_id=ctx.tenant_id,
+            workflow_id=wf.workflow_id,
+            version_id=None,
+            workspace_id=wf.workspace_id,
+            principal_id=ctx.principal_id,
+            trigger_type="test",
+            schedule_id=None,
+            status=WorkflowRunStatus.RUNNING,
+            inputs=seeded_inputs,
+            outputs={"_state": seeded_state} if seeded_state else {},
+            dsl_snapshot=dsl.model_dump(mode="json"),
+            error_message=None,
+            fencing_token=1,
+            temporal_workflow_id=None,
+            started_at=now,
+            completed_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        nodes_map: dict[str, NodeRunRecord] = {}
+        for n in dsl.nodes:
+            if n.id != node_id and n.id in prior_nodes:
+                nodes_map[n.id] = prior_nodes[n.id]
+            else:
+                nodes_map[n.id] = NodeRunRecord(
+                    node_run_id=f"nr_single_{uuid.uuid4().hex[:12]}",
+                    tenant_id=ctx.tenant_id,
+                    workflow_run_id=synthetic_run_id,
+                    node_id=n.id,
+                    node_type=n.type,
+                    attempt=0,
+                    status=WorkflowRunStatus.READY if n.id == node_id else WorkflowRunStatus.PENDING,
+                    inputs={},
+                    output_text="",
+                    output_data={},
+                    artifact_ids=[],
+                    agent_run_id=None,
+                    runtime_thread_id=None,
+                    pending_interaction=None,
+                    error_message=None,
+                    side_effect_committed=False,
+                    started_at=None,
+                    completed_at=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+
+        progress = WorkflowProgress(run=synthetic_run, nodes=nodes_map)
+        attempt = NodeAttempt(progress, dsl, spec)
+        return attempt.perform(ctx, self._run_node_body)
+
     def _run_node_body(
         self,
         ctx: TenantContext,
@@ -1525,8 +2295,10 @@ class WorkflowService:
                     {
                         "approved": True,
                         "decision": "approved",
+                        "branch": "approved",
                         "reason": "试运行自动通过",
                         "comment": "试运行自动通过",
+                        "reviewed_by_label": "试运行自动通过",
                         "attachments": review_attachments,
                         "attachment_ids": [a["file_id"] for a in review_attachments],
                         "test_mode": True,
@@ -1820,6 +2592,9 @@ class WorkflowService:
             node_logs.append(_node_log("info", f"文件解析完成（{' · '.join(summary_bits)}）"))
             return (out_text, out_data, [], None, None, False)
 
+        if spec.type == "http_request":
+            raise ValueError("数据接口请求与网页采集节点当前已禁用，无法执行")
+
         if spec.type == "tool":
             resolved_args = resolve_templates(spec.tool_args, context)
             if run.trigger_type == "test" and spec.has_side_effect:
@@ -1878,15 +2653,84 @@ class WorkflowService:
                         parts.append(snr.output_text)
                     upstream_data[sid] = snr.output_data
                     inherited_arts.extend(snr.artifact_ids)
-            body_text = str(resolve_templates(spec.instruction, context)).strip() if spec.instruction.strip() else "\n\n".join(parts)
-            if not body_text and parts:
-                body_text = "\n\n".join(parts)
+
+            out_contract = spec.output_contract or WorkflowIOContract(
+                format="json", xml_root="response", carry_files=False, file_transfer_mode="file_id"
+            )
+            structured_output: dict[str, Any] | None = None
+            if spec.output_fields:
+                structured_output = {}
+                for fname, fspec in spec.output_fields.items():
+                    tpl = (fspec.value_template or "").strip()
+                    if tpl:
+                        raw_val = resolve_templates(tpl, context)
+                    elif fspec.default is not None:
+                        raw_val = fspec.default
+                    else:
+                        # Fallback: look up matching key from immediate upstream nodes or auto approval context
+                        matched_val = None
+                        for udata in upstream_data.values():
+                            if isinstance(udata, Mapping) and fname in udata:
+                                matched_val = udata[fname]
+                                break
+                        if matched_val is None and isinstance(context.get("approval"), Mapping) and fname in context["approval"]:
+                            matched_val = context["approval"][fname]
+                        raw_val = matched_val
+                    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip() and fspec.type != "string"):
+                        if fspec.default is not None:
+                            raw_val = fspec.default
+                        elif fspec.required:
+                            raise ValueError(f"输出节点必填字段 '{fname}' 缺少有效值或上游映射")
+                        else:
+                            structured_output[fname] = None
+                            continue
+                    structured_output[fname] = coerce_field_value(fname, raw_val, fspec.type)
+
+            body_text = str(resolve_templates(spec.instruction, context)).strip() if spec.instruction.strip() else ""
+            if not body_text:
+                if structured_output is not None:
+                    if out_contract.format == "xml":
+                        body_text = serialize_to_xml(structured_output, root_tag=out_contract.xml_root or "response")
+                    else:
+                        body_text = json.dumps(structured_output, ensure_ascii=False, indent=2)
+                else:
+                    body_text = "\n\n".join(parts)
+
+            if spec.masking_policy is not None and spec.masking_policy.enabled:
+                total_resp_hits = 0
+                if structured_output is not None:
+                    masked_struct, h1 = mask_value(structured_output, spec.masking_policy, scope="api_response")
+                    if isinstance(masked_struct, dict):
+                        structured_output = masked_struct
+                    total_resp_hits += h1
+                masked_body, h2 = mask_text(body_text, spec.masking_policy, scope="api_response")
+                body_text = masked_body
+                total_resp_hits += h2
+                if total_resp_hits > 0:
+                    node_logs.append(
+                        _node_log("info", f"已对输出响应执行数据脱敏（命中 {total_resp_hits} 处）")
+                    )
+
             art_ids = list(dict.fromkeys(inherited_arts))
-            out_data: dict[str, Any] = {"artifact_type": spec.artifact_type or "text", "upstream": upstream_data}
+            out_data: dict[str, Any] = {
+                "artifact_type": spec.artifact_type or "text",
+                "response_format": out_contract.format,
+                "response_xml_root": out_contract.xml_root or "response",
+                "upstream": upstream_data,
+            }
+            if structured_output is not None:
+                out_data["structured_output"] = structured_output
+                for k, v in structured_output.items():
+                    if not str(k).startswith("_") and k not in out_data:
+                        out_data[k] = v
+
             node_logs.append(
                 _node_log(
                     "info",
-                    f"汇总最终输出（来源 {len(upstream_data)} 个节点，格式 {spec.artifact_type or 'text'}）",
+                    f"汇总最终输出（格式 {out_contract.format.upper()}"
+                    + (f" · {len(structured_output)} 个结构化字段" if structured_output is not None else "")
+                    + (f" · 成果文件 {spec.artifact_type}" if spec.artifact_type else "")
+                    + "）",
                 )
             )
             if spec.artifact_type in {"docx", "xlsx", "pptx", "html", "markdown", "json", "text"} and self._files is not None:
@@ -1894,7 +2738,7 @@ class WorkflowService:
                     spec.artifact_type,
                     spec.artifact_filename or spec.title or dsl.name,
                     body_text,
-                    upstream_data,
+                    structured_output if structured_output is not None else upstream_data,
                 )
                 import inspect
 
@@ -1903,9 +2747,8 @@ class WorkflowService:
                 shared_workflow = wf_out is not None and wf_out.visibility in {"project", "tenant"}
                 if self._tenancy is not None:
                     try:
-                        ws_check = self._tenancy.get_workspace(
-                            ctx, target_workspace_id, write=not shared_workflow,
-                        )
+                        ws_check = self._tenancy.get_workspace(ctx, target_workspace_id)
+                        authorize_workspace_access(ctx, ws_check, write=not shared_workflow)
                         if ws_check.kind.value == "personal" and ws_check.owner_principal_id != ctx.principal_id:
                             raise AuthorizationError("Cannot write into another user's personal workspace")
                     except (ResourceNotFoundError, AuthorizationError):
@@ -1935,6 +2778,40 @@ class WorkflowService:
                 out_data["file_id"] = stored.file_id
                 out_data["filename"] = stored.filename
                 node_logs.append(_node_log("info", f"已生成成果文件：{stored.filename}（{len(raw_bytes)} bytes）"))
+
+            response_files: list[dict[str, Any]] = []
+            if out_contract.carry_files:
+                resolved_out_files = self._resolve_review_attachments(
+                    ctx,
+                    run=run,
+                    sources=spec.output_file_sources,
+                    fallback_file_ids=art_ids,
+                    context=context,
+                )
+                inline_bytes_budget = MAX_INLINE_FILE_BASE64_BYTES
+                for item in resolved_out_files[: out_contract.max_files]:
+                    fid = str(item.get("file_id") or "")
+                    if not fid:
+                        continue
+                    entry: dict[str, Any] = {
+                        "file_id": fid,
+                        "filename": item.get("filename") or fid,
+                        "content_type": item.get("content_type") or "application/octet-stream",
+                        "size_bytes": item.get("size_bytes") or 0,
+                        "download_url": f"/api/v1/files/{fid}/download",
+                    }
+                    if out_contract.file_transfer_mode == "base64" and self._files is not None:
+                        try:
+                            _meta, raw_file_bytes = self._files.download_file(ctx, fid)
+                            if len(raw_file_bytes) <= inline_bytes_budget:
+                                entry["content_base64"] = base64.b64encode(raw_file_bytes).decode("ascii")
+                                inline_bytes_budget -= len(raw_file_bytes)
+                            else:
+                                entry["inline_omitted_reason"] = "file_exceeds_inline_limit"
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("workflow.output_file_base64_failed", file_id=fid, error=str(exc))
+                    response_files.append(entry)
+                out_data["response_files"] = response_files
             return (body_text, out_data, art_ids, None, None, False)
 
         if spec.type == "llm":
@@ -2239,11 +3116,25 @@ class WorkflowService:
         node_logs: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
         """Run a lightweight workflow LLM node with optional System Prompt and Structured JSON Output Schema."""
-        rendered_system = str(resolve_templates(spec.system_prompt, context)).strip() if spec.system_prompt.strip() else ""
-        rendered_instruction = str(resolve_templates(spec.instruction, context)).strip()
+        llm_context = context
+        masked_input_hits = 0
+        if spec.masking_policy is not None and spec.masking_policy.enabled:
+            masked_ctx, h_ctx = mask_value(context, spec.masking_policy, scope="input_to_llm")
+            if isinstance(masked_ctx, dict):
+                llm_context = masked_ctx
+            masked_input_hits += h_ctx
+
+        rendered_system = str(resolve_templates(spec.system_prompt, llm_context)).strip() if spec.system_prompt.strip() else ""
+        rendered_instruction = str(resolve_templates(spec.instruction, llm_context)).strip()
         prompt_sections = [rendered_instruction]
         if resolved_inputs:
-            prompt_sections.append("【节点输入变量】\n" + json.dumps(resolved_inputs, ensure_ascii=False))
+            llm_inputs = resolved_inputs
+            if spec.masking_policy is not None and spec.masking_policy.enabled:
+                m_in, h_in = mask_value(resolved_inputs, spec.masking_policy, scope="input_to_llm")
+                if isinstance(m_in, dict):
+                    llm_inputs = m_in
+                masked_input_hits += h_in
+            prompt_sections.append("【节点输入变量】\n" + json.dumps(llm_inputs, ensure_ascii=False))
         # Only attach implicit upstream snapshot when the prompt didn't explicitly reference upstream templates
         if "{{" not in spec.instruction and "{{" not in spec.system_prompt:
             incoming_ids = [e.source for e in dsl.edges if e.target == spec.id and e.edge_kind == "normal"]
@@ -2254,8 +3145,21 @@ class WorkflowService:
                     clean_data = {k: v for k, v in (snr.output_data or {}).items() if not str(k).startswith("_")}
                     structured_upstream[sid] = {"output": snr.output_text[:4000], "data": clean_data}
             if structured_upstream:
+                if spec.masking_policy is not None and spec.masking_policy.enabled:
+                    m_up, h_up = mask_value(structured_upstream, spec.masking_policy, scope="input_to_llm")
+                    if isinstance(m_up, dict):
+                        structured_upstream = m_up
+                    masked_input_hits += h_up
                 prompt_sections.append("【上游节点输出】\n" + json.dumps(structured_upstream, ensure_ascii=False))
         full_user_prompt = "\n\n".join(p for p in prompt_sections if p)
+        if spec.masking_policy is not None and spec.masking_policy.enabled:
+            rendered_system, h_sys = mask_text(rendered_system, spec.masking_policy, scope="input_to_llm")
+            full_user_prompt, h_usr = mask_text(full_user_prompt, spec.masking_policy, scope="input_to_llm")
+            masked_input_hits += h_sys + h_usr
+            if masked_input_hits > 0:
+                node_logs.append(
+                    _node_log("info", f"已对入模提示词与上下文执行数据脱敏（命中 {masked_input_hits} 处）")
+                )
         node_logs.append(
             _node_log(
                 "info",
@@ -2286,6 +3190,8 @@ class WorkflowService:
             user_prompt=full_user_prompt, system_prompt=rendered_system,
         )
         metrics: dict[str, Any] = {"model": result.model}
+        if masked_input_hits > 0:
+            metrics["masked_input_hits"] = masked_input_hits
         if result.usage:
             metrics["usage"] = result.usage
         detail = " · ".join(

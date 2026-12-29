@@ -21,6 +21,7 @@ import type { AuthSession, TenantSpace } from "@/lib/api";
 
 export interface SidebarUserMenuProps {
   session: AuthSession | null;
+  collapsed?: boolean;
   spaceLabel?: string;
   isOrgSpace?: boolean;
   onSwitchSpace?: (space: TenantSpace) => void;
@@ -46,6 +47,7 @@ function formatSpaceDisplayName(space: TenantSpace, index: number): string {
 
 export function SidebarUserMenu({
   session,
+  collapsed = false,
   spaceLabel,
   isOrgSpace,
   onSwitchSpace,
@@ -409,16 +411,19 @@ export function SidebarUserMenu({
     ) : null;
 
   return (
-    <div className="px-2 pb-2 pt-1">
+    <div className={collapsed ? "flex justify-center px-1.5 pb-2 pt-1" : "px-2 pb-2 pt-1"}>
       <button
         ref={triggerRef}
         type="button"
         aria-label="账户与设置"
+        title={collapsed ? `${displayName} · ${resolvedSpaceLabel}` : undefined}
         aria-haspopup="menu"
         aria-expanded={open}
         data-testid="sidebar-user-trigger"
         onClick={toggleMenu}
-        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+        className={`flex items-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+          collapsed ? "size-10 justify-center p-0" : "w-full gap-2.5 px-2.5 py-2 text-left"
+        } ${
           open
             ? "bg-neutral-200/80 dark:bg-neutral-800/90"
             : "hover:bg-neutral-200/60 dark:hover:bg-neutral-800/75"
@@ -430,14 +435,16 @@ export function SidebarUserMenu({
           isCurrentUser
           size="md"
         />
-        <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100">
-            {displayName}
+        {!collapsed && (
+          <span className="min-w-0 flex-1 leading-tight">
+            <span className="block truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100">
+              {displayName}
+            </span>
+            <span className="mt-0.5 block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+              {resolvedSpaceLabel}
+            </span>
           </span>
-          <span className="mt-0.5 block truncate text-[11px] text-neutral-500 dark:text-neutral-400">
-            {resolvedSpaceLabel}
-          </span>
-        </span>
+        )}
       </button>
       {typeof document !== "undefined" && menuContent ? createPortal(menuContent, document.body) : null}
     </div>

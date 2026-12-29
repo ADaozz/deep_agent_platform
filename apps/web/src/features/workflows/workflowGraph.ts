@@ -1,4 +1,5 @@
 import type {
+  HttpEntryKind,
   WorkflowDSL,
   WorkflowEdgeKind,
   WorkflowEdgeSpec,
@@ -7,6 +8,7 @@ import type {
 } from "@/lib/api";
 
 import type { WorkflowGraph } from "./workflowBindings";
+import { NODE_TYPE_ICON_TOKENS } from "./nodes/workflowNodeTokens";
 import { branchLabelFor, branchOf, canConnect, conditionBranchesOf, type Branch } from "./workflowTopology";
 
 export * from "./workflowBindings";
@@ -14,35 +16,7 @@ export * from "./workflowHighlight";
 export * from "./workflowMetrics";
 export * from "./workflowTopology";
 
-export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = {
-  input: "bg-sky-500 text-white",
-  file_parse: "bg-orange-500 text-white",
-  llm: "bg-indigo-500 text-white",
-  code: "bg-cyan-600 text-white",
-  knowledge: "bg-emerald-500 text-white",
-  tool: "bg-blue-500 text-white",
-  condition: "bg-violet-500 text-white",
-  parallel: "bg-cyan-500 text-white",
-  merge: "bg-purple-500 text-white",
-  human_review: "bg-amber-500 text-white",
-  subworkflow: "bg-rose-500 text-white",
-  output: "bg-teal-500 text-white",
-};
-
-export const NODE_TOP_BORDER_TONES: Record<WorkflowNodeType, string> = {
-  input: "border-t-sky-500",
-  file_parse: "border-t-orange-500",
-  llm: "border-t-indigo-500",
-  code: "border-t-cyan-600",
-  knowledge: "border-t-emerald-500",
-  tool: "border-t-blue-500",
-  condition: "border-t-violet-500",
-  parallel: "border-t-cyan-500",
-  merge: "border-t-purple-500",
-  human_review: "border-t-amber-500",
-  subworkflow: "border-t-rose-500",
-  output: "border-t-teal-500",
-};
+export const NODE_ICON_TONES: Record<WorkflowNodeType, string> = NODE_TYPE_ICON_TOKENS;
 
 export type WorkflowEdgePathRole = "trunk" | "branch" | "fallback" | "loop_back";
 
@@ -53,6 +27,7 @@ export const nodeLabels: Record<WorkflowNodeType, string> = {
   code: "代码 / 校验",
   knowledge: "知识检索",
   tool: "工具",
+  http_request: "网络请求",
   condition: "条件分支",
   human_review: "人工确认",
   subworkflow: "子工作流",
@@ -62,6 +37,7 @@ export const nodeLabels: Record<WorkflowNodeType, string> = {
 };
 
 export const nodeDescriptions = {
+  http_request: "网页与社媒采集，或调用带凭证的 HTTP/HTTPS 接口",
   file_parse: "确定性解析 Excel / PDF / Word / PPT / CSV 等文档为结构化数据",
   llm: "调用大模型推理、生成文本或结构化 JSON",
   code: "确定性 Python 脚本，用于数据转换与规则校验",
@@ -76,10 +52,65 @@ export const nodeDescriptions = {
 
 export type NewNodeType = keyof typeof nodeDescriptions;
 
+export interface StepPickerItem {
+  key: string;
+  type: NewNodeType;
+  httpEntryKind?: HttpEntryKind;
+  label: string;
+  description: string;
+  iconTone?: string;
+  disabled?: boolean;
+  disabledReason?: string;
+}
+
+export function nodeDisplayLabel(spec: Pick<WorkflowNodeSpec, "type" | "http_entry_kind">): string {
+  if (spec.type === "http_request") {
+    return spec.http_entry_kind === "web_collect" ? "网页与社媒采集" : "数据接口请求";
+  }
+  return nodeLabels[spec.type];
+}
+
 export function availableTypes(dsl: WorkflowDSL, attached = false) {
   return (Object.keys(nodeDescriptions) as NewNodeType[]).filter(
     (type) => type !== "input" || (!attached && !dsl.nodes.some((n) => n.type === "input")),
   );
+}
+
+export function availableStepPickerItems(dsl: WorkflowDSL, attached = false): StepPickerItem[] {
+  const items: StepPickerItem[] = [];
+  for (const type of availableTypes(dsl, attached)) {
+    if (type === "http_request") continue;
+    items.push({
+      key: type,
+      type,
+      label: nodeLabels[type],
+      description: nodeDescriptions[type],
+      iconTone: NODE_ICON_TONES[type],
+    });
+  }
+  items.push(
+    {
+      key: "http_api_request",
+      type: "http_request",
+      httpEntryKind: "api_request",
+      label: "数据接口请求",
+      description: "当前已禁用，业务集成请通过发布固定版本 API 对接",
+      iconTone: "bg-muted text-muted-foreground",
+      disabled: true,
+      disabledReason: "已禁用",
+    },
+    {
+      key: "http_web_collect",
+      type: "http_request",
+      httpEntryKind: "web_collect",
+      label: "网页与社媒采集",
+      description: "当前已禁用",
+      iconTone: "bg-muted text-muted-foreground",
+      disabled: true,
+      disabledReason: "已禁用",
+    },
+  );
+  return items;
 }
 
 function makeEdge(
@@ -168,8 +199,11 @@ const DEFAULT_CODE_TEMPLATE = `def main(inputs, nodes, state):
     }
 `;
 
-export function addStep(dsl: WorkflowDSL, request: StepLocation & { type: NewNodeType; id: string }): WorkflowDSL {
-  const { type, id, edgeIndex, branch } = request;
+export function addStep(
+  dsl: WorkflowDSL,
+  request: StepLocation & { type: NewNodeType; id: string; httpEntryKind?: HttpEntryKind },
+): WorkflowDSL {
+  const { type, id, edgeIndex, branch, httpEntryKind } = request;
   const selectedEdge = edgeIndex === undefined ? undefined : dsl.edges[edgeIndex];
   const source = selectedEdge?.source ?? request.source;
   const sourceIndex = dsl.nodes.findIndex((node) => node.id === source);
@@ -189,14 +223,48 @@ export function addStep(dsl: WorkflowDSL, request: StepLocation & { type: NewNod
     room?.position ??
     request.position ??
     (parent
-      ? { x: parentPos.x + 300, y: parentPos.y + (branch === "false" || branch === "else" ? 120 : 0) }
+      ? {
+          x: parentPos.x + 300,
+          y: parentPos.y + (branch === "false" || branch === "else" || branch === "rejected" ? 120 : 0),
+        }
       : { x: Math.max(...nodes.map((n, i) => (n.position ?? fallbackPosition(i)).x)) + 300, y: 120 });
-  const count = nodes.filter((n) => n.type === type).length;
+  const entryKind: HttpEntryKind = httpEntryKind ?? "api_request";
+  const count =
+    type === "http_request"
+      ? nodes.filter((n) => n.type === "http_request" && (n.http_entry_kind ?? "api_request") === entryKind).length
+      : nodes.filter((n) => n.type === type).length;
+  const baseTitle =
+    type === "http_request"
+      ? entryKind === "web_collect"
+        ? "网页与社媒采集"
+        : "数据接口请求"
+      : nodeLabels[type];
   const node: WorkflowNodeSpec = {
     id,
     type,
-    title: nodeLabels[type] + (count ? ` ${count + 1}` : ""),
+    title: baseTitle + (count ? ` ${count + 1}` : ""),
     position: place(nodes, desired),
+    ...(type === "http_request"
+      ? entryKind === "web_collect"
+        ? {
+            http_entry_kind: "web_collect" as const,
+            http_scenario: "xiaohongshu",
+            http_auth_mode: "connector" as const,
+            http_method: "GET" as const,
+            http_url: "https://www.xiaohongshu.com/explore",
+            http_parse_mode: "auto" as const,
+            http_expected_domains: ["www.xiaohongshu.com", "edith.xiaohongshu.com"],
+          }
+        : {
+            http_entry_kind: "api_request" as const,
+            http_scenario: "github_public",
+            http_auth_mode: "none" as const,
+            http_method: "GET" as const,
+            http_url: "https://api.github.com/repos/octocat/Hello-World",
+            http_parse_mode: "json" as const,
+            http_expected_domains: ["api.github.com", "github.com"],
+          }
+      : {}),
     ...(type === "llm" ? { instruction: "", response_format: "text" as const } : {}),
     ...(type === "file_parse" ? { file_source: "", parse_mode: "auto" as const } : {}),
     ...(type === "code" ? { code: DEFAULT_CODE_TEMPLATE, code_language: "python" as const } : {}),
@@ -213,12 +281,17 @@ export function addStep(dsl: WorkflowDSL, request: StepLocation & { type: NewNod
   };
   let edges = dsl.edges;
   if (selectedEdge) {
+    const insertedBranch = type === "condition" ? "true" : type === "human_review" ? "approved" : undefined;
     edges = dsl.edges.flatMap((e, i) =>
-      i === edgeIndex ? [{ ...e, target: id }, makeEdge(id, e.target, type === "condition" ? "true" : undefined)] : [e],
+      i === edgeIndex ? [{ ...e, target: id }, makeEdge(id, e.target, insertedBranch)] : [e],
     );
   } else if (source) {
     const defaultBranch =
-      parent.type === "condition" ? (branch ?? conditionBranchesOf(parent)[0]?.id ?? "true") : undefined;
+      parent.type === "condition"
+        ? (branch ?? conditionBranchesOf(parent)[0]?.id ?? "true")
+        : parent.type === "human_review"
+          ? (branch ?? "approved")
+          : undefined;
     edges = [...edges, makeEdge(source, id, defaultBranch)];
   }
   return { ...dsl, nodes: [...nodes, node], edges };
@@ -353,6 +426,9 @@ export function computeEdgePathRoles(
         branch === "else" ||
         branch === "false" ||
         FALLBACK_BRANCH_PATTERN.test(label);
+    } else if (src?.type === "human_review") {
+      const branch = branchOf(edge.condition_label) ?? "approved";
+      isFallback = branch === "rejected";
     } else if (edge.condition_label && FALLBACK_BRANCH_PATTERN.test(edge.condition_label)) {
       isFallback = true;
     }

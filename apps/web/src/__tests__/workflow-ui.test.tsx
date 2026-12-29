@@ -315,12 +315,12 @@ describe("Workflow detail workspace", () => {
         expect(screen.queryByTestId("workflow-floating-chat-toggle")).toBeNull();
       });
 
-      // Returning from focus mode keeps exact same floating frosted-glass panel & draft without duplicate styles
+      // Returning from focus mode keeps exact same floating solid panel & draft without nested backdrop-blur flicker
       fireEvent.click(screen.getByRole("button", { name: "退出专注" }));
       expect(screen.getByTestId("workflow-chat-panel")).toBe(chatPanel);
       expect(chatPanel).toHaveAttribute("data-layout", "floating");
-      expect(chatPanel.className).toContain("backdrop-blur-md");
-      expect(chatPanel.querySelector('[data-slot="prompt-box"]')?.className).toContain("backdrop-blur-md");
+      expect(chatPanel.className).not.toContain("backdrop-blur");
+      expect(chatPanel.querySelector('[data-slot="prompt-box"]')?.className).not.toContain("backdrop-blur");
       expect(toolbar.style.left).toBe("384px");
       expect(textarea.value).toBe("增加一个人工审核节点");
 

@@ -82,7 +82,8 @@ WORKFLOW_INSTRUCTIONS = (
     "2. 创建或修改工作流时，先用 create_workflow_draft 或 patch_workflow 生成/更新结构化 DSL（schema_version='1.0'）：\n"
     "   - 节点类型支持：input、file_parse（确定性文件解析节点，支持 Excel/CSV/PDF/Word/PPT/Markdown/JSON，配置 file_source='{{inputs.xxx}}' 或 file_ids 及 parse_mode='auto'|'table'|'template'|'text'）、"
     "llm（大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates）、"
-    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool（调用个人/组织已授权连接器工具）、condition、"
+    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool（调用个人/组织已授权连接器工具）、"
+    "http_request（网页与社媒采集/数据接口请求节点，支持 http_entry_kind='web_collect'|'api_request'、http_scenario 如 xiaohongshu/x_twitter/douyin/web_traffic/ecommerce/maps_reviews/github_public/custom_api、http_auth_mode='connector'|'none'、connector_id、http_method、http_url、http_parse_mode='auto'|'json'|'html_text'|'raw'；严禁在 URL 或请求头明文硬编码 Cookie/Token/密码，所有凭证必须绑定连接器）、condition、"
     "human_review（支持平台提醒与邮件/钉钉/Webhook 外部通知、待审核附件展示、单选/多选/文本字段、allow_skip、拒绝时中止或继续下游 on_reject='cancel'|'continue'，并支持审核原因与附件回传）、"
     "subworkflow（引用同作用域已有工作流作为可复用子节点，通过 subworkflow_id 与 input_mapping 传参）、output（支持 text/markdown/json/html/docx/xlsx/pptx 交付，其中 html 支持可视化交互表单与报告）。\n"
     "   - 共享状态通过顶层 state_schema 定义（支持 replace/append/merge Reducer），节点通过 state_updates 写回，模板和条件支持 {{state.xxx}} 与 loop.iteration。\n"
@@ -202,6 +203,17 @@ class WorkflowCapabilityProvider:
         "extract_workflow_from_conversation",
     )
 
+    coordinator_tool_names = (
+        "discover_workflows",
+        "inspect_workflow",
+        "list_workflow_runs",
+        "get_workflow_run",
+        "run_workflow",
+        "cancel_workflow_run",
+        "resume_workflow_run",
+        "respond_workflow_human_review",
+    )
+
     def __init__(
         self,
         *,
@@ -215,6 +227,7 @@ class WorkflowCapabilityProvider:
         attach_source_conversation: bool = True,
         allowed_knowledge_space_ids: Sequence[str] | None = None,
         allowed_connector_ids: Sequence[str] | None = None,
+        coordinator_only: bool = False,
     ) -> None:
         self._workflows = workflow_service
         self._workspace_id = workspace_id
@@ -224,6 +237,9 @@ class WorkflowCapabilityProvider:
         self._resolve_context = resolve_context
         self._restrict_to_workspace = restrict_to_workspace
         self._attach_source_conversation = attach_source_conversation
+        self._coordinator_only = bool(coordinator_only)
+        if self._coordinator_only:
+            self.tool_names = self.coordinator_tool_names
         self._allowed_knowledge_space_ids = (
             tuple(str(s) for s in allowed_knowledge_space_ids)
             if allowed_knowledge_space_ids is not None
@@ -328,32 +344,37 @@ class WorkflowCapabilityProvider:
     def describe(self, scope: RuntimeScope) -> ToolCapabilityManifest | None:
         if self._live_ctx(scope) is None:
             return None
+        all_summaries = (
+            ("discover_workflows", "列出或检索当前工作空间的工作流及其最新运行状态、运行中/待审核数量"),
+            ("create_workflow_draft", "根据自然语言意图创建结构化工作流草稿"),
+            ("inspect_workflow", "查看工作流草稿节点、连线与已发布版本"),
+            ("patch_workflow", "增量修改已有工作流草稿节点、连线、触发条件或输入参数"),
+            ("validate_workflow", "校验工作流图结构、表达式安全性、权限与预算"),
+            ("test_workflow", "在安全测试模式下试运行工作流草稿"),
+            ("publish_workflow", "将校验通过的草稿发布为不可变版本"),
+            ("run_workflow", "执行已发布的工作流并交付成果"),
+            ("list_workflow_runs", "列出指定工作流的历史及当前运行记录与状态"),
+            ("get_workflow_run", "查询工作流运行状态、各节点结果、报错原因及待审核项"),
+            ("cancel_workflow_run", "取消运行中的工作流"),
+            ("resume_workflow_run", "恢复失败或中断的工作流运行（安全跳过已提交外部副作用节点）"),
+            ("respond_workflow_human_review", "响应等待人工审核或输入的工作流节点（通过/拒绝/跳过）"),
+            ("manage_workflow_schedule", "创建、查看、暂停、恢复或取消定时自动化调度"),
+            ("extract_workflow_from_conversation", "从当前对话或分支提炼可复用的工作流蓝图"),
+        )
+        allowed_names = set(self.coordinator_tool_names) if self._coordinator_only else None
+        summaries = tuple(item for item in all_summaries if allowed_names is None or item[0] in allowed_names)
         return ToolCapabilityManifest(
             capability_id=self.capability_id,
             capability_version=self.capability_version,
             kind=CapabilityKind.TOOL,
-            title="AI 原生工作流与定时自动化",
+            title="工作流状态查询与调度" if self._coordinator_only else "AI 原生工作流与定时自动化",
             description=(
-                "用自然语言创建、修改、校验、测试、发布和运行可重复执行的自动化工作流，"
+                "查询当前空间工作流与运行状态、定位报错或待审批节点，并异步启动、恢复、取消或响应工作流运行。"
+                if self._coordinator_only
+                else "用自然语言创建、修改、校验、测试、发布和运行可重复执行的自动化工作流，"
                 "从成功对话或分支收束提炼参数化工作流，以及创建、暂停、恢复或取消定时自动化任务。"
             ),
-            tool_summaries=(
-                ("discover_workflows", "列出或检索当前工作空间的工作流及其最新运行状态、运行中/待审核数量"),
-                ("create_workflow_draft", "根据自然语言意图创建结构化工作流草稿"),
-                ("inspect_workflow", "查看工作流草稿节点、连线与已发布版本"),
-                ("patch_workflow", "增量修改已有工作流草稿节点、连线、触发条件或输入参数"),
-                ("validate_workflow", "校验工作流图结构、表达式安全性、权限与预算"),
-                ("test_workflow", "在安全测试模式下试运行工作流草稿"),
-                ("publish_workflow", "将校验通过的草稿发布为不可变版本"),
-                ("run_workflow", "执行已发布的工作流并交付成果"),
-                ("list_workflow_runs", "列出指定工作流的历史及当前运行记录与状态"),
-                ("get_workflow_run", "查询工作流运行状态、各节点结果、报错原因及待审核项"),
-                ("cancel_workflow_run", "取消运行中的工作流"),
-                ("resume_workflow_run", "恢复失败或中断的工作流运行（安全跳过已提交外部副作用节点）"),
-                ("respond_workflow_human_review", "响应等待人工审核或输入的工作流节点（通过/拒绝/跳过）"),
-                ("manage_workflow_schedule", "创建、查看、暂停、恢复或取消定时自动化调度"),
-                ("extract_workflow_from_conversation", "从当前对话或分支提炼可复用的工作流蓝图"),
-            ),
+            tool_summaries=summaries,
             discovery_keywords=_WORKFLOW_KEYWORDS,
             scope_summary="当前工作空间已授权工作流与定时自动化",
             authorized_scope={"workspace_id": self._workspace_id, "project_id": self._project_id},
@@ -902,7 +923,7 @@ class WorkflowCapabilityProvider:
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
-        return (
+        all_tools = (
             StructuredTool.from_function(discover_workflows, name="discover_workflows", description="列出或检索当前空间已有的工作流。", args_schema=_DiscoverWorkflowsArgs),
             StructuredTool.from_function(create_workflow_draft, name="create_workflow_draft", description="创建新的结构化工作流草稿（schema_version='1.0'）。", args_schema=_CreateDraftArgs),
             StructuredTool.from_function(inspect_workflow, name="inspect_workflow", description="查看指定工作流草稿详情。", args_schema=_InspectWorkflowArgs),
@@ -919,6 +940,10 @@ class WorkflowCapabilityProvider:
             StructuredTool.from_function(manage_workflow_schedule, name="manage_workflow_schedule", description="创建、查看、暂停、恢复或取消工作流定时触发任务。", args_schema=_ManageScheduleArgs),
             StructuredTool.from_function(extract_workflow_from_conversation, name="extract_workflow_from_conversation", description="从当前对话或分支提炼参数化的工作流蓝图（自动脱敏私有凭证）。", args_schema=_ExtractFromConvArgs),
         )
+        if self._coordinator_only:
+            allowed = set(self.coordinator_tool_names)
+            return tuple(t for t in all_tools if t.name in allowed)
+        return all_tools
 
     def instructions(self, scope: RuntimeScope, record: CapabilityStateRecord) -> str:
         del scope, record

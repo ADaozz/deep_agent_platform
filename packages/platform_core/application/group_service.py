@@ -1786,6 +1786,7 @@ class GroupService:
             {
                 "conversation_id": conv.conversation_id,
                 "branch_id": conv.default_branch_id,
+                "project_id": conv.project_id,
                 "agent_id": conv.manager_agent_id,
                 "title": conv.title,
                 "session_status": conv.session_status,
@@ -1815,6 +1816,7 @@ class GroupService:
         return {
             "conversation_id": conv.conversation_id,
             "branch_id": conv.default_branch_id,
+            "project_id": conv.project_id,
             "title": conv.title,
             "manager_kind": conv.manager_kind,
             "manager_group_id": conv.manager_group_id,
@@ -1890,14 +1892,21 @@ class GroupService:
         )
         run = None
         if initial_instruction and initial_instruction.strip():
-            run = self._agent_runs.start_run(
-                ctx,
-                branch_id=branch.branch_id,
-                prompt=initial_instruction.strip(),
-                model_id=model_id or agent.model_id or None,
-                idempotency_key=f"init:{clean_idem}" if clean_idem else None,
-                as_agent=True,
-            )
+            try:
+                run = self._agent_runs.start_run(
+                    ctx,
+                    branch_id=branch.branch_id,
+                    prompt=initial_instruction.strip(),
+                    model_id=model_id or agent.model_id or None,
+                    idempotency_key=f"init:{clean_idem}" if clean_idem else None,
+                    as_agent=True,
+                )
+            except Exception:
+                try:
+                    self._agent_runs._conversations.delete_conversation(ctx, conv.conversation_id)
+                except Exception:  # noqa: BLE001
+                    logger.debug("group.managed_session_rollback_skipped", conversation_id=conv.conversation_id)
+                raise
             conv = self._agent_runs._conversations.get_conversation(ctx, conv.conversation_id) or conv
         self.notify_managed_session_updated(ctx, conv, run_id=run.run_id if run else None)
         dto = self._serialize_managed_session(ctx, conv, group=group, agents_by_id={agent.agent_id: agent})
@@ -2336,6 +2345,11 @@ class GroupService:
                 f"{role_section}"
                 f"{roster_section}"
                 f"{turn_section}"
+                "异步协作定位：\n"
+                "- 你的定位是群组内的异步统筹与调度，只负责快速查询定位与派发/跟进异步 Agent 任务，不直接在群聊回合中阻塞执行重操作。\n"
+                "- 当成员询问工作流异常、待人工审批、连接器授权状态或现有任务进展时，优先调用 query_attention_inbox、discover_workflows、list_workflow_runs、get_workflow_run、list_managed_sessions、inspect_managed_session、query_group_resources 快速定位并简洁回复。\n"
+                "- 当需要实际执行任务（如代码编写、文件处理、深度调研、外部采集或连接器调用、工作流搭建/修改、多步分析）时，立即调用 create_managed_session 创建独立异步任务会话在后台执行；若已有相关会话则用 instruct_managed_session 或 control_managed_session 调整跟进。\n"
+                "- 派发任务后，在群聊中简洁说明已启动的任务标题、目标与会话 ID（保留原始 conv_... ID 以便成员一键进入对话界面查看实时执行过程）。\n"
                 "若判断无需文字回复（或仅需表情回应），请直接输出 [NO_REPLY]，系统不会发送多余文本消息。\n"
                 "隐私约束：仅依据本群组对话、同工作空间工作流及群组明确授权的组织共享资料作答，"
                 "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证。"
@@ -2397,8 +2411,14 @@ class GroupService:
                 "proactive": meta.proactive, "created_at": node.created_at.isoformat(),
             }
         except Exception as exc:  # noqa: BLE001 - finalize the task even on provider failures
+            raw_err = str(exc).strip()
+            friendly_err = (
+                "当前空间尚未配置可用模型，请先在设置或组织治理中配置模型。"
+                if "Model is not configured" in raw_err
+                else "执行失败"
+            )
             failed = self._repo.update_task(
-                ctx, task.task_id, status="FAILED", error_message="执行失败", if_not_cancelled=True,
+                ctx, task.task_id, status="FAILED", error_message=friendly_err, if_not_cancelled=True,
             )
             self._notify_task(failed)
             logger.warning("group.agent_turn_failed", group_id=group.group_id, agent_id=agent.agent_id, error_type=type(exc).__name__)

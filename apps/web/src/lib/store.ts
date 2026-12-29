@@ -44,7 +44,7 @@ export const emptyRun: BranchRun = {
   liveTrace: [],
 };
 
-export type WorkspaceViewKind = "chat" | "library" | "groups" | "group" | "workflows" | "workflow";
+export type WorkspaceViewKind = "chat" | "library" | "projects" | "groups" | "group" | "workflows" | "workflow";
 
 interface WorkspaceState {
   session: AuthSession | null;
@@ -97,10 +97,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
 
   setSession: (session) =>
     set((state) => {
+      if (!state.session) {
+        return { session };
+      }
       const sameIdentity =
-        Boolean(session && state.session) &&
-        session!.tenantId === state.session!.tenantId &&
-        session!.principalId === state.session!.principalId;
+        Boolean(session) &&
+        session!.tenantId === state.session.tenantId &&
+        session!.principalId === state.session.principalId;
       if (sameIdentity) return { session };
       state.attachments.forEach(releaseAttachment);
       return {

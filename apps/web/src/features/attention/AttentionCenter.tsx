@@ -86,6 +86,9 @@ export function AttentionCenter({
       (evt) => {
         if (evt.event_type === "activity.invalidated") {
           void queryClient.invalidateQueries({ queryKey: activityKey });
+          void queryClient.invalidateQueries({
+            queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+          });
           return;
         }
         if (evt.event_type === "attention.snapshot" && Array.isArray(evt.items)) {

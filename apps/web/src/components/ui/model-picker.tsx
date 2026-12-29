@@ -10,6 +10,7 @@ import {
     type Transition,
 } from 'motion/react'
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 import { cn } from '@/lib/utils'
 
@@ -29,7 +30,7 @@ type Point = { x: number; y: number }
 const PANEL_WIDTH = 288
 const PANEL_RADIUS = 16
 const LIST_MAX_HEIGHT = 320
-const EDGE = 8
+const EDGE = 12
 const METER_STEPS = 5
 const ROLL_STAGGER = 0.014
 
@@ -120,6 +121,7 @@ function ModelPicker({
     const [active, setActive] = useState(0)
 
     const rootRef = useRef<HTMLDivElement>(null)
+    const portalRef = useRef<HTMLDivElement>(null)
     const triggerRef = useRef<HTMLButtonElement>(null)
     const triggerAnchorRef = useRef<HTMLSpanElement>(null)
     const surfaceRef = useRef<HTMLDivElement>(null)
@@ -175,22 +177,25 @@ function ModelPicker({
     // the panel is laid out in place from the first frame; a pill-shaped window opens around the chosen row and later folds back onto it
     useLayoutEffect(() => {
         const root = rootRef.current
+        const portal = portalRef.current
         const trigger = triggerRef.current
         const pillAnchor = triggerAnchorRef.current
         const surface = surfaceRef.current
         const content = contentRef.current
         const list = listRef.current
-        if (phase === 'closed' || !root || !trigger || !pillAnchor || !surface || !content || !list) {
+        if (phase === 'closed' || !root || !portal || !trigger || !pillAnchor || !surface || !content || !list) {
             return
         }
 
-        const pillWidth = trigger.offsetWidth
-        const pillHeight = trigger.offsetHeight
+        const rootRect = root.getBoundingClientRect()
+        const triggerRect = trigger.getBoundingClientRect()
+        portal.style.left = `${rootRect.left}px`
+        portal.style.top = `${rootRect.top}px`
+
+        const pillWidth = triggerRect.width || trigger.offsetWidth
+        const pillHeight = triggerRect.height || trigger.offsetHeight
         const height = content.offsetHeight
         const panelWidth = content.offsetWidth
-        const rootRect = root.getBoundingClientRect()
-        // screen rects include any zoom or scale above the picker, while offsets and styles are in local pixels
-        const scale = rootRect.width / root.offsetWidth || 1
 
         // the content offset that sits a row's name and center directly on the trigger pill's
         const alignTo = (row: Element | null | undefined): Point | null => {
@@ -201,8 +206,8 @@ function ModelPicker({
             const box = content.getBoundingClientRect()
             const rowRect = row.getBoundingClientRect()
             return {
-                x: (pillAnchor.getBoundingClientRect().left - rootRect.left - (target.getBoundingClientRect().left - box.left)) / scale,
-                y: pillHeight / 2 - (rowRect.top + rowRect.height / 2 - box.top) / scale,
+                x: pillAnchor.getBoundingClientRect().left - rootRect.left - (target.getBoundingClientRect().left - box.left),
+                y: pillHeight / 2 - (rowRect.top + rowRect.height / 2 - box.top),
             }
         }
         const pillWindow = (at: Point) => {
@@ -225,12 +230,12 @@ function ModelPicker({
             const aligned = alignTo(row) ?? { x: 0, y: 0 }
             const place = {
                 x: Math.max(
-                    (EDGE - rootRect.left) / scale,
-                    Math.min(aligned.x, (window.innerWidth - EDGE - rootRect.left) / scale - panelWidth),
+                    EDGE - rootRect.left,
+                    Math.min(aligned.x, window.innerWidth - EDGE - rootRect.left - panelWidth),
                 ),
                 y: Math.max(
-                    (EDGE - rootRect.top) / scale,
-                    Math.min(aligned.y, (window.innerHeight - EDGE - rootRect.top) / scale - height),
+                    EDGE - rootRect.top,
+                    Math.min(aligned.y, window.innerHeight - EDGE - rootRect.top - height),
                 ),
             }
             placeRef.current = place
@@ -309,6 +314,20 @@ function ModelPicker({
             const height = content.offsetHeight
             if (height !== heightRef.current) {
                 heightRef.current = height
+                const root = rootRef.current
+                if (root) {
+                    const rootRect = root.getBoundingClientRect()
+                    const clampedY = Math.max(
+                        EDGE - rootRect.top,
+                        Math.min(placeRef.current.y, window.innerHeight - EDGE - rootRect.top - height),
+                    )
+                    if (Math.abs(clampedY - placeRef.current.y) > 0.5) {
+                        placeRef.current = { ...placeRef.current, y: clampedY }
+                        content.style.transform = `translateX(${placeRef.current.x}px) translateY(${clampedY}px)`
+                        animate(surface, { top: clampedY, height }, reduced ? INSTANT : SLIDE)
+                        return
+                    }
+                }
                 animate(surface, { height }, reduced ? INSTANT : SLIDE)
             }
         })
@@ -321,7 +340,8 @@ function ModelPicker({
             return
         }
         const outside = (event: PointerEvent) => {
-            if (!rootRef.current?.contains(event.target as Node)) {
+            const target = event.target as Node
+            if (!rootRef.current?.contains(target) && !portalRef.current?.contains(target)) {
                 close(selectedId, false)
             }
         }
@@ -441,140 +461,153 @@ function ModelPicker({
                 </motion.span>
             </button>
 
-            {phase !== 'closed' && (
-                <>
+            {phase !== 'closed' &&
+                typeof document !== 'undefined' &&
+                createPortal(
                     <div
-                        ref={surfaceRef}
-                        aria-hidden
-                        className="pointer-events-none absolute top-0 left-0 z-50 border border-black/[0.08] bg-white opacity-0 shadow-[0_12px_40px_-12px_rgba(0,0,0,0.25)] dark:border-white/[0.08] dark:bg-[#1c1c1c] dark:shadow-[0_12px_40px_-12px_rgba(0,0,0,0.7)]"
-                    />
-                    <div
-                        ref={contentRef}
-                        data-slot="model-picker-panel"
-                        onKeyDown={onPanelKey}
-                        className={cn(
-                            'absolute top-0 left-0 z-50 flex flex-col [clip-path:inset(50%)]',
-                            phase === 'closing' && 'pointer-events-none',
-                        )}
-                        style={{ width: PANEL_WIDTH, maxWidth: "calc(100vw - 2rem)", maxHeight: "calc(100dvh - 5rem)" }}
+                        ref={portalRef}
+                        data-base-ui-portal=""
+                        data-slot="model-picker-portal"
+                        className="pointer-events-none fixed top-0 left-0 z-[140]"
                     >
-                        {searchable && (
-                            <div className="flex h-10 items-center gap-2 border-b border-black/[0.06] px-3.5 text-black/40 dark:border-white/[0.06] dark:text-white/40">
-                                <Search className="size-3.5 shrink-0" />
-                                <input
-                                    ref={inputRef}
-                                    value={query}
-                                    onChange={(event) => {
-                                        setQuery(event.target.value)
-                                        setActive(0)
-                                    }}
-                                    placeholder="搜索模型"
-                                    role="combobox"
-                                    aria-expanded={open}
-                                    aria-controls={listId}
-                                    aria-activedescendant={current ? `${id}-option-${active}` : undefined}
-                                    aria-label="搜索模型"
-                                    className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-black outline-none placeholder:text-black/35 dark:text-white dark:placeholder:text-white/35"
-                                />
-                            </div>
-                        )}
-
                         <div
-                            ref={listRef}
-                            id={listId}
-                            role="listbox"
-                            tabIndex={searchable ? undefined : -1}
-                            aria-label="Models"
-                            aria-activedescendant={!searchable && current ? `${id}-option-${active}` : undefined}
-                            className="relative overflow-y-auto p-1.5 outline-none [scrollbar-width:none]"
-                            style={{ maxHeight: LIST_MAX_HEIGHT }}
+                            ref={surfaceRef}
+                            aria-hidden
+                            className="pointer-events-none absolute top-0 left-0 border border-black/[0.08] bg-white opacity-0 shadow-[0_12px_40px_-12px_rgba(0,0,0,0.25)] dark:border-white/[0.08] dark:bg-[#1c1c1c] dark:shadow-[0_12px_40px_-12px_rgba(0,0,0,0.7)]"
+                        />
+                        <div
+                            ref={contentRef}
+                            data-slot="model-picker-panel"
+                            onKeyDown={onPanelKey}
+                            className={cn(
+                                'pointer-events-auto absolute top-0 left-0 flex flex-col [clip-path:inset(50%)]',
+                                phase === 'closing' && 'pointer-events-none',
+                            )}
+                            style={{ width: PANEL_WIDTH, maxWidth: 'calc(100vw - 1.5rem)', maxHeight: 'calc(100dvh - 1.5rem)' }}
                         >
-                            <div
-                                ref={highlightRef}
-                                aria-hidden
-                                className="pointer-events-none absolute top-0 right-1.5 left-1.5 rounded-[10px] bg-black/[0.05] opacity-0 dark:bg-white/[0.07]"
-                            />
-                            {groups.map((group, g) => (
-                                <div key={`${group.provider ?? ''}-${g}`} role="group" aria-label={group.provider}>
-                                    {group.provider && (
-                                        <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-black/35 dark:text-white/35">
-                                            {group.provider}
-                                        </div>
-                                    )}
-                                    {group.items.map(({ model, index: i }) => {
-                                        const isSelected = model.id === selected.id
-                                        return (
-                                            <div
-                                                key={model.id}
-                                                id={`${id}-option-${i}`}
-                                                role="option"
-                                                aria-selected={isSelected}
-                                                data-id={model.id}
-                                                data-index={i}
-                                                onPointerMove={() => setActive(i)}
-                                                onMouseDown={(event) => event.preventDefault()}
-                                                onClick={() => choose(model, 'pointer')}
-                                                className={cn(
-                                                    'relative flex h-9 cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] font-medium transition-colors',
-                                                    i === active || model.id === foldTo
-                                                        ? 'text-black/90 dark:text-white/90'
-                                                        : 'text-black/65 dark:text-white/65',
-                                                )}
-                                            >
-                                                <span
-                                                    data-slot="model-picker-icon"
-                                                    className="relative grid size-4 shrink-0 place-items-center"
-                                                >
-                                                    {model.icon}
-                                                </span>
-                                                <span data-slot="model-picker-name" className="relative min-w-0 flex-1 truncate">{model.name}</span>
-                                                {isSelected && (
-                                                    <Check
-                                                        className={cn(
-                                                            'relative size-3.5 shrink-0 opacity-60 transition-opacity duration-150',
-                                                            phase === 'closing' && 'opacity-0',
-                                                        )}
-                                                    />
-                                                )}
-                                            </div>
-                                        )
-                                    })}
+                            {searchable && (
+                                <div className="flex h-10 shrink-0 items-center gap-2 border-b border-black/[0.06] px-3.5 text-black/40 dark:border-white/[0.06] dark:text-white/40">
+                                    <Search className="size-3.5 shrink-0" />
+                                    <input
+                                        ref={inputRef}
+                                        value={query}
+                                        onChange={(event) => {
+                                            setQuery(event.target.value)
+                                            setActive(0)
+                                        }}
+                                        placeholder="搜索模型"
+                                        role="combobox"
+                                        aria-expanded={open}
+                                        aria-controls={listId}
+                                        aria-activedescendant={current ? `${id}-option-${active}` : undefined}
+                                        aria-label="搜索模型"
+                                        className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-black outline-none placeholder:text-black/35 dark:text-white dark:placeholder:text-white/35"
+                                    />
                                 </div>
-                            ))}
-                            {!filtered.length && (
-                                <div className="px-2.5 py-6 text-center text-[13px] text-black/40 dark:text-white/40">
-                                    没有匹配的模型
+                            )}
+
+                            <div
+                                ref={listRef}
+                                id={listId}
+                                role="listbox"
+                                tabIndex={searchable ? undefined : -1}
+                                aria-label="Models"
+                                aria-activedescendant={!searchable && current ? `${id}-option-${active}` : undefined}
+                                className="relative min-h-0 flex-1 overflow-y-auto p-1.5 outline-none [scrollbar-width:none]"
+                                style={{ maxHeight: LIST_MAX_HEIGHT }}
+                            >
+                                <div
+                                    ref={highlightRef}
+                                    aria-hidden
+                                    className="pointer-events-none absolute top-0 right-1.5 left-1.5 rounded-[10px] bg-black/[0.05] opacity-0 dark:bg-white/[0.07]"
+                                />
+                                {groups.map((group, g) => (
+                                    <div key={`${group.provider ?? ''}-${g}`} role="group" aria-label={group.provider}>
+                                        {group.provider && (
+                                            <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-black/35 dark:text-white/35">
+                                                {group.provider}
+                                            </div>
+                                        )}
+                                        {group.items.map(({ model, index: i }) => {
+                                            const isSelected = model.id === selected.id
+                                            return (
+                                                <div
+                                                    key={model.id}
+                                                    id={`${id}-option-${i}`}
+                                                    role="option"
+                                                    aria-selected={isSelected}
+                                                    data-id={model.id}
+                                                    data-index={i}
+                                                    onPointerMove={() => setActive(i)}
+                                                    onMouseDown={(event) => event.preventDefault()}
+                                                    onClick={() => choose(model, 'pointer')}
+                                                    className={cn(
+                                                        'relative flex h-9 cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] font-medium transition-colors',
+                                                        i === active || model.id === foldTo
+                                                            ? 'text-black/90 dark:text-white/90'
+                                                            : 'text-black/65 dark:text-white/65',
+                                                    )}
+                                                >
+                                                    <span
+                                                        data-slot="model-picker-icon"
+                                                        className="relative grid size-4 shrink-0 place-items-center"
+                                                    >
+                                                        {model.icon}
+                                                    </span>
+                                                    <span data-slot="model-picker-name" className="relative min-w-0 flex-1 truncate">{model.name}</span>
+                                                    {isSelected && (
+                                                        <Check
+                                                            className={cn(
+                                                                'relative size-3.5 shrink-0 opacity-60 transition-opacity duration-150',
+                                                                phase === 'closing' && 'opacity-0',
+                                                            )}
+                                                        />
+                                                    )}
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                ))}
+                                {!filtered.length && (
+                                    <div className="px-2.5 py-6 text-center text-[13px] text-black/40 dark:text-white/40">
+                                        没有匹配的模型
+                                    </div>
+                                )}
+                            </div>
+
+                            {detailed && current && (
+                                <div
+                                    data-slot="model-picker-footer"
+                                    className="flex shrink-0 flex-col gap-1.5 border-t border-black/[0.06] px-3.5 py-2.5 text-[12px] leading-5 text-black/45 dark:border-white/[0.06] dark:text-white/45"
+                                >
+                                    <span className="relative grid">
+                                        <AnimatePresence mode="popLayout" initial={false}>
+                                            <motion.span
+                                                key={current.id}
+                                                initial={{ opacity: 0, y: 4, filter: 'blur(3px)' }}
+                                                animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+                                                exit={{ opacity: 0, y: -4, filter: 'blur(3px)' }}
+                                                transition={reduced ? INSTANT : SLIDE}
+                                                className="col-start-1 row-start-1 truncate text-black/70 dark:text-white/70"
+                                            >
+                                                {current.description ?? current.name}
+                                            </motion.span>
+                                        </AnimatePresence>
+                                    </span>
+                                    {(current.speed !== undefined || current.intelligence !== undefined) && (
+                                        <span className="flex items-center gap-5">
+                                            {current.speed !== undefined && <Meter label="Speed" value={current.speed} />}
+                                            {current.intelligence !== undefined && (
+                                                <Meter label="Intelligence" value={current.intelligence} />
+                                            )}
+                                        </span>
+                                    )}
                                 </div>
                             )}
                         </div>
-
-                        {detailed && current && (
-                            <div className="flex flex-col gap-1.5 border-t border-black/[0.06] px-3.5 py-3 text-[12px] text-black/45 dark:border-white/[0.06] dark:text-white/45">
-                                <span className="relative grid">
-                                    <AnimatePresence mode="popLayout" initial={false}>
-                                        <motion.span
-                                            key={current.id}
-                                            initial={{ opacity: 0, y: 4, filter: 'blur(3px)' }}
-                                            animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-                                            exit={{ opacity: 0, y: -4, filter: 'blur(3px)' }}
-                                            transition={reduced ? INSTANT : SLIDE}
-                                            className="col-start-1 row-start-1 truncate text-black/70 dark:text-white/70"
-                                        >
-                                            {current.description ?? current.name}
-                                        </motion.span>
-                                    </AnimatePresence>
-                                </span>
-                                <span className="flex items-center gap-5">
-                                    {current.speed !== undefined && <Meter label="Speed" value={current.speed} />}
-                                    {current.intelligence !== undefined && (
-                                        <Meter label="Intelligence" value={current.intelligence} />
-                                    )}
-                                </span>
-                            </div>
-                        )}
-                    </div>
-                </>
-            )}
+                    </div>,
+                    document.body,
+                )}
         </div>
     )
 }

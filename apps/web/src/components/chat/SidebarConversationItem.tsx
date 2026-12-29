@@ -7,6 +7,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Columns2,
   FileText,
   Folder,
   FolderMinus,
@@ -33,6 +34,7 @@ export interface SidebarConversationItemProps {
   onDelete: (conversationId: string) => Promise<void> | void;
   onCreateProject?: () => void;
   onViewDocuments?: (conversationId: string) => void;
+  onOpenInSplit?: () => void;
 }
 
 const MENU_WIDTH = 192;
@@ -53,6 +55,7 @@ export function SidebarConversationItem({
   onDelete,
   onCreateProject,
   onViewDocuments,
+  onOpenInSplit,
 }: SidebarConversationItemProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [projectSubmenuOpen, setProjectSubmenuOpen] = useState(false);
@@ -282,8 +285,15 @@ export function SidebarConversationItem({
       ) : (
         <button
           type="button"
-          onClick={onSelect}
-          title={conversation.title}
+          onClick={(e) => {
+            if (e.altKey && onOpenInSplit) {
+              e.preventDefault();
+              onOpenInSplit();
+              return;
+            }
+            onSelect();
+          }}
+          title={onOpenInSplit ? `${conversation.title}（Alt+点击分屏打开）` : conversation.title}
           className="min-w-0 flex-1 cursor-pointer truncate px-1 py-0.5 text-left"
         >
           {conversation.title}
@@ -303,6 +313,25 @@ export function SidebarConversationItem({
           className="flex shrink-0 items-center justify-end gap-0.5"
           data-testid={`sidebar-conv-actions-${conversation.conversation_id}`}
         >
+          {onOpenInSplit && (
+            <button
+              type="button"
+              data-testid={`sidebar-conv-split-${conversation.conversation_id}`}
+              aria-label="在分屏中打开"
+              title="在分屏中打开"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenInSplit();
+              }}
+              className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-all hover:bg-neutral-300/60 hover:text-foreground dark:hover:bg-neutral-700/70 ${
+                showActions
+                  ? "w-6 opacity-100"
+                  : "w-0 overflow-hidden opacity-0 group-hover/chat-row:w-6 group-hover/chat-row:opacity-100 group-focus-within/chat-row:w-6 group-focus-within/chat-row:opacity-100"
+              }`}
+            >
+              <Columns2 className="size-3.5" />
+            </button>
+          )}
           <button
             type="button"
             aria-label={isPinned ? "取消置顶" : "置顶对话"}
@@ -361,6 +390,25 @@ export function SidebarConversationItem({
               style={{ top: menuPos.top, left: menuPos.left, width: MENU_WIDTH }}
               className="fixed z-[120] rounded-2xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
             >
+              {onOpenInSplit && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu();
+                    onOpenInSplit();
+                  }}
+                  onMouseEnter={() => {
+                    clearSubmenuTimer();
+                    setProjectSubmenuOpen(false);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+                >
+                  <Columns2 className="size-4 shrink-0" />
+                  <span className="flex-1">分屏打开</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 role="menuitem"

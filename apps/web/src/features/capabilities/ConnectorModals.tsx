@@ -5,10 +5,12 @@ import {
   AlertCircle,
   CheckCircle2,
   ChevronDown,
+  Globe,
   Link2,
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Unplug,
@@ -28,6 +30,7 @@ import {
   resolveConnectorBrandKey,
   scopeLabel,
 } from "@/features/capabilities/ExtensionChrome";
+import { HttpCredentialWizardModal } from "@/features/capabilities/HttpCredentialWizardModal";
 import type { PanelScopeContext } from "@/features/capabilities/SkillsPanel";
 import {
   type AuthSession,
@@ -53,7 +56,8 @@ function autoSlug(displayName: string): string {
 function transportLabel(transport: ConnectorDefinitionItem["transport"]): string {
   if (transport === "smtp") return "SMTP 邮件";
   if (transport === "streamable_http") return "Streamable HTTP MCP";
-  if (transport === "http_session") return "浏览器会话";
+  if (transport === "http_api") return "HTTP / REST API";
+  if (transport === "http_session") return "Chrome 登录态";
   return "本地 Stdio MCP";
 }
 
@@ -175,7 +179,11 @@ export function ConnectorConnectModal({
     try {
       const api = connectorsApi(session);
       const effectiveAuthType: ConnectorDefinitionItem["auth_type"] =
-        transport === "smtp" ? "api_key" : authType;
+        transport === "smtp"
+          ? "api_key"
+          : template?.slug === "github_api" && authType === "bearer" && !secretToken.trim()
+            ? "none"
+            : authType;
 
       let defId = existingDefinition?.definition_id;
       if (!defId) {
@@ -199,7 +207,9 @@ export function ConnectorConnectModal({
           description: description.trim(),
           transport,
           endpoint_url:
-            transport === "streamable_http" || transport === "smtp" ? endpointUrl.trim() : null,
+            transport === "streamable_http" || transport === "http_api" || transport === "smtp"
+              ? endpointUrl.trim()
+              : null,
           stdio_command: transport === "stdio" ? stdioCommand.trim() : null,
           stdio_args:
             transport === "stdio" && stdioArgsText.trim()
@@ -234,13 +244,13 @@ export function ConnectorConnectModal({
         effectiveAuthType !== "oauth";
 
       if (hasCredentialInput) {
-        if (transport === "smtp") {
+        if (transport === "smtp" || effectiveAuthType === "basic") {
           await api.connectPersonal(inst.installation_id, {
             secret_payload: {
               username: accountLabel.trim(),
               password: secretToken.trim(),
             },
-            account_label: accountLabel.trim() || "邮箱账户",
+            account_label: accountLabel.trim() || (transport === "smtp" ? "邮箱账户" : "Basic 账户"),
           });
         } else {
           const keyField = effectiveAuthType === "api_key" ? "api_key" : "token";
@@ -255,7 +265,8 @@ export function ConnectorConnectModal({
       let feedback = "已添加服务，任务需要时会自动按需调用";
       let tone: "success" | "neutral" | "error" = "success";
       const shouldAutoTest =
-        (transport === "streamable_http" && (effectiveAuthType === "none" || hasCredentialInput)) ||
+        ((transport === "streamable_http" || transport === "http_api") &&
+          (effectiveAuthType === "none" || hasCredentialInput)) ||
         (transport === "smtp" && accountLabel.trim().length > 0 && hasCredentialInput);
 
       if (shouldAutoTest) {
@@ -329,10 +340,10 @@ export function ConnectorConnectModal({
           </div>
         )}
 
-        {!isExistingDef && (transport === "streamable_http" || transport === "smtp") && endpointEditable && (
+        {!isExistingDef && (transport === "streamable_http" || transport === "http_api" || transport === "smtp") && endpointEditable && (
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
-              {template?.endpoint_label || (transport === "smtp" ? "SMTP 服务器" : "服务地址")}
+              {template?.endpoint_label || (transport === "smtp" ? "SMTP 服务器" : transport === "http_api" ? "接口基准地址" : "服务地址")}
             </label>
             <input
               required
@@ -340,7 +351,11 @@ export function ConnectorConnectModal({
               onChange={(e) => setEndpointUrl(e.target.value)}
               placeholder={
                 template?.endpoint_placeholder ||
-                (transport === "smtp" ? "smtps://smtp.163.com:465" : "https://mcp.example.com/mcp")
+                (transport === "smtp"
+                  ? "smtps://smtp.163.com:465"
+                  : transport === "http_api"
+                    ? "https://api.example.com/v1"
+                    : "https://mcp.example.com/mcp")
               }
               className="h-9 w-full rounded-lg border border-border bg-background px-3 font-mono text-xs outline-none focus:border-foreground/40"
             />
@@ -419,6 +434,7 @@ export function ConnectorConnectModal({
                       options={[
                         { value: "bearer", label: "Bearer Token" },
                         { value: "api_key", label: "API Key" },
+                        { value: "basic", label: "Basic 账号密码" },
                         { value: "none", label: "无需认证" },
                         { value: "oauth", label: "OAuth 2.0 授权" },
                       ]}
@@ -512,6 +528,7 @@ export function ConnectorConnectModal({
                   className="h-8 w-full rounded-lg border-border font-normal shadow-none dark:border-white/[0.12] dark:bg-background"
                   options={[
                     { value: "streamable_http", label: "远程 HTTP MCP" },
+                    { value: "http_api", label: "HTTP / REST API" },
                     { value: "smtp", label: "邮箱 SMTP" },
                     { value: "stdio", label: "受控本地 Stdio" },
                   ]}
@@ -669,7 +686,7 @@ export function ConnectorDetailModal({
     setNotice(null);
     try {
       const payload: Record<string, string> =
-        defn.transport === "smtp"
+        defn.transport === "smtp" || defn.auth_type === "basic"
           ? { username: accountLabel.trim(), password: connectSecret.trim() }
           : { [defn.auth_type === "api_key" ? "api_key" : "token"]: connectSecret.trim() };
       await connectorsApi(session).connectPersonal(inst.installation_id, {
@@ -885,7 +902,37 @@ export function ConnectorDetailModal({
                 {conn ? "重新授权" : "OAuth 授权"}
               </button>
             )}
-            {defn.auth_type !== "none" && defn.auth_type !== "oauth" && (
+            {defn.transport === "http_session" && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const domains = Array.isArray(defn.oauth_config?.allowed_domains)
+                    ? (defn.oauth_config.allowed_domains as string[])
+                    : conn?.scopes ?? [];
+                  void modal
+                    .open(HttpCredentialWizardModal, {
+                      session,
+                      mode: "refresh_browser" as const,
+                      existingCredentialId: conn?.credential_id ?? null,
+                      existingInstallationId: inst.installation_id,
+                      defaultDomains: domains,
+                      defaultEndpointUrl: defn.endpoint_url,
+                    })
+                    .then(async (res) => {
+                      if (res?.changed) {
+                        await refreshBundle();
+                        setNotice({ tone: res.testedOk ? "success" : "neutral", text: res.message });
+                      }
+                    });
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-lg bg-foreground px-2.5 text-xs font-medium text-background hover:opacity-90 disabled:opacity-50"
+              >
+                <RefreshCw className="size-3" />
+                刷新 Chrome 登录态
+              </button>
+            )}
+            {defn.auth_type !== "none" && defn.auth_type !== "oauth" && defn.transport !== "http_session" && (
               <button
                 type="button"
                 onClick={() => setConnecting((v) => !v)}
@@ -915,12 +962,35 @@ export function ConnectorDetailModal({
           </div>
         )}
 
+        {(defn.transport === "http_session" || defn.transport === "http_api") && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            <Globe className="size-3 shrink-0" />
+            <span>允许域名：</span>
+            {(
+              (Array.isArray(defn.oauth_config?.allowed_domains)
+                ? (defn.oauth_config.allowed_domains as string[])
+                : conn?.scopes ?? [])
+            ).length > 0 ? (
+              (Array.isArray(defn.oauth_config?.allowed_domains)
+                ? (defn.oauth_config.allowed_domains as string[])
+                : conn?.scopes ?? []
+              ).map((dom) => (
+                <span key={dom} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
+                  {dom}
+                </span>
+              ))
+            ) : (
+              <span>{host || "默认目标域"}</span>
+            )}
+          </div>
+        )}
+
         {connecting && (
           <form onSubmit={handleConnectPersonal} className="grid grid-cols-1 gap-2 border-t border-border/60 pt-3 sm:grid-cols-[1fr_1.4fr_auto]">
             <input
               value={accountLabel}
               onChange={(e) => setAccountLabel(e.target.value)}
-              placeholder={defn.transport === "smtp" ? "发件邮箱账号" : "账户备注"}
+              placeholder={defn.transport === "smtp" ? "发件邮箱账号" : defn.auth_type === "basic" ? "用户名" : "账户备注"}
               className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs outline-none focus:border-foreground/40"
             />
             <input
@@ -928,7 +998,7 @@ export function ConnectorDetailModal({
               type="password"
               value={connectSecret}
               onChange={(e) => setConnectSecret(e.target.value)}
-              placeholder={defn.transport === "smtp" ? "SMTP 授权码" : "输入访问令牌 / API Key"}
+              placeholder={defn.transport === "smtp" ? "SMTP 授权码" : defn.auth_type === "basic" ? "密码" : "输入访问令牌 / API Key"}
               className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs outline-none focus:border-foreground/40"
             />
             <button

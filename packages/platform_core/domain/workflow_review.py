@@ -25,11 +25,22 @@ def review_action(spec: WorkflowNodeSpec, approved: bool, action: str | None) ->
     return decision if approved or decision == "skip" else "reject"
 
 
+def has_reject_branch(dsl: WorkflowDSL, node_id: str) -> bool:
+    """Return True when the node wires an explicit outgoing `rejected` branch edge."""
+    return any(
+        e.source == node_id
+        and e.edge_kind != "loop_back"
+        and (e.condition_label or "").strip().lower() in {"rejected", "reject"}
+        for e in dsl.edges
+    )
+
+
 def decide(
     progress: WorkflowProgress, dsl: WorkflowDSL, spec: WorkflowNodeSpec,
     action: str, values: Mapping[str, Any], comment: str,
     *,
     reviewer_principal_id: str | None = None,
+    reviewer_label: str | None = None,
     reason: str | None = None,
     attachments: Sequence[Mapping[str, Any]] = (),
 ) -> None:
@@ -86,6 +97,7 @@ def decide(
     data = {
         "approved": not reject,
         "decision": decision_label,
+        "branch": "rejected" if reject else "approved",
         "action": action if reject or skip else "submit",
         "reason": resolved_reason,
         "comment": resolved_reason,
@@ -93,6 +105,7 @@ def decide(
         "attachments": normalized_attachments,
         "attachment_ids": attachment_ids,
         "reviewed_by": reviewer_principal_id,
+        "reviewed_by_label": (reviewer_label or reviewer_principal_id or "").strip(),
         "reviewed_at": now.isoformat(),
         "notifications": list(target.output_data.get("notifications") or []),
         "_logs": logs[-40:],
@@ -100,7 +113,8 @@ def decide(
     }
     if "_history" in target.output_data:
         data["_history"] = target.output_data["_history"]
-    if reject and spec.on_reject != "continue":
+    continue_on_reject = spec.on_reject == "continue" or has_reject_branch(dsl, spec.id)
+    if reject and not continue_on_reject:
         progress.change_node(
             spec.id,
             status=Status.CANCELLED,

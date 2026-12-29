@@ -29,6 +29,19 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
   if (dsl.edges.some((e) => e.edge_kind === "loop_back")) {
     options.push({ path: "loop.iteration", label: "当前循环轮次", group: "循环上下文", kind: "number" });
   }
+  const hasUpstreamApproval = dsl.nodes.some((n) => n.type === "human_review" && upstream.has(n.id));
+  if (hasUpstreamApproval) {
+    const addApproval = (name: string, label: string, kind = "string") =>
+      options.push({ path: `approval.${name}`, label, group: "审批汇总（自动）", kind });
+    addApproval("final_decision", "最终结论 (APPROVED / REJECTED)", "string");
+    addApproval("approved", "是否全部通过", "boolean");
+    addApproval("approval_level", "完成审批层级", "string");
+    addApproval("completed_stages", "已审批环节数", "number");
+    addApproval("audit_trail", "完整审批记录列表", "json");
+    addApproval("rejected_stage", "驳回环节名称", "string");
+    addApproval("rejected_reason", "驳回原因", "string");
+    addApproval("summary", "审批总结说明", "string");
+  }
   for (const node of dsl.nodes) {
     if (!upstream.has(node.id)) continue;
     const add = (name: string, label: string, kind = "string") =>
@@ -77,6 +90,14 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
       add("state", "子流程共享状态", "json");
     }
     if (node.type === "tool") add("result", "工具结果", "json");
+    if (node.type === "http_request") {
+      add("text", "解析正文文本");
+      add("status_code", "HTTP 状态码", "number");
+      add("title", "网页标题");
+      add("url", "请求地址");
+      add("headers", "响应头", "json");
+      add("warnings", "诊断提示", "json");
+    }
     if (node.type === "output") add("file_id", "文件 ID");
     add("data", "结构化数据", "json");
     add("artifact_ids", "成果文件", "json");
@@ -85,7 +106,7 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
 }
 
 const TEMPLATE_REF_RE = /\{\{\s*([a-zA-Z_][a-zA-Z0-9_.-]*)\s*\}\}/g;
-const EXPR_REF_RE = /\b((?:inputs|state|loop)\.[a-zA-Z_][a-zA-Z0-9_.-]*|nodes\.[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+)\b/g;
+const EXPR_REF_RE = /\b((?:inputs|state|loop|approval)\.[a-zA-Z_][a-zA-Z0-9_.-]*|nodes\.[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+)\b/g;
 
 function matches(text: string | null | undefined, pattern: RegExp): string[] {
   if (!text) return [];
@@ -145,7 +166,7 @@ export function extractCodeReturnKeys(code?: string | null): string[] {
 export interface VariableBinding {
   paramName?: string;
   path: string;
-  sourceKind: "input" | "node" | "state" | "loop";
+  sourceKind: "input" | "node" | "state" | "loop" | "approval";
   sourceNodeId?: string;
   sourceNodeTitle: string;
   fieldPath: string;
@@ -156,13 +177,14 @@ export function resolveVariableBinding(
   dsl: WorkflowDSL, rawPath: string, paramName?: string, graph: WorkflowTopology = buildTopology(dsl),
 ): VariableBinding | null {
   const path = rawPath.trim();
-  const match = /^(inputs|state|loop|nodes)\.(.+)$/.exec(path);
+  const match = /^(inputs|state|loop|approval|nodes)\.(.+)$/.exec(path);
   if (!match) return null;
   const [, scope, rest] = match;
-  if (scope === "state" || scope === "loop") {
+  if (scope === "state" || scope === "loop" || scope === "approval") {
     return {
       paramName, path, sourceKind: scope, fieldPath: rest,
-      sourceNodeTitle: scope === "state" ? "共享状态" : "循环", displaySource: path,
+      sourceNodeTitle: scope === "state" ? "共享状态" : scope === "approval" ? "审批汇总" : "循环",
+      displaySource: scope === "approval" ? `审批汇总.${rest}` : path,
     };
   }
   const input = scope === "inputs";
@@ -205,6 +227,18 @@ export function nodeInputBindings(dsl: WorkflowDSL, node: WorkflowNodeSpec, grap
       const refs = extractTemplateRefs(typeof v === "string" ? v : JSON.stringify(v));
       for (const ref of refs) push(ref, k);
     }
+  } else if (node.type === "http_request") {
+    for (const ref of extractTemplateRefs(node.http_url)) push(ref, "url");
+    for (const [k, v] of Object.entries(node.http_query_params ?? {})) {
+      for (const ref of extractTemplateRefs(typeof v === "string" ? v : JSON.stringify(v))) push(ref, k);
+    }
+    for (const [k, v] of Object.entries(node.http_headers ?? {})) {
+      for (const ref of extractTemplateRefs(String(v ?? ""))) push(ref, k);
+    }
+    if (node.http_body !== undefined && node.http_body !== null) {
+      const rawBody = typeof node.http_body === "string" ? node.http_body : JSON.stringify(node.http_body);
+      for (const ref of extractTemplateRefs(rawBody)) push(ref, "body");
+    }
   } else if (node.type === "code") {
     for (const ref of extractCodeRefs(node.code)) push(ref);
   } else if (node.type === "condition") {
@@ -216,7 +250,7 @@ export function nodeInputBindings(dsl: WorkflowDSL, node: WorkflowNodeSpec, grap
       for (const ref of extractExpressionRefs(node.expression)) push(ref, "IF");
     }
   } else if (node.type === "human_review") {
-    for (const ref of extractTemplateRefs(node.review_prompt)) push(ref, "确认内容");
+    for (const ref of extractTemplateRefs(node.review_prompt)) push(ref, "审批说明");
     for (const src of node.review_attachment_sources ?? []) {
       for (const ref of extractTemplateRefs(src)) push(ref, "审核附件");
     }
@@ -229,6 +263,12 @@ export function nodeInputBindings(dsl: WorkflowDSL, node: WorkflowNodeSpec, grap
     }
   } else if (node.type === "output") {
     for (const ref of extractTemplateRefs(node.instruction)) push(ref, "输出内容");
+    for (const [fname, fspec] of Object.entries(node.output_fields ?? {})) {
+      for (const ref of extractTemplateRefs(fspec.value_template)) push(ref, fname);
+    }
+    for (const src of node.output_file_sources ?? []) {
+      for (const ref of extractTemplateRefs(src)) push(ref, "输出文件");
+    }
   }
   return bindings;
 }
@@ -308,6 +348,15 @@ export function nodeOutputFields(dsl: WorkflowDSL, spec: WorkflowNodeSpec): Node
       { name: "output", type: "String", desc: "结果文本" },
     ];
   }
+  if (spec.type === "http_request") {
+    return [
+      { name: "text", type: "String", desc: "提取后的文本/JSON 摘要" },
+      { name: "data", type: "Object", desc: "结构化 JSON 或元数据" },
+      { name: "status_code", type: "Number", desc: "HTTP 状态码" },
+      { name: "title", type: "String", desc: "网页标题" },
+      { name: "url", type: "String", desc: "实际请求地址" },
+    ];
+  }
   if (spec.type === "condition") {
     return [
       { name: "branch", type: "String", desc: "命中分支" },
@@ -336,6 +385,15 @@ export function nodeOutputFields(dsl: WorkflowDSL, spec: WorkflowNodeSpec): Node
     ];
   }
   if (spec.type === "output") {
+    const structured = Object.entries(spec.output_fields ?? {});
+    if (structured.length > 0) {
+      return structured.map(([fname, fspec]) => ({
+        name: fname,
+        type: shortTypeLabel(fspec.type),
+        desc: fspec.description || "结构化响应字段",
+        required: fspec.required !== false,
+      }));
+    }
     return [
       { name: "output", type: "String", desc: "最终输出文本" },
       ...(spec.artifact_type && spec.artifact_type !== "text"

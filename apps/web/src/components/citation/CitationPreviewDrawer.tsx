@@ -110,6 +110,7 @@ export function CitationPreviewDrawer({
   citation,
   siblings = [],
   jumpNonce = 0,
+  compact = false,
   onSelectSibling,
   onClose,
 }: {
@@ -117,6 +118,7 @@ export function CitationPreviewDrawer({
   citation: CitationRef;
   siblings?: CitationRef[];
   jumpNonce?: number;
+  compact?: boolean;
   onSelectSibling?: (next: CitationRef) => void;
   onClose: () => void;
 }) {
@@ -301,7 +303,10 @@ export function CitationPreviewDrawer({
     <aside
       data-testid="citation-preview-drawer"
       aria-label="来源文件预览"
-      className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-xl flex-col border-l border-neutral-200 bg-white shadow-xl xl:static xl:shadow-none dark:border-neutral-800 dark:bg-neutral-950"
+      className={cn(
+        "fixed inset-y-0 right-0 z-40 flex h-full w-full flex-col border-l border-neutral-200 bg-white shadow-xl xl:static xl:shrink-0 xl:shadow-none dark:border-neutral-800 dark:bg-neutral-950",
+        compact ? "max-w-md xl:w-[min(420px,34vw)]" : "max-w-xl xl:w-[min(520px,42vw)]",
+      )}
     >
       <div className="flex items-center justify-between gap-2 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex min-w-0 items-center gap-2">

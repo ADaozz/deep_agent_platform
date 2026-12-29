@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronDown, History, Loader2, Pencil, X } from "lucide-react";
+import { Check, ChevronDown, Code2, History, Loader2, Pencil, X } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -21,19 +21,23 @@ export function WorkflowVersionSwitcher({
   selectedVersionId,
   publishedVersionId,
   dirty = false,
+  isRunning = false,
   disabled = false,
   canRename = true,
   onSelectVersion,
   onRenameVersion,
+  onOpenVersionApi,
 }: {
   versions: WorkflowVersionItem[];
   selectedVersionId: string | null;
   publishedVersionId: string | null;
   dirty?: boolean;
+  isRunning?: boolean;
   disabled?: boolean;
   canRename?: boolean;
   onSelectVersion: (versionId: string | null) => void;
   onRenameVersion: (versionId: string, name: string) => Promise<void>;
+  onOpenVersionApi?: (version: WorkflowVersionItem) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -147,7 +151,13 @@ export function WorkflowVersionSwitcher({
         aria-label="切换版本"
         aria-haspopup="menu"
         aria-expanded={open}
-        title={selectedVersion ? `正在查看版本 ${triggerLabel}` : "切换当前草稿或已发布版本"}
+        title={
+          selectedVersion
+            ? `正在查看版本 ${triggerLabel}`
+            : isRunning
+              ? "当前草稿运行中，可切换查看已发布版本快照"
+              : "切换当前草稿或已发布版本"
+        }
         onClick={() => {
           if (open) {
             setEditingId(null);
@@ -199,6 +209,11 @@ export function WorkflowVersionSwitcher({
                   草稿
                 </span>
                 <span className="truncate">当前草稿</span>
+                {isRunning && (
+                  <span className="shrink-0 rounded-full border border-border/80 bg-background px-1.5 py-0.25 text-[10px] text-foreground/80">
+                    运行中
+                  </span>
+                )}
                 {dirty && (
                   <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.25 text-[10px] text-amber-700 dark:text-amber-300">
                     未保存
@@ -313,6 +328,8 @@ export function WorkflowVersionSwitcher({
                                 )}
                               </span>
                               <span className="mt-0.5 block truncate text-[10.5px] tabular-nums text-muted-foreground">
+                                <span className="font-mono">#{ver.short_hash || ver.dsl_hash.slice(0, 8)}</span>
+                                {" · "}
                                 {formatVersionTime(ver.created_at)}
                                 {Array.isArray(ver.dsl?.nodes) ? ` · ${ver.dsl.nodes.length} 节点` : ""}
                               </span>
@@ -320,6 +337,23 @@ export function WorkflowVersionSwitcher({
                           </button>
 
                           <div className="flex shrink-0 items-center gap-0.5">
+                            {onOpenVersionApi && (
+                              <button
+                                type="button"
+                                aria-label={`查看版本 v${ver.version_num} API 接口`}
+                                data-testid={`version-api-btn-${ver.version_id}`}
+                                title="查看固定版本 API 接口与密钥"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingId(null);
+                                  setOpen(false);
+                                  onOpenVersionApi(ver);
+                                }}
+                                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-70 transition-opacity hover:bg-muted hover:text-foreground group-hover/ver:opacity-100"
+                              >
+                                <Code2 className="size-3" />
+                              </button>
+                            )}
                             {canRename && (
                               <button
                                 type="button"

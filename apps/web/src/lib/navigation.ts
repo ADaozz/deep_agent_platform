@@ -4,13 +4,14 @@ export type WorkspaceRoute =
   | { kind: "chat-new" }
   | { kind: "chat"; conversationId: string; branchId: string | null }
   | { kind: "library"; conversationId?: string | null }
+  | { kind: "projects" }
   | { kind: "groups" }
   | { kind: "group"; groupId: string }
   | { kind: "group-join"; token: string }
   | { kind: "workflows" }
   | { kind: "workflow"; workflowId: string; runId: string | null; nodeId?: string | null };
 
-export type PrimaryNavSection = "chat" | "library" | "groups" | "workflows";
+export type PrimaryNavSection = "chat" | "library" | "projects" | "groups" | "workflows";
 
 export function parseWorkspaceRoute(pathname: string, search: string): WorkspaceRoute {
   const cleanPath = (pathname || "/").replace(/\/+$/, "") || "/";
@@ -40,6 +41,10 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
   if (cleanPath === "/library") {
     const conversationId = params.get("conversation");
     return conversationId ? { kind: "library", conversationId } : { kind: "library" };
+  }
+
+  if (cleanPath === "/projects") {
+    return { kind: "projects" };
   }
 
   if (cleanPath === "/groups") {
@@ -88,6 +93,8 @@ export function workspaceRouteToUrl(route: WorkspaceRoute): string {
       return route.conversationId
         ? `/library?conversation=${encodeURIComponent(route.conversationId)}`
         : "/library";
+    case "projects":
+      return "/projects";
     case "groups":
       return "/groups";
     case "group":
@@ -110,6 +117,8 @@ export function getPrimaryNavSection(route: WorkspaceRoute): PrimaryNavSection {
   switch (route.kind) {
     case "library":
       return "library";
+    case "projects":
+      return "projects";
     case "groups":
     case "group":
     case "group-join":

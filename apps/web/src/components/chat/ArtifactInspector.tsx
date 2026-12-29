@@ -17,10 +17,12 @@ import {
 export function ArtifactInspector({
   session,
   artifact,
+  compact = false,
   onClose,
 }: {
   session: AuthSession;
   artifact: ArtifactItem;
+  compact?: boolean;
   onClose: () => void;
 }) {
   const [detail, setDetail] = useState<ArtifactDetail | null>(null);
@@ -106,7 +108,9 @@ export function ArtifactInspector({
   return (
     <aside
       data-testid="artifact-inspector"
-      className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-xl flex-col xl:static border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950"
+      className={`fixed inset-y-0 right-0 z-40 flex h-full w-full flex-col border-l border-neutral-200 bg-white xl:static xl:shrink-0 dark:border-neutral-800 dark:bg-neutral-950 ${
+        compact ? "max-w-md xl:w-[min(420px,34vw)]" : "max-w-xl xl:w-[min(520px,42vw)]"
+      }`}
     >
       <div className="flex items-center justify-between border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex min-w-0 items-center gap-2">

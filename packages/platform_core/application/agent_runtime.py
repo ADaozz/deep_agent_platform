@@ -52,6 +52,7 @@ class AgentRuntime(Protocol):
         providers: Sequence[DynamicToolCapabilityProvider], event_sink: RunEventSink | None,
         instructions: str = "", on_archive: Callable[[ContextArchiveRecord], None] | None = None,
         on_summary: Callable[[Any], None] | None = None,
+        extra_tools: Sequence[Any] | None = None,
     ) -> AgentHandle: ...
 
     def fallback_title(self, user_request: str) -> str | None: ...

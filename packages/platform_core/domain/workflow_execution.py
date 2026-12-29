@@ -52,6 +52,90 @@ def _state(run: WorkflowRunRecord, dsl: WorkflowDSL) -> dict[str, Any]:
     return defaults
 
 
+_APPROVAL_LEVEL_LABELS: dict[int, str] = {
+    1: "ONE_LEVEL",
+    2: "TWO_LEVEL",
+    3: "THREE_LEVEL",
+    4: "FOUR_LEVEL",
+}
+
+
+def _approval_summary(dsl: WorkflowDSL, nodes: Sequence[NodeRunRecord]) -> dict[str, Any]:
+    """Assemble engine-managed approval conclusion and audit trail from completed human_review nodes."""
+    spec_order = {spec.id: (idx, spec) for idx, spec in enumerate(dsl.nodes)}
+    completed_reviews: list[tuple[datetime, int, WorkflowNodeSpec, NodeRunRecord]] = []
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    for node in nodes:
+        if node.node_type != "human_review" or node.status != Status.COMPLETED:
+            continue
+        order_entry = spec_order.get(node.node_id)
+        if order_entry is None:
+            continue
+        idx, spec = order_entry
+        ts = node.completed_at or node.updated_at or epoch
+        completed_reviews.append((ts, idx, spec, node))
+    completed_reviews.sort(key=lambda item: (item[0], item[1]))
+
+    audit_trail: list[dict[str, Any]] = []
+    for _ts, _idx, spec, node in completed_reviews:
+        data = output_data(node)
+        decision = str(data.get("decision") or ("approved" if data.get("approved", True) else "rejected"))
+        approver_label = str(
+            data.get("reviewed_by_label")
+            or data.get("reviewed_by")
+            or ("试运行自动通过" if data.get("test_mode") else "")
+        ).strip()
+        audit_trail.append(
+            {
+                "stage": spec.title or spec.id,
+                "node_id": spec.id,
+                "approver": approver_label,
+                "approver_id": data.get("reviewed_by"),
+                "decision": decision,
+                "approved": decision != "rejected",
+                "comment": str(data.get("comment") or data.get("reason") or ""),
+                "reviewed_at": str(
+                    data.get("reviewed_at") or (node.completed_at.isoformat() if node.completed_at else "")
+                ),
+            }
+        )
+
+    rejected_entry = next((item for item in audit_trail if item["decision"] == "rejected"), None)
+    completed_stages = len(audit_trail)
+    approved = completed_stages > 0 and rejected_entry is None
+    if rejected_entry is not None:
+        final_decision = "REJECTED"
+        approval_level = f"REJECTED_AT_{str(rejected_entry['node_id']).upper()}"
+        rejected_stage = str(rejected_entry["stage"])
+        rejected_reason = str(rejected_entry["comment"])
+        summary = f"在「{rejected_stage}」环节被驳回" + (f"：{rejected_reason}" if rejected_reason else "")
+    elif completed_stages > 0:
+        final_decision = "APPROVED"
+        approval_level = _APPROVAL_LEVEL_LABELS.get(completed_stages, f"{completed_stages}_LEVEL")
+        rejected_stage = ""
+        rejected_reason = ""
+        stages_text = " → ".join(str(item["stage"]) for item in audit_trail)
+        summary = f"已完成 {completed_stages} 级审批并全部通过（{stages_text}）"
+    else:
+        final_decision = "PENDING"
+        approval_level = "NONE"
+        rejected_stage = ""
+        rejected_reason = ""
+        summary = "尚无已完成的审批记录"
+
+    return {
+        "approved": approved,
+        "final_decision": final_decision,
+        "completed_stages": completed_stages,
+        "approval_level": approval_level,
+        "rejected_stage": rejected_stage,
+        "rejected_reason": rejected_reason,
+        "approvers": [str(item["approver"]) for item in audit_trail if item["approver"]],
+        "audit_trail": audit_trail,
+        "summary": summary,
+    }
+
+
 def node_context(run: WorkflowRunRecord, nodes: Sequence[NodeRunRecord], dsl: WorkflowDSL, attempt: int) -> dict[str, Any]:
     upstream = {}
     for node in nodes:
@@ -61,6 +145,7 @@ def node_context(run: WorkflowRunRecord, nodes: Sequence[NodeRunRecord], dsl: Wo
     return {
         "inputs": dict(run.inputs), "nodes": upstream, "state": _state(run, dsl),
         "loop": {"iteration": max(1, attempt)},
+        "approval": _approval_summary(dsl, nodes),
     }
 
 
@@ -117,6 +202,12 @@ def _matches(edge: WorkflowEdgeSpec, source: NodeRunRecord) -> bool:
     branch = str(data.get("branch") or "").strip().lower()
     if label == branch:
         return True
+    if source.node_type == "human_review":
+        if label in {"approved", "approve", "pass"}:
+            return branch == "approved"
+        if label in {"rejected", "reject"}:
+            return branch == "rejected"
+        return False
     if "matched_case" in data:
         return False
     return label in ({"true", "yes", "1", "match"} if data.get("matched") else {"false", "no", "0", "else"})
@@ -220,7 +311,23 @@ class WavePlanner:
         run = self.progress.run
         outputs = {k: _output(self.nodes[k]) for k in self.graph.nodes if self.nodes[k].status == Status.COMPLETED}
         artifacts = dict.fromkeys(fid for n in outputs.values() for fid in n["artifact_ids"])
-        result = {"nodes": outputs, "state": _state(run, self.dsl), "artifact_ids": list(artifacts)}
+        result: dict[str, Any] = {"nodes": outputs, "state": _state(run, self.dsl), "artifact_ids": list(artifacts)}
+        completed_outputs = [
+            self.nodes[k]
+            for k in self.graph.order
+            if k in self.nodes and self.nodes[k].status == Status.COMPLETED and self.nodes[k].node_type == "output"
+        ]
+        if completed_outputs:
+            primary = completed_outputs[-1]
+            pdata = output_data(primary)
+            if "structured_output" in pdata and isinstance(pdata["structured_output"], Mapping):
+                result["response"] = dict(pdata["structured_output"])
+            else:
+                result["response"] = {"output": primary.output_text}
+            result["response_format"] = str(pdata.get("response_format") or "json")
+            result["response_xml_root"] = str(pdata.get("response_xml_root") or "response")
+            result["response_files"] = list(pdata.get("response_files") or [])
+            result["output_node_id"] = primary.node_id
         if run.outputs.get("_loop_counts"):
             result["loop_counts"] = run.outputs["_loop_counts"]
         self.progress.update(status=Status.COMPLETED, outputs=result, completed_at=now)

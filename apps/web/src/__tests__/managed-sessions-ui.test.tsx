@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { ManagedComposerVeil, ManagedTakeoverOverlay } from "@/components/chat/ManagedTakeoverOverlay";
+import { ManagedComposerVeil } from "@/components/chat/ManagedTakeoverOverlay";
 import { PromptBox } from "@/components/ui/prompt-box";
 import { GroupActivityPanel } from "@/features/groups/GroupActivityPanel";
 import { buildAgentToneMap } from "@/features/groups/agentAvatar";
@@ -39,6 +39,7 @@ const managedSessions: ManagedSessionItem[] = [
   {
     conversation_id: "conv_m1",
     branch_id: "br_m1",
+    project_id: "prj_alpha",
     title: "Q3 竞品架构调研",
     manager_kind: "group_agent",
     manager_group_id: "grp_1",
@@ -63,6 +64,7 @@ const managedSessions: ManagedSessionItem[] = [
   {
     conversation_id: "conv_m2",
     branch_id: "br_m2",
+    project_id: "prj_alpha",
     title: "数据库索引评估",
     manager_kind: "group_agent",
     manager_group_id: "grp_1",
@@ -142,40 +144,42 @@ describe("Role-Managed Sessions UI", () => {
     expect(onSubmit).toHaveBeenCalledWith("", expect.anything());
   });
 
-  it("renders Codex-style takeover overlay with scroll pass-through, calm takeover CTA, and auto-exit on completion", async () => {
+  it("locks ONLY the composer box (no full-viewport message veil) with takeover & terminate actions", async () => {
     const onTakeover = vi.fn();
     const onTerminate = vi.fn();
 
     const { rerender } = render(
-      <div className="relative h-96">
-        <ManagedTakeoverOverlay
-          active={true}
-          agentName="公共协作协议"
-          canTerminate={true}
-          onTakeover={onTakeover}
-          onTerminate={onTerminate}
-        />
-        <ManagedComposerVeil active={true} />
+      <div>
+        <div data-testid="messages-area">清晰的实时执行消息流</div>
+        <div className="relative">
+          <PromptBox disabled onSubmit={vi.fn()} placeholder="已锁定" />
+          <ManagedComposerVeil
+            active={true}
+            mode="active"
+            agentName="研究员"
+            canTerminate={true}
+            onTakeover={onTakeover}
+            onTerminate={onTerminate}
+          />
+        </div>
       </div>,
     );
 
-    // Centered lightweight status text & dynamic agent name
-    expect(screen.getByText("托管中")).toBeInTheDocument();
-    expect(
-      screen.getByText("公共协作协议正在持续处理当前任务，完成后将自动恢复对话"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("你也可以立即接手会话")).toBeInTheDocument();
+    // No full-viewport overlay/veil blocking messages
+    expect(screen.queryByTestId("managed-takeover-overlay")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("managed-takeover-veil")).not.toBeInTheDocument();
+    expect(screen.getByTestId("messages-area")).toBeVisible();
 
-    // Veil and overlay wrapper stay pointer-events-none so message stream remains scrollable
-    expect(screen.getByTestId("managed-takeover-overlay")).toHaveClass("pointer-events-none");
-    expect(screen.getByTestId("managed-takeover-veil")).toHaveClass("pointer-events-none");
-    expect(screen.getByTestId("managed-takeover-composer-veil")).toBeInTheDocument();
+    // Composer-only gray-out lock with status & actions
+    const composerVeil = screen.getByTestId("managed-takeover-composer-veil");
+    expect(composerVeil).toBeInTheDocument();
+    expect(composerVeil).toHaveAttribute("data-lock-mode", "active");
+    expect(screen.getByText("研究员 正在执行任务")).toBeInTheDocument();
+    expect(screen.getByText("消息区可正常滚动预览，如需直接发言请先接手会话")).toBeInTheDocument();
 
-    // Calm dark pill CTA (not red/alarming) vs separate red terminate button
     const takeoverBtn = screen.getByTestId("managed-takeover-cta-btn");
     expect(takeoverBtn).toHaveTextContent("接手会话");
     expect(takeoverBtn.className).toContain("bg-neutral-900");
-    expect(takeoverBtn.className).not.toContain("rose");
     fireEvent.click(takeoverBtn);
     expect(onTakeover).toHaveBeenCalledTimes(1);
 
@@ -185,22 +189,31 @@ describe("Role-Managed Sessions UI", () => {
     fireEvent.click(terminateBtn);
     expect(onTerminate).toHaveBeenCalledTimes(1);
 
-    // Exiting takeover (user takeover or automatic task completion) smoothly removes overlays
+    // Idle standby lock keeps composer locked without terminate button
     rerender(
-      <div className="relative h-96">
-        <ManagedTakeoverOverlay
-          active={false}
-          agentName="公共协作协议"
+      <div className="relative">
+        <PromptBox disabled onSubmit={vi.fn()} placeholder="已锁定" />
+        <ManagedComposerVeil
+          active={true}
+          mode="idle"
+          agentName="研究员"
           canTerminate={false}
           onTakeover={onTakeover}
-          onTerminate={onTerminate}
         />
-        <ManagedComposerVeil active={false} />
       </div>,
     );
+    expect(screen.getByTestId("managed-takeover-composer-veil")).toHaveAttribute("data-lock-mode", "idle");
+    expect(screen.getByText("研究员 托管待命中")).toBeInTheDocument();
+    expect(screen.queryByTestId("managed-takeover-terminate-btn")).not.toBeInTheDocument();
 
+    // Exiting takeover unlocks composer cleanly
+    rerender(
+      <div className="relative">
+        <PromptBox onSubmit={vi.fn()} placeholder="输入任务" />
+        <ManagedComposerVeil active={false} onTakeover={onTakeover} />
+      </div>,
+    );
     await waitFor(() => {
-      expect(screen.queryByTestId("managed-takeover-overlay")).not.toBeInTheDocument();
       expect(screen.queryByTestId("managed-takeover-composer-veil")).not.toBeInTheDocument();
     });
   });

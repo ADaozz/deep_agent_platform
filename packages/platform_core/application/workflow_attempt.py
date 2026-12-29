@@ -13,6 +13,7 @@ from uuid import uuid4
 from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.platform_core.domain.workflow_execution import apply_updates, node_context, node_log
+from packages.platform_core.domain.workflow_masking import mask_node_logs, mask_text, mask_value
 from packages.platform_core.domain.workflows import (
     TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
@@ -87,16 +88,19 @@ class NodeAttempt:
                               detail=f"解析输入变量: {', '.join(self.inputs)}" if self.inputs else None, ts=now)]
         self.history = self.previous.output_data.get("_history")
         self.thread_id = self.previous.runtime_thread_id or f"wfth_{uuid4().hex[:16]}"
+        stored_inputs, _ = mask_value(self.inputs, spec.masking_policy, scope="logs_and_trace")
         self.running = progress.change_node(
             spec.id, attempt=number, status=Status.RUNNING, started_at=now, completed_at=None,
-            inputs=self.inputs, output_text="", output_data=self._data({}), artifact_ids=[],
+            inputs=stored_inputs if isinstance(stored_inputs, dict) else self.inputs,
+            output_text="", output_data=self._data({}), artifact_ids=[],
             runtime_thread_id=self.thread_id, pending_interaction=None, error_message=None,
         )
 
     def _data(self, data: dict[str, Any]) -> dict[str, Any]:
         if self.history:
             data["_history"] = self.history
-        data["_logs"] = self.logs[-40:]
+        masked_logs, _ = mask_node_logs(self.logs[-40:], self.spec.masking_policy)
+        data["_logs"] = masked_logs
         return data
 
     def perform(self, ctx: TenantContext, body: Callable[..., NodeResult] | None = None) -> NodeRunRecord:
@@ -116,9 +120,28 @@ class NodeAttempt:
         data = dict(raw)
         metrics = dict(data.get("_metrics") or {})
         now = datetime.now(UTC)
+        if wait is None and self.spec.masking_policy is not None and self.spec.masking_policy.enabled:
+            masked_text, h_txt = mask_text(text, self.spec.masking_policy, scope="node_output")
+            masked_data, h_dat = mask_value(data, self.spec.masking_policy, scope="node_output")
+            if h_txt + h_dat > 0:
+                text = masked_text
+                if isinstance(masked_data, dict):
+                    data = masked_data
+                metrics["masked_output_hits"] = int(metrics.get("masked_output_hits") or 0) + h_txt + h_dat
+                self.logs.append(
+                    node_log("info", f"已对节点输出执行数据脱敏（命中 {h_txt + h_dat} 处）", ts=now)
+                )
         if wait is not None:
-            status = Status.WAITING_INPUT if self.spec.review_fields else Status.WAITING_APPROVAL
-            message = "节点已挂起，等待人工确认" if status == Status.WAITING_APPROVAL else "节点已挂起，等待人工补充信息"
+            wait_kind = str(wait.get("kind") or "") if isinstance(wait, dict) else ""
+            if wait_kind == "credential_recovery":
+                status = Status.WAITING_INPUT
+                message = "节点已暂停，等待添加或刷新连接凭证"
+            elif wait_kind == "human_input" or self.spec.review_fields:
+                status = Status.WAITING_INPUT
+                message = "节点已挂起，等待人工补充信息"
+            else:
+                status = Status.WAITING_APPROVAL
+                message = "节点已挂起，等待人工确认"
             self.logs.append(node_log("warn", message, ts=now))
             data["_metrics"] = {**metrics, "exec_duration_ms": ms, "waiting_since": now.isoformat()}
         else:
@@ -137,7 +160,8 @@ class NodeAttempt:
 
     def _failure(self, exc: Exception, ms: int) -> NodeRunRecord:
         now = datetime.now(UTC)
-        message = str(exc)[:400] or type(exc).__name__
+        raw_message = str(exc)[:400] or type(exc).__name__
+        message, _ = mask_text(raw_message, self.spec.masking_policy, scope="logs_and_trace")
         self.logs.append(node_log("error", f"执行异常（耗时 {ms}ms）：{type(exc).__name__}", detail=message, ts=now))
         policy = "fail" if isinstance(exc, AuthorizationError) else self.spec.failure_policy.on_error
         data: dict[str, Any] = {"_metrics": {"duration_ms": ms}}

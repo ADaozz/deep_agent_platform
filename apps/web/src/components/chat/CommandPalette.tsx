@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderKanban, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings, Users, Workflow } from "lucide-react";
+import { Bot, FileText, FolderKanban, FolderOpen, Info, MessageSquarePlus, MoonStar, Settings, Users, Workflow } from "lucide-react";
 import React from "react";
 
 import {
@@ -135,7 +135,7 @@ export function CommandPalette({
                     className="h-10 px-3 text-sm [&_svg:not([class*='size-'])]:size-[18px]"
                     onSelect={() => run(() => onSelectConversation(conversation))}
                   >
-                    <MessageSquarePlus />
+                    {conversation.manager_kind === "group_agent" ? <Bot /> : <MessageSquarePlus />}
                     <span className="truncate">{conversation.title}</span>
                   </CommandItem>
                 ))}

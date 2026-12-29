@@ -90,7 +90,12 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
         void refetchTasks({ cancelRefetch: false });
         void client.invalidateQueries({ queryKey: keys.trace });
       }
-      if (refreshSessions) void refetchSessions();
+      if (refreshSessions) {
+        void refetchSessions();
+        void client.invalidateQueries({
+          queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+        });
+      }
       refreshMessages = refreshTasks = refreshSessions = false;
     }
     subscribeGroupEvents(session, groupId, ({ type }) => {

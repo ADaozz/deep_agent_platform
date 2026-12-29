@@ -3,6 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpDown,
+  Columns2,
   Plus,
   ShieldAlert,
   SlidersHorizontal,
@@ -50,6 +51,7 @@ export function GroupsHomeView({
   pinnedGroupIds,
   onTogglePin,
   onSelectGroup,
+  onOpenGroupInSplit,
   onCreateGroup,
 }: {
   session: AuthSession;
@@ -58,6 +60,7 @@ export function GroupsHomeView({
   pinnedGroupIds: readonly string[];
   onTogglePin: (groupId: string) => void;
   onSelectGroup: (groupId: string) => void;
+  onOpenGroupInSplit?: (groupId: string) => void;
   onCreateGroup: (context?: { scope?: "personal" | "project" | "organization"; projectId?: string | null }) => void;
 }) {
   const queryClient = useQueryClient();
@@ -458,18 +461,26 @@ export function GroupsHomeView({
                           setRenamingId(group.group_id);
                         }}
                         onToggleArchive={() => void handleToggleArchive(group)}
-                        customActions={
-                          group.created_by === session.principalId && !group.archived
-                            ? [
-                                {
-                                  id: "manage-group",
-                                  label: "管理群聊",
-                                  icon: <SlidersHorizontal className="size-4 shrink-0" />,
-                                  onSelect: () => setManageTarget(group),
-                                },
-                              ]
-                            : undefined
-                        }
+                        customActions={(() => {
+                          const items: Array<{ id: string; label: string; icon: React.ReactNode; onSelect: () => void }> = [];
+                          if (onOpenGroupInSplit && !group.archived) {
+                            items.push({
+                              id: "split-open-group",
+                              label: "分屏打开",
+                              icon: <Columns2 className="size-4 shrink-0" />,
+                              onSelect: () => onOpenGroupInSplit(group.group_id),
+                            });
+                          }
+                          if (group.created_by === session.principalId && !group.archived) {
+                            items.push({
+                              id: "manage-group",
+                              label: "管理群聊",
+                              icon: <SlidersHorizontal className="size-4 shrink-0" />,
+                              onSelect: () => setManageTarget(group),
+                            });
+                          }
+                          return items.length > 0 ? items : undefined;
+                        })()}
                         onMenuOpenChange={(open) => setOpenMenuId(open ? group.group_id : null)}
                       />
                     ) : undefined

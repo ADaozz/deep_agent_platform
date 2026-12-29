@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MessageActionBar } from "@/components/chat/MessageActionBar";
 import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
+import { ProjectsHomeView } from "@/features/projects/ProjectsHomeView";
 import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
-import type { AuthSession, GroupItem, MessageItem, WorkflowItem } from "@/lib/api";
+import type { AuthSession, GroupItem, MessageItem, ProjectItem, WorkflowItem } from "@/lib/api";
 import {
   getPrimaryNavSection,
   parseWorkspaceRoute,
@@ -149,6 +150,7 @@ describe("Workspace route parsing & URL serialization", () => {
       branchId: "br_9",
     });
     expect(parseWorkspaceRoute("/library", "")).toEqual({ kind: "library" });
+    expect(parseWorkspaceRoute("/projects", "")).toEqual({ kind: "projects" });
     expect(parseWorkspaceRoute("/groups", "")).toEqual({ kind: "groups" });
     expect(parseWorkspaceRoute("/groups/join/inv_tok_99", "")).toEqual({
       kind: "group-join",
@@ -170,6 +172,7 @@ describe("Workspace route parsing & URL serialization", () => {
       branchId: "b1",
     });
 
+    expect(workspaceRouteToUrl({ kind: "projects" })).toBe("/projects");
     expect(workspaceRouteToUrl({ kind: "groups" })).toBe("/groups");
     expect(workspaceRouteToUrl({ kind: "group-join", token: "inv_tok_99" })).toBe("/groups/join/inv_tok_99");
     expect(workspaceRouteToUrl({ kind: "group", groupId: "grp_42" })).toBe("/groups/grp_42");
@@ -180,6 +183,7 @@ describe("Workspace route parsing & URL serialization", () => {
 
     expect(getPrimaryNavSection({ kind: "group", groupId: "grp_42" })).toBe("groups");
     expect(getPrimaryNavSection({ kind: "workflow", workflowId: "wf_99", runId: null })).toBe("workflows");
+    expect(getPrimaryNavSection({ kind: "projects" })).toBe("projects");
     expect(getPrimaryNavSection({ kind: "library" })).toBe("library");
     expect(getPrimaryNavSection({ kind: "chat-new" })).toBe("chat");
   });
@@ -392,5 +396,60 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     fireEvent.click(moreBtn);
     const menu = screen.getByRole("menu", { name: "消息更多操作" });
     expect(menu.parentElement).toBe(document.body);
+  });
+
+  it("renders ProjectsHomeView with project items, counts, and create/open callbacks", async () => {
+    const projectsFixture: ProjectItem[] = [
+      {
+        project_id: "prj_1",
+        tenant_id: "ten_1",
+        workspace_id: "ws_1",
+        name: "示例研发项目",
+        description: "研发交付与协同工作空间",
+        my_role: "project_owner",
+      },
+      {
+        project_id: "prj_2",
+        tenant_id: "ten_1",
+        workspace_id: "ws_1",
+        name: "已归档项目",
+        description: "历史归档",
+        archived: true,
+        my_role: "project_admin",
+      },
+    ];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(projectsFixture), { status: 200 }),
+    );
+    const onCreateProject = vi.fn();
+    const onOpenProject = vi.fn();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ProjectsHomeView
+          session={SESSION}
+          conversations={[]}
+          groups={[]}
+          workflows={[]}
+          onCreateProject={onCreateProject}
+          onOpenProject={onOpenProject}
+          onOpenProjectSettings={vi.fn()}
+          onNewChatInProject={vi.fn()}
+          onProjectsChanged={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const row = await screen.findByTestId("project-list-item-prj_1");
+    expect(row).toHaveTextContent("示例研发项目");
+    expect(row).toHaveTextContent("所有者");
+    expect(screen.queryByTestId("project-list-item-prj_2")).not.toBeInTheDocument();
+
+    fireEvent.click(row);
+    expect(onOpenProject).toHaveBeenCalledWith("prj_1");
+
+    fireEvent.click(screen.getByTestId("projects-home-create-btn"));
+    expect(onCreateProject).toHaveBeenCalledTimes(1);
   });
 });

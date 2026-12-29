@@ -19,6 +19,7 @@ from packages.platform_core.domain.workflows import (
     ScheduleOccurrence,
     StaleScheduleError,
     WorkflowActivity,
+    WorkflowApiKeyRecord,
     WorkflowProgress,
     WorkflowRecord,
     WorkflowRunRecord,
@@ -69,6 +70,13 @@ def _to_schedule(row: Any) -> WorkflowScheduleRecord:
         WorkflowScheduleRecord, row,
         inputs=dict(row["inputs"] or {}),
         budget_override=dict(row["budget_override"] or {}),
+    )
+
+
+def _to_api_key(row: Any) -> WorkflowApiKeyRecord:
+    return record(
+        WorkflowApiKeyRecord, row,
+        scopes=list(row["scopes"] or []),
     )
 
 
@@ -273,12 +281,91 @@ class PostgresWorkflowRepository(PostgresRepository):
         row = self._db.row(ctx, "SELECT * FROM workflow.versions WHERE version_id = :vid", vid=version_id)
         return _to_version(row) if row else None
 
+    def get_version_by_num(
+        self, ctx: TenantContext, workflow_id: str, version_num: int
+    ) -> WorkflowVersionRecord | None:
+        row = self._db.row(
+            ctx,
+            "SELECT * FROM workflow.versions WHERE workflow_id = :wid AND version_num = :vnum",
+            wid=workflow_id,
+            vnum=int(version_num),
+        )
+        return _to_version(row) if row else None
+
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
         rows = self._db.rows(
             ctx, "SELECT * FROM workflow.versions WHERE workflow_id = :wid ORDER BY version_num DESC",
             wid=workflow_id,
         )
         return [_to_version(r) for r in rows]
+
+    def create_api_key(self, ctx: TenantContext, key: WorkflowApiKeyRecord) -> WorkflowApiKeyRecord:
+        row = self._db.required_row(
+            ctx,
+            """
+            INSERT INTO workflow.api_keys (
+                api_key_id, tenant_id, workflow_id, pinned_version_id, name,
+                key_prefix, key_hash, scopes, created_by, expires_at
+            )
+            VALUES (
+                :kid, :tid, :wid, :pvid, :name,
+                :prefix, :khash, CAST(:scopes AS jsonb), :by, :exp
+            )
+            RETURNING *
+            """,
+            kid=key.api_key_id,
+            tid=ctx.tenant_id,
+            wid=key.workflow_id,
+            pvid=key.pinned_version_id,
+            name=key.name,
+            prefix=key.key_prefix,
+            khash=key.key_hash,
+            scopes=json.dumps(list(key.scopes), ensure_ascii=False),
+            by=ctx.principal_id,
+            exp=key.expires_at,
+        )
+        return _to_api_key(row)
+
+    def list_api_keys(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowApiKeyRecord]:
+        rows = self._db.rows(
+            ctx,
+            "SELECT * FROM workflow.api_keys WHERE workflow_id = :wid ORDER BY created_at DESC",
+            wid=workflow_id,
+        )
+        return [_to_api_key(r) for r in rows]
+
+    def revoke_api_key(self, ctx: TenantContext, workflow_id: str, api_key_id: str) -> WorkflowApiKeyRecord:
+        row = self._db.row(
+            ctx,
+            """
+            UPDATE workflow.api_keys
+            SET revoked_at = COALESCE(revoked_at, now())
+            WHERE workflow_id = :wid AND api_key_id = :kid
+            RETURNING *
+            """,
+            wid=workflow_id,
+            kid=api_key_id,
+        )
+        if row is None:
+            raise ResourceNotFoundError(f"Workflow API key '{api_key_id}' not found")
+        return _to_api_key(row)
+
+    def lookup_api_key_by_hash(self, key_hash: str) -> WorkflowApiKeyRecord | None:
+        with self._db.unscoped_transaction() as conn:
+            conn.execute(text("SELECT set_config('app.api_key_lookup', 'on', true)"))
+            row = conn.execute(
+                text("SELECT * FROM workflow.api_keys WHERE key_hash = :khash LIMIT 1"),
+                {"khash": key_hash},
+            ).mappings().first()
+        return _to_api_key(row) if row else None
+
+    def touch_api_key_used(self, api_key_id: str, used_at: datetime) -> None:
+        with self._db.unscoped_transaction() as conn:
+            conn.execute(text("SELECT set_config('app.api_key_lookup', 'on', true)"))
+            conn.execute(
+                text("UPDATE workflow.api_keys SET last_used_at = :used WHERE api_key_id = :kid"),
+                {"used": used_at, "kid": api_key_id},
+            )
 
     def create_run(
         self, ctx: TenantContext, run: WorkflowRunRecord, *, occurrence: ScheduleOccurrence | None = None

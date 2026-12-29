@@ -19,6 +19,7 @@ export function SelectMenu({
   onChange,
   disabled = false,
   ariaLabel,
+  testId,
   placeholder = "请选择",
   variant = "default",
   className,
@@ -28,6 +29,7 @@ export function SelectMenu({
   onChange: (value: string) => void;
   disabled?: boolean;
   ariaLabel: string;
+  testId?: string;
   placeholder?: string;
   variant?: "default" | "pill";
   className?: string;
@@ -99,6 +101,7 @@ export function SelectMenu({
         ref={triggerRef}
         type="button"
         role="combobox"
+        data-testid={testId}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -132,6 +135,7 @@ export function SelectMenu({
             ref={listRef}
             id={listId}
             role="listbox"
+            data-base-ui-portal=""
             aria-label={ariaLabel}
             style={{
               position: "fixed",
@@ -139,7 +143,7 @@ export function SelectMenu({
               top: coords.top,
               minWidth: coords.minWidth,
               transform: coords.above ? "translateY(-100%)" : undefined,
-              zIndex: 90,
+              zIndex: 150,
             }}
             className="max-h-72 max-w-[min(20rem,calc(100vw-1.5rem))] overflow-y-auto rounded-2xl border border-black/[0.08] bg-white p-1.5 shadow-xl dark:border-white/[0.1] dark:bg-neutral-900"
           >

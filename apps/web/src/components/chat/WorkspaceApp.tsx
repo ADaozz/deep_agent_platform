@@ -7,6 +7,7 @@ import {
   Brain,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FileText,
   Folder,
   FolderOpen,
@@ -15,11 +16,15 @@ import {
   MessageSquare,
   MessageSquarePlus,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   Play,
+  Plug,
   Plus,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Users,
@@ -60,12 +65,26 @@ import {
 import { type CitationRef, openExternalWebCitation } from "@/components/citation/types";
 import { ChatSelectionToolbar, QuoteCommentModal, type SelectionQuoteContext } from "@/components/chat/ChatSelectionActions";
 import { CommandPalette } from "@/components/chat/CommandPalette";
-import { ManagedComposerVeil, ManagedTakeoverOverlay } from "@/components/chat/ManagedTakeoverOverlay";
+import { ManagedComposerVeil } from "@/components/chat/ManagedTakeoverOverlay";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
 import { InlineFailureStatus, sanitizeFailureDetail } from "@/components/chat/InlineFailureStatus";
 import { RunTrace } from "@/components/chat/RunTrace";
 import { SidebarConversationItem } from "@/components/chat/SidebarConversationItem";
 import { SidebarUserMenu } from "@/components/chat/SidebarUserMenu";
+import { SplitChatPane } from "@/components/chat/SplitChatPane";
+import {
+  WorkspacePaneHeader,
+  WorkspaceSplitPickerButton,
+} from "@/components/chat/WorkspacePaneChrome";
+import {
+  PRIMARY_PANE_ID,
+  computeMaxVisiblePanes,
+  openSplitPane,
+  paneTargetIdentity,
+  selectVisiblePanes,
+  type WorkspacePane,
+  type WorkspacePaneTarget,
+} from "@/components/chat/multiPane";
 import { messageAttachments, MessageMedia } from "@/components/chat/MediaAttachment";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import { InteractionHost, InteractionReceipt } from "@/components/interaction/InteractionHost";
@@ -164,6 +183,7 @@ const CitationPreviewDrawer = dynamic(() => import("@/components/citation/Citati
 const GroupDrawer = dynamic(() => import("@/features/groups/GroupDrawer").then(m => m.GroupDrawer));
 const LibraryHomeView = dynamic(() => import("@/features/knowledge/LibraryHomeView").then(m => m.LibraryHomeView));
 const ProjectDrawer = dynamic(() => import("@/features/projects/ProjectDrawer").then(m => m.ProjectDrawer));
+const ProjectsHomeView = dynamic(() => import("@/features/projects/ProjectsHomeView").then(m => m.ProjectsHomeView));
 const GroupsHomeView = dynamic(() => import("@/features/groups/GroupsHomeView").then(m => m.GroupsHomeView));
 const WorkflowsHomeView = dynamic(() => import("@/features/workflows/WorkflowsHomeView").then(m => m.WorkflowsHomeView));
 
@@ -267,8 +287,49 @@ export function WorkspaceApp() {
   const [deleting, setDeleting] = useState(false);
   const [deleteFailed, setDeleteFailed] = useState(false);
   const [navOpen, setNavOpen] = useDialogState();
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("dap_sidebar_collapsed_v1") === "1") {
+        setSidebarCollapsed(true);
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, []);
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("dap_sidebar_collapsed_v1", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  }, []);
   const [workflowFocus, setWorkflowFocus] = useState(false);
   const [compact, setCompact] = useState(false);
+  const workspaceCardRef = useRef<HTMLDivElement>(null);
+  const [workspaceCardWidth, setWorkspaceCardWidth] = useState(0);
+  const [extraPanes, setExtraPanes] = useState<WorkspacePane[]>([]);
+  const [focusedPaneId, setFocusedPaneId] = useState<string>(PRIMARY_PANE_ID);
+  const [flashingPane, setFlashingPane] = useState<{ paneId: string; seq: number } | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const triggerPaneFlash = useCallback((paneId: string) => {
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    setFlashingPane((prev) => ({ paneId, seq: (prev?.seq ?? 0) + 1 }));
+    flashTimerRef.current = setTimeout(() => {
+      setFlashingPane(null);
+      flashTimerRef.current = null;
+    }, 860);
+  }, []);
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    },
+    [],
+  );
   useEffect(() => {
     const media = matchMedia("(max-width: 63.999rem)");
     const update = () => {
@@ -309,6 +370,15 @@ export function WorkspaceApp() {
     setInspectedArtifact,
     setInspectedCitation,
   } = useWorkspaceStore();
+  useEffect(() => {
+    const el = workspaceCardRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const update = () => setWorkspaceCardWidth(Math.round(el.getBoundingClientRect().width));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [session?.tenantId, session?.principalId]);
   const [knowledge, setKnowledge] = useState<(KnowledgeSpace & { scope: string }) | null>(null);
   const draftScope = JSON.stringify([session?.tenantId, session?.principalId, activeBranchId]);
   const selectedSpace = knowledge?.scope === draftScope ? knowledge : null;
@@ -429,6 +499,9 @@ export function WorkspaceApp() {
         ...prev,
         pinnedConversationIds: prev.pinnedConversationIds.filter((id) => id !== conversationId),
       }));
+      setExtraPanes((prev) =>
+        prev.filter((p) => !(p.target.kind === "chat" && p.target.conversationId === conversationId)),
+      );
       invalidateConversations();
       if (route.kind === "chat" && route.conversationId === conversationId) {
         navigateTo({ kind: "chat-new" }, true);
@@ -460,6 +533,9 @@ export function WorkspaceApp() {
         ...prev,
         pinnedConversationIds: prev.pinnedConversationIds.filter((id) => id !== conversationId),
       }));
+      setExtraPanes((prev) =>
+        prev.filter((p) => !(p.target.kind === "chat" && p.target.conversationId === conversationId)),
+      );
       invalidateConversations();
       if (route.kind === "chat" && route.conversationId === conversationId) {
         navigateTo({ kind: "chat-new" }, true);
@@ -481,7 +557,8 @@ export function WorkspaceApp() {
     setActiveProjectId(null);
     setWorkflowComposeMode(false);
     setWorkflowDrawer(null);
-    setGroupDrawerOpen(false);
+    setGroupDrawerGroupId(null);
+    setFocusedPaneId(PRIMARY_PANE_ID);
     navigateTo({ kind: "chat-new" });
   }, [navigateTo]);
 
@@ -513,31 +590,12 @@ export function WorkspaceApp() {
   const [workflowComposeMode, setWorkflowComposeMode] = useState(false);
   const [failedUserSend, setFailedUserSend] = useState<FailedUserSend | null>(null);
 
-  const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
+  const [groupDrawerGroupId, setGroupDrawerGroupId] = useState<string | null>(null);
   const [pendingGroupAttachment, setPendingGroupAttachment] = useState<{
     groupId: string;
     file: LibraryFile;
   } | null>(null);
   const [navMoreOpen, setNavMoreOpen] = useState(false);
-  const navMoreRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!navMoreOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (navMoreRef.current && !navMoreRef.current.contains(event.target as Node)) {
-        setNavMoreOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setNavMoreOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [navMoreOpen]);
 
   // Unified persisted L3 Needs-Attention queue (cross-conversation, branch & connector auth).
   const { data: attentionItems = [], refetch: refetchAttention } = useQuery({
@@ -645,7 +703,7 @@ export function WorkspaceApp() {
       setInspectedArtifact(null);
       setInspectedCitation(null);
       setWorkflowDrawer(null);
-      setGroupDrawerOpen(false);
+      setGroupDrawerGroupId(null);
       setProjectDrawerId(projectId);
     },
     [setInspectedArtifact, setInspectedCitation],
@@ -656,19 +714,22 @@ export function WorkspaceApp() {
       setInspectedArtifact(null);
       setInspectedCitation(null);
       setProjectDrawerId(null);
-      setGroupDrawerOpen(false);
+      setGroupDrawerGroupId(null);
       setWorkflowDrawer({ workflowId, runId: runId ?? null });
     },
     [setInspectedArtifact, setInspectedCitation],
   );
 
-  const openGroupDrawer = useCallback(() => {
-    setInspectedArtifact(null);
-    setInspectedCitation(null);
-    setProjectDrawerId(null);
-    setWorkflowDrawer(null);
-    setGroupDrawerOpen(true);
-  }, [setInspectedArtifact, setInspectedCitation]);
+  const openGroupDrawer = useCallback(
+    (targetGroupId: string) => {
+      setInspectedArtifact(null);
+      setInspectedCitation(null);
+      setProjectDrawerId(null);
+      setWorkflowDrawer(null);
+      setGroupDrawerGroupId(targetGroupId);
+    },
+    [setInspectedArtifact, setInspectedCitation],
+  );
 
   const handleCreateGroup = useCallback(
     async (context?: { scope?: "personal" | "project" | "organization"; projectId?: string | null }) => {
@@ -699,9 +760,9 @@ export function WorkspaceApp() {
       ]);
       navigateTo({ kind: "group", groupId: created.group_id });
       if (!result.teamId) {
-        openGroupDrawer();
+        openGroupDrawer(created.group_id);
       } else {
-        setGroupDrawerOpen(false);
+        setGroupDrawerGroupId(null);
       }
       return created;
     },
@@ -714,10 +775,15 @@ export function WorkspaceApp() {
     const name = await modal.open(CreateProjectModal, {});
     if (!name) return;
     const created = await createProject(session, name);
-    await refetchProjects();
+    await Promise.all([
+      refetchProjects(),
+      queryClient.invalidateQueries({ queryKey: ["projects-list-all"] }),
+    ]);
     setActiveProjectId(created.project_id);
-    navigateTo({ kind: "chat-new" });
-  }, [modal, navigateTo, refetchProjects, session]);
+    if (route.kind !== "projects") {
+      navigateTo({ kind: "chat-new" });
+    }
+  }, [modal, navigateTo, queryClient, refetchProjects, route.kind, session]);
 
   const resetTransientTenantState = useCallback(() => {
     for (const { ctrl } of streams.current.values()) {
@@ -728,7 +794,9 @@ export function WorkspaceApp() {
     setInspectedCitation(null);
     setProjectDrawerId(null);
     setWorkflowDrawer(null);
-    setGroupDrawerOpen(false);
+    setGroupDrawerGroupId(null);
+    setExtraPanes([]);
+    setFocusedPaneId(PRIMARY_PANE_ID);
     setPendingGroupAttachment(null);
     setPendingWorkflowPrompt(null);
     setFailedUserSend(null);
@@ -836,7 +904,7 @@ export function WorkspaceApp() {
     (citation: CitationRef, siblings: CitationRef[]) => {
       if (openExternalWebCitation(citation)) return;
       const previewSiblings = siblings.filter((s) => s.kind !== "web");
-      setGroupDrawerOpen(false);
+      setGroupDrawerGroupId(null);
       setWorkflowDrawer(null);
       setProjectDrawerId(null);
       setInspectedArtifact(null);
@@ -897,11 +965,19 @@ export function WorkspaceApp() {
     chatDraftsRef.current.set(prevScope, promptInput);
 
     // Close right-hand page-specific drawers when navigating away from their context
-    if (route.kind !== "group") setGroupDrawerOpen(false);
-    if (route.kind !== "chat" && route.kind !== "chat-new") setWorkflowDrawer(null);
+    if (route.kind !== "group" && !extraPanes.some((p) => p.target.kind === "group" && p.target.groupId === groupDrawerGroupId)) {
+      setGroupDrawerGroupId(null);
+    }
+    if (route.kind !== "chat" && route.kind !== "chat-new" && !extraPanes.some((p) => p.target.kind !== "group")) {
+      setWorkflowDrawer(null);
+    }
 
     if (route.kind === "library") {
       setActiveView("library");
+      return;
+    }
+    if (route.kind === "projects") {
+      setActiveView("projects");
       return;
     }
     if (route.kind === "groups") {
@@ -952,9 +1028,16 @@ export function WorkspaceApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route]);
 
-  // If user directly visits /chat/:conversationId without ?branch=..., resolve default_branch_id cleanly.
+  // If user directly visits /chat/:conversationId without ?branch=..., resolve default_branch_id cleanly;
+  // also ensure /chat/:conversationId?branch=... stays synced after session hydration (e.g. full page reload).
   useEffect(() => {
-    if (!session || route.kind !== "chat" || route.branchId) return;
+    if (!session || route.kind !== "chat") return;
+    if (route.branchId) {
+      if (activeConversationId !== route.conversationId || activeBranchId !== route.branchId) {
+        setActiveConversation(route.conversationId, route.branchId, true);
+      }
+      return;
+    }
     let cancelled = false;
     fetchBranches(session, route.conversationId)
       .then((list) => {
@@ -968,7 +1051,7 @@ export function WorkspaceApp() {
     return () => {
       cancelled = true;
     };
-  }, [route, session, setActiveConversation]);
+  }, [activeBranchId, activeConversationId, route, session, setActiveConversation]);
   const {
     activeRunId,
     activeRunStatus,
@@ -1031,20 +1114,11 @@ export function WorkspaceApp() {
     setControlError(null);
   }, [activeConversationId, activeRunId]);
 
-  const handleOpenManagedSession = useCallback(
-    (conversationId: string, branchId?: string) => {
-      setGroupDrawerOpen(false);
-      setWorkflowDrawer(null);
-      setProjectDrawerId(null);
-      setNoticeError(null);
-      navigateTo({
-        kind: "chat",
-        conversationId,
-        branchId: branchId ?? null,
-      });
-    },
-    [navigateTo],
-  );
+  useEffect(() => {
+    const pid = activeConversationDetail?.project_id ?? null;
+    if (!pid) return;
+    setExpandedProjectIds((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
+  }, [activeConversationDetail?.project_id]);
 
   const handleTakeoverManagedSession = useCallback(async () => {
     if (!session || !activeConversationId || !activeConversationDetail || controlBusy) return;
@@ -1234,11 +1308,25 @@ export function WorkspaceApp() {
           commandReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         }
         setCommandOpen(!commandOpen);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const isEditable =
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.tagName === "SELECT" ||
+            activeEl.isContentEditable);
+        if (!isEditable && !compact) {
+          event.preventDefault();
+          toggleSidebarCollapsed();
+        }
       }
     };
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [commandOpen, setCommandOpen]);
+  }, [commandOpen, compact, setCommandOpen, toggleSidebarCollapsed]);
 
   const { data: models = [] } = useQuery({
     queryKey: ["models", session?.tenantId, session?.principalId],
@@ -2059,8 +2147,203 @@ export function WorkspaceApp() {
     }
   };
 
+  const isMultiPaneRoute = route.kind === "chat" || route.kind === "chat-new" || route.kind === "group";
+  const primaryPaneTarget = useMemo<WorkspacePaneTarget>(() => {
+    if (route.kind === "group") return { kind: "group", groupId: route.groupId };
+    if (route.kind === "chat") {
+      return { kind: "chat", conversationId: route.conversationId, branchId: route.branchId };
+    }
+    return { kind: "chat-new" };
+  }, [route]);
+
+  const hasRightPreviewDrawer = Boolean(
+    inspectedArtifact || inspectedCitation || drawerProject || workflowDrawer || groupDrawerGroupId,
+  );
+  const maxVisiblePanes = computeMaxVisiblePanes(workspaceCardWidth, hasRightPreviewDrawer, compact);
+
+  const allPanes = useMemo<WorkspacePane[]>(() => {
+    if (!isMultiPaneRoute) return [];
+    return [{ paneId: PRIMARY_PANE_ID, target: primaryPaneTarget, isPrimary: true }, ...extraPanes];
+  }, [isMultiPaneRoute, primaryPaneTarget, extraPanes]);
+
+  const { visible: visiblePanes, hidden: hiddenPanes } = useMemo(
+    () => selectVisiblePanes(allPanes, focusedPaneId, maxVisiblePanes),
+    [allPanes, focusedPaneId, maxVisiblePanes],
+  );
+  const isSplitMode = isMultiPaneRoute && visiblePanes.length > 1;
+  const openPaneTargets = useMemo(() => allPanes.map((p) => p.target), [allPanes]);
+
+  const splitPickerConversations = useMemo(() => {
+    const groupConvIds = new Set(groups.map((g) => g.conversation_id));
+    const wfConvIds = new Set(
+      workflows.map((w) => w.source_conversation_id).filter((id): id is string => Boolean(id)),
+    );
+    return conversations.filter(
+      (c) =>
+        !groupConvIds.has(c.conversation_id) &&
+        !wfConvIds.has(c.conversation_id) &&
+        !(c.title || "").startsWith("群组 · ") &&
+        !(c.title || "").startsWith("工作流 · ") &&
+        c.has_messages !== false,
+    );
+  }, [conversations, groups, workflows]);
+
+  const navigatePaneTarget = useCallback(
+    (target: WorkspacePaneTarget) => {
+      if (target.kind === "group") {
+        navigateTo({ kind: "group", groupId: target.groupId });
+      } else if (target.kind === "chat") {
+        navigateTo({ kind: "chat", conversationId: target.conversationId, branchId: target.branchId });
+      } else {
+        navigateTo({ kind: "chat-new" });
+      }
+    },
+    [navigateTo],
+  );
+
+  const handleOpenInSplitPane = useCallback(
+    (target: WorkspacePaneTarget) => {
+      setNavOpen(false);
+      if (!isMultiPaneRoute || compact || maxVisiblePanes < 2) {
+        const targetIdentity = paneTargetIdentity(target);
+        if (targetIdentity && paneTargetIdentity(primaryPaneTarget) === targetIdentity) {
+          setFocusedPaneId(PRIMARY_PANE_ID);
+          triggerPaneFlash(PRIMARY_PANE_ID);
+          return;
+        }
+        setFocusedPaneId(PRIMARY_PANE_ID);
+        navigatePaneTarget(target);
+        return;
+      }
+      const result = openSplitPane(extraPanes, primaryPaneTarget, target, maxVisiblePanes, focusedPaneId);
+      setExtraPanes(result.extraPanes);
+      setFocusedPaneId(result.focusedPaneId);
+      if (result.reused) {
+        triggerPaneFlash(result.focusedPaneId);
+      }
+    },
+    [
+      compact,
+      extraPanes,
+      focusedPaneId,
+      isMultiPaneRoute,
+      maxVisiblePanes,
+      navigatePaneTarget,
+      primaryPaneTarget,
+      triggerPaneFlash,
+    ],
+  );
+
+  const handleLocateOrOpenPaneTarget = useCallback(
+    (target: WorkspacePaneTarget, preferSplit = false) => {
+      const targetId = paneTargetIdentity(target);
+      if (targetId && isMultiPaneRoute) {
+        const existing = allPanes.find((p) => paneTargetIdentity(p.target) === targetId);
+        if (existing) {
+          setNavOpen(false);
+          setFocusedPaneId(existing.paneId);
+          triggerPaneFlash(existing.paneId);
+          return;
+        }
+      }
+      if (preferSplit && isMultiPaneRoute && !compact && maxVisiblePanes >= 2) {
+        handleOpenInSplitPane(target);
+        return;
+      }
+      setNavOpen(false);
+      navigatePaneTarget(target);
+    },
+    [allPanes, compact, handleOpenInSplitPane, isMultiPaneRoute, maxVisiblePanes, navigatePaneTarget, triggerPaneFlash],
+  );
+
+  const handleOpenManagedSession = useCallback(
+    (conversationId: string, branchId?: string) => {
+      setGroupDrawerGroupId(null);
+      setWorkflowDrawer(null);
+      setProjectDrawerId(null);
+      setNoticeError(null);
+      const target: WorkspacePaneTarget = {
+        kind: "chat",
+        conversationId,
+        branchId: branchId ?? null,
+      };
+      const targetId = paneTargetIdentity(target);
+      if (targetId && isMultiPaneRoute) {
+        const existing = allPanes.find((p) => paneTargetIdentity(p.target) === targetId);
+        if (existing) {
+          setFocusedPaneId(existing.paneId);
+          triggerPaneFlash(existing.paneId);
+          return;
+        }
+      }
+      if (isSplitMode) {
+        handleOpenInSplitPane(target);
+        return;
+      }
+      navigateTo({
+        kind: "chat",
+        conversationId,
+        branchId: branchId ?? null,
+      });
+    },
+    [allPanes, handleOpenInSplitPane, isMultiPaneRoute, isSplitMode, navigateTo, triggerPaneFlash],
+  );
+
+  const handleClosePane = useCallback(
+    (paneId: string) => {
+      if (paneId === PRIMARY_PANE_ID) {
+        if (extraPanes.length === 0) return;
+        const [promoted, ...rest] = extraPanes;
+        setExtraPanes(rest);
+        setFocusedPaneId(PRIMARY_PANE_ID);
+        navigatePaneTarget(promoted.target);
+        return;
+      }
+      setExtraPanes((prev) => prev.filter((p) => p.paneId !== paneId));
+      setFocusedPaneId((cur) => (cur === paneId ? PRIMARY_PANE_ID : cur));
+    },
+    [extraPanes, navigatePaneTarget],
+  );
+
+  const handleSoloPane = useCallback(
+    (pane: WorkspacePane) => {
+      setExtraPanes([]);
+      setFocusedPaneId(PRIMARY_PANE_ID);
+      if (!pane.isPrimary) {
+        navigatePaneTarget(pane.target);
+      }
+    },
+    [navigatePaneTarget],
+  );
+
+  const handleUpdateExtraPaneTarget = useCallback((paneId: string, nextTarget: WorkspacePaneTarget) => {
+    setExtraPanes((prev) => prev.map((p) => (p.paneId === paneId ? { ...p, target: nextTarget } : p)));
+  }, []);
+
+  const resolvePaneTitle = useCallback(
+    (target: WorkspacePaneTarget) => {
+      if (target.kind === "group") {
+        return groups.find((g) => g.group_id === target.groupId)?.name || "群聊";
+      }
+      if (target.kind === "chat") {
+        const listed = conversations.find((c) => c.conversation_id === target.conversationId);
+        if (listed?.title) return listed.title;
+        if (activeConversationDetail?.conversation_id === target.conversationId && activeConversationDetail.title) {
+          return activeConversationDetail.title;
+        }
+        return "对话";
+      }
+      return "新建对话";
+    },
+    [activeConversationDetail?.conversation_id, activeConversationDetail?.title, conversations, groups],
+  );
+
   const sidebar = (
-      <aside className="flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden bg-background text-foreground lg:w-72 xl:w-80">
+      <aside
+        data-testid="workspace-sidebar"
+        data-sidebar-collapsed="false"
+        className="flex h-full min-h-0 w-full shrink-0 flex-col overflow-hidden bg-background text-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none lg:w-72 xl:w-80"
+      >
         <div className="flex items-center justify-between px-4 py-3.5 max-lg:pr-12">
           <span className="text-lg font-bold tracking-tight text-foreground">Deep Agent</span>
           <div className="flex items-center gap-1">
@@ -2114,6 +2397,27 @@ export function WorkspaceApp() {
                 <path d="M12 19.6l8.85 -8.85" />
               </svg>
             </button>
+            {!compact && (
+              <Tooltip>
+                <TooltipTrigger
+                  type="button"
+                  data-testid="sidebar-collapse-btn"
+                  aria-label="收起侧边栏"
+                  aria-keyshortcuts="Control+B Meta+B"
+                  onClick={toggleSidebarCollapsed}
+                  className="flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <PanelLeftClose className="size-4" />
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  收起菜单栏
+                  <KbdGroup>
+                    <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
+                    <Kbd>B</Kbd>
+                  </KbdGroup>
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
         </div>
 
@@ -2176,90 +2480,68 @@ export function WorkspaceApp() {
           >
             <Workflow className="size-4" /> 工作流
           </button>
-          <div ref={navMoreRef} className="relative">
+          <div>
             <button
               type="button"
-              aria-haspopup="menu"
+              data-testid="nav-more"
               aria-expanded={navMoreOpen}
               onClick={() => setNavMoreOpen((prev) => !prev)}
-              className={`flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
                 navMoreOpen
-                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  ? "bg-neutral-200/65 text-neutral-950 dark:bg-neutral-800/80 dark:text-white"
                   : "text-neutral-700 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
               }`}
             >
-              <MoreHorizontal className="size-4" /> 更多
+              <span className="flex items-center gap-2">
+                <MoreHorizontal className="size-4" />
+                <span>更多</span>
+              </span>
+              {navMoreOpen ? (
+                <ChevronDown className="size-3.5 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="size-3.5 text-muted-foreground" />
+              )}
             </button>
             {navMoreOpen && (
               <div
-                role="menu"
+                data-testid="nav-more-inline-list"
                 aria-label="更多导航"
-                className="absolute left-0 right-0 top-full z-40 mt-1 rounded-xl border border-border bg-popover p-1 text-xs text-popover-foreground shadow-lg"
+                className="mt-1 ml-4 space-y-0.5 border-l border-border/60 pl-2.5"
               >
                 <button
                   type="button"
-                  role="menuitem"
+                  data-testid="nav-more-skills"
                   onClick={() => {
-                    setNavMoreOpen(false);
                     setNavOpen(false);
-                    void handleCreateProject();
+                    openSettings({ initialTab: "extensions", initialExtensionsTab: "skills" });
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-neutral-600 transition-colors hover:bg-neutral-200/50 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800/70 dark:hover:text-white"
                 >
-                  <Folder className="size-3.5 text-muted-foreground" />
-                  <span>新建项目</span>
+                  <Sparkles className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>技能</span>
                 </button>
                 <button
                   type="button"
-                  role="menuitem"
+                  data-testid="nav-more-connectors"
                   onClick={() => {
-                    setNavMoreOpen(false);
                     setNavOpen(false);
-                    void handleCreateGroup();
+                    openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" });
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-neutral-600 transition-colors hover:bg-neutral-200/50 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800/70 dark:hover:text-white"
                 >
-                  <Users className="size-3.5 text-muted-foreground" />
-                  <span>新建协作群组</span>
+                  <Plug className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>连接器</span>
                 </button>
                 <button
                   type="button"
-                  role="menuitem"
+                  data-testid="nav-more-memory"
                   onClick={() => {
-                    setNavMoreOpen(false);
-                    setNavOpen(false);
-                    navigateTo({ kind: "workflows" });
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
-                >
-                  <Workflow className="size-3.5 text-muted-foreground" />
-                  <span>管理工作流</span>
-                </button>
-                <div className="my-1 border-t border-border/70" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setNavMoreOpen(false);
-                    setNavOpen(false);
-                    openSettings({ initialTab: "extensions" });
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
-                >
-                  <SlidersHorizontal className="size-3.5 text-muted-foreground" />
-                  <span>技能与连接器</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setNavMoreOpen(false);
                     setNavOpen(false);
                     openSettings({ initialTab: "memory" });
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-neutral-600 transition-colors hover:bg-neutral-200/50 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-800/70 dark:hover:text-white"
                 >
-                  <Brain className="size-3.5 text-muted-foreground" />
+                  <Brain className="size-3.5 shrink-0 text-muted-foreground" />
                   <span>记忆管理</span>
                 </button>
               </div>
@@ -2268,35 +2550,64 @@ export function WorkspaceApp() {
         </nav>
 
         <div className="mt-2 flex-1 overflow-y-auto px-2.5 pb-3">
-          {projects.length > 0 && (
-            <div className="mt-4" data-testid="sidebar-projects-section">
-              <div className="flex items-center justify-between px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
-                <span>项目</span>
-                <button
-                  type="button"
-                  aria-label="新建项目"
-                  onClick={() => void handleCreateProject()}
-                  className="cursor-pointer rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  +
-                </button>
-              </div>
-              <div className="space-y-0.5">
+          <div className="mt-4" data-testid="sidebar-projects-section">
+            <div className="flex items-center justify-between px-3 pb-1.5 pt-1 text-xs font-semibold tracking-wide text-foreground/80">
+              <span>项目</span>
+              <button
+                type="button"
+                aria-label="新建项目"
+                onClick={() => void handleCreateProject()}
+                className="cursor-pointer rounded px-1.5 py-0.5 text-xs font-semibold text-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
+              >
+                +
+              </button>
+            </div>
+            {projects.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => void handleCreateProject()}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs text-muted-foreground/75 transition-colors hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+              >
+                <Plus className="size-3.5 shrink-0" />
+                <span>新建第一个项目</span>
+              </button>
+            ) : (
+            <div className="space-y-0.5">
                 {projects.map((proj) => {
                   const isExpanded = Boolean(expandedProjectIds[proj.project_id]);
-                  const projConvs = conversations.filter(
+                  const projUserConvs = conversations.filter(
                     (c) =>
                       c.project_id === proj.project_id &&
+                      c.manager_kind !== "group_agent" &&
                       c.has_messages !== false &&
                       !(c.title || "").startsWith("群组 · ") &&
                       !(c.title || "").startsWith("工作流 · "),
                   );
+                  const projManagedConvs = conversations.filter(
+                    (c) => c.project_id === proj.project_id && c.manager_kind === "group_agent",
+                  );
                   const projGroups = groups.filter(
                     (g) => !g.archived && (g.project_id === proj.project_id || (g.linked_project_ids ?? []).includes(proj.project_id)),
+                  );
+                  const projGroupIds = new Set(projGroups.map((g) => g.group_id));
+                  const orphanManagedConvs = projManagedConvs.filter(
+                    (c) => !c.manager_group_id || !projGroupIds.has(c.manager_group_id),
                   );
                   const projWorkflows = workflows.filter(
                     (w) => !w.archived && (w.project_id === proj.project_id || (w.linked_project_ids ?? []).includes(proj.project_id)),
                   );
+                  const renderManagedStatusDot = (status?: ConversationItem["session_status"]) => {
+                    if (status === "running") {
+                      return <span aria-label="执行中" className="size-1.5 shrink-0 rounded-full bg-emerald-500" />;
+                    }
+                    if (status === "waiting" || status === "paused") {
+                      return <span aria-label="待处理" className="size-1.5 shrink-0 rounded-full bg-amber-500" />;
+                    }
+                    if (status === "failed") {
+                      return <span aria-label="执行失败" className="size-1.5 shrink-0 rounded-full bg-rose-500" />;
+                    }
+                    return null;
+                  };
                   return (
                     <div key={proj.project_id}>
                       <div className="group flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-neutral-600 transition-colors hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60">
@@ -2309,13 +2620,8 @@ export function WorkspaceApp() {
                               [proj.project_id]: !prev[proj.project_id],
                             }))
                           }
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                         >
-                          {isExpanded ? (
-                            <ChevronDown className="size-3.5 shrink-0 opacity-60" />
-                          ) : (
-                            <ChevronRight className="size-3.5 shrink-0 opacity-60" />
-                          )}
                           {isExpanded ? (
                             <FolderOpen className="size-3.5 shrink-0" />
                           ) : (
@@ -2334,7 +2640,7 @@ export function WorkspaceApp() {
                       </div>
                       {isExpanded && (
                         <div className="ml-4 mt-0.5 space-y-0.5 border-l border-border/50 pl-2.5">
-                          {projConvs.map((conv) => (
+                          {projUserConvs.map((conv) => (
                             <button
                               key={conv.conversation_id}
                               type="button"
@@ -2357,24 +2663,89 @@ export function WorkspaceApp() {
                               <span className="truncate">{conv.title}</span>
                             </button>
                           ))}
-                          {projGroups.map((grp) => (
+                          {orphanManagedConvs.map((conv) => (
                             <button
-                              key={grp.group_id}
+                              key={conv.conversation_id}
                               type="button"
+                              data-testid={`project-managed-conv-${conv.conversation_id}`}
+                              title={`${conv.agent_name || "Bot"} · ${conv.title}`}
                               onClick={() => {
                                 setNavOpen(false);
-                                navigateTo({ kind: "group", groupId: grp.group_id });
+                                setActiveProjectId(proj.project_id);
+                                navigateTo({
+                                  kind: "chat",
+                                  conversationId: conv.conversation_id,
+                                  branchId: conv.default_branch_id,
+                                });
                               }}
                               className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
-                                route.kind === "group" && route.groupId === grp.group_id
+                                route.kind === "chat" && route.conversationId === conv.conversation_id
                                   ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
                                   : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
                               }`}
                             >
-                              <Users className="size-3 shrink-0 opacity-65" />
-                              <span className="truncate">{grp.name}</span>
+                              <Bot className="size-3 shrink-0 opacity-70" />
+                              <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+                              {renderManagedStatusDot(conv.session_status)}
                             </button>
                           ))}
+                          {projGroups.map((grp) => {
+                            const grpManagedConvs = projManagedConvs.filter(
+                              (c) => c.manager_group_id === grp.group_id,
+                            );
+                            return (
+                              <div key={grp.group_id} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setNavOpen(false);
+                                    navigateTo({ kind: "group", groupId: grp.group_id });
+                                  }}
+                                  className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
+                                    route.kind === "group" && route.groupId === grp.group_id
+                                      ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                                      : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                                  }`}
+                                >
+                                  <Users className="size-3 shrink-0 opacity-65" />
+                                  <span className="truncate">{grp.name}</span>
+                                </button>
+                                {grpManagedConvs.length > 0 && (
+                                  <div
+                                    data-testid={`project-group-managed-convs-${grp.group_id}`}
+                                    className="ml-3 space-y-0.5 border-l border-border/45 pl-2"
+                                  >
+                                    {grpManagedConvs.map((conv) => (
+                                      <button
+                                        key={conv.conversation_id}
+                                        type="button"
+                                        data-testid={`project-managed-conv-${conv.conversation_id}`}
+                                        title={`${conv.agent_name || "Bot"} · 来自群聊「${grp.name}」`}
+                                        onClick={() => {
+                                          setNavOpen(false);
+                                          setActiveProjectId(proj.project_id);
+                                          navigateTo({
+                                            kind: "chat",
+                                            conversationId: conv.conversation_id,
+                                            branchId: conv.default_branch_id,
+                                          });
+                                        }}
+                                        className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
+                                          route.kind === "chat" && route.conversationId === conv.conversation_id
+                                            ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                                            : "text-muted-foreground hover:bg-neutral-200/40 hover:text-foreground dark:hover:bg-neutral-800/60"
+                                        }`}
+                                      >
+                                        <Bot className="size-3 shrink-0 opacity-70" />
+                                        <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+                                        {renderManagedStatusDot(conv.session_status)}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                           {projWorkflows.map((wf) => (
                             <button
                               key={wf.workflow_id}
@@ -2411,8 +2782,8 @@ export function WorkspaceApp() {
                   );
                 })}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {(() => {
             const pinnedWfSet = new Set(navPrefs.pinnedWorkflowIds);
@@ -2480,23 +2851,46 @@ export function WorkspaceApp() {
                 </div>
                 <div className="space-y-0.5">
                   {pinnedGroups.slice(0, 6).map((grp) => (
-                    <button
+                    <div
                       key={grp.group_id}
-                      type="button"
-                      onClick={() => {
-                        setNavOpen(false);
-                        navigateTo({ kind: "group", groupId: grp.group_id });
-                      }}
-                      className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors ${
+                      className={`group/grp-row flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-sm transition-colors ${
                         route.kind === "group" && route.groupId === grp.group_id
                           ? "bg-neutral-200/80 font-medium text-neutral-950 dark:bg-neutral-800 dark:text-white"
                           : "text-neutral-600 hover:bg-neutral-200/40 dark:text-muted-foreground dark:hover:bg-neutral-800/60"
                       }`}
                     >
-                      <Users className="size-3.5 shrink-0" />
-                      <span className="min-w-0 flex-1 truncate">{grp.name}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.altKey && !compact && maxVisiblePanes >= 2) {
+                            e.preventDefault();
+                            handleOpenInSplitPane({ kind: "group", groupId: grp.group_id });
+                            return;
+                          }
+                          setNavOpen(false);
+                          handleLocateOrOpenPaneTarget({ kind: "group", groupId: grp.group_id });
+                        }}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                      >
+                        <Users className="size-3.5 shrink-0" />
+                        <span className="min-w-0 flex-1 truncate">{grp.name}</span>
+                      </button>
+                      {!compact && maxVisiblePanes >= 2 && (
+                        <button
+                          type="button"
+                          aria-label={`分屏打开群聊 ${grp.name}`}
+                          title="在分屏中打开"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenInSplitPane({ kind: "group", groupId: grp.group_id });
+                          }}
+                          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-neutral-300/60 hover:text-foreground group-hover/grp-row:opacity-100 focus-visible:opacity-100 dark:hover:bg-neutral-700/70"
+                        >
+                          <Columns2 className="size-3.5" />
+                        </button>
+                      )}
                       <Pin className="size-3 shrink-0 opacity-45" />
-                    </button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -2556,7 +2950,7 @@ export function WorkspaceApp() {
                         onSelect={() => {
                           setNavOpen(false);
                           setNoticeError(null);
-                          navigateTo({
+                          handleLocateOrOpenPaneTarget({
                             kind: "chat",
                             conversationId: conv.conversation_id,
                             branchId: conv.default_branch_id,
@@ -2572,6 +2966,16 @@ export function WorkspaceApp() {
                           setNavOpen(false);
                           navigateTo({ kind: "library", conversationId: cid });
                         }}
+                        onOpenInSplit={
+                          !compact && maxVisiblePanes >= 2
+                            ? () =>
+                                handleOpenInSplitPane({
+                                  kind: "chat",
+                                  conversationId: conv.conversation_id,
+                                  branchId: conv.default_branch_id,
+                                })
+                            : undefined
+                        }
                       />
                     );
                   })}
@@ -2602,6 +3006,161 @@ export function WorkspaceApp() {
           onLogout={handleLogout}
         />
       </aside>
+  );
+
+  const collapsedSidebarRail = (
+    <aside
+      data-testid="sidebar-collapsed-rail"
+      data-sidebar-collapsed="true"
+      aria-label="已收起侧边栏"
+      className="flex h-full min-h-0 w-14 shrink-0 flex-col items-center justify-between overflow-hidden bg-background py-2.5 text-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none"
+    >
+      <div className="flex flex-col items-center gap-1.5">
+        <Tooltip>
+          <TooltipTrigger
+            type="button"
+            data-testid="sidebar-expand-btn"
+            aria-label="展开侧边栏"
+            aria-keyshortcuts="Control+B Meta+B"
+            onClick={toggleSidebarCollapsed}
+            className="flex size-9 cursor-pointer items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <PanelLeftOpen className="size-4" />
+          </TooltipTrigger>
+          <TooltipContent side="right">
+            展开菜单栏
+            <KbdGroup>
+              <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
+              <Kbd>B</Kbd>
+            </KbdGroup>
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            type="button"
+            aria-label="全局搜索"
+            onClick={() => {
+              commandReturnFocus.current =
+                document.activeElement instanceof HTMLElement ? document.activeElement : null;
+              setCommandOpen(true);
+            }}
+            className="flex size-9 cursor-pointer items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Search className="size-4" />
+          </TooltipTrigger>
+          <TooltipContent side="right">全局搜索</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            type="button"
+            aria-label="切换主题"
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            className="flex size-9 cursor-pointer items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-[17px]"
+            >
+              <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+              <path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+              <path d="M12 3l0 18" />
+              <path d="M12 9l4.65 -4.65" />
+              <path d="M12 14.3l7.37 -7.37" />
+              <path d="M12 19.6l8.85 -8.85" />
+            </svg>
+          </TooltipTrigger>
+          <TooltipContent side="right">切换主题</TooltipContent>
+        </Tooltip>
+
+        <div className="my-1 h-px w-6 bg-border/70" />
+
+        <nav className="flex flex-col items-center gap-1" aria-label="快捷导航">
+          <Tooltip>
+            <TooltipTrigger
+              type="button"
+              aria-label="新建对话"
+              onClick={startNewConversation}
+              className={`flex size-9 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+                route.kind === "chat-new"
+                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <MessageSquarePlus className="size-4" />
+            </TooltipTrigger>
+            <TooltipContent side="right">新建对话</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              type="button"
+              aria-label="资料"
+              onClick={() => navigateTo({ kind: "library" })}
+              className={`flex size-9 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+                activePrimaryNav === "library"
+                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <FolderOpen className="size-4" />
+            </TooltipTrigger>
+            <TooltipContent side="right">资料</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              type="button"
+              aria-label="群聊"
+              onClick={() => navigateTo({ kind: "groups" })}
+              className={`flex size-9 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+                activePrimaryNav === "groups"
+                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <Users className="size-4" />
+            </TooltipTrigger>
+            <TooltipContent side="right">群聊</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              type="button"
+              aria-label="工作流"
+              onClick={() => navigateTo({ kind: "workflows" })}
+              className={`flex size-9 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+                activePrimaryNav === "workflows"
+                  ? "bg-neutral-200/80 text-neutral-950 dark:bg-neutral-800 dark:text-white"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <Workflow className="size-4" />
+            </TooltipTrigger>
+            <TooltipContent side="right">工作流</TooltipContent>
+          </Tooltip>
+        </nav>
+      </div>
+
+      <SidebarUserMenu
+        session={session}
+        collapsed
+        isOrgSpace={isOrgSpace}
+        onSwitchSpace={(sp) => handleSwitchSpace(sp)}
+        onCreateSpace={handleCreateSpace}
+        onOpenProfile={() => openProfile("profile")}
+        onOpenScopeManagement={() => openScopeManagement()}
+        onOpenSettings={(tab) => openSettings(tab ? { initialTab: tab } : undefined)}
+        onOpenAbout={() => void modal.open(AboutModal, {})}
+        onLogout={handleLogout}
+      />
+    </aside>
   );
 
   if (!session) {
@@ -2639,7 +3198,7 @@ export function WorkspaceApp() {
         if (e.dataTransfer.files?.length) handleFilesSelected(e.dataTransfer.files);
       }}
     >
-      {!compact && !(route.kind === "workflow" && workflowFocus) && sidebar}
+      {!compact && !(route.kind === "workflow" && workflowFocus) && (sidebarCollapsed ? collapsedSidebarRail : sidebar)}
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {compact && (
           <header className="flex shrink-0 items-center justify-between px-2 py-1">
@@ -2687,14 +3246,39 @@ export function WorkspaceApp() {
             </div>
           </header>
         )}
-        <div className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-[#ebebeb] p-2 dark:bg-muted/60 lg:rounded-[36px] lg:p-4">
+        <div
+          ref={workspaceCardRef}
+          className="squircle-card relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-[#ebebeb] p-2 dark:bg-muted/60 lg:rounded-[36px] lg:p-4"
+        >
         {isDragging && (
           <div className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-neutral-400 bg-white/85 text-sm font-medium text-neutral-700 dark:bg-neutral-950/85 dark:text-neutral-200">
             释放文件以添加为附件
           </div>
         )}
 
-        {route.kind === "groups" && session ? (
+        {route.kind === "projects" && session ? (
+          <ProjectsHomeView
+            session={session}
+            conversations={conversations}
+            groups={groups}
+            workflows={workflows}
+            onCreateProject={() => void handleCreateProject()}
+            onOpenProject={(pid) => {
+              setActiveProjectId(pid);
+              openProjectDrawer(pid);
+            }}
+            onOpenProjectSettings={(pid) => {
+              setProjectDrawerId(null);
+              openScopeManagement({ scopeType: "project", projectId: pid, initialTab: "overview" });
+            }}
+            onNewChatInProject={(pid) => {
+              setProjectDrawerId(null);
+              setActiveProjectId(pid);
+              navigateTo({ kind: "chat-new" });
+            }}
+            onProjectsChanged={() => void refetchProjects()}
+          />
+        ) : route.kind === "groups" && session ? (
           <GroupsHomeView
             session={session}
             projects={projects}
@@ -2702,6 +3286,13 @@ export function WorkspaceApp() {
             pinnedGroupIds={navPrefs.pinnedGroupIds}
             onTogglePin={handleTogglePinGroup}
             onSelectGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
+            onOpenGroupInSplit={
+              !compact && maxVisiblePanes >= 2
+                ? (gid) => {
+                    navigateTo({ kind: "group", groupId: gid });
+                  }
+                : undefined
+            }
             onCreateGroup={(ctx) => void handleCreateGroup(ctx)}
           />
         ) : route.kind === "group-join" && session ? (
@@ -2738,23 +3329,6 @@ export function WorkspaceApp() {
               }
               navigateTo({ kind: "group", groupId: result.group_id }, true);
             }}
-          />
-        ) : route.kind === "group" && session ? (
-          <GroupChatView
-            session={session}
-            groupId={route.groupId}
-            pendingAttachment={
-              pendingGroupAttachment?.groupId === route.groupId ? pendingGroupAttachment.file : null
-            }
-            onConsumePendingAttachment={() => setPendingGroupAttachment(null)}
-            onOpenDrawer={openGroupDrawer}
-            onBackToGroups={() => navigateTo({ kind: "groups" })}
-            onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
-            onInspectRun={(runId) => {
-              void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
-            }}
-            onOpenManagedSession={handleOpenManagedSession}
-            onSelectCitation={handleSelectCitation}
           />
         ) : route.kind === "workflows" && session ? (
           <WorkflowsHomeView
@@ -2815,7 +3389,8 @@ export function WorkspaceApp() {
             onAddToConversation={(f) => void handleAddFileToConversation(f)}
             onAddToGroup={(f) => void handleAddFileToGroup(f)}
           />
-        ) : (
+        ) : (() => {
+          const primaryChatNode = (
           <>
             {isManagedSession && activeConversationDetail && (
               <div
@@ -2884,17 +3459,6 @@ export function WorkspaceApp() {
                           ? "你已接手"
                           : "成员已接管"}
                   </span>
-                  {isManagedIdleLocked && (
-                    <button
-                      type="button"
-                      data-testid="managed-session-takeover-btn"
-                      disabled={controlBusy}
-                      onClick={() => void handleTakeoverManagedSession()}
-                      className="inline-flex cursor-pointer items-center rounded-full bg-neutral-900 px-3 py-1 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900"
-                    >
-                      接手会话
-                    </button>
-                  )}
                   {!isManagedByAgent && (
                     <button
                       type="button"
@@ -2941,15 +3505,12 @@ export function WorkspaceApp() {
                 }).map(b => b.branch_id))}
               />
             )}
-            {/* Conversation Stream with Top Scroll Edge Fade Mask + Codex-style Managed Takeover State */}
+            {/* Conversation Stream with Top Scroll Edge Fade Mask (always crisp, scrollable & selectable even during Bot execution) */}
             <div className="relative min-h-0 flex-1 overflow-hidden">
             <div
               data-testid="chat-scroll-fade-mask"
               data-takeover-active={isTakeoverActive ? "true" : "false"}
-              className={cn(
-                "size-full overflow-hidden transition-[opacity,filter] duration-200 motion-reduce:transition-none",
-                isTakeoverActive && "opacity-60 saturate-[0.65] select-none",
-              )}
+              className="size-full overflow-hidden"
               style={{
                 WebkitMaskImage:
                   "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.14) 20px, rgba(0, 0, 0, 0.68) 48px, #000 72px)",
@@ -3334,15 +3895,6 @@ export function WorkspaceApp() {
               disabled={!session || Boolean(archived)}
             />
             </div>
-
-            <ManagedTakeoverOverlay
-              active={isTakeoverActive}
-              agentName={activeConversationDetail?.agent_name}
-              busy={controlBusy}
-              canTerminate={isRunning && Boolean(activeRunId)}
-              onTakeover={() => void handleTakeoverManagedSession()}
-              onTerminate={() => void handleRunControlCommand("cancel")}
-            />
             </div>
 
             {/* Bottom Composer: ChatGPT-Style Attachment Tray + Rare UI PromptBox (aligned with max-w-3xl conversation stream) */}
@@ -3371,7 +3923,7 @@ export function WorkspaceApp() {
                 )}
                 {archived && <p className="mb-2 text-center text-sm text-muted-foreground">分支已归档</p>}
                 {(selectedSpace ||
-                  globalMemoryEnabled !== savedDefaults.defaultGlobalMemory) && (
+                  (!isManagedSession && globalMemoryEnabled !== savedDefaults.defaultGlobalMemory)) && (
                   <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="composer-deviation-pills">
                     {selectedSpace && (
                       <div className="flex w-fit max-w-full items-center rounded-full border border-border bg-background/80 px-3 text-xs">
@@ -3388,7 +3940,7 @@ export function WorkspaceApp() {
                         </button>
                       </div>
                     )}
-                    {globalMemoryEnabled !== savedDefaults.defaultGlobalMemory && (
+                    {!isManagedSession && globalMemoryEnabled !== savedDefaults.defaultGlobalMemory && (
                       <div className="flex w-fit items-center rounded-full border border-border bg-background/80 px-3 py-1.5 text-xs">
                         <span>{globalMemoryEnabled ? "本次开启记忆" : "本次不启用记忆"}</span>
                         <button
@@ -3513,42 +4065,260 @@ export function WorkspaceApp() {
                     />
                   }
                 />
-                <ManagedComposerVeil active={isTakeoverActive} />
+                <ManagedComposerVeil
+                  active={isTakeoverActive || isManagedIdleLocked}
+                  mode={isTakeoverActive ? "active" : "idle"}
+                  agentName={activeConversationDetail?.agent_name}
+                  busy={controlBusy}
+                  canTerminate={isTakeoverActive && isRunning && Boolean(activeRunId)}
+                  onTakeover={() => void handleTakeoverManagedSession()}
+                  onTerminate={() => void handleRunControlCommand("cancel")}
+                />
                 </div>
               </div>
             </div>
           </>
-        )}
+          );
+
+          const primaryPaneBody =
+            route.kind === "group" && session ? (
+              <GroupChatView
+                session={session}
+                groupId={route.groupId}
+                compactHeader={isSplitMode}
+                pendingAttachment={
+                  pendingGroupAttachment?.groupId === route.groupId ? pendingGroupAttachment.file : null
+                }
+                onConsumePendingAttachment={() => setPendingGroupAttachment(null)}
+                onOpenDrawer={() => openGroupDrawer(route.groupId)}
+                onBackToGroups={isSplitMode ? undefined : () => navigateTo({ kind: "groups" })}
+                onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
+                onInspectRun={(runId) => {
+                  void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
+                }}
+                onOpenManagedSession={handleOpenManagedSession}
+                onSelectCitation={handleSelectCitation}
+              />
+            ) : (
+              primaryChatNode
+            );
+
+          const renderExtraPaneBody = (pane: WorkspacePane) => {
+            if (!session) return null;
+            if (pane.target.kind === "group") {
+              const targetGroupId = pane.target.groupId;
+              return (
+                <GroupChatView
+                  session={session}
+                  groupId={targetGroupId}
+                  compactHeader
+                  pendingAttachment={
+                    pendingGroupAttachment?.groupId === targetGroupId ? pendingGroupAttachment.file : null
+                  }
+                  onConsumePendingAttachment={() => setPendingGroupAttachment(null)}
+                  onOpenDrawer={() => openGroupDrawer(targetGroupId)}
+                  onOpenModelSettings={() => openSettings({ initialTab: "advanced", initialAdvancedTab: "models" })}
+                  onInspectRun={(runId) => {
+                    void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
+                  }}
+                  onOpenManagedSession={(cid, bid) =>
+                    handleOpenInSplitPane({ kind: "chat", conversationId: cid, branchId: bid ?? null })
+                  }
+                  onSelectCitation={handleSelectCitation}
+                />
+              );
+            }
+            return (
+              <SplitChatPane
+                session={session}
+                paneId={pane.paneId}
+                target={pane.target}
+                pickerModels={pickerModels}
+                selectedModelId={selectedModelId}
+                onChangeModelId={setSelectedModelId}
+                onTargetChange={(next) => handleUpdateExtraPaneTarget(pane.paneId, next)}
+                onSubscribeToRun={subscribeToRun}
+                onSelectCitation={handleSelectCitation}
+                onPreviewFile={(file) => {
+                  setPreviewChatArtifact(null);
+                  setPreviewChatFile(file);
+                }}
+                onPreviewArtifact={(art) => {
+                  setPreviewChatFile(null);
+                  setPreviewChatArtifact(art);
+                }}
+                onOpenWorkflowCanvas={(id, runId) => openWorkflowCanvas(id, runId)}
+                onOpenGroup={(gid) => handleOpenInSplitPane({ kind: "group", groupId: gid })}
+                onWorkflowsChanged={() => void refetchWorkflows()}
+              />
+            );
+          };
+
+          if (!isSplitMode) {
+            const singlePane = visiblePanes[0];
+            return (
+              <div
+                data-testid="workspace-multi-pane-grid"
+                data-pane-count="1"
+                data-max-panes={String(maxVisiblePanes)}
+                data-has-preview-drawer={hasRightPreviewDrawer ? "true" : "false"}
+                className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+              >
+                {!compact && session && (
+                  <div
+                    className={`pointer-events-auto absolute z-30 flex items-center gap-1.5 ${
+                      route.kind === "group" && singlePane?.isPrimary
+                        ? "top-2.5 left-20 sm:left-24"
+                        : "top-2 right-2 sm:top-2.5 sm:right-3"
+                    }`}
+                  >
+                    {hiddenPanes.length > 0 && (
+                      <span
+                        data-testid="workspace-hidden-panes-pill"
+                        className="inline-flex h-8 items-center rounded-full border border-border/75 bg-background/85 px-2.5 text-[11px] font-medium text-muted-foreground shadow-2xs backdrop-blur-sm"
+                      >
+                        已折叠 {hiddenPanes.length} 个窗口
+                      </span>
+                    )}
+                    <WorkspaceSplitPickerButton
+                      conversations={splitPickerConversations}
+                      groups={groups}
+                      openTargets={openPaneTargets}
+                      visibleCount={visiblePanes.length}
+                      maxVisible={maxVisiblePanes}
+                      hasPreviewDrawer={hasRightPreviewDrawer}
+                      variant="floating"
+                      onSelectTarget={handleOpenInSplitPane}
+                    />
+                  </div>
+                )}
+                {singlePane && !singlePane.isPrimary ? renderExtraPaneBody(singlePane) : primaryPaneBody}
+                {singlePane && flashingPane?.paneId === singlePane.paneId && (
+                  <div
+                    key={flashingPane.seq}
+                    data-testid="workspace-pane-flash-ring"
+                    aria-hidden="true"
+                    className="dap-pane-locate-flash pointer-events-none absolute inset-0 z-40 rounded-2xl"
+                  />
+                )}
+              </div>
+            );
+          }
+
+          return (
+            <div
+              data-testid="workspace-multi-pane-grid"
+              data-pane-count={String(visiblePanes.length)}
+              data-max-panes={String(maxVisiblePanes)}
+              data-has-preview-drawer={hasRightPreviewDrawer ? "true" : "false"}
+              className={`grid min-h-0 flex-1 gap-2 overflow-hidden ${
+                visiblePanes.length === 3 ? "grid-cols-3" : "grid-cols-2"
+              }`}
+            >
+              {visiblePanes.map((pane, idx) => {
+                const isFocused = focusedPaneId === pane.paneId;
+                const isFlashing = flashingPane?.paneId === pane.paneId;
+                const isLast = idx === visiblePanes.length - 1;
+                const paneTarget = pane.target;
+                const paneTitle = resolvePaneTitle(paneTarget);
+                const paneConv =
+                  paneTarget.kind === "chat"
+                    ? conversations.find((c) => c.conversation_id === paneTarget.conversationId)
+                    : null;
+                return (
+                  <div
+                    key={pane.paneId}
+                    data-testid={`workspace-pane-${idx}`}
+                    data-pane-kind={pane.target.kind}
+                    data-pane-flashing={isFlashing ? "true" : undefined}
+                    onMouseDownCapture={() => {
+                      if (focusedPaneId !== pane.paneId) setFocusedPaneId(pane.paneId);
+                    }}
+                    className={`relative flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border transition-colors ${
+                      isFocused
+                        ? "border-blue-500/45 bg-background/50 shadow-sm dark:border-blue-400/45 dark:bg-background/40"
+                        : "border-border/70 bg-background/20 dark:border-white/[0.07] dark:bg-background/15"
+                    }`}
+                  >
+                    {isFlashing && flashingPane && (
+                      <div
+                        key={flashingPane.seq}
+                        data-testid="workspace-pane-flash-ring"
+                        aria-hidden="true"
+                        className="dap-pane-locate-flash pointer-events-none absolute inset-0 z-40 rounded-2xl"
+                      />
+                    )}
+                    <WorkspacePaneHeader
+                      pane={pane}
+                      paneIndex={idx}
+                      title={paneTitle}
+                      isManagedBot={paneConv?.manager_kind === "group_agent"}
+                      focused={isFocused}
+                      hiddenPanes={hiddenPanes}
+                      resolveTitle={resolvePaneTitle}
+                      showAddButton={isLast}
+                      addButtonSlot={
+                        <WorkspaceSplitPickerButton
+                          conversations={splitPickerConversations}
+                          groups={groups}
+                          openTargets={openPaneTargets}
+                          visibleCount={visiblePanes.length}
+                          maxVisible={maxVisiblePanes}
+                          hasPreviewDrawer={hasRightPreviewDrawer}
+                          variant="header"
+                          onSelectTarget={handleOpenInSplitPane}
+                        />
+                      }
+                      onFocus={() => setFocusedPaneId(pane.paneId)}
+                      onRestoreHiddenPane={(hid) => setFocusedPaneId(hid)}
+                      onSolo={() => handleSoloPane(pane)}
+                      onClose={() => handleClosePane(pane.paneId)}
+                    />
+                    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                      {pane.isPrimary ? primaryPaneBody : renderExtraPaneBody(pane)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
         </div>
       </main>
 
       {/* Optional Right Inspector — mutually exclusive: at most ONE right drawer open at a time */}
-      {session && inspectedArtifact && !inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerOpen && (
+      {session && inspectedArtifact && !inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerGroupId && (
         <ArtifactInspector
           session={session}
           artifact={inspectedArtifact}
+          compact={isSplitMode}
           onClose={() => setInspectedArtifact(null)}
         />
       )}
-      {session && inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerOpen && (
+      {session && inspectedCitation && !drawerProject && !workflowDrawer && !groupDrawerGroupId && (
         <CitationPreviewDrawer
           session={session}
           citation={inspectedCitation.active}
           siblings={inspectedCitation.siblings}
           jumpNonce={inspectedCitation.nonce}
+          compact={isSplitMode}
           onSelectSibling={(next) => setInspectedCitation(next, inspectedCitation.siblings)}
           onClose={() => setInspectedCitation(null)}
         />
       )}
-      {session && drawerProject && !workflowDrawer && !groupDrawerOpen && (
+      {session && drawerProject && !workflowDrawer && !groupDrawerGroupId && (
         <ProjectDrawer
           session={session}
           project={drawerProject}
           onClose={() => setProjectDrawerId(null)}
-          onProjectUpdated={() => void refetchProjects()}
+          onProjectUpdated={() => {
+            void refetchProjects();
+            void queryClient.invalidateQueries({ queryKey: ["projects-list-all"] });
+          }}
           onProjectArchived={(pid) => {
             if (activeProjectId === pid) setActiveProjectId(null);
             void refetchProjects();
+            void queryClient.invalidateQueries({ queryKey: ["projects-list-all"] });
           }}
           onOpenProjectSettings={(pid) => {
             setProjectDrawerId(null);
@@ -3556,7 +4326,7 @@ export function WorkspaceApp() {
           }}
         />
       )}
-      {session && workflowDrawer && !groupDrawerOpen && (
+      {session && workflowDrawer && !groupDrawerGroupId && (
         <WorkflowCanvasDrawer
           key={workflowDrawer.workflowId}
           session={session}
@@ -3566,17 +4336,23 @@ export function WorkspaceApp() {
           onWorkflowChanged={() => void refetchWorkflows()}
         />
       )}
-      {session && groupDrawerOpen && route.kind === "group" && (
+      {session && groupDrawerGroupId && (
         <GroupDrawer
           session={session}
-          groupId={route.groupId}
-          onClose={() => setGroupDrawerOpen(false)}
+          groupId={groupDrawerGroupId}
+          onClose={() => setGroupDrawerGroupId(null)}
           onOpenManagedSession={handleOpenManagedSession}
           onGroupArchived={() => {
-            setGroupDrawerOpen(false);
+            const archivedGid = groupDrawerGroupId;
+            setGroupDrawerGroupId(null);
+            setExtraPanes((prev) =>
+              prev.filter((p) => !(p.target.kind === "group" && p.target.groupId === archivedGid)),
+            );
             void refetchGroups();
             void queryClient.invalidateQueries({ queryKey: ["groups-list-all", session.tenantId, session.principalId] });
-            navigateTo({ kind: "groups" });
+            if (route.kind === "group" && route.groupId === archivedGid) {
+              navigateTo({ kind: "groups" });
+            }
           }}
         />
       )}

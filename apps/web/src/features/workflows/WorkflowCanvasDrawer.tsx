@@ -1,8 +1,9 @@
 "use client";
 
 import { WorkflowSchedulePanel } from "./WorkflowSchedulePanel";
+import { WorkflowApiIntegrationModal, WorkflowPublishConfirmModal } from "./WorkflowApiIntegrationModal";
 import { WorkflowVersionSwitcher } from "./WorkflowVersionSwitcher";
-import { workflowQueries, useWorkflowCatalog } from "./workflowQueries";
+import { workflowQueries, useTenantMembers, useWorkflowCatalog } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   addEdge,
@@ -21,27 +22,28 @@ import {
 import {
   AlertTriangle,
   Clock,
-  Download,
+  Code2,
   History,
   Layers,
   LayoutGrid,
   Loader2,
   Maximize2,
   Minimize2,
-  Paperclip,
   Play,
   Plus,
   Redo2,
   Map as MapIcon,
-  ShieldCheck, Undo2,
+  Undo2,
   Upload,
-  X
+  X,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useModalHost } from "@/components/modal/ModalHost";
+import { HttpCredentialWizardModal } from "@/features/capabilities/HttpCredentialWizardModal";
 import { alignDrag, AlignmentGuides, type Guide } from "./WorkflowAlignment";
 import { WorkflowCanvasBackground } from "./WorkflowCanvasBackground";
+import { WorkflowExecutionTrace } from "./WorkflowExecutionTrace";
 import { FitWorkflow, WorkflowOverview, type ViewportControlMode } from "./WorkflowViewport";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { collectInputs } from "./WorkflowInputs";
@@ -50,7 +52,7 @@ import { WorkflowNodeInspector, type WorkflowInspectorSectionTab } from "./Workf
 import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
   addStep,
-  availableTypes,
+  availableStepPickerItems,
   branchLabelFor,
   branchLabels,
   branchOf,
@@ -65,7 +67,7 @@ import {
   connectSteps,
   fallbackPosition,
   NODE_ICON_TONES,
-  nodeDescriptions,
+  nodeDisplayLabel,
   nodeLabels,
   removeEdge,
   variablesFor,
@@ -77,40 +79,47 @@ import {
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
+  type HttpEntryKind,
   type WorkflowDSL,
+  type WorkflowNodeRunItem,
   type WorkflowNodeSpec,
   type WorkflowNodeType,
   type WorkflowStateFieldSpec,
+  type WorkflowVersionItem,
   uploadLibraryFile,
   workflowsApi,
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
-import { nodeTypeIcon } from "./WorkflowCard";
-import { WorkflowLiveExecutionBanner } from "./WorkflowLiveExecutionBanner";
+import { nodeSpecIcon } from "./WorkflowCard";
+import {
+  WorkflowLiveExecutionBanner,
+  type WorkflowFailedRunSummary,
+} from "./WorkflowLiveExecutionBanner";
+import { WorkflowRuntimeInteractionPanel } from "./WorkflowRuntimeInteractionPanel";
+import {
+  extractRuntimeInteractions,
+  parseInteractionFields,
+  type RuntimeInteractionAttachment,
+} from "./runtimeInteraction";
 import { useWorkflowRunTracker } from "./useWorkflowRunTracker";
 import {
   deriveEdgeFlowState,
-  isWaitingWorkflowRunStatus,
   workflowStatusMeta,
 } from "./workflowRunStatus";
 import "@xyflow/react/dist/style.css";
 import { runElkLayout } from "./workflowLayout";
 import { WorkflowDataEdge, type FlowEdgeData } from "./WorkflowDataEdge";
-
-const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
-  input: "#0ea5e9",
-  file_parse: "#f97316",
-  llm: "#6366f1",
-  code: "#0891b2",
-  knowledge: "#10b981",
-  tool: "#3b82f6",
-  condition: "#8b5cf6",
-  parallel: "#06b6d4",
-  merge: "#a855f7",
-  human_review: "#f59e0b",
-  subworkflow: "#f43f5e",
-  output: "#14b8a6",
-};
+import { NODE_MINIMAP_COLORS } from "./nodes/workflowNodeTokens";
+import {
+  WorkflowEdgeRouteProvider,
+  WorkflowEdgeRouteSync,
+} from "./routing/WorkflowEdgeRouteContext";
+import {
+  toReferencedWorkflowNode,
+  WorkflowNodeContextMenu,
+  type ReferencedWorkflowNode,
+  type WorkflowNodeContextMenuState,
+} from "./WorkflowNodeContextMenu";
 
 const nodeTypes = { workflowNode: WorkflowNodeCard };
 const edgeTypes = { workflowEdge: WorkflowDataEdge };
@@ -129,10 +138,13 @@ interface CanvasProps {
   leftOverlayInset?: number;
   /** Horizontal pixel offset for top-left canvas controls so they clear both expanded panel and collapsed toggle. */
   topLeftInset?: number;
+  /** Reports pixel height of any top notification banner stack above the canvas surface so left floating controls stay aligned with the canvas toolbar. */
+  onTopBannerHeightChange?: (height: number) => void;
   onPendingChange?: (pending: boolean) => void;
   agentBusy?: boolean;
   onClose?: () => void;
   onWorkflowChanged?: () => void;
+  onReferenceNode?: (node: ReferencedWorkflowNode) => void;
 }
 
 // A switch of tenant, principal, or workflow must not carry unsaved state to a different resource.
@@ -152,21 +164,25 @@ function WorkflowCanvas({
   actionHost,
   leftOverlayInset = 0,
   topLeftInset = 0,
+  onTopBannerHeightChange,
   onPendingChange,
   agentBusy = false,
   onClose,
   onWorkflowChanged,
+  onReferenceNode,
 }: CanvasProps) {
   const { theme } = useTheme();
   const modal = useModalHost();
   const queryClient = useQueryClient();
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const topBannerRef = useRef<HTMLDivElement | null>(null);
   const rightInspectorRef = useRef<HTMLElement | null>(null);
   const reactFlowRef = useRef<ReactFlowInstance<Node<FlowNodeData>, Edge<FlowEdgeData>> | null>(null);
   const [hoverFocus, setHoverFocus] = useState<WorkflowHoverFocus | null>(null);
   const [viewportMode, setViewportMode] = useState<ViewportControlMode>("fit");
   const [focusSeq, setFocusSeq] = useState(0);
   const [rightOverlayInset, setRightOverlayInset] = useState(0);
+  const [interactionOverlayWidth, setInteractionOverlayWidth] = useState(0);
 
   const [dsl, setDsl] = useState<WorkflowDSL | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
@@ -175,9 +191,9 @@ function WorkflowCanvas({
   const [dirty, setDirty] = useState(false);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"inspector" | "state" | "runs" | "versions" | "schedules" | null>(
-    initialRunId ? "runs" : null,
-  );
+  const [activeTab, setActiveTab] = useState<
+    "interaction" | "inspector" | "state" | "runs" | "versions" | "schedules" | null
+  >(initialRunId ? "runs" : null);
   const [inspectorSectionReq, setInspectorSectionReq] = useState<{
     tab: WorkflowInspectorSectionTab;
     seq: number;
@@ -195,9 +211,14 @@ function WorkflowCanvas({
   }, [statusMessage]);
   const [reviewComment, setReviewComment] = useState("");
   const [reviewFieldValues, setReviewFieldValues] = useState<Record<string, string>>({});
-  const [reviewAttachments, setReviewAttachments] = useState<Array<{ file_id: string; filename: string }>>([]);
+  const [reviewAttachments, setReviewAttachments] = useState<RuntimeInteractionAttachment[]>([]);
   const [uploadingReviewFile, setUploadingReviewFile] = useState(false);
-  const reviewFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [reviewValidationError, setReviewValidationError] = useState<string | null>(null);
+  const [invalidReviewFieldKeys, setInvalidReviewFieldKeys] = useState<Set<string>>(() => new Set());
+  const [reviewCommentInvalid, setReviewCommentInvalid] = useState(false);
+  const [saveRecoveryToDraft, setSaveRecoveryToDraft] = useState(true);
+  const dismissedInteractionKeysRef = useRef<Set<string>>(new Set());
+  const lastAutoOpenedInteractionKeyRef = useRef<string | null>(null);
   const copiedNodeRef = useRef<WorkflowNodeSpec | null>(null);
   const pasteCountRef = useRef(0);
   const [stepPicker, setStepPicker] = useState<StepLocation | null>(null);
@@ -213,6 +234,9 @@ function WorkflowCanvas({
   const [mapOverride, setMapOverride] = useState<boolean | null>(null);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<WorkflowNodeContextMenuState | null>(null);
+  const [singleNodeRuns, setSingleNodeRuns] = useState<Record<string, WorkflowNodeRunItem>>({});
+  const [runningSingleNodeId, setRunningSingleNodeId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -270,12 +294,24 @@ function WorkflowCanvas({
     agentBusy,
   });
 
+  const effectiveNodeRunMap = useMemo(() => {
+    const keys = Object.keys(singleNodeRuns);
+    if (keys.length === 0) return nodeRunMap;
+    const merged = new Map(nodeRunMap);
+    for (const [nid, nr] of Object.entries(singleNodeRuns)) {
+      merged.set(nid, nr);
+    }
+    return merged;
+  }, [nodeRunMap, singleNodeRuns]);
+
   const hasLlmNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "llm"));
   const hasKnowledgeNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "knowledge"));
+  const hasHumanReviewNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "human_review"));
 
   const { models: catalogModels, knowledgeSpaces: catalogSpaces } = useWorkflowCatalog(
     session, hasLlmNodes, hasKnowledgeNodes,
   );
+  const { data: tenantMembers } = useTenantMembers(session, hasHumanReviewNodes);
   const modelNameMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const m of catalogModels ?? []) map[m.model_id] = m.label || m.model_id;
@@ -288,6 +324,14 @@ function WorkflowCanvas({
     return map;
   }, [catalogSpaces]);
 
+  const memberNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of tenantMembers ?? []) {
+      map[m.principal_id] = m.display_name?.trim() || m.email?.trim() || m.principal_id;
+    }
+    return map;
+  }, [tenantMembers]);
+
   const graph = useMemo(() => (activeDsl ? buildWorkflowGraph(activeDsl) : null), [activeDsl]);
   const edgePathRoles = useMemo(
     () => (activeDsl && graph ? computeEdgePathRoles(activeDsl, graph) : new Map()),
@@ -298,15 +342,147 @@ function WorkflowCanvas({
     [activeDsl, hoverFocus, graph],
   );
 
-  const handleFocusNode = useCallback((nodeId: string) => {
+  const activeTabRef = useRef(activeTab);
+  React.useLayoutEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+  const inspectorTabRef = useRef<WorkflowInspectorSectionTab>("basic");
+  const handleInspectorTabChange = useCallback((tab: WorkflowInspectorSectionTab) => {
+    inspectorTabRef.current = tab;
+  }, []);
+
+  const runtimeInteractions = useMemo(
+    () => extractRuntimeInteractions(runDetail, activeDsl),
+    [runDetail, activeDsl],
+  );
+  const waitingInteractions = useMemo(
+    () => runtimeInteractions.filter((item) => item.severity === "waiting"),
+    [runtimeInteractions],
+  );
+  const [selectedInteractionNodeId, setSelectedInteractionNodeId] = useState<string | null>(null);
+  const activeInteraction = useMemo(
+    () =>
+      runtimeInteractions.find((item) => item.nodeId === selectedInteractionNodeId) ??
+      runtimeInteractions[0] ??
+      null,
+    [runtimeInteractions, selectedInteractionNodeId],
+  );
+  const activeInteractionKey = activeInteraction?.key ?? null;
+
+  const failedRunSummary = useMemo<WorkflowFailedRunSummary | null>(() => {
+    if (liveProgress || runDetail?.status !== "FAILED") return null;
+    const failedNode = (runDetail.nodes ?? []).find((n) => n.status === "FAILED") ?? null;
+    const failedTitle =
+      (failedNode && activeDsl?.nodes.find((n) => n.id === failedNode.node_id)?.title?.trim()) ||
+      failedNode?.node_id ||
+      "工作流执行";
+    return {
+      nodeId: failedNode?.node_id ?? null,
+      title: failedTitle,
+      message: failedNode?.error_message || runDetail.error_message || "节点执行失败",
+      runShortLabel: runDetail.workflow_run_id ? `#${runDetail.workflow_run_id.slice(-6)}` : null,
+    };
+  }, [liveProgress, runDetail, activeDsl]);
+
+  const handleOpenRuntimeInteraction = useCallback((nodeId?: string) => {
+    const target =
+      (nodeId ? runtimeInteractions.find((item) => item.nodeId === nodeId) : null) ??
+      activeInteraction ??
+      runtimeInteractions[0] ??
+      null;
+    if (!target) return;
+    dismissedInteractionKeysRef.current.delete(target.key);
+    setSelectedInteractionNodeId(target.nodeId);
     setStepPicker(null);
     setHoverFocus(null);
-    setSelectedNodeId(nodeId);
-    setActiveTab("inspector");
-    setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
-    setViewportMode("focus");
-    setFocusSeq((s) => s + 1);
-  }, []);
+    // Open interaction panel purely as an overlay without altering canvas viewport/zoom/node coordinates.
+    setActiveTab("interaction");
+  }, [runtimeInteractions, activeInteraction]);
+
+  const handleCloseRuntimeInteraction = useCallback(() => {
+    if (activeInteraction) {
+      dismissedInteractionKeysRef.current.add(activeInteraction.key);
+    }
+    for (const item of waitingInteractions) {
+      dismissedInteractionKeysRef.current.add(item.key);
+    }
+    setActiveTab(null);
+  }, [activeInteraction, waitingInteractions]);
+
+  const handleToggleRuntimeInteraction = useCallback(() => {
+    if (activeTabRef.current === "interaction") {
+      handleCloseRuntimeInteraction();
+    } else {
+      handleOpenRuntimeInteraction();
+    }
+  }, [handleCloseRuntimeInteraction, handleOpenRuntimeInteraction]);
+
+  // Auto-open the unified Runtime Interaction Panel when a new blocking waiting interaction arrives
+  // without changing canvas viewport, zoom, or node coordinates.
+  useEffect(() => {
+    const firstAutoOpen = runtimeInteractions.find((item) => item.autoOpen) ?? null;
+    if (!firstAutoOpen) {
+      lastAutoOpenedInteractionKeyRef.current = null;
+      return;
+    }
+    if (
+      dismissedInteractionKeysRef.current.has(firstAutoOpen.key) ||
+      lastAutoOpenedInteractionKeyRef.current === firstAutoOpen.key
+    ) {
+      return;
+    }
+    lastAutoOpenedInteractionKeyRef.current = firstAutoOpen.key;
+    setSelectedInteractionNodeId(firstAutoOpen.nodeId);
+    setActiveTab("interaction");
+  }, [runtimeInteractions]);
+
+  // Close the runtime interaction context cleanly once all interactions resolve.
+  useEffect(() => {
+    if (activeTab === "interaction" && !activeInteraction) {
+      setActiveTab(null);
+    }
+  }, [activeTab, activeInteraction]);
+
+  // Reset per-interaction form state whenever the active interaction changes.
+  useEffect(() => {
+    setReviewComment("");
+    setReviewFieldValues({});
+    setReviewAttachments([]);
+    setReviewValidationError(null);
+    setInvalidReviewFieldKeys(new Set());
+    setReviewCommentInvalid(false);
+  }, [activeInteractionKey]);
+
+  const handleFocusNode = useCallback(
+    (nodeId: string, openTab?: WorkflowInspectorSectionTab) => {
+      setStepPicker(null);
+      setHoverFocus(null);
+      setSelectedNodeId(nodeId);
+      const targetTab: WorkflowInspectorSectionTab =
+        openTab ??
+        (activeTabRef.current === "inspector" && inspectorTabRef.current === "execution" && resolvedRunId
+          ? "execution"
+          : "basic");
+      inspectorTabRef.current = targetTab;
+      setActiveTab("inspector");
+      setInspectorSectionReq((prev) => ({ tab: targetTab, seq: (prev?.seq ?? 0) + 1 }));
+      setViewportMode("focus");
+      setFocusSeq((s) => s + 1);
+    },
+    [resolvedRunId],
+  );
+
+  const handleCanvasNodeClick = useCallback(
+    (nodeId: string) => {
+      const waitingMatch = waitingInteractions.find((item) => item.nodeId === nodeId);
+      if (waitingMatch) {
+        handleOpenRuntimeInteraction(waitingMatch.nodeId);
+        return;
+      }
+      handleFocusNode(nodeId);
+    },
+    [waitingInteractions, handleOpenRuntimeInteraction, handleFocusNode],
+  );
 
   const handleLocateNode = useCallback((nodeId: string) => {
     setStepPicker(null);
@@ -444,8 +620,151 @@ function WorkflowCanvas({
         edges: dsl.edges.filter((e) => e.source !== nodeId && e.target !== nodeId),
       });
       setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
+      setSingleNodeRuns((prev) => {
+        if (!(nodeId in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
     },
     [commitDsl, dsl],
+  );
+
+  const handleDuplicateNode = useCallback(
+    (spec: WorkflowNodeSpec) => {
+      if (!dsl || agentBusy || workflow?.archived || isViewingVersion) return;
+      if (spec.type === "input") {
+        setStatusMessage("输入节点不可复制");
+        return;
+      }
+      const res = cloneNodeSpec(dsl, spec, { x: 48, y: 48 });
+      if (!res) {
+        setStatusMessage("无法复制该节点");
+        return;
+      }
+      commitDsl(res.dsl);
+      setSelectedNodeId(res.clonedId);
+      inspectorTabRef.current = "basic";
+      setActiveTab("inspector");
+      setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
+      setStatusMessage(`已复制节点「${spec.title?.trim() || nodeDisplayLabel(spec)}」`);
+    },
+    [agentBusy, commitDsl, dsl, isViewingVersion, workflow?.archived],
+  );
+
+  const handleRequestDeleteNode = useCallback(
+    async (spec: WorkflowNodeSpec) => {
+      if (!dsl || agentBusy || workflow?.archived || isViewingVersion) return;
+      if (!canDeleteNode(dsl, spec.id)) {
+        setStatusMessage("输入节点为工作流起点，不可删除");
+        return;
+      }
+      const label = spec.title?.trim() || nodeDisplayLabel(spec);
+      const edgeCount = dsl.edges.filter((e) => e.source === spec.id || e.target === spec.id).length;
+      const confirmed = await modal.confirm({
+        title: `确认删除节点「${label}」？`,
+        description:
+          edgeCount > 0
+            ? `删除该节点将同时移除与其相连的 ${edgeCount} 条连线，确认继续吗？`
+            : "删除后将从当前工作流草稿中移除该节点，确认继续吗？",
+        action: "确认删除",
+        destructive: true,
+      });
+      if (!confirmed) return;
+      handleDeleteNode(spec.id);
+      setStatusMessage(`已删除节点「${label}」`);
+    },
+    [agentBusy, dsl, handleDeleteNode, isViewingVersion, modal, workflow?.archived],
+  );
+
+  const handleRunSingleNode = useCallback(
+    async (spec: WorkflowNodeSpec) => {
+      if (!activeDsl || runningSingleNodeId) return;
+      if (spec.type === "http_request") {
+        setStatusMessage("数据接口请求与网页采集节点当前已禁用");
+        return;
+      }
+      const label = spec.title?.trim() || nodeDisplayLabel(spec);
+      const startedAt = new Date().toISOString();
+      setSelectedNodeId(spec.id);
+      inspectorTabRef.current = "execution";
+      setActiveTab("inspector");
+      setInspectorSectionReq((prev) => ({ tab: "execution", seq: (prev?.seq ?? 0) + 1 }));
+      setRunningSingleNodeId(spec.id);
+      setStatusMessage(`正在单独运行节点「${label}」…`);
+      setSingleNodeRuns((prev) => ({
+        ...prev,
+        [spec.id]: {
+          node_run_id: `single_pending_${spec.id}`,
+          workflow_run_id: "single_node_test",
+          node_id: spec.id,
+          node_type: spec.type,
+          attempt: 1,
+          status: "RUNNING",
+          inputs: {},
+          output_text: "",
+          output_data: {},
+          artifact_ids: [],
+          agent_run_id: null,
+          runtime_thread_id: null,
+          pending_interaction: null,
+          error_message: null,
+          side_effect_committed: false,
+          started_at: startedAt,
+          completed_at: null,
+          metrics: null,
+          logs: [{ ts: startedAt, level: "info", message: `开始单独运行节点「${label}」…` }],
+        },
+      }));
+      try {
+        const result = await workflowsApi(session).runNode(workflowId, spec.id, {
+          dsl: activeDsl,
+          source_run_id: resolvedRunId,
+        });
+        setSingleNodeRuns((prev) => ({ ...prev, [spec.id]: result }));
+        setStatusMessage(
+          result.status === "COMPLETED"
+            ? `节点「${label}」单独运行完成`
+            : result.status === "FAILED"
+              ? `节点「${label}」运行失败：${result.error_message || "请查看执行详情"}`
+              : `节点「${label}」单步运行状态：${workflowStatusMeta(result.status).label}`,
+        );
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "单独运行节点失败";
+        const endedAt = new Date().toISOString();
+        setSingleNodeRuns((prev) => ({
+          ...prev,
+          [spec.id]: {
+            node_run_id: `single_err_${spec.id}`,
+            workflow_run_id: "single_node_test",
+            node_id: spec.id,
+            node_type: spec.type,
+            attempt: 1,
+            status: "FAILED",
+            inputs: {},
+            output_text: "",
+            output_data: {},
+            artifact_ids: [],
+            agent_run_id: null,
+            runtime_thread_id: null,
+            pending_interaction: null,
+            error_message: errMsg,
+            side_effect_committed: false,
+            started_at: startedAt,
+            completed_at: endedAt,
+            metrics: { duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)) },
+            logs: [
+              { ts: startedAt, level: "info", message: `开始单独运行节点「${label}」` },
+              { ts: endedAt, level: "error", message: "单独运行失败", detail: errMsg },
+            ],
+          },
+        }));
+        setStatusMessage(`节点「${label}」运行失败：${errMsg}`);
+      } finally {
+        setRunningSingleNodeId(null);
+      }
+    },
+    [activeDsl, resolvedRunId, runningSingleNodeId, session, workflowId],
   );
 
   const handleEditLoopEdge = useCallback(
@@ -456,6 +775,7 @@ function WorkflowCanvas({
       setStepPicker(null);
       setHoverFocus(null);
       setSelectedNodeId(edge.source);
+      inspectorTabRef.current = "advanced";
       setActiveTab("inspector");
       setInspectorSectionReq((prev) => ({ tab: "advanced", seq: (prev?.seq ?? 0) + 1 }));
       setViewportMode("focus");
@@ -465,7 +785,10 @@ function WorkflowCanvas({
   );
 
   // Generate display coordinates only. Opening an unpositioned branch must not write a draft.
-  const graphKey = JSON.stringify([activeDsl?.nodes.map((node) => node.id), activeDsl?.edges]);
+  const graphKey = useMemo(
+    () => JSON.stringify([activeDsl?.nodes.map((node) => node.id), activeDsl?.edges]),
+    [activeDsl],
+  );
   const [seed, setSeed] = useState<{ key: string; positions: Map<string, { x: number; y: number }> } | null>(null);
   useEffect(() => {
     if (!activeDsl || seed?.key === graphKey || activeDsl.nodes.some((node) => node.position)) return;
@@ -508,6 +831,17 @@ function WorkflowCanvas({
 
   const handleQuickAdd = useCallback((location: StepLocation) => setStepPicker(location), []);
 
+  const loopCounts = useMemo<Record<string, number>>(() => {
+    const raw = runDetail?.outputs?._loop_counts;
+    if (!raw || typeof raw !== "object") return {};
+    const result: Record<string, number> = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      const num = typeof value === "number" ? value : Number(value);
+      if (Number.isFinite(num) && num >= 0) result[key] = num;
+    }
+    return result;
+  }, [runDetail?.outputs]);
+
   // Build React Flow nodes & edges whenever active DSL or run overlay updates.
   // Preserve existing React Flow node internals (measured, dragging) so updates NEVER flash/re-measure.
   useEffect(() => {
@@ -530,20 +864,23 @@ function WorkflowCanvas({
           ...(prev ?? {}),
           id: spec.id,
           type: "workflowNode",
-          selected: spec.id === selectedNodeId && activeTab === "inspector",
+          selected:
+            (spec.id === selectedNodeId && activeTab === "inspector") ||
+            (spec.id === activeInteraction?.nodeId && activeTab === "interaction"),
           deletable: false,
           position,
           data: {
             spec,
             dsl: activeDsl,
             graph,
-            nodeRun: nodeRunMap.get(spec.id),
+            nodeRun: effectiveNodeRunMap.get(spec.id),
             runStatus: effectiveRunStatus,
             runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
             issues: validationSummary.byNode.get(spec.id),
             readOnly,
             modelNameMap,
             spaceNameMap,
+            memberNameMap,
             onQuickAdd: handleQuickAdd,
             onFocusNode: handleFocusNode,
             onHoverFocus: setHoverFocus,
@@ -553,20 +890,46 @@ function WorkflowCanvas({
     });
 
     const nodeById = graph.byId;
+    let loopLaneCursor = 0;
     const nextEdges: Edge<FlowEdgeData>[] = activeDsl.edges.map((e, idx) => {
       const srcNode = nodeById.get(e.source);
-      const srcStatus = nodeRunMap.get(e.source)?.status;
-      const tgtStatus = nodeRunMap.get(e.target)?.status;
+      const srcRun = effectiveNodeRunMap.get(e.source);
+      const tgtRun = effectiveNodeRunMap.get(e.target);
       const isLoopBack = e.edge_kind === "loop_back";
-      const flowState: FlowEdgeData["flowState"] = deriveEdgeFlowState(
-        srcStatus,
-        tgtStatus,
-        isLoopBack,
-      );
       const branch =
         srcNode?.type === "condition"
           ? (branchOf(e.condition_label) ?? conditionBranchesOf(srcNode)[0]?.id ?? "true")
-          : undefined;
+          : srcNode?.type === "human_review"
+            ? (branchOf(e.condition_label) ?? "approved")
+            : undefined;
+      let branchMatched: boolean | undefined;
+      if ((srcNode?.type === "condition" || srcNode?.type === "human_review") && srcRun?.status === "COMPLETED" && branch) {
+        const rawMatched =
+          (typeof srcRun.output_data?.branch === "string" && srcRun.output_data.branch) ||
+          (typeof srcRun.output_data?.matched_case === "string" && srcRun.output_data.matched_case) ||
+          (srcNode.type === "human_review" && typeof srcRun.output_data?.decision === "string"
+            ? srcRun.output_data.decision === "rejected"
+              ? "rejected"
+              : "approved"
+            : undefined) ||
+          (typeof srcRun.output_data?.matched === "boolean"
+            ? srcRun.output_data.matched
+              ? "true"
+              : "false"
+            : undefined);
+        const matchedBranch = branchOf(rawMatched);
+        if (matchedBranch) {
+          branchMatched = matchedBranch === branch;
+        }
+      }
+      const loopLane = isLoopBack ? loopLaneCursor++ : 0;
+      const loopCount = isLoopBack ? loopCounts[`${e.source}->${e.target}`] : undefined;
+      const flowState: FlowEdgeData["flowState"] = deriveEdgeFlowState(
+        srcRun?.status,
+        tgtRun?.status,
+        isLoopBack,
+        { branchMatched },
+      );
       const labelText = branch ? branchLabelFor(srcNode, branch) : (e.condition_label ?? undefined);
       const pathRole = edgePathRoles.get(idx) ?? (isLoopBack ? "loop_back" : "trunk");
       return {
@@ -585,6 +948,8 @@ function WorkflowCanvas({
           pathRole,
           maxIterations: e.max_iterations,
           loopCondition: e.loop_condition ?? null,
+          loopLane,
+          loopCount,
           flowState,
           readOnly,
           onInsert: (edgeIndex: number) => setStepPicker({ edgeIndex }),
@@ -603,14 +968,16 @@ function WorkflowCanvas({
     graphKey,
     selectedNodeId,
     activeTab,
-    nodeRunMap,
+    activeInteraction?.nodeId,
+    effectiveNodeRunMap,
+    loopCounts,
     effectiveRunStatus,
     resolvedRunId,
     validationSummary,
     readOnly,
     modelNameMap,
     spaceNameMap,
-    theme,
+    memberNameMap,
     handleQuickAdd,
     handleFocusNode,
     handleRemoveEdgeAt,
@@ -645,9 +1012,15 @@ function WorkflowCanvas({
     (conn: { source?: string | null; sourceHandle?: string | null }): Branch | undefined => {
       if (!dsl || !conn.source) return undefined;
       const src = dsl.nodes.find((n) => n.id === conn.source);
-      if (src?.type !== "condition") return undefined;
-      if (conn.sourceHandle) return conn.sourceHandle;
-      return conditionBranchesOf(src)[0]?.id ?? "true";
+      if (src?.type === "condition") {
+        if (conn.sourceHandle) return conn.sourceHandle;
+        return conditionBranchesOf(src)[0]?.id ?? "true";
+      }
+      if (src?.type === "human_review") {
+        if (conn.sourceHandle) return conn.sourceHandle;
+        return "approved";
+      }
+      return undefined;
     },
     [dsl],
   );
@@ -765,15 +1138,18 @@ function WorkflowCanvas({
     [leftOverlayInset],
   );
 
-  const handleAddNode = (type: NewNodeType, location?: StepLocation) => {
+  const handleAddNode = (type: NewNodeType, location?: StepLocation, httpEntryKind?: HttpEntryKind) => {
     if (!dsl) return;
+    if ((type as string) === "http_request") return;
     const loc = location ?? stepPicker ?? (selectedNodeId ? { source: selectedNodeId } : {});
     setStepPicker(null);
-    const id = `${type}_${Math.random().toString(36).slice(2, 6)}`;
-    const next = addStep(dsl, { ...loc, type, id });
+    const idPrefix = type === "http_request" ? (httpEntryKind === "web_collect" ? "web" : "http") : type;
+    const id = `${idPrefix}_${Math.random().toString(36).slice(2, 6)}`;
+    const next = addStep(dsl, { ...loc, type, id, httpEntryKind });
     if (next === dsl) return;
     commitDsl(next);
     setSelectedNodeId(id);
+    inspectorTabRef.current = "basic";
     setActiveTab("inspector");
     setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
   };
@@ -797,8 +1173,27 @@ function WorkflowCanvas({
     onPendingChange?.(dirty || saving);
   }, [dirty, saving, onPendingChange]);
 
+  const handleOpenVersionApi = (ver: WorkflowVersionItem, justPublished = false) => {
+    void modal.open(
+      WorkflowApiIntegrationModal,
+      {
+        session,
+        workflowId,
+        version: ver,
+        canManageKeys: !workflow?.archived,
+        justPublished,
+      },
+      { wide: true },
+    );
+  };
+
   const handlePublish = async () => {
-    if (isViewingVersion) return;
+    if (isViewingVersion || !dsl) return;
+    const confirmed = await modal.open(WorkflowPublishConfirmModal, {
+      dsl,
+      nextVersionNum: (workflow?.latest_version_num ?? 0) + 1,
+    });
+    if (!confirmed) return;
     setBusy("publish");
     setStatusMessage(null);
     try {
@@ -809,14 +1204,15 @@ function WorkflowCanvas({
           return;
         }
       }
-      const ver = await workflowsApi(session).publish(workflowId);
-      setStatusMessage(`已发布版本 v${ver.version_num}`);
+      const ver = await workflowsApi(session).publish(workflowId, { name: confirmed.name });
+      setStatusMessage(`已发布版本 v${ver.version_num} (#${ver.short_hash || ver.dsl_hash.slice(0, 12)})`);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] }),
         queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
         queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] }),
       ]);
       onWorkflowChanged?.();
+      handleOpenVersionApi(ver, true);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "发布失败");
     } finally {
@@ -834,6 +1230,7 @@ function WorkflowCanvas({
     if (!runInputs) return;
     setBusy(triggerType);
     setStatusMessage(null);
+    setSingleNodeRuns({});
     beginManualStart();
     try {
       const run = await workflowsApi(session).startRun(workflowId, {
@@ -857,18 +1254,46 @@ function WorkflowCanvas({
     }
   };
 
-  const handleRespondReview = async (nodeId: string, approved: boolean, action?: "approve" | "reject" | "skip") => {
+  const handleRespondReview = async (
+    nodeId: string,
+    approved: boolean,
+    action?: "approve" | "reject" | "skip",
+  ) => {
     if (!resolvedRunId) return;
+    const resolvedAction = action ?? (approved ? "approve" : "reject");
+    const targetInteraction =
+      runtimeInteractions.find((item) => item.nodeId === nodeId) ?? activeInteraction;
+    const pending = targetInteraction?.rawPending ?? {};
     const trimmedReason = reviewComment.trim();
-    const pending = waitingNode?.pending_interaction;
-    if (action === "reject" && Boolean(pending?.require_reason_on_reject) && !trimmedReason) {
-      setStatusMessage("请填写拒绝审核原因后再提交");
+
+    if (resolvedAction === "approve") {
+      const fields = parseInteractionFields(pending);
+      const missingFields = fields.filter((f) => f.required && !(reviewFieldValues[f.key] ?? "").trim());
+      if (missingFields.length > 0) {
+        setInvalidReviewFieldKeys(new Set(missingFields.map((f) => f.key)));
+        setReviewCommentInvalid(false);
+        const errMsg = `请填写必填项：${missingFields.map((f) => f.label).join("、")}`;
+        setReviewValidationError(errMsg);
+        setStatusMessage(errMsg);
+        return;
+      }
+    }
+
+    if (resolvedAction === "reject" && Boolean(pending.require_reason_on_reject) && !trimmedReason) {
+      setInvalidReviewFieldKeys(new Set());
+      setReviewCommentInvalid(true);
+      const errMsg = "请填写拒绝审核原因后再提交";
+      setReviewValidationError(errMsg);
+      setStatusMessage(errMsg);
       return;
     }
+
+    setReviewValidationError(null);
+    setInvalidReviewFieldKeys(new Set());
+    setReviewCommentInvalid(false);
     setBusy("review");
     setStatusMessage(null);
     try {
-      const resolvedAction = action ?? (approved ? "approve" : "reject");
       const fallbackText =
         resolvedAction === "skip" ? "已跳过" : approved ? "确认通过" : "拒绝执行";
       const updatedRun = await workflowsApi(session).respondReview(resolvedRunId, nodeId, {
@@ -877,13 +1302,13 @@ function WorkflowCanvas({
         comment: trimmedReason || fallbackText,
         reason: trimmedReason || fallbackText,
         values: reviewFieldValues,
-        attachment_file_ids: reviewAttachments.map((a) => a.file_id),
+        attachment_file_ids: reviewAttachments.map((a) => a.fileId),
       });
       commitUpdatedRun(updatedRun);
       setReviewComment("");
       setReviewFieldValues({});
       setReviewAttachments([]);
-      const onRejectContinue = String(pending?.on_reject ?? "cancel") === "continue";
+      const onRejectContinue = String(pending.on_reject ?? "cancel") === "continue";
       setStatusMessage(
         resolvedAction === "skip"
           ? "已跳过并继续执行"
@@ -897,7 +1322,9 @@ function WorkflowCanvas({
       void refetchRuns();
       void queryClient.invalidateQueries({ queryKey: ["attention"] });
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "提交失败");
+      const errMsg = err instanceof Error ? err.message : "提交失败";
+      setReviewValidationError(errMsg);
+      setStatusMessage(errMsg);
     } finally {
       setBusy(null);
     }
@@ -907,29 +1334,97 @@ function WorkflowCanvas({
     if (!files || files.length === 0) return;
     setUploadingReviewFile(true);
     try {
-      const uploaded: Array<{ file_id: string; filename: string }> = [];
+      const uploaded: RuntimeInteractionAttachment[] = [];
       for (const file of Array.from(files).slice(0, 5)) {
         const saved = await uploadLibraryFile(session, file);
-        uploaded.push({ file_id: saved.file_id, filename: saved.filename });
+        uploaded.push({ fileId: saved.file_id, filename: saved.filename });
       }
       setReviewAttachments((prev) => {
-        const seen = new Set(prev.map((a) => a.file_id));
-        return [...prev, ...uploaded.filter((u) => !seen.has(u.file_id))];
+        const seen = new Set(prev.map((a) => a.fileId));
+        return [...prev, ...uploaded.filter((u) => !seen.has(u.fileId))];
       });
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : "上传审核附件失败");
+      const errMsg = err instanceof Error ? err.message : "上传审核附件失败";
+      setReviewValidationError(errMsg);
+      setStatusMessage(errMsg);
     } finally {
       setUploadingReviewFile(false);
-      if (reviewFileInputRef.current) reviewFileInputRef.current.value = "";
     }
   };
 
-  const handleResumeFailed = async (retryNodeId?: string) => {
+  const handleRecoverCredential = async (
+    nodeId: string,
+    pending: Record<string, unknown>,
+    openWizard = true,
+  ) => {
     if (!resolvedRunId) return;
+    let targetConnectorId = String(pending.connector_id || "").trim() || null;
+
+    if (openWizard) {
+      const transport = String(pending.transport || "");
+      const forbidPersonal = Boolean(pending.forbid_personal) || workflow?.visibility !== "personal";
+      const domains = Array.isArray(pending.allowed_domains)
+        ? (pending.allowed_domains as unknown[]).map((d) => String(d)).filter(Boolean)
+        : [];
+      const wizardMode: "auto" | "refresh_browser" | "create_browser" | "create_http_api" =
+        transport === "http_session" && targetConnectorId
+          ? "refresh_browser"
+          : forbidPersonal
+            ? "create_http_api"
+            : "auto";
+      const wizardScope: "personal" | "project" | "organization" =
+        workflow?.visibility === "tenant" ? "organization" : (workflow?.visibility ?? "personal");
+
+      const res = await modal.open(HttpCredentialWizardModal, {
+        session,
+        mode: wizardMode,
+        scenarioId: pending.scenario_id ? String(pending.scenario_id) : null,
+        defaultDomains: domains,
+        defaultEndpointUrl: pending.target_url ? String(pending.target_url) : null,
+        loginUrl: pending.login_url ? String(pending.login_url) : null,
+        existingCredentialId: pending.credential_id ? String(pending.credential_id) : null,
+        existingInstallationId: transport === "http_session" ? targetConnectorId : null,
+        scope: wizardScope,
+        projectId: workflow?.project_id ?? null,
+        forbidPersonal,
+      });
+      if (!res?.changed) return;
+      targetConnectorId = res.installationId ?? targetConnectorId;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["connectors"] }),
+        queryClient.invalidateQueries({ queryKey: ["credentials"] }),
+      ]);
+    }
+
+    setBusy("recover");
+    setStatusMessage(null);
+    try {
+      const resumed = await workflowsApi(session).recoverCredential(resolvedRunId, nodeId, {
+        connector_id: targetConnectorId,
+        save_to_draft: saveRecoveryToDraft && !isViewingVersion && !workflow?.archived,
+      });
+      commitUpdatedRun(resumed);
+      setStatusMessage("凭证校验已通过，正在从暂停节点原地续跑");
+      await Promise.all([
+        refetchRunDetail(),
+        refetchRuns(),
+        queryClient.invalidateQueries({ queryKey: ["workflow", session.tenantId, workflowId] }),
+        queryClient.invalidateQueries({ queryKey: ["attention"] }),
+      ]);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "凭证校验或续跑失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleResumeFailed = async (retryNodeId?: string, runIdOverride?: string) => {
+    const targetRunId = runIdOverride ?? resolvedRunId;
+    if (!targetRunId) return;
     setBusy("resume");
     setStatusMessage(null);
     try {
-      const resumed = await workflowsApi(session).resumeRun(resolvedRunId, { retry_node_id: retryNodeId ?? null });
+      const resumed = await workflowsApi(session).resumeRun(targetRunId, { retry_node_id: retryNodeId ?? null });
       commitUpdatedRun(resumed);
       setStatusMessage("已从中断节点恢复运行");
       void refetchRunDetail();
@@ -941,12 +1436,58 @@ function WorkflowCanvas({
     }
   };
 
+  const handleCancelRun = async (runId?: string) => {
+    const targetRunId = runId ?? activeExecution?.workflow_run_id ?? resolvedRunId;
+    if (!targetRunId) return;
+    setBusy("cancel");
+    setStatusMessage(null);
+    try {
+      const cancelled = await workflowsApi(session).cancelRun(targetRunId);
+      commitUpdatedRun(cancelled);
+      setStatusMessage("已请求取消运行");
+      void refetchRunDetail();
+      void refetchRuns();
+      void queryClient.invalidateQueries({ queryKey: ["attention"] });
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "取消失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const selectedSpec = activeDsl?.nodes.find((n) => n.id === selectedNodeId) ?? null;
-  const selectedRunNode = selectedNodeId ? (nodeRunMap.get(selectedNodeId) ?? null) : null;
+  const selectedRunNode = selectedNodeId ? (effectiveNodeRunMap.get(selectedNodeId) ?? null) : null;
+  const contextMenuSpec =
+    contextMenu && activeDsl ? (activeDsl.nodes.find((n) => n.id === contextMenu.nodeId) ?? null) : null;
+  const selectedNodePendingInteraction = useMemo(
+    () =>
+      selectedSpec
+        ? (runtimeInteractions.find((item) => item.nodeId === selectedSpec.id) ?? null)
+        : null,
+    [runtimeInteractions, selectedSpec],
+  );
   useEffect(() => {
     if (selectedNodeId && !selectedSpec) setSelectedNodeId(null);
   }, [selectedSpec, selectedNodeId]);
-  const waitingNode = (runDetail?.nodes ?? []).find((n) => isWaitingWorkflowRunStatus(n.status));
+
+  // Measure top banner stack height so floating left canvas controls stay aligned with the canvas toolbar.
+  useEffect(() => {
+    if (!onTopBannerHeightChange) return;
+    const el = topBannerRef.current;
+    if (!el) {
+      onTopBannerHeightChange(0);
+      return;
+    }
+    const report = () => onTopBannerHeightChange(Math.round(el.getBoundingClientRect().height));
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      onTopBannerHeightChange(0);
+    };
+  }, [onTopBannerHeightChange, viewingVersion, liveProgress?.kind, failedRunSummary?.title]);
 
   const updateSelectedNode = (patch: Partial<WorkflowNodeSpec>) => {
     if (!dsl || !selectedNodeId) return;
@@ -956,20 +1497,39 @@ function WorkflowCanvas({
     });
   };
 
-  const downloadFile = async (fileId: string) => {
+  const downloadFile = async (fileId: string, filename?: string) => {
     const res = await fetch(`/api/v1/files/${fileId}/content`, {
       headers: { Authorization: `Bearer ${session.token}`, "X-Tenant-Id": session.tenantId },
     });
     if (!res.ok) return;
+    let resolvedName = filename?.trim() || "";
+    if (!resolvedName) {
+      const disposition = res.headers.get("content-disposition") ?? "";
+      const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+      const quotedMatch = disposition.match(/filename="([^"]+)"/i);
+      const plainMatch = disposition.match(/filename=([^;\s]+)/i);
+      if (utf8Match?.[1]) {
+        try {
+          resolvedName = decodeURIComponent(utf8Match[1]);
+        } catch {
+          resolvedName = utf8Match[1];
+        }
+      } else if (quotedMatch?.[1]) {
+        resolvedName = quotedMatch[1];
+      } else if (plainMatch?.[1]) {
+        resolvedName = plainMatch[1];
+      }
+    }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = fileId;
+    a.download = resolvedName || fileId;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 15_000);
   };
 
+  const isRunActive = Boolean(activeExecution) || startingRun;
   const blocked =
     !!busy || startingRun || !activeDsl || !!activeExecution || agentBusy || (!isViewingVersion && (dirty || saving));
   const publishDisabled =
@@ -978,11 +1538,16 @@ function WorkflowCanvas({
     mapOverride ??
     (rfNodes.length >= 8 || (rfNodes.length >= 5 && new Set(rfEdges.map((edge) => edge.source)).size < rfEdges.length));
   const closeDetails = useCallback(() => {
+    if (activeTabRef.current === "interaction") {
+      handleCloseRuntimeInteraction();
+      return;
+    }
     setActiveTab(null);
     setSelectedNodeId(null);
     setStepPicker(null);
+    inspectorTabRef.current = "basic";
     setViewportMode((m) => (m === "focus" ? "manual" : m));
-  }, []);
+  }, [handleCloseRuntimeInteraction]);
 
   // Unified canvas keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Y or Shift+Z (redo),
   // Ctrl/Cmd+C (copy node), Ctrl/Cmd+V (paste node), Delete/Backspace (delete selected edge/node), Escape.
@@ -1001,7 +1566,10 @@ function WorkflowCanvas({
       const key = e.key.toLowerCase();
 
       if (key === "escape") {
-        if (stepPicker) {
+        if (contextMenu) {
+          e.preventDefault();
+          setContextMenu(null);
+        } else if (stepPicker) {
           e.preventDefault();
           setStepPicker(null);
         } else if (isFullscreen) {
@@ -1095,13 +1663,22 @@ function WorkflowCanvas({
     redoStack.length,
     rfEdges,
     selectedNodeId,
+    contextMenu,
     stepPicker,
     undoStack.length,
   ]);
-  const detailPanelOpen = Boolean(activeTab && (activeTab !== "inspector" || selectedSpec));
+  const detailPanelOpen = Boolean(
+    activeTab &&
+      (activeTab === "interaction"
+        ? Boolean(activeInteraction)
+        : activeTab !== "inspector" || selectedSpec),
+  );
+  const isInteractionOverlayOpen = detailPanelOpen && activeTab === "interaction";
+
   useEffect(() => {
     if (!detailPanelOpen) {
       setRightOverlayInset(0);
+      setInteractionOverlayWidth(0);
       return;
     }
     const measureOverlap = () => {
@@ -1109,12 +1686,21 @@ function WorkflowCanvas({
       const panel = rightInspectorRef.current;
       if (!surface || !panel) {
         setRightOverlayInset(0);
+        setInteractionOverlayWidth(0);
         return;
       }
       const sr = surface.getBoundingClientRect();
       const pr = panel.getBoundingClientRect();
       const overlap = Math.max(0, Math.round(sr.right - pr.left));
-      setRightOverlayInset((prev) => (Math.abs(prev - overlap) >= 2 ? overlap : prev));
+      if (activeTab === "interaction") {
+        // Interaction panel is strictly an overlay: keep FitWorkflow rightInset = 0 for zero viewport shift,
+        // while shifting ONLY the top-right canvas toolbar controls so they remain accessible.
+        setRightOverlayInset(0);
+        setInteractionOverlayWidth((prev) => (Math.abs(prev - overlap) >= 2 ? overlap : prev));
+      } else {
+        setInteractionOverlayWidth(0);
+        setRightOverlayInset((prev) => (Math.abs(prev - overlap) >= 2 ? overlap : prev));
+      }
     };
     measureOverlap();
     if (typeof ResizeObserver === "undefined") return;
@@ -1187,7 +1773,7 @@ function WorkflowCanvas({
             : validationSummary.globalIssues[0]?.message || `${validationSummary.errorCount} 处配置错误`}
         </button>
       )}
-      {activeExecution && (
+      {activeExecution && !liveProgress && (
         <span className="shrink-0 whitespace-nowrap text-[11px] text-indigo-600 dark:text-indigo-400">
           {workflowStatusMeta(activeExecution.status).label}
         </span>
@@ -1237,11 +1823,30 @@ function WorkflowCanvas({
             selectedVersionId={selectedVersionId}
             publishedVersionId={workflow.published_version_id}
             dirty={dirty}
+            isRunning={isRunActive}
             disabled={busy !== null}
             canRename={!workflow.archived}
             onSelectVersion={handleSelectVersion}
             onRenameVersion={handleRenameVersion}
+            onOpenVersionApi={(ver) => handleOpenVersionApi(ver, false)}
           />
+        )}
+        {workflow && (viewingVersion || versions.find((v) => v.version_id === workflow.published_version_id) || versions[0]) && (
+          <button
+            type="button"
+            data-testid="workflow-api-integration-btn"
+            title="查看固定版本 API 调用地址、入参出参契约与密钥"
+            onClick={() => {
+              const target =
+                viewingVersion ??
+                versions.find((v) => v.version_id === workflow.published_version_id) ??
+                versions[0];
+              if (target) handleOpenVersionApi(target, false);
+            }}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+          >
+            <Code2 className="size-3.5 shrink-0" /> API 接口
+          </button>
         )}
         {!workflow?.archived && (
           <>
@@ -1256,18 +1861,29 @@ function WorkflowCanvas({
             </button>
             <button
               type="button"
+              data-testid="workflow-run-btn"
               title={
-                viewingVersion
-                  ? `按版本 v${viewingVersion.version_num} 运行`
-                  : workflow?.published_version_id
-                    ? `按已发布版本 v${workflow.latest_version_num} 运行`
-                    : "发布当前草稿并运行"
+                isRunActive
+                  ? "工作流正在运行中"
+                  : viewingVersion
+                    ? `按版本 v${viewingVersion.version_num} 运行`
+                    : workflow?.published_version_id
+                      ? `按已发布版本 v${workflow.latest_version_num} 运行`
+                      : "发布当前草稿并运行"
               }
               disabled={blocked || hasValidationErrors}
               onClick={() => void handleStartRun("manual")}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
             >
-              <Play className="size-3.5 shrink-0" /> 运行
+              {isRunActive ? (
+                <>
+                  <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" /> 运行中
+                </>
+              ) : (
+                <>
+                  <Play className="size-3.5 shrink-0" /> 运行
+                </>
+              )}
             </button>
           </>
         )}
@@ -1318,6 +1934,7 @@ function WorkflowCanvas({
         actions
       )}
 
+      <div ref={topBannerRef} className="shrink-0">
       {viewingVersion && (
         <div
           data-testid="workflow-version-preview-banner"
@@ -1356,172 +1973,21 @@ function WorkflowCanvas({
         </div>
       )}
 
-      {waitingNode && (() => {
-        const pending = waitingNode.pending_interaction ?? {};
-        const incomingAttachments = Array.isArray(pending.attachments)
-          ? (pending.attachments as Array<{ file_id?: string; filename?: string }>).filter((a) => a?.file_id)
-          : [];
-        const sentNotifications = Array.isArray(pending.notifications)
-          ? (pending.notifications as Array<{ label?: string; status?: string; detail?: string }>)
-          : [];
-        const customFields = Array.isArray(pending.fields)
-          ? (pending.fields as Array<{ key?: string; name?: string; label?: string; required?: boolean; placeholder?: string }>)
-          : [];
-        const allowResponseAtt = pending.allow_response_attachments !== false;
-        const requireRejectReason = Boolean(pending.require_reason_on_reject);
-        const reviewLeftPadding = Math.max(leftOverlayInset ? leftOverlayInset + 12 : 0, topLeftInset);
-        return (
-          <div
-            data-testid="workflow-human-review-banner"
-            data-wf-canvas-overlay="true"
-            style={reviewLeftPadding ? { paddingLeft: `${reviewLeftPadding}px` } : undefined}
-            className="max-h-[45%] overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs transition-[padding] duration-200 ease-out"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
-                <ShieldCheck className="size-4 shrink-0" />
-                等待人工确认：{String(pending.title || waitingNode.node_id)}
-              </div>
-              {sentNotifications.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
-                  {sentNotifications.map((n, i) => (
-                    <span
-                      key={i}
-                      title={n.detail || undefined}
-                      className={`rounded-full px-2 py-0.5 ${
-                        n.status === "failed"
-                          ? "bg-destructive/15 text-destructive"
-                          : "bg-background/80 text-muted-foreground"
-                      }`}
-                    >
-                      {n.status === "failed" ? `通知失败：${n.label}` : `已通知：${n.label}`}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-            {Boolean(pending.prompt) && (
-              <p className="mt-1 whitespace-pre-wrap text-foreground/90">{String(pending.prompt)}</p>
-            )}
-            {incomingAttachments.length > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="workflow-review-incoming-attachments">
-                <span className="text-[11px] text-muted-foreground">待审核附件：</span>
-                {incomingAttachments.map((att) => (
-                  <button
-                    key={att.file_id}
-                    type="button"
-                    onClick={() => void downloadFile(String(att.file_id))}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border/80 bg-background px-2 py-1 text-[11px] text-foreground hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-300"
-                  >
-                    <Download className="size-3 shrink-0" />
-                    <span className="max-w-[180px] truncate">{att.filename || att.file_id}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {customFields.length > 0 && (
-              <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {customFields.map((f, idx) => {
-                  const key = String(f.key || f.name || `field_${idx}`);
-                  return (
-                    <label key={key} className="space-y-0.5">
-                      <span className="text-[10.5px] text-muted-foreground">
-                        {f.label || key}
-                        {f.required && <span className="ml-0.5 text-destructive">*</span>}
-                      </span>
-                      <input
-                        type="text"
-                        value={reviewFieldValues[key] ?? ""}
-                        onChange={(e) => setReviewFieldValues((prev) => ({ ...prev, [key]: e.target.value }))}
-                        placeholder={f.placeholder || `填写 ${f.label || key}`}
-                        className="w-full rounded-lg border border-border bg-background px-2.5 py-1 text-xs"
-                      />
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            {reviewAttachments.length > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="workflow-review-response-attachments">
-                <span className="text-[11px] text-muted-foreground">回传附件：</span>
-                {reviewAttachments.map((att) => (
-                  <span
-                    key={att.file_id}
-                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-background px-2 py-0.5 text-[11px] text-foreground"
-                  >
-                    <Paperclip className="size-3 shrink-0 text-indigo-500" />
-                    <span className="max-w-[160px] truncate">{att.filename}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除回传附件 ${att.filename}`}
-                      onClick={() => setReviewAttachments((prev) => prev.filter((a) => a.file_id !== att.file_id))}
-                      className="rounded p-0.5 text-muted-foreground hover:text-destructive"
-                    >
-                      <X className="size-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={reviewComment}
-                onChange={(e) => setReviewComment(e.target.value)}
-                placeholder={requireRejectReason ? "填写审核意见（拒绝时必填原因）" : "审核意见或拒绝原因（可选）"}
-                className="min-w-[160px] flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
-              />
-              {allowResponseAtt && (
-                <>
-                  <input
-                    ref={reviewFileInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => void handleUploadReviewAttachment(e.target.files)}
-                  />
-                  <button
-                    type="button"
-                    disabled={busy !== null || uploadingReviewFile}
-                    onClick={() => reviewFileInputRef.current?.click()}
-                    title="上传审核回传附件"
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
-                  >
-                    {uploadingReviewFile ? <Loader2 className="size-3.5 animate-spin" /> : <Paperclip className="size-3.5" />}
-                    附带文件
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleRespondReview(waitingNode.node_id, false, "reject")}
-                className="cursor-pointer rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
-              >
-                拒绝
-              </button>
-              {Boolean(pending.allow_skip) && (
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleRespondReview(waitingNode.node_id, true, "skip")}
-                  className="cursor-pointer rounded-lg border border-border bg-background px-3 py-1.5 text-xs hover:bg-muted"
-                >
-                  跳过
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleRespondReview(waitingNode.node_id, true, "approve")}
-                className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
-              >
-                确认通过
-              </button>
-            </div>
-          </div>
-        );
-      })()}
+      <WorkflowLiveExecutionBanner
+        progress={liveProgress}
+        failedSummary={failedRunSummary}
+        onLocateNode={handleLocateNode}
+        onFollowActiveRun={followActiveRun}
+        onCancelRun={() => void handleCancelRun()}
+        cancelling={busy === "cancel"}
+        onRetryFailed={(nodeId) => void handleResumeFailed(nodeId)}
+        retrying={busy === "resume"}
+        activeInteraction={activeInteraction}
+        interactionCount={waitingInteractions.length}
+        interactionPanelOpen={isInteractionOverlayOpen}
+        onToggleInteractionPanel={activeInteraction ? handleToggleRuntimeInteraction : undefined}
+      />
+      </div>
 
       <div className="@container relative flex min-h-0 flex-1 overflow-hidden">
         <div
@@ -1531,8 +1997,17 @@ function WorkflowCanvas({
         >
           <div
             data-testid="workflow-canvas-toolbar"
-            style={topLeftInset ? { left: `${topLeftInset}px` } : undefined}
-            className="pointer-events-none absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-between gap-1.5 text-xs transition-[left] duration-200 ease-out"
+            style={
+              topLeftInset || isInteractionOverlayOpen
+                ? {
+                    ...(topLeftInset ? { left: `${topLeftInset}px` } : {}),
+                    ...(isInteractionOverlayOpen && interactionOverlayWidth > 0
+                      ? { right: `${interactionOverlayWidth + 12}px` }
+                      : {}),
+                  }
+                : undefined
+            }
+            className="pointer-events-none absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-between gap-1.5 text-xs transition-[left,right] duration-150 ease-out"
           >
             <fieldset
               disabled={readOnly}
@@ -1598,30 +2073,50 @@ function WorkflowCanvas({
                           </button>
                         </div>
                       )}
-                      {availableTypes(
+                      {availableStepPickerItems(
                         dsl,
                         Boolean(stepPicker.source || stepPicker.edgeIndex !== undefined),
-                      ).map((t) => {
-                        const Icon = nodeTypeIcon(t);
+                      ).map((item) => {
+                        const Icon = nodeSpecIcon(item.type, item.httpEntryKind);
+                        const isDisabled = Boolean(item.disabled);
                         return (
                           <button
-                            key={t}
+                            key={item.key}
                             type="button"
+                            disabled={isDisabled}
+                            aria-disabled={isDisabled || undefined}
+                            data-disabled={isDisabled ? "true" : undefined}
+                            data-testid={`workflow-add-step-${item.key}`}
+                            title={isDisabled ? item.description : undefined}
                             onClick={() => {
+                              if (isDisabled) return;
                               stepPickerFromHoverRef.current = false;
-                              handleAddNode(t);
+                              handleAddNode(item.type, undefined, item.httpEntryKind);
                             }}
-                            className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted"
+                            className={`flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                              isDisabled
+                                ? "cursor-not-allowed opacity-45 grayscale"
+                                : "cursor-pointer hover:bg-muted"
+                            }`}
                           >
                             <span
-                              className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${NODE_ICON_TONES[t]}`}
+                              className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${item.iconTone ?? NODE_ICON_TONES[item.type]}`}
                             >
                               <Icon className="size-3.5" />
                             </span>
                             <span className="min-w-0 flex-1">
-                              <span className="block font-medium text-foreground">{nodeLabels[t]}</span>
+                              <span className="flex items-center justify-between gap-1.5">
+                                <span className={`truncate font-medium ${isDisabled ? "text-muted-foreground" : "text-foreground"}`}>
+                                  {item.label}
+                                </span>
+                                {item.disabledReason && (
+                                  <span className="shrink-0 rounded border border-border/80 bg-muted px-1 py-0.25 text-[9.5px] font-medium text-muted-foreground">
+                                    {item.disabledReason}
+                                  </span>
+                                )}
+                              </span>
                               <span className="block truncate text-[10px] text-muted-foreground">
-                                {nodeDescriptions[t]}
+                                {item.description}
                               </span>
                             </span>
                           </button>
@@ -1693,25 +2188,22 @@ function WorkflowCanvas({
               ))}
             </div>
           </div>
-          <WorkflowLiveExecutionBanner
-            progress={liveProgress}
-            leftInset={leftOverlayInset}
-            rightInset={rightOverlayInset}
-            onLocateNode={handleLocateNode}
-            onFollowActiveRun={followActiveRun}
-          />
           {isLoading || !activeDsl ? (
             <div className="grid h-full place-items-center text-xs text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
             </div>
           ) : (
             <WorkflowHighlightContext.Provider value={highlightSet}>
+              <WorkflowEdgeRouteProvider>
               <ReactFlow
                 nodes={rfNodes}
                 nodesDraggable={!readOnly}
                 nodesConnectable={!readOnly}
                 deleteKeyCode={null}
-                onPaneClick={closeDetails}
+                onPaneClick={() => {
+                  setContextMenu(null);
+                  closeDetails();
+                }}
                 minZoom={0.02}
                 edges={rfEdges}
                 onNodesChange={handleNodesChange}
@@ -1720,6 +2212,7 @@ function WorkflowCanvas({
                   zoom.current = instance.getZoom();
                 }}
                 onMoveStart={(event) => {
+                  setContextMenu(null);
                   if (event !== null) handleUserViewportInteract();
                 }}
                 onMove={(_, viewport) => {
@@ -1728,23 +2221,39 @@ function WorkflowCanvas({
                 onEdgesChange={onRfEdgesChange}
                 onEdgesDelete={handleEdgesDelete}
                 onEdgeClick={(_, edge) => {
+                  setContextMenu(null);
                   if (edge.data?.edgeKind === "loop_back" && typeof edge.data.edgeIndex === "number") {
                     handleEditLoopEdge(edge.data.edgeIndex);
                   }
                 }}
                 isValidConnection={handleIsValidConnection}
                 onConnect={handleConnect}
-                onNodeClick={(_, node) => handleFocusNode(node.id)}
+                onNodeClick={(_, node) => {
+                  setContextMenu(null);
+                  handleCanvasNodeClick(node.id);
+                }}
+                onNodeContextMenu={(event, node) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setStepPicker(null);
+                  setHoverFocus(null);
+                  setContextMenu({
+                    nodeId: node.id,
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                }}
                 nodeTypes={nodeTypes}
                 edgeTypes={edgeTypes}
-                connectionLineType={ConnectionLineType.Bezier}
-                connectionLineStyle={{ stroke: "#6366f1", strokeWidth: 2 }}
+                connectionLineType={ConnectionLineType.SmoothStep}
+                connectionLineStyle={{ stroke: "var(--foreground)", strokeWidth: 1.75 }}
                 proOptions={{ hideAttribution: true }}
                 style={{ background: "transparent" }}
                 colorMode={theme}
                 fitView
                 fitViewOptions={fitViewOptions}
               >
+                <WorkflowEdgeRouteSync dsl={activeDsl} />
                 <WorkflowCanvasBackground containerRef={canvasContainerRef} />
                 {guides.length > 0 && <AlignmentGuides guides={guides} />}
                 <Controls
@@ -1760,17 +2269,63 @@ function WorkflowCanvas({
                   layoutKey={layoutRevision + ":" + (seed?.key ?? "")}
                   modeKey={focusMode ? "focus" : "split"}
                   leftInset={leftOverlayInset}
-                  rightInset={rightOverlayInset}
-                  topInset={liveProgress ? 104 : 58}
+                  rightInset={isInteractionOverlayOpen ? 0 : rightOverlayInset}
+                  topInset={58}
                   viewportMode={viewportMode}
                   focusedNodeId={selectedNodeId}
                   focusSeq={focusSeq}
                 />
                 {showMap && (
-                  <WorkflowOverview colors={NODE_MINIMAP_COLORS} onUserInteract={handleUserViewportInteract} />
+                  <WorkflowOverview
+                    colors={NODE_MINIMAP_COLORS}
+                    nodeRunMap={effectiveNodeRunMap}
+                    onUserInteract={handleUserViewportInteract}
+                  />
                 )}
               </ReactFlow>
+              </WorkflowEdgeRouteProvider>
             </WorkflowHighlightContext.Provider>
+          )}
+          {contextMenu && contextMenuSpec && activeDsl && (
+            <WorkflowNodeContextMenu
+              spec={contextMenuSpec}
+              x={contextMenu.x}
+              y={contextMenu.y}
+              readOnly={readOnly}
+              canDelete={canDeleteNode(activeDsl, contextMenuSpec.id)}
+              runningSingleNode={runningSingleNodeId === contextMenuSpec.id}
+              canRunSingleNode={
+                !workflow?.archived &&
+                contextMenuSpec.type !== "http_request" &&
+                !runningSingleNodeId
+              }
+              runDisabledReason={
+                workflow?.archived
+                  ? "工作流已归档"
+                  : contextMenuSpec.type === "http_request"
+                    ? "该节点类型当前已禁用"
+                    : runningSingleNodeId
+                      ? "已有节点正在运行"
+                      : undefined
+              }
+              onRunSingle={() => {
+                setContextMenu(null);
+                void handleRunSingleNode(contextMenuSpec);
+              }}
+              onReference={() => {
+                setContextMenu(null);
+                onReferenceNode?.(toReferencedWorkflowNode(contextMenuSpec));
+              }}
+              onDuplicate={() => {
+                setContextMenu(null);
+                handleDuplicateNode(contextMenuSpec);
+              }}
+              onDelete={() => {
+                setContextMenu(null);
+                void handleRequestDeleteNode(contextMenuSpec);
+              }}
+              onClose={() => setContextMenu(null)}
+            />
           )}
         </div>
 
@@ -1778,11 +2333,68 @@ function WorkflowCanvas({
           <section
             ref={rightInspectorRef}
             aria-label="工作流详情"
+            data-panel-context={activeTab}
             data-wf-canvas-overlay="true"
-            className="absolute inset-y-0 right-0 z-20 flex w-[min(27rem,94%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[420px] @[1280px]:w-[440px]"
+            className={
+              activeTab === "interaction"
+                ? "absolute inset-y-0 right-0 z-20 flex w-[min(26rem,94%)] shrink-0 flex-col border-l border-border bg-card shadow-lg sm:w-[400px] lg:w-[420px]"
+                : "absolute inset-y-0 right-0 z-20 flex w-[min(27rem,94%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[420px] @[1280px]:w-[440px]"
+            }
           >
+            {activeTab === "interaction" && activeInteraction ? (
+              <WorkflowRuntimeInteractionPanel
+                interactions={runtimeInteractions}
+                activeInteraction={activeInteraction}
+                activeDsl={activeDsl}
+                busy={busy}
+                canSaveRecoveryToDraft={!isViewingVersion && !workflow?.archived}
+                saveRecoveryToDraft={saveRecoveryToDraft}
+                onSaveRecoveryToDraftChange={setSaveRecoveryToDraft}
+                review={{
+                  fieldValues: reviewFieldValues,
+                  comment: reviewComment,
+                  attachments: reviewAttachments,
+                  uploadingAttachment: uploadingReviewFile,
+                  validationError: reviewValidationError,
+                  invalidFieldKeys: invalidReviewFieldKeys,
+                  commentInvalid: reviewCommentInvalid,
+                  onFieldChange: (key, value) => {
+                    setReviewFieldValues((prev) => ({ ...prev, [key]: value }));
+                    if (invalidReviewFieldKeys.has(key)) {
+                      setInvalidReviewFieldKeys((prev) => {
+                        const next = new Set(prev);
+                        next.delete(key);
+                        return next;
+                      });
+                    }
+                    if (reviewValidationError) setReviewValidationError(null);
+                  },
+                  onCommentChange: (value) => {
+                    setReviewComment(value);
+                    if (reviewCommentInvalid && value.trim()) setReviewCommentInvalid(false);
+                    if (reviewValidationError) setReviewValidationError(null);
+                  },
+                  onUploadFiles: (files) => handleUploadReviewAttachment(files),
+                  onRemoveAttachment: (fileId) =>
+                    setReviewAttachments((prev) => prev.filter((a) => a.fileId !== fileId)),
+                  onSubmitReview: (approved, action) =>
+                    handleRespondReview(activeInteraction.nodeId, approved, action),
+                }}
+                onSelectInteraction={(nodeId) => setSelectedInteractionNodeId(nodeId)}
+                onClose={handleCloseRuntimeInteraction}
+                onLocateNode={handleLocateNode}
+                onInspectNodeExecution={(nodeId) => handleFocusNode(nodeId, "execution")}
+                onInspectNodeConfig={(nodeId) => handleFocusNode(nodeId, "basic")}
+                onDownloadFile={(fileId, filename) => downloadFile(fileId, filename)}
+                onRecoverCredential={(nodeId, pending, openWizard) =>
+                  handleRecoverCredential(nodeId, pending, openWizard)
+                }
+                onResumeFailed={(nodeId) => handleResumeFailed(nodeId)}
+              />
+            ) : (
+            <>
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-2 text-sm font-medium">
-              {{ inspector: "节点配置", state: "共享状态", runs: "运行历史", versions: "版本管理", schedules: "定时配置" }[activeTab]}
+              {{ interaction: "运行时交互", inspector: "节点配置", state: "共享状态", runs: "运行历史", versions: "版本管理", schedules: "定时配置" }[activeTab]}
               <button aria-label="关闭详情" className="rounded-lg p-1 hover:bg-muted" onClick={closeDetails}>
                 <X className="size-4" />
               </button>
@@ -1929,6 +2541,8 @@ function WorkflowCanvas({
                 <WorkflowNodeInspector
                   session={session}
                   workflowId={workflowId}
+                  workflowVisibility={workflow?.visibility ?? "personal"}
+                  workflowProjectId={workflow?.project_id ?? null}
                   dsl={activeDsl}
                   graph={graph}
                   spec={selectedSpec}
@@ -1938,7 +2552,10 @@ function WorkflowCanvas({
                   nodeIssues={validationSummary.byNode.get(selectedSpec.id) ?? []}
                   selectedRunNode={selectedRunNode}
                   selectedRunId={resolvedRunId}
+                  pendingInteraction={selectedNodePendingInteraction}
+                  onOpenRuntimeInteraction={handleOpenRuntimeInteraction}
                   requestedSectionTab={inspectorSectionReq}
+                  onSectionTabChange={handleInspectorTabChange}
                   onUpdateNode={updateSelectedNode}
                   onCommitDsl={commitDsl}
                   onSelectNode={handleFocusNode}
@@ -1950,96 +2567,33 @@ function WorkflowCanvas({
                     setStepPicker(loc);
                   }}
                   onResumeFailed={(nodeId) => void handleResumeFailed(nodeId)}
-                  onDownloadFile={(fileId) => void downloadFile(fileId)}
+                  onRetryRun={(nodeId) => void handleResumeFailed(nodeId)}
+                  onRecoverCredential={(nodeId, pending, openWizard) =>
+                    void handleRecoverCredential(nodeId, pending, openWizard)
+                  }
+                  onDownloadFile={(fileId, filename) => void downloadFile(fileId, filename)}
                 />
               )}
 
               {activeTab === "runs" && (
-                <div className="space-y-3">
-                  <div className="space-y-2">
-                    {runs.length === 0 ? (
-                      <p className="py-6 text-center text-muted-foreground">暂无执行历史，点击右上角运行。</p>
-                    ) : (
-                      runs.map((r) => {
-                        const st = workflowStatusMeta(r.status);
-                        return (
-                          <button
-                            key={r.workflow_run_id}
-                            type="button"
-                            onClick={() => pinHistoryRun(r.workflow_run_id)}
-                            className={`flex w-full cursor-pointer items-center justify-between rounded-xl border px-3 py-2 text-left transition-colors ${
-                              resolvedRunId === r.workflow_run_id
-                                ? "border-indigo-500/50 bg-indigo-500/5"
-                                : "border-border hover:bg-muted/50"
-                            }`}
-                          >
-                            <div>
-                              <div className="font-medium text-foreground">
-                                {r.trigger_type === "test"
-                                  ? "试运行"
-                                  : r.trigger_type === "schedule"
-                                    ? "定时触发"
-                                    : "手动运行"}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                {new Date(r.created_at).toLocaleString()}
-                              </div>
-                            </div>
-                            <span className={`font-medium ${st.tone}`}>{st.label}</span>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  {runDetail && (runDetail.nodes?.length ?? 0) > 0 && (
-                    <div className="space-y-2 border-t border-border/60 pt-3" data-testid="workflow-run-node-logs">
-                      <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-                        <span>节点运行日志</span>
-                        <span className="font-mono text-[10px]">Run #{runDetail.workflow_run_id.slice(-6)}</span>
-                      </div>
-                      <div className="space-y-1.5">
-                        {(runDetail.nodes ?? []).map((nr) => {
-                          const nodeSpec = activeDsl?.nodes.find((n) => n.id === nr.node_id);
-                          const st = workflowStatusMeta(nr.status);
-                          const lastLog = nr.logs && nr.logs.length > 0 ? nr.logs[nr.logs.length - 1] : null;
-                          return (
-                            <button
-                              key={nr.node_run_id}
-                              type="button"
-                              onClick={() => {
-                                setSelectedNodeId(nr.node_id);
-                                setActiveTab("inspector");
-                                setInspectorSectionReq((prev) => ({
-                                  tab: "execution",
-                                  seq: (prev?.seq ?? 0) + 1,
-                                }));
-                              }}
-                              className="w-full cursor-pointer rounded-xl border border-border/70 bg-muted/20 px-2.5 py-2 text-left transition-colors hover:border-indigo-500/40 hover:bg-muted/40"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="truncate font-medium text-foreground">
-                                  {nodeSpec?.title || nr.node_id}
-                                </span>
-                                <span className={`shrink-0 text-[10.5px] font-medium ${st.tone}`}>{st.label}</span>
-                              </div>
-                              {lastLog && (
-                                <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
-                                  {lastLog.message}
-                                </div>
-                              )}
-                              {nr.logs && nr.logs.length > 0 && (
-                                <div className="mt-0.5 text-[10px] text-muted-foreground/75">
-                                  共 {nr.logs.length} 条日志 · 点击查看详情
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <WorkflowExecutionTrace
+                  runs={runs}
+                  selectedRunId={resolvedRunId}
+                  activeRunId={activeExecution?.workflow_run_id ?? null}
+                  runDetail={runDetail}
+                  activeDsl={activeDsl}
+                  onSelectRun={(runId) => {
+                    setSingleNodeRuns({});
+                    pinHistoryRun(runId);
+                  }}
+                  onSelectNode={(nodeId, openExecutionTab) =>
+                    handleFocusNode(nodeId, openExecutionTab ? "execution" : undefined)
+                  }
+                  onRetryRun={(runId) => void handleResumeFailed(undefined, runId)}
+                  onCancelRun={(runId) => void handleCancelRun(runId)}
+                  retrying={busy === "resume"}
+                  cancelling={busy === "cancel"}
+                />
               )}
 
               {activeTab === "versions" && (
@@ -2119,6 +2673,8 @@ function WorkflowCanvas({
                 />
               )}
             </div>
+            </>
+            )}
           </section>
         )}
       </div>

@@ -67,7 +67,7 @@ export function FloatingTrigger({
         <button
           type="button"
           data-testid="attention-floating-trigger"
-          aria-label={hasBlocking ? `注意力中心，${count} 项待处理` : "注意力中心"}
+          aria-label={hasBlocking ? `通知中心，${count} 项待处理` : "通知中心"}
           aria-expanded={isOpen}
           aria-haspopup="dialog"
           {...handlers}

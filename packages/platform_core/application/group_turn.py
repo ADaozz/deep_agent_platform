@@ -8,17 +8,22 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from packages.contracts.capabilities import DynamicToolCapabilityProvider
+from langchain_core.tools import BaseTool, tool
+
+from packages.contracts.capabilities import (
+    CapabilityActivationState,
+    CapabilityStateRecord,
+    DynamicToolCapabilityProvider,
+)
 from packages.contracts.runtime import RUN_FAILURE_MESSAGE, PlatformRunStatus, PresentationEvent, RuntimeScope
-from packages.platform_core.application.agent_connectors import build_connector_providers
 from packages.platform_core.application.agent_groups import GroupCapabilityProvider
 from packages.platform_core.application.agent_knowledge import KnowledgeRagCapabilityProvider
 from packages.platform_core.application.agent_managed_sessions import ManagedSessionCapabilityProvider
 from packages.platform_core.application.agent_runtime import AgentHandle, AgentRuntime
-from packages.platform_core.application.agent_web import DEFAULT_PARALLEL_MCP_URL, WebSearchCapabilityProvider
+from packages.platform_core.application.agent_web import DEFAULT_PARALLEL_MCP_URL
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.connector_service import ConnectorService
 from packages.platform_core.application.file_service import LibraryFileService
@@ -43,10 +48,34 @@ from packages.platform_core.domain.scope import ExecutionAuthContext, ExecutionS
 from packages.platform_core.domain.tenancy import TenantContext
 
 if TYPE_CHECKING:
+    from packages.platform_core.application.attention_service import AttentionService
     from packages.platform_core.application.group_service import GroupService
     from packages.platform_core.application.workflow_service import WorkflowService
 
 logger = logging.getLogger(__name__)
+
+# Group Bots operate as lightweight async coordinators/dispatchers:
+# they query/locate status and dispatch async Agent task sessions (which run with the full
+# sandbox/files/connectors/workflows environment in /chat/:conversationId), rather than
+# running direct shell, file-mutation, web-scraping, or external-mutation tools inline.
+BOT_COORDINATOR_BLOCKED_TOOLS: tuple[str, ...] = (
+    "execute",
+    "write_stdin",
+    "write",
+    "edit",
+    "delete",
+    "ls",
+    "read",
+    "read_video",
+    "web_search",
+    "web_fetch",
+    "ssh_upload",
+    "ssh_download",
+    "start_task",
+    "read_task",
+    "cancel_task",
+    "request_human_input",
+)
 
 
 @contextmanager
@@ -99,6 +128,106 @@ class GroupTurnExecutor:
     web_search_mcp_url: str = DEFAULT_PARALLEL_MCP_URL
     web_search_api_key_resolver: Callable[[TenantContext], str | None] | None = None
     web_search_trust_env: bool = False
+    attention: AttentionService | None = None
+
+    def _build_bot_locator_tools(
+        self,
+        scope: RuntimeScope,
+        *,
+        group: GroupRecord,
+        authorized_spaces: Sequence[str],
+        authorized_connectors: set[str],
+    ) -> tuple[BaseTool, ...]:
+        resolve_ctx = self.resolve_context
+        attention_service = self.attention
+        knowledge_service = self.knowledge
+        connector_service = self.connectors
+        group_id = group.group_id
+        project_id = group.project_id
+        allowed_space_ids = set(authorized_spaces)
+        allowed_connector_ids = set(authorized_connectors)
+
+        @tool
+        def query_attention_inbox(item_type: str = "all") -> dict[str, Any]:
+            """查询当前群组/项目/组织作用域下的待处理事项（失败任务、待人工审批、连接器授权失效等），不含任何成员个人私有事项。item_type 可选 all / human_approval / human_input / execution_failed / connector_auth。"""
+            if attention_service is None:
+                return {"items": [], "total": 0}
+            ctx = resolve_ctx(scope.principal_id, scope.tenant_id)
+            raw_items = attention_service.list_items(ctx)
+            wanted_type = str(item_type or "all").strip().lower()
+            visible: list[dict[str, Any]] = []
+            for item in raw_items:
+                # Strict group privacy boundary: NEVER leak private personal items into a group Bot!
+                if item.is_personal or item.visibility_scope == "personal":
+                    continue
+                if project_id:
+                    if item.project_id and item.project_id != project_id and item.group_id != group_id:
+                        continue
+                elif item.project_id and item.group_id != group_id:
+                    continue
+                if wanted_type != "all" and item.type != wanted_type:
+                    continue
+                visible.append({
+                    "id": item.id,
+                    "type": item.type,
+                    "severity": item.severity,
+                    "title": item.title,
+                    "description": item.description[:300],
+                    "project_id": item.project_id,
+                    "project_name": item.project_name,
+                    "group_id": item.group_id,
+                    "group_name": item.group_name,
+                    "conversation_id": item.session_id,
+                    "workflow_id": item.workflow_id,
+                    "workflow_name": item.workflow_name,
+                    "workflow_run_id": item.workflow_run_id,
+                    "node_id": item.node_id,
+                    "node_title": item.node_title,
+                    "installation_id": item.installation_id,
+                    "updated_at": item.updated_at.isoformat(),
+                })
+            return {"total": len(visible), "items": visible[:30]}
+
+        @tool
+        def query_group_resources() -> dict[str, Any]:
+            """只读查询本群组当前已授权的知识库空间与连接器清单（含连接器授权健康状态），不执行外部写操作。"""
+            ctx = resolve_ctx(scope.principal_id, scope.tenant_id)
+            spaces_out: list[dict[str, Any]] = []
+            if allowed_space_ids and knowledge_service is not None:
+                try:
+                    for sp in knowledge_service.list_spaces(ctx, project_id=project_id):
+                        if sp.space_id in allowed_space_ids:
+                            spaces_out.append({
+                                "space_id": sp.space_id,
+                                "name": sp.name,
+                                "visibility": sp.visibility,
+                                "project_id": sp.project_id,
+                            })
+                except Exception:  # noqa: BLE001
+                    spaces_out = [{"space_id": sid} for sid in sorted(allowed_space_ids)]
+            connectors_out: list[dict[str, Any]] = []
+            if allowed_connector_ids and connector_service is not None:
+                try:
+                    for inst in connector_service.list_installations(ctx, project_id=project_id):
+                        if inst.installation_id in allowed_connector_ids:
+                            connectors_out.append({
+                                "installation_id": inst.installation_id,
+                                "name": inst.name,
+                                "scope": inst.scope,
+                                "status": inst.status,
+                                "project_id": inst.project_id,
+                                "last_error": inst.last_error,
+                            })
+                except Exception:  # noqa: BLE001
+                    connectors_out = [{"installation_id": cid} for cid in sorted(allowed_connector_ids)]
+            return {
+                "group_id": group_id,
+                "project_id": project_id,
+                "knowledge_spaces": spaces_out,
+                "connectors": connectors_out,
+            }
+
+        return (query_attention_inbox, query_group_resources)
 
     def _branch(self, ctx: TenantContext, group: GroupRecord, agent_id: str) -> Branch:
         # Every persistent agent needs an independent branch for the unique active-run constraint.
@@ -156,6 +285,7 @@ class GroupTurnExecutor:
                       if envelope.allowed_connector_ids is None or c in envelope.allowed_connector_ids}
         branch = self._branch(ctx, group, agent.agent_id)
         root = self.runtime.workspace(ctx.tenant_id, f"grp_{group.group_id}_{agent.agent_id}")
+        bot_blocked_patterns = tuple(sorted(set(envelope.blocked_tool_patterns) | set(BOT_COORDINATOR_BLOCKED_TOOLS)))
         scope = RuntimeScope(
             tenant_id=ctx.tenant_id, principal_id=ctx.principal_id, workspace_id=group.workspace_id,
             conversation_id=group.conversation_id, branch_id=branch.branch_id,
@@ -164,7 +294,7 @@ class GroupTurnExecutor:
             memory_policy=GROUP_SAFE_MEMORY_POLICY, scope_type=group.scope, project_id=group.project_id,
             execution_source=ExecutionSource.GROUP.value, initiator_principal_id=initiator_principal_id,
             agent_id=agent.agent_id, parent_run_id=parent_run_id,
-            blocked_tool_patterns=tuple(sorted(envelope.blocked_tool_patterns)),
+            blocked_tool_patterns=bot_blocked_patterns,
             allowed_model_ids=tuple(sorted(envelope.allowed_model_ids)) if envelope.allowed_model_ids is not None else None,
         )
         model = resolve_model(
@@ -192,37 +322,46 @@ class GroupTurnExecutor:
                         project_id="__group__" if len(spaces) > 1 else None,
                         project_space_resolver=lambda _c, _p: spaces,
                     ))
-                if self.web_search_enabled_resolver is not None:
-                    providers.append(WebSearchCapabilityProvider(
+                # Eager Bot coordinator tools: query/locate status + dispatch/control async Agent task sessions
+                # & workflow runs (org/project blocked_tool_patterns are still enforced inside RunnerFactory).
+                eager_providers: list[DynamicToolCapabilityProvider] = [
+                    ManagedSessionCapabilityProvider(
+                        group_service=group_service, group_id=group.group_id, agent_id=agent.agent_id,
                         resolve_context=self.resolve_context,
-                        enabled_resolver=self.web_search_enabled_resolver,
-                        api_key_resolver=self.web_search_api_key_resolver,
-                        mcp_url=self.web_search_mcp_url,
-                        trust_env=self.web_search_trust_env,
-                    ))
-                if connectors:
-                    for provider in build_connector_providers(
-                        service=self.connectors, ctx=ctx, project_id=group.project_id, runs=self.runs,
-                        resolve_context=self.resolve_context, audits=self.audits, allowed_ids=connectors,
-                    ):
-                        cleanup.callback(provider.close)
-                        providers.append(provider)
-                providers.append(GroupCapabilityProvider(
-                    group_service=group_service, group_id=group.group_id, current_agent_id=agent.agent_id,
-                    parent_task_id=parent_task_id, resolve_context=self.resolve_context,
-                ))
-                providers.append(ManagedSessionCapabilityProvider(
-                    group_service=group_service, group_id=group.group_id, agent_id=agent.agent_id,
-                    resolve_context=self.resolve_context,
-                ))
-                providers.append(WorkflowCapabilityProvider(
-                    workflow_service=self.workflows, workspace_id=group.workspace_id, project_id=group.project_id,
-                    conversation_id=group.conversation_id, branch_id=group.default_branch_id,
-                    resolve_context=self.resolve_context, restrict_to_workspace=True, attach_source_conversation=False,
-                    allowed_knowledge_space_ids=spaces, allowed_connector_ids=tuple(sorted(connectors)),
-                ))
+                    ),
+                    GroupCapabilityProvider(
+                        group_service=group_service, group_id=group.group_id, current_agent_id=agent.agent_id,
+                        parent_task_id=parent_task_id, resolve_context=self.resolve_context,
+                    ),
+                    WorkflowCapabilityProvider(
+                        workflow_service=self.workflows, workspace_id=group.workspace_id, project_id=group.project_id,
+                        conversation_id=group.conversation_id, branch_id=group.default_branch_id,
+                        resolve_context=self.resolve_context, restrict_to_workspace=True, attach_source_conversation=False,
+                        allowed_knowledge_space_ids=spaces, allowed_connector_ids=tuple(sorted(connectors)),
+                        coordinator_only=True,
+                    ),
+                ]
+                bot_tools: list[BaseTool] = list(
+                    self._build_bot_locator_tools(
+                        scope, group=group, authorized_spaces=spaces, authorized_connectors=connectors,
+                    )
+                )
+                for provider in eager_providers:
+                    ok, auth_scope, _reason = provider.authorize(scope)
+                    if not ok:
+                        continue
+                    rec = CapabilityStateRecord(
+                        capability_id=provider.capability_id,
+                        capability_version=provider.capability_version,
+                        run_id=scope.run_id,
+                        branch_id=scope.branch_id,
+                        activation_state=CapabilityActivationState.ACTIVATED,
+                        authorized_scope=auth_scope or {},
+                    )
+                    bot_tools.extend(provider.build_tools(scope, rec))
                 runner = self.runtime.create_runner(
                     ctx, scope, model, providers=providers, event_sink=sink, instructions=agent_instructions,
+                    extra_tools=bot_tools,
                 )
                 cleanup.callback(runner.close)
                 fencing_token = int(getattr(getattr(runner, "lease", None), "fencing_token", 0) or 0) or None

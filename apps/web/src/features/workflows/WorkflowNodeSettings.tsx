@@ -3,15 +3,20 @@
 import { workflowQueries, useWorkflowCatalog } from "./workflowQueries";
 import { useQuery } from "@tanstack/react-query";
 import {
+  Ban,
   Check,
+  ChevronDown,
+  ChevronRight,
   Database,
   File,
   FileCode2,
   FileSpreadsheet,
   FileText,
   Globe,
+  Paperclip,
   Plus,
   ShieldAlert,
+  SlidersHorizontal,
   Wrench,
   X,
 } from "lucide-react";
@@ -24,8 +29,11 @@ import {
   type WorkflowDSL,
   type WorkflowNodeSpec,
   type WorkflowOutputFieldSpec,
+  type WorkflowResponseFieldSpec,
 } from "@/lib/api";
 import { fieldClass, MappingFields, Section, smallButton, TemplateField } from "./WorkflowFields";
+import { WorkflowFieldBatchModal, type BatchOutputResult } from "./WorkflowFieldBatchModal";
+import { WorkflowHttpRequestSettings } from "./WorkflowHttpRequestSettings";
 import { HumanReviewSettingsSection } from "./WorkflowHumanReviewSettings";
 import { InputDefinitions } from "./WorkflowInputs";
 import { PythonCodeEditor } from "./PythonCodeEditor";
@@ -167,9 +175,279 @@ function StructuredOutputSchemaEditor({
   );
 }
 
+function OutputNodeBusinessSettings({
+  dsl,
+  spec,
+  scopedVariables,
+  onUpdateNode,
+}: {
+  dsl: WorkflowDSL;
+  spec: WorkflowNodeSpec;
+  scopedVariables: WorkflowVariable[];
+  onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
+}) {
+  const modal = useModalHost();
+  const [showArtifactSection, setShowArtifactSection] = useState(
+    Boolean(spec.artifact_type && spec.artifact_type !== "text"),
+  );
+
+  const contract = spec.output_contract ?? { format: "json", xml_root: "response", carry_files: false, file_transfer_mode: "file_id" };
+  const fields = spec.output_fields ?? {};
+  const entries = Object.entries(fields);
+  const fmtUpper = (contract.format ?? "json").toUpperCase();
+  const hasApprovalNodes = dsl.nodes.some((n) => n.type === "human_review");
+
+  const applyApprovalPreset = () => {
+    const preset: Record<string, WorkflowResponseFieldSpec> = {
+      ...(dsl.inputs?.order_id
+        ? {
+            order_id: {
+              type: "string",
+              description: "业务单号",
+              required: true,
+              value_template: "{{inputs.order_id}}",
+            },
+          }
+        : {}),
+      final_decision: {
+        type: "string",
+        description: "最终审批结论（APPROVED / REJECTED）",
+        required: true,
+        value_template: "{{approval.final_decision}}",
+      },
+      approved: {
+        type: "boolean",
+        description: "是否全部审批通过",
+        required: true,
+        value_template: "{{approval.approved}}",
+      },
+      approval_level: {
+        type: "string",
+        description: "完成的审批层级",
+        required: true,
+        value_template: "{{approval.approval_level}}",
+      },
+      rejected_reason: {
+        type: "string",
+        description: "驳回原因（如有）",
+        required: false,
+        value_template: "{{approval.rejected_reason}}",
+      },
+      audit_trail: {
+        type: "array",
+        description: "完整多级审批轨迹记录",
+        required: true,
+        value_template: "{{approval.audit_trail}}",
+      },
+      summary: {
+        type: "string",
+        description: "审批结论摘要",
+        required: true,
+        value_template: "{{approval.summary}}",
+      },
+    };
+    onUpdateNode({
+      output_fields: { ...fields, ...preset },
+      output_contract: spec.output_contract ?? contract,
+    });
+  };
+
+  const openBatch = async () => {
+    const res = (await modal.open(
+      WorkflowFieldBatchModal,
+      {
+        mode: "output" as const,
+        initialOutputFields: fields,
+        initialOutputContract: contract,
+        initialOutputFileSources: spec.output_file_sources ?? [],
+        variables: scopedVariables,
+      },
+      { wide: true },
+    )) as BatchOutputResult | null;
+    if (!res) return;
+    onUpdateNode({
+      output_fields: res.outputFields,
+      output_contract: res.outputContract,
+      output_file_sources: res.outputFileSources,
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="space-y-2.5" data-testid="output-business-contract-section">
+        <Section
+          title="响应体协议与输出字段"
+          actions={
+            <div className="flex items-center gap-1">
+              {hasApprovalNodes && (
+                <button
+                  type="button"
+                  data-testid="output-apply-approval-preset-btn"
+                  onClick={applyApprovalPreset}
+                  title="自动填入审批结论、审批层级与完整审批记录字段（免写代码）"
+                  className={`${smallButton} border border-border/80 bg-muted/40 text-foreground`}
+                >
+                  套用审批出参
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="output-batch-config-btn"
+                onClick={() => void openBatch()}
+                className={`${smallButton} border border-border bg-background text-foreground`}
+              >
+                <SlidersHorizontal className="size-3" />
+                批量配置
+              </button>
+            </div>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]">
+            <span className="rounded border border-border/80 bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
+              {fmtUpper}
+              {fmtUpper === "XML" ? ` <${contract.xml_root || "response"}>` : ""}
+            </span>
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <Paperclip className="size-3" />
+              {contract.carry_files ? `携带文件 (${contract.file_transfer_mode ?? "file_id"})` : "不携带文件"}
+            </span>
+            <span className="ml-auto font-mono text-[10px] tabular-nums text-muted-foreground">
+              {entries.length} 个字段
+            </span>
+          </div>
+
+          {entries.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => void openBatch()}
+              className="w-full cursor-pointer rounded-lg border border-dashed border-border/80 px-2.5 py-2.5 text-center text-[11px] text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+            >
+              点击批量配置业务输出字段并映射上游变量，支持 JSON / XML 响应体
+            </button>
+          ) : (
+            <div className="space-y-1">
+              {entries.map(([name, fspec]) => (
+                <div
+                  key={name}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background px-2.5 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-mono text-[11px] font-medium text-foreground">{name}</span>
+                      {fspec.required !== false && <span className="text-[10px] text-destructive">*</span>}
+                      <span className="shrink-0 rounded bg-muted px-1 py-0.25 text-[10px] text-muted-foreground">
+                        {fspec.type ?? "string"}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                      {fspec.value_template || fspec.description || "自动匹配同名上游字段"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`删除输出字段 ${name}`}
+                    onClick={() => {
+                      const next = { ...fields };
+                      delete next[name];
+                      onUpdateNode({ output_fields: next });
+                    }}
+                    className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </Section>
+      </div>
+
+      {entries.length === 0 && (
+        <TemplateField
+          label="任务说明"
+          rows={3}
+          value={spec.instruction ?? ""}
+          onChange={(instruction) => onUpdateNode({ instruction })}
+          variables={scopedVariables}
+          placeholder="可选：结合 {{nodes.a.output}} 生成汇总文本；配置了结构化输出字段时留空即自动序列化"
+        />
+      )}
+
+      {/* Collapsible Optional Artifact Export & Text Body Template */}
+      <div className="rounded-xl border border-border/70 bg-muted/15">
+        <button
+          type="button"
+          onClick={() => setShowArtifactSection((v) => !v)}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] font-medium text-foreground/85 hover:text-foreground"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {showArtifactSection ? <ChevronDown className="size-3.5 text-muted-foreground" /> : <ChevronRight className="size-3.5 text-muted-foreground" />}
+            {entries.length > 0 ? "正文模板与成果文件（可选）" : "文档成果文件导出（可选）"}
+          </span>
+          <span className="font-mono text-[10px] text-muted-foreground">
+            {spec.artifact_type ? spec.artifact_type.toUpperCase() : "未启用"}
+          </span>
+        </button>
+
+        {showArtifactSection && (
+          <div className="space-y-3 border-t border-border/60 p-2.5">
+            {entries.length > 0 && (
+              <TemplateField
+                label="任务说明"
+                rows={3}
+                value={spec.instruction ?? ""}
+                onChange={(instruction) => onUpdateNode({ instruction })}
+                variables={scopedVariables}
+                placeholder="留空即按上方结构化字段自动序列化为 JSON / XML"
+              />
+            )}
+            <Section title="输出形态">
+              <div className="grid grid-cols-2 gap-1.5">
+                {OUTPUT_FORMATS.map(({ value, label, ext, Icon: FormatIcon }) => {
+                  const active = (spec.artifact_type ?? "") === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => onUpdateNode({ artifact_type: active ? null : value })}
+                      className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors ${
+                        active
+                          ? "border-foreground/50 bg-foreground/[0.06] text-foreground"
+                          : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                      }`}
+                    >
+                      <FormatIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[11px] font-medium text-foreground">{label}</span>
+                        <span className="block text-[10px] text-muted-foreground">{ext}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </Section>
+
+            <Section title="输出文件名">
+              <input
+                type="text"
+                className={fieldClass}
+                placeholder="例如：审批回执.docx"
+                value={spec.artifact_filename ?? ""}
+                onChange={(e) => onUpdateNode({ artifact_filename: e.target.value || null })}
+              />
+            </Section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export interface NodeSettingsProps {
   session: AuthSession;
   workflowId: string;
+  workflowVisibility?: "personal" | "project" | "tenant";
+  workflowProjectId?: string | null;
   dsl: WorkflowDSL;
   spec: WorkflowNodeSpec;
   readOnly: boolean;
@@ -182,7 +460,7 @@ export interface NodeSettingsProps {
 }
 
 export function WorkflowNodeSettings({
-  session, workflowId, dsl, spec, readOnly, scopedVariables, incomingSources,
+  session, workflowId, workflowVisibility, workflowProjectId, dsl, spec, readOnly, scopedVariables, incomingSources,
   nodeIssues, onUpdateNode, onCommitDsl, onCloseDetails,
 }: NodeSettingsProps) {
   const modal = useModalHost();
@@ -227,7 +505,11 @@ export function WorkflowNodeSettings({
           <InputDefinitions
             session={session}
             fields={dsl.inputs ?? {}}
+            inputContract={dsl.input_contract}
             onChange={(inputs) => onCommitDsl({ ...dsl, inputs })}
+            onBatchChange={(inputs, input_contract) =>
+              onCommitDsl({ ...dsl, inputs, input_contract })
+            }
           />
         </div>
       )}
@@ -472,6 +754,32 @@ export function WorkflowNodeSettings({
         </div>
       )}
 
+      {spec.type === "http_request" && (
+        <div className="space-y-3" data-testid="http-node-disabled-notice">
+          <div className="flex items-start gap-2 rounded-xl border border-border/80 bg-muted/40 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
+            <Ban className="mt-0.5 size-3.5 shrink-0 text-foreground/70" />
+            <div>
+              <div className="font-medium text-foreground">该节点类型已禁用</div>
+              <p className="mt-0.5">
+                数据接口请求与网页采集节点当前已停用，含此节点的工作流将无法发布或运行，请先从画布中移除此节点。
+              </p>
+            </div>
+          </div>
+          <div className="pointer-events-none opacity-50">
+            <WorkflowHttpRequestSettings
+              session={session}
+              spec={spec}
+              workflowVisibility={workflowVisibility}
+              workflowProjectId={workflowProjectId}
+              scopedVariables={scopedVariables}
+              urlError={issueByField.get("http_url")}
+              headersError={issueByField.get("http_headers")}
+              onUpdateNode={onUpdateNode}
+            />
+          </div>
+        </div>
+      )}
+
       {spec.type === "tool" && (
         <div className="space-y-4">
           <Section
@@ -600,52 +908,12 @@ export function WorkflowNodeSettings({
       )}
 
       {spec.type === "output" && (
-        <div className="space-y-4">
-          <Section title="输出形态">
-            <div className="grid grid-cols-2 gap-1.5">
-              {OUTPUT_FORMATS.map(({ value, label, ext, Icon: FormatIcon }) => {
-                const active = (spec.artifact_type ?? "markdown") === value;
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    onClick={() => onUpdateNode({ artifact_type: value })}
-                    className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors ${
-                      active
-                        ? "border-indigo-500/60 bg-indigo-500/[0.07] text-foreground"
-                        : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
-                    }`}
-                  >
-                    <FormatIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[11px] font-medium text-foreground">{label}</span>
-                      <span className="block text-[10px] text-muted-foreground">{ext}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </Section>
-
-          <TemplateField
-            label="任务说明"
-            rows={4}
-            value={spec.instruction ?? ""}
-            onChange={(instruction) => onUpdateNode({ instruction })}
-            variables={scopedVariables}
-            placeholder="例如：结合 {{nodes.a.output}} 与 {{nodes.b.output}} 生成最终交付报告…"
-          />
-
-          <Section title="输出文件名">
-            <input
-              type="text"
-              className={fieldClass}
-              placeholder={`例如：周报汇总.${(spec.artifact_type ?? "markdown") === "markdown" ? "md" : spec.artifact_type === "text" ? "txt" : spec.artifact_type}`}
-              value={spec.artifact_filename ?? ""}
-              onChange={(e) => onUpdateNode({ artifact_filename: e.target.value || null })}
-            />
-          </Section>
-        </div>
+        <OutputNodeBusinessSettings
+          dsl={dsl}
+          spec={spec}
+          scopedVariables={scopedVariables}
+          onUpdateNode={onUpdateNode}
+        />
       )}
 
       {spec.type === "merge" && (

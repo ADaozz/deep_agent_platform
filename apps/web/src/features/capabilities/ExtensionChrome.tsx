@@ -5,12 +5,17 @@ import {
   Boxes,
   CheckCircle2,
   ChevronRight,
+  GitBranch,
   Globe,
   Mail,
+  MapPin,
   Plus,
   Search,
   Server,
+  ShoppingBag,
   Terminal,
+  TrendingUp,
+  Webhook,
   X,
 } from "lucide-react";
 import React from "react";
@@ -272,11 +277,18 @@ export function resolveConnectorBrandKey(slug: string, displayName: string, tran
   if (hay.includes("qq") && (transport === "smtp" || hay.includes("mail") || hay.includes("邮"))) return "qq_mail";
   if (hay.includes("parallel")) return "parallel";
   if (hay.includes("github")) return "github";
+  if (hay.includes("gitlab")) return "gitlab";
+  if (hay.includes("xiaohongshu") || hay.includes("小红书")) return "xiaohongshu";
+  if (hay.includes("douyin") || hay.includes("抖音")) return "douyin";
+  if (hay.includes("twitter") || hay.includes("x_twitter") || hay.includes("x.com")) return "x_twitter";
+  if (hay.includes("dianping") || hay.includes("amap") || hay.includes("点评") || hay.includes("地图")) return "maps_reviews";
+  if (hay.includes("taobao") || hay.includes("tmall") || hay.includes("jd.com") || hay.includes("电商")) return "ecommerce";
   if (hay.includes("feishu") || hay.includes("lark") || hay.includes("飞书")) return "feishu";
   if (hay.includes("dingtalk") || hay.includes("钉钉")) return "dingtalk";
   if (hay.includes("wecom") || hay.includes("企业微信")) return "wecom";
   if (transport === "smtp") return "smtp";
   if (transport === "http_session") return "browser";
+  if (transport === "http_api") return "http_api";
   if (transport === "stdio") return "mcp_stdio";
   return "mcp_http";
 }
@@ -341,6 +353,54 @@ export function BrandIconTile({
         return (
           <div className={cn("flex shrink-0 items-center justify-center border border-teal-200/80 bg-teal-50/75 text-teal-600 dark:border-teal-500/20 dark:bg-teal-500/12 dark:text-teal-300", tileSize)}>
             <Globe className="size-5" strokeWidth={1.7} />
+          </div>
+        );
+      case "http_api":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-blue-200/80 bg-blue-50/75 text-blue-600 dark:border-blue-500/20 dark:bg-blue-500/12 dark:text-blue-300", tileSize)}>
+            <Webhook className="size-5" strokeWidth={1.7} />
+          </div>
+        );
+      case "gitlab":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-orange-200/80 bg-orange-50/80 text-orange-600 dark:border-orange-500/25 dark:bg-orange-500/12 dark:text-orange-300", tileSize)}>
+            <GitBranch className="size-5" strokeWidth={1.75} />
+          </div>
+        );
+      case "xiaohongshu":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-rose-200/80 bg-rose-50/85 text-[#FF2442] dark:border-rose-500/25 dark:bg-rose-500/15 dark:text-rose-300", tileSize)}>
+            <span className="font-sans text-[12px] font-bold tracking-tight">红书</span>
+          </div>
+        );
+      case "x_twitter":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-black/[0.1] bg-neutral-950 text-white dark:border-white/[0.15] dark:bg-white dark:text-neutral-950", tileSize)}>
+            <span className="font-sans text-[15px] font-bold leading-none">𝕏</span>
+          </div>
+        );
+      case "douyin":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-zinc-300/80 bg-zinc-900 text-cyan-300 dark:border-cyan-500/30 dark:bg-zinc-900 dark:text-cyan-300", tileSize)}>
+            <span className="font-sans text-[12px] font-bold tracking-tight">抖音</span>
+          </div>
+        );
+      case "ecommerce":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-amber-200/80 bg-amber-50/85 text-amber-600 dark:border-amber-500/25 dark:bg-amber-500/15 dark:text-amber-300", tileSize)}>
+            <ShoppingBag className="size-5" strokeWidth={1.75} />
+          </div>
+        );
+      case "maps_reviews":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-emerald-200/80 bg-emerald-50/85 text-emerald-600 dark:border-emerald-500/25 dark:bg-emerald-500/15 dark:text-emerald-300", tileSize)}>
+            <MapPin className="size-5" strokeWidth={1.75} />
+          </div>
+        );
+      case "web_traffic":
+        return (
+          <div className={cn("flex shrink-0 items-center justify-center border border-indigo-200/80 bg-indigo-50/80 text-indigo-600 dark:border-indigo-500/25 dark:bg-indigo-500/15 dark:text-indigo-300", tileSize)}>
+            <TrendingUp className="size-5" strokeWidth={1.75} />
           </div>
         );
       case "mcp_stdio":

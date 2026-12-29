@@ -157,16 +157,36 @@ def list_conversations(
         include_internal=include_internal,
         include_managed=include_managed,
     )
-    return [
-        public_fields(
-            c,
-            "conversation_id workspace_id project_id title status default_branch_id model_id "
-            "permission_mode has_messages manager_kind manager_group_id manager_agent_id "
-            "control_owner control_principal_id control_version session_status last_summary updated_at",
-            memory_policy=_serialize_memory_policy(c.memory_policy),
+    group_cache: dict[str, Any] = {}
+    agent_cache: dict[str, Any] = {}
+    results: list[dict[str, Any]] = []
+    for c in convs:
+        extra: dict[str, Any] = {"memory_policy": _serialize_memory_policy(c.memory_policy)}
+        if c.manager_kind == "group_agent" and c.manager_group_id:
+            try:
+                if c.manager_group_id not in group_cache:
+                    group_cache[c.manager_group_id] = container.group_service._repo.get_group(ctx, c.manager_group_id)
+                grp = group_cache[c.manager_group_id]
+                ag = None
+                if c.manager_agent_id:
+                    if c.manager_agent_id not in agent_cache:
+                        agent_cache[c.manager_agent_id] = container.group_service._repo.get_agent(ctx, c.manager_agent_id)
+                    ag = agent_cache[c.manager_agent_id]
+                extra["group_name"] = grp.name if grp else None
+                extra["agent_name"] = ag.name if ag else None
+                extra["agent_avatar"] = ag.avatar if ag else None
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("managed_list_meta lookup skipped: %s", type(exc).__name__)
+        results.append(
+            public_fields(
+                c,
+                "conversation_id workspace_id project_id title status default_branch_id model_id "
+                "permission_mode has_messages manager_kind manager_group_id manager_agent_id "
+                "control_owner control_principal_id control_version session_status last_summary updated_at",
+                **extra,
+            )
         )
-        for c in convs
-    ]
+    return results
 
 
 @router.get("/conversations/{conversation_id}")

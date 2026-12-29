@@ -106,7 +106,12 @@ export function GroupDrawer({
       setCreatingSessionAgentId(null);
       setSessionTitleDraft("");
       setSessionPromptDraft("");
-      await refetchManagedSessions();
+      await Promise.all([
+        refetchManagedSessions(),
+        queryClient.invalidateQueries({
+          queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
+        }),
+      ]);
       onClose();
       onOpenManagedSession?.(created.conversation_id, created.branch_id);
     } catch (err) {

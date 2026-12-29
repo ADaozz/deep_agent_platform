@@ -47,6 +47,12 @@ import {
 } from "@/lib/api";
 import { type ComposerAttachment, emptyRun, useWorkspaceStore } from "@/lib/store";
 import { WorkflowCanvasDrawer } from "./WorkflowCanvasDrawer";
+import {
+  encodeWorkflowNodeRefs,
+  parseWorkflowNodeRefs,
+  WorkflowNodeRefChip,
+  type ReferencedWorkflowNode,
+} from "./WorkflowNodeContextMenu";
 import { WorkflowPromptBlock, parseWorkflowPromptIntent } from "./WorkflowPromptBlock";
 
 function isForbiddenError(err: unknown): boolean {
@@ -118,8 +124,11 @@ export function WorkflowDetailView({
   const floatingPanelWidth = width > 0 ? Math.min(400, Math.max(260, Math.min(360, width - 24))) : 360;
   const leftOverlayInset = showCanvas && floatingChatOpen && !tightCanvas ? floatingPanelWidth + 24 : 0;
   const topLeftInset = showCanvas ? (floatingChatOpen ? (tightCanvas ? 12 : floatingPanelWidth + 24) : 64) : 0;
+  const [topBannerHeight, setTopBannerHeight] = useState(0);
   const [promptInput, setPromptInput] = useState("");
   const [wfAttachments, setWfAttachments] = useState<ComposerAttachment[]>([]);
+  const [referencedNodes, setReferencedNodes] = useState<ReferencedWorkflowNode[]>([]);
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [interactionBusy, setInteractionBusy] = useState(false);
@@ -369,14 +378,32 @@ export function WorkflowDetailView({
     ]);
   }, [modal, session]);
 
+  const handleReferenceNode = useCallback((node: ReferencedWorkflowNode) => {
+    setFloatingChatOpen(true);
+    setReferencedNodes((prev) =>
+      prev.some((existing) => existing.id === node.id)
+        ? prev.map((existing) => (existing.id === node.id ? node : existing))
+        : [...prev, node],
+    );
+    window.setTimeout(() => {
+      promptInputRef.current?.focus();
+    }, 40);
+  }, []);
+
   const handleSendInstruction = useCallback(
     async (rawText: string, effort?: PromptEffort) => {
       const clean = rawText.trim();
       const readyIds = wfAttachments.filter((a) => a.status === "ready" && a.fileId).map((a) => a.fileId!);
-      if ((!clean && readyIds.length === 0) || !branchId || !conversationId || sending) return;
+      if ((!clean && readyIds.length === 0 && referencedNodes.length === 0) || !branchId || !conversationId || sending) return;
       setSending(true);
       setSendError(null);
-      const contextualPrompt = `请针对当前工作流（workflow_id=${workflowId}，名称「${workflow?.name ?? ""}」）完成以下调整，直接更新该工作流草稿，仅用一句话概括改动，不列出工作流 ID 或操作按钮：\n${clean || "请结合附件内容完善当前工作流。"}`;
+      const refPrefix = encodeWorkflowNodeRefs(referencedNodes);
+      const userBody =
+        clean ||
+        (referencedNodes.length > 0
+          ? "请检查并优化以上引用节点的配置。"
+          : "请结合附件内容完善当前工作流。");
+      const contextualPrompt = `请针对当前工作流（workflow_id=${workflowId}，名称「${workflow?.name ?? ""}」）完成以下调整，直接更新该工作流草稿，仅用一句话概括改动，不列出工作流 ID 或操作按钮：\n${refPrefix}${userBody}`;
       try {
         const run = await startRun(session, branchId, {
           prompt: contextualPrompt,
@@ -385,6 +412,7 @@ export function WorkflowDetailView({
           reasoning_effort: effort?.id,
         });
         setWfAttachments([]);
+        setReferencedNodes([]);
         void queryClient.invalidateQueries({ queryKey: ["messages", branchId] });
         beginRun(branchId, run.run_id);
         subscribeToRun(run.run_id, branchId);
@@ -399,6 +427,7 @@ export function WorkflowDetailView({
       branchId,
       conversationId,
       queryClient,
+      referencedNodes,
       selectedModelId,
       sending,
       session,
@@ -579,7 +608,8 @@ export function WorkflowDetailView({
             aria-label="展开 AI 助手"
             title="展开 AI 助手"
             onClick={() => setFloatingChatOpen(true)}
-            className="absolute top-3 left-3 z-20 inline-flex size-10 cursor-pointer items-center justify-center rounded-xl border border-border/70 bg-background/95 text-foreground shadow-sm transition-colors hover:bg-muted"
+            style={{ top: `${12 + topBannerHeight}px` }}
+            className="absolute left-3 z-20 inline-flex size-10 cursor-pointer items-center justify-center rounded-xl border border-border/70 bg-background/95 text-foreground shadow-sm transition-[top,background-color] duration-150 ease-out hover:bg-muted"
           >
             <Bot className="size-4" />
             {(isRunning || needsUserAttention) && (
@@ -600,7 +630,7 @@ export function WorkflowDetailView({
           aria-hidden={showCanvas && !floatingChatOpen ? true : undefined}
           className={
             showCanvas
-              ? `absolute top-3 bottom-3 left-3 z-20 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] shadow-[0_8px_28px_-12px_rgba(0,0,0,0.22)] backdrop-blur-md backdrop-saturate-150 transition-[opacity,transform,visibility] duration-200 ease-out dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.55)] ${
+              ? `absolute bottom-3 left-3 z-20 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] shadow-[0_8px_28px_-12px_rgba(0,0,0,0.22)] transition-[opacity,transform,visibility,top] duration-200 ease-out dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.55)] ${
                   floatingChatOpen
                     ? "translate-x-0 opacity-100"
                     : "pointer-events-none -translate-x-2 opacity-0"
@@ -611,6 +641,7 @@ export function WorkflowDetailView({
             showCanvas
               ? {
                   width: floatingPanelWidth,
+                  top: `${12 + topBannerHeight}px`,
                   visibility: floatingChatOpen ? "visible" : "hidden",
                 }
               : undefined
@@ -684,7 +715,7 @@ export function WorkflowDetailView({
                           onClick={() => void handleSendInstruction(s.prompt)}
                           className={`cursor-pointer rounded-full border border-border/80 px-3.5 py-1.5 text-xs text-foreground/85 transition-colors disabled:opacity-40 ${
                             showCanvas
-                              ? "bg-background/50 backdrop-blur-sm hover:bg-background/75"
+                              ? "bg-background hover:bg-muted"
                               : "bg-background/90 hover:bg-muted"
                           }`}
                         >
@@ -701,14 +732,24 @@ export function WorkflowDetailView({
                       /^请针对当前工作流（workflow_id=[^）]+）完成以下调整，直接更新该工作流草稿(?:并简洁说明改动|，仅用一句话概括改动，不列出工作流 ID 或操作按钮)：\n/,
                       "",
                     );
-                    const intent = parseWorkflowPromptIntent(stripped);
+                    const { refs: msgNodeRefs, body: strippedBody } = parseWorkflowNodeRefs(stripped);
+                    const intent = parseWorkflowPromptIntent(strippedBody);
                     return (
                       <div key={msg.node_id} className="flex justify-end">
                         {intent ? (
                           <WorkflowPromptBlock body={intent.body} />
                         ) : (
-                          <div className="max-w-[85%] rounded-2xl bg-white px-4 py-2.5 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
-                            <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{stripped}</div>
+                          <div className="max-w-[85%] space-y-2 rounded-2xl bg-white px-4 py-2.5 text-sm leading-relaxed text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-100">
+                            {msgNodeRefs.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {msgNodeRefs.map((refNode) => (
+                                  <WorkflowNodeRefChip key={refNode.id} node={refNode} compact />
+                                ))}
+                              </div>
+                            )}
+                            {strippedBody && (
+                              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{strippedBody}</div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -808,7 +849,9 @@ export function WorkflowDetailView({
                 </div>
               ) : (
                 <PromptBox
-                  className={showCanvas ? "bg-white/60 backdrop-blur-md dark:bg-[#2a2a2d]/55" : undefined}
+                  className={showCanvas ? "bg-white dark:bg-[#242428]" : undefined}
+                  inputRef={promptInputRef}
+                  allowEmpty={wfAttachments.some((a) => a.status === "ready") || referencedNodes.length > 0}
                   disabled={
                     draftPending ||
                     !branchId ||
@@ -824,6 +867,21 @@ export function WorkflowDetailView({
                   }}
                   placeholder="描述你想调整的工作流…"
                   hint="长按选择思考深度"
+                  headerSlot={
+                    referencedNodes.length > 0 ? (
+                      <div data-testid="composer-node-refs" className="flex flex-wrap items-center gap-1.5">
+                        {referencedNodes.map((refNode) => (
+                          <WorkflowNodeRefChip
+                            key={refNode.id}
+                            node={refNode}
+                            onRemove={() =>
+                              setReferencedNodes((prev) => prev.filter((n) => n.id !== refNode.id))
+                            }
+                          />
+                        ))}
+                      </div>
+                    ) : undefined
+                  }
                   actions={
                     <div className="flex w-full min-w-0 items-center gap-1">
                       <ModelPicker models={pickerModels} value={selectedModelId} onChange={setSelectedModelId} />
@@ -862,9 +920,11 @@ export function WorkflowDetailView({
             actionHost={actionHost}
             leftOverlayInset={leftOverlayInset}
             topLeftInset={topLeftInset}
+            onTopBannerHeightChange={setTopBannerHeight}
             onPendingChange={setDraftPending}
             agentBusy={sending || isRunning || !!pendingInteraction}
             onWorkflowChanged={refreshWorkflowSurface}
+            onReferenceNode={handleReferenceNode}
           />
         </div>
       </div>

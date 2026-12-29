@@ -79,12 +79,23 @@ export type WorkflowEdgeFlowState =
   | "skipped"
   | "loop_back";
 
+export interface DeriveEdgeFlowOptions {
+  /** For outgoing edges from a completed `condition` node: true if matched, false if untaken. */
+  branchMatched?: boolean;
+  /** For `loop_back` edges: true when a loop iteration has actively fired. */
+  loopActive?: boolean;
+}
+
 export function deriveEdgeFlowState(
   srcStatus: WorkflowRunStatus | undefined,
   tgtStatus: WorkflowRunStatus | undefined,
   isLoopBack: boolean,
+  options?: DeriveEdgeFlowOptions,
 ): WorkflowEdgeFlowState {
   if (isLoopBack) return "loop_back";
+  if (options?.branchMatched === false) {
+    return tgtStatus === "SKIPPED" ? "skipped" : "idle";
+  }
   if (srcStatus === "COMPLETED" && (tgtStatus === "RUNNING" || tgtStatus === "READY")) {
     return "running";
   }

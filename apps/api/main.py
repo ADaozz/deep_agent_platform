@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
@@ -31,6 +32,7 @@ from apps.api.routers import (
     runs,
     skills,
     tenants,
+    workflow_invoke,
     workflows,
 )
 from packages.platform_core.application.quota_service import QuotaExceededError
@@ -41,6 +43,7 @@ from packages.platform_core.domain.identity import (
     ResourceConflictError,
     ResourceNotFoundError,
 )
+from packages.platform_core.domain.workflow_wire import WireFormatError
 
 logger = structlog.get_logger(__name__)
 
@@ -69,13 +72,27 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
             allow_origins=origins,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "X-Tenant-Id", "Last-Event-ID", "X-Requested-With"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-Tenant-Id",
+                "X-Workflow-Api-Key",
+                "Last-Event-ID",
+                "X-Requested-With",
+            ],
         )
 
     def error_response(status: int):
         async def respond(_req: Request, exc: Exception) -> JSONResponse:
             return JSONResponse(status_code=status, content={"detail": str(exc)})
         return respond
+
+    @app.exception_handler(WireFormatError)
+    async def _wire_format_error(_req: Request, exc: WireFormatError) -> JSONResponse:
+        content: dict[str, Any] = {"detail": str(exc)}
+        if exc.field_errors:
+            content["field_errors"] = exc.field_errors
+        return JSONResponse(status_code=422, content=content)
 
     for error, code in (
         (UnsupportedLinkType, 400), (AuthenticationError, 401), (AuthorizationError, 403),
@@ -94,6 +111,7 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
     for module in (run_events, attention, files, conversations, runs):
         app.include_router(module.router, prefix="/api/v1", tags=["v1-agent"])
     app.include_router(workflows.router)
+    app.include_router(workflow_invoke.router)
     app.include_router(groups.router)
     if resolved_container.settings.dev_token_enabled:
         app.include_router(development.router, prefix="/api/v1", tags=["development"])

@@ -22,7 +22,9 @@ export function formatNodeMetricSummary(nodeRun: WorkflowNodeRunItem | undefined
   if ((nodeRun.status === "PENDING" || nodeRun.status === "READY") && nodeRun.attempt === 0) return null;
   if (nodeRun.status === "RUNNING") return "执行中…";
   if (nodeRun.status === "WAITING_APPROVAL") return "等待人工确认";
-  if (nodeRun.status === "WAITING_INPUT") return "等待人工输入";
+  if (nodeRun.status === "WAITING_INPUT") {
+    return nodeRun.pending_interaction?.kind === "credential_recovery" ? "待修复凭证" : "等待人工输入";
+  }
   if (nodeRun.status === "CANCELLING") return "取消中…";
   if (nodeRun.status === "CANCELLED") return "已取消";
   if (nodeRun.status === "SKIPPED") {
@@ -44,6 +46,14 @@ export function formatNodeMetricSummary(nodeRun: WorkflowNodeRunItem | undefined
     if (typeof m?.row_count === "number" && m.row_count > 0) parts.push(`${m.row_count} 行`);
     else if (typeof m?.page_count === "number" && m.page_count > 0) parts.push(`${m.page_count} 页`);
     else if (typeof m?.file_count === "number" && m.file_count > 0) parts.push(`${m.file_count} 个文件`);
+  } else if (nodeRun.node_type === "http_request") {
+    const code =
+      typeof m?.http_status === "number"
+        ? m.http_status
+        : typeof nodeRun.output_data?.status_code === "number"
+          ? Number(nodeRun.output_data.status_code)
+          : null;
+    if (code && code > 0) parts.push(`HTTP ${code}`);
   } else if (nodeRun.node_type === "human_review") {
     const wait = formatDurationMs(m?.wait_duration_ms);
     if (wait && (m?.wait_duration_ms ?? 0) > 0) parts.push(`等待 ${wait}`);

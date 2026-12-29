@@ -32,6 +32,7 @@ function formatTaskError(raw: string): string {
 interface GroupChatProps {
   session: AuthSession;
   groupId: string;
+  compactHeader?: boolean;
   pendingAttachment?: LibraryFile | null;
   onConsumePendingAttachment?: () => void;
   onOpenDrawer: () => void;
@@ -50,6 +51,7 @@ export function GroupChatView(props: GroupChatProps) {
 function GroupChatSession({
   session,
   groupId,
+  compactHeader = false,
   pendingAttachment,
   onConsumePendingAttachment,
   onOpenDrawer,
@@ -452,9 +454,13 @@ function GroupChatSession({
 
       <div
         data-testid="group-floating-header"
-        className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start px-3 pt-3 pb-1.5 sm:px-6"
+        className={
+          compactHeader
+            ? "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between px-3 py-1.5"
+            : "pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start px-3 pt-3 pb-1.5 sm:px-6"
+        }
       >
-        {onBackToGroups && (
+        {!compactHeader && onBackToGroups && (
           <div className="pointer-events-auto absolute top-3 left-3 sm:left-6">
             <button
               type="button"
@@ -469,6 +475,27 @@ function GroupChatSession({
           </div>
         )}
 
+        {compactHeader ? (
+          <button
+            type="button"
+            onClick={() => setActivityPanelOpen((cur) => !cur)}
+            aria-expanded={activityPanelOpen}
+            aria-label={`查看「${group?.name ?? "群组"}」活动汇总`}
+            data-testid="group-title-activity-trigger"
+            data-group-activity-trigger
+            className="pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/70 bg-background/85 px-2.5 py-1 text-[11.5px] font-medium text-foreground shadow-2xs backdrop-blur-sm transition-colors hover:bg-background"
+          >
+            {runningAgentCount > 0 && (
+              <span className="size-1.5 shrink-0 rounded-full bg-sky-500" aria-hidden="true" />
+            )}
+            <span>群组活动</span>
+            <ChevronRight
+              className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${
+                activityPanelOpen ? "rotate-90" : ""
+              }`}
+            />
+          </button>
+        ) : (
         <div className="mx-auto flex w-full max-w-[1000px] justify-center">
           <button
             type="button"
@@ -500,8 +527,15 @@ function GroupChatSession({
             </span>
           </button>
         </div>
+        )}
 
-        <div className="pointer-events-auto absolute top-2.5 right-3 flex items-center sm:right-5">
+        <div
+          className={
+            compactHeader
+              ? "pointer-events-auto flex items-center"
+              : "pointer-events-auto absolute top-2.5 right-3 flex items-center sm:right-5"
+          }
+        >
           <button
             type="button"
             onClick={onOpenDrawer}
@@ -541,21 +575,27 @@ function GroupChatSession({
         data-testid="group-scroll-fade-mask"
         className="min-h-0 flex-1 overflow-hidden"
         style={{
-          WebkitMaskImage:
-            "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
-          maskImage:
-            "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
+          WebkitMaskImage: compactHeader
+            ? "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 24px, #000 48px)"
+            : "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
+          maskImage: compactHeader
+            ? "linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 24px, #000 48px)"
+            : "linear-gradient(to bottom, transparent 0px, transparent 56px, rgba(0, 0, 0, 0.22) 86px, #000 132px)",
         }}
       >
       <div
         ref={scrollContainerRef}
         onScroll={handleTimelineScroll}
-        className="dap-chat-selectable size-full overflow-x-hidden overflow-y-auto px-3 pt-[128px] pb-12 sm:px-6"
+        className={`dap-chat-selectable size-full overflow-x-hidden overflow-y-auto px-3 pb-10 sm:px-5 ${
+          compactHeader ? "pt-12" : "pt-[128px] sm:px-6 pb-12"
+        }`}
         aria-label="群组消息"
       >
         <GroupTimeline
           session={session} groupId={groupId} detail={detail} queryKey={queryKey} messages={messages}
           messagesLoading={messagesLoading} agentToneMap={agentToneMap}
+          managedSessions={managedSessions}
+          onOpenManagedSession={onOpenManagedSession}
           msgRefs={msgRefs} scrollContainerRef={scrollContainerRef}
           highlightedNodeId={highlightState?.nodeId ?? null}
           highlightSeq={highlightState?.seq ?? 0}

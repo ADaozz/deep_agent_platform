@@ -488,6 +488,7 @@ class PostgresAttentionInbox(PostgresRepository):
             node_id = r["node_id"]
             allowed_principals, allowed_roles, dsl_node_title = _workflow_node_meta(r["dsl_snapshot"], node_id)
             resolved_node_title = dsl_node_title or str(r["node_title"] or "").strip()
+            wf_installation_id: str | None = None
             if r["status"] == "FAILED":
                 dedup_key = f"wfr:{r['workflow_run_id']}:failed"
                 att_type = "execution_failed"
@@ -522,8 +523,19 @@ class PostgresAttentionInbox(PostgresRepository):
 
                 attempt = int(r["node_attempt"] or 1)
                 dedup_key = f"wfr:{r['workflow_run_id']}:node:{node_id or 'root'}:{attempt}"
-                if r["status"] == "WAITING_INPUT":
+                pi = r["node_pending_interaction"] if isinstance(r["node_pending_interaction"], dict) else {}
+                if r["status"] == "WAITING_INPUT" and str(pi.get("kind") or "") == "credential_recovery":
+                    att_type = "connector_auth"
+                    reason_code = "workflow_credential_recovery"
+                    desc = _sanitize_reason(
+                        str(pi.get("message") or f"节点「{resolved_node_title}」凭证不可用或已失效，请修复后继续运行"),
+                        fallback="工作流节点凭证失效，请添加或刷新连接凭证后继续运行",
+                    )
+                    severity = "critical"
+                    wf_installation_id = str(pi.get("connector_id") or "").strip() or None
+                elif r["status"] == "WAITING_INPUT":
                     att_type, reason_code, desc, _ = _classify_run_wait(r["node_pending_interaction"])
+                    severity = "high" if att_type in {"human_approval", "secure_input"} else "normal"
                 else:
                     att_type = "human_approval"
                     reason_code = "workflow_human_approval"
@@ -531,7 +543,7 @@ class PostgresAttentionInbox(PostgresRepository):
                         f"节点「{resolved_node_title}」等待人工确认" if resolved_node_title else "等待人工确认以继续工作流",
                         fallback="等待人工确认以继续工作流",
                     )
-                severity = "high" if att_type in {"human_approval", "secure_input"} else "normal"
+                    severity = "high"
 
             if dedup_key in seen_keys:
                 continue
@@ -550,7 +562,7 @@ class PostgresAttentionInbox(PostgresRepository):
                     "workflow_run_id": r["workflow_run_id"],
                     "node_id": r["node_id"],
                     "interaction_id": None,
-                    "installation_id": None,
+                    "installation_id": wf_installation_id,
                     "assignee_id": r["principal_id"],
                     "visibility_scope": visibility_scope,
                     "eligible_principal_ids": eligible_ids,

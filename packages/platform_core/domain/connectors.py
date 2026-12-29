@@ -17,6 +17,7 @@ class ConnectorTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
     STDIO = "stdio"
     HTTP_SESSION = "http_session"
+    HTTP_API = "http_api"
     SMTP = "smtp"
 
 
@@ -24,6 +25,7 @@ class ConnectorAuthType(StrEnum):
     NONE = "none"
     API_KEY = "api_key"
     BEARER = "bearer"
+    BASIC = "basic"
     OAUTH = "oauth"
     BROWSER_SESSION = "browser_session"
 
@@ -71,6 +73,30 @@ class ConnectorDefinition:
     created_at: datetime
     updated_at: datetime
     project_id: str | None = None
+
+    @property
+    def http_config(self) -> dict[str, Any]:
+        """Structured non-secret HTTP configuration stored alongside connector metadata."""
+        cfg = self.oauth_config if isinstance(self.oauth_config, Mapping) else {}
+        raw_domains = cfg.get("allowed_domains")
+        allowed_domains = (
+            [str(d).strip().lower() for d in raw_domains if str(d).strip()]
+            if isinstance(raw_domains, (list, tuple))
+            else []
+        )
+        raw_headers = cfg.get("default_headers")
+        default_headers = (
+            {str(k): str(v) for k, v in raw_headers.items() if str(k).strip()}
+            if isinstance(raw_headers, Mapping)
+            else {}
+        )
+        return {
+            "allowed_domains": allowed_domains,
+            "probe_url": str(cfg.get("probe_url") or "").strip() or None,
+            "probe_method": str(cfg.get("probe_method") or "GET").strip().upper() or "GET",
+            "default_headers": default_headers,
+            "scenario_id": str(cfg.get("scenario_id") or "").strip() or None,
+        }
 
 
 @dataclass(frozen=True)

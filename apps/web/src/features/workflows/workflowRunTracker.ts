@@ -197,6 +197,13 @@ export function upsertRunInList(
   return next.slice(0, limit);
 }
 
+export interface WorkflowLiveFocusNode {
+  nodeId: string;
+  title: string;
+  status: WorkflowRunStatus;
+  attempt: number;
+}
+
 export interface WorkflowLiveProgressViewModel {
   kind: "starting" | "running" | "waiting" | "cancelling" | "background-active";
   runId: string | null;
@@ -208,6 +215,9 @@ export interface WorkflowLiveProgressViewModel {
   totalCount: number;
   percent: number;
   focusNodeIds: string[];
+  focusNodes?: WorkflowLiveFocusNode[];
+  startedAt?: string | null;
+  loopProgress?: { current: number; max: number } | null;
   isViewingHistory: boolean;
 }
 
@@ -365,6 +375,43 @@ export function deriveWorkflowRunProgress({
               ? [dslNodes[0].id]
               : [];
 
+  const focusNodes: WorkflowLiveFocusNode[] = focusNodeIds.map((nodeId) => {
+    const nr = orderedNodes.find((n) => n.node_id === nodeId);
+    return {
+      nodeId,
+      title: titleMap.get(nodeId) || nodeId,
+      status: nr?.status ?? "PENDING",
+      attempt: nr?.attempt ?? 0,
+    };
+  });
+
+  // Derive active loop iteration progress strictly from real backend outputs._loop_counts & DSL max_iterations
+  let loopProgress: { current: number; max: number } | null = null;
+  const rawLoopCounts = effectiveRun.outputs?._loop_counts;
+  if (rawLoopCounts && typeof rawLoopCounts === "object") {
+    const loopEntries = Object.entries(rawLoopCounts as Record<string, unknown>);
+    for (const [edgeKey, rawCount] of loopEntries) {
+      const count = typeof rawCount === "number" ? rawCount : Number(rawCount);
+      if (!Number.isFinite(count) || count <= 0) continue;
+      const matchedEdge = (activeDsl?.edges ?? []).find(
+        (e) => e.edge_kind === "loop_back" && `${e.source}->${e.target}` === edgeKey,
+      );
+      const maxIter = matchedEdge?.max_iterations ?? 3;
+      if (!loopProgress || count > loopProgress.current) {
+        loopProgress = { current: count + 1, max: maxIter + 1 };
+      }
+    }
+  }
+  if (!loopProgress) {
+    const maxAttempt = orderedNodes.reduce((m, n) => Math.max(m, n.attempt ?? 0), 0);
+    if (maxAttempt > 1) {
+      const loopEdge = (activeDsl?.edges ?? []).find((e) => e.edge_kind === "loop_back");
+      if (loopEdge) {
+        loopProgress = { current: maxAttempt, max: (loopEdge.max_iterations ?? 3) + 1 };
+      }
+    }
+  }
+
   return {
     kind,
     runId: effectiveRun.workflow_run_id,
@@ -376,6 +423,9 @@ export function deriveWorkflowRunProgress({
     totalCount,
     percent,
     focusNodeIds,
+    focusNodes,
+    startedAt: effectiveRun.started_at ?? effectiveRun.created_at ?? null,
+    loopProgress,
     isViewingHistory: false,
   };
 }

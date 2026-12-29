@@ -248,6 +248,56 @@ class ConnectorCapabilityProvider:
                 self._wrapped_tools = session_tools
                 return session_tools
 
+            if auth_ctx.definition.transport is ConnectorTransport.HTTP_API:
+                if self._wrapped_tools is not None:
+                    return self._wrapped_tools
+                from agent.mcp.contracts import external_tool_name
+
+                slug = auth_ctx.definition.slug
+                get_name = external_tool_name(slug, "http_api_get")
+                req_name = external_tool_name(slug, "http_api_request")
+
+                def _make_api_tool(local_name: str, remote_name: str, desc: str, *, fixed_get: bool) -> BaseTool:
+                    def _call(
+                        url: str = "",
+                        method: str = "GET",
+                        params: dict[str, Any] | None = None,
+                        json_body: Any = None,
+                    ) -> Any:
+                        return self._service.invoke_installation_tool(
+                            ctx,
+                            installation_id=self._installation_id,
+                            tool_name=remote_name,
+                            arguments={
+                                "url": url or (auth_ctx.definition.endpoint_url or ""),
+                                "method": "GET" if fixed_get else method,
+                                "params": params,
+                                "json_body": None if fixed_get else json_body,
+                            },
+                            project_id=self._project_id or scope.project_id,
+                        )
+
+                    raw = StructuredTool.from_function(func=_call, name=local_name, description=desc)
+                    return self._wrap_mcp_tool(scope, raw, remote_name=remote_name)
+
+                api_tools = [
+                    _make_api_tool(
+                        get_name,
+                        "http_api_get",
+                        f"向 {auth_ctx.definition.display_name} 发送带凭证的 GET HTTP/HTTPS 请求",
+                        fixed_get=True,
+                    ),
+                    _make_api_tool(
+                        req_name,
+                        "http_api_request",
+                        f"向 {auth_ctx.definition.display_name} 发送带凭证的通用 HTTP/HTTPS 请求",
+                        fixed_get=False,
+                    ),
+                ]
+                self.tool_names = (get_name, req_name)
+                self._wrapped_tools = api_tools
+                return api_tools
+
             if auth_ctx.definition.transport is ConnectorTransport.SMTP:
                 if self._wrapped_tools is not None:
                     return self._wrapped_tools

@@ -24,6 +24,7 @@ import {
   type GroupMessageItem,
   type GroupReactionSummary,
   type LibraryFile,
+  type ManagedSessionItem,
   groupsApi,
 } from "@/lib/api";
 import { useDismiss } from "@/components/ui/useDismiss";
@@ -33,6 +34,7 @@ const QUICK_EMOJIS = ["❤️", "👍", "👎", "‼️", "😂", "✅"] as cons
 const MORE_EMOJIS = ["🔥", "🎉", "🚀", "💡", "🙏", "👏", "👀", "🤔", "😮", "😅", "💯", "✨"] as const;
 const MAX_VISIBLE_REACTIONS = 3;
 const MENTION_SPLIT_RE = /(@[A-Za-z0-9_\u4e00-\u9fff-]+)/g;
+const MILESTONE_SESSION_RE = /^托管会话「([^」]+)」/;
 const ALL_MENTION_ALIASES = new Set(["全体", "所有人", "all", "everyone", "channel"]);
 const TEAM_MENTION_ALIASES = new Set(["团队", "team", "群组"]);
 
@@ -159,6 +161,8 @@ interface TimelineProps {
   messages: GroupMessageItem[];
   messagesLoading: boolean;
   agentToneMap: Map<string, AgentAvatarTone>;
+  managedSessions?: ManagedSessionItem[];
+  onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
   msgRefs: React.RefObject<Map<string, HTMLDivElement>>;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   highlightedNodeId: string | null;
@@ -173,9 +177,17 @@ interface TimelineProps {
 
 export const GroupTimeline = React.memo(function GroupTimeline({
   session, groupId, detail, queryKey, messages, messagesLoading, agentToneMap,
+  managedSessions = [], onOpenManagedSession,
   msgRefs, scrollContainerRef, highlightedNodeId, highlightSeq = 0, onReply, onMention, onSelectCitation,
   handleJumpToMessage, setError, onOpenDrawer,
 }: TimelineProps) {
+  const managedSessionById = useMemo(
+    () =>
+      new Map(
+        (Array.isArray(managedSessions) ? managedSessions : []).map((s) => [s.conversation_id, s]),
+      ),
+    [managedSessions],
+  );
   const queryClient = useQueryClient();
   const { group, members = [], agents = [] } = detail ?? {};
   const [emojiPickerNodeId, setEmojiPickerNodeId] = useState<string | null>(null);
@@ -799,6 +811,23 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                     );
 
                     const showBubble = isAgent || hasText || inlineMedia.hasMedia;
+                    const milestoneSession: ManagedSessionItem | null = (() => {
+                      if (!isAgent || !onOpenManagedSession || !Array.isArray(managedSessions) || managedSessions.length === 0) {
+                        return null;
+                      }
+                      const m = msg.content.trim().match(MILESTONE_SESSION_RE);
+                      if (!m) return null;
+                      const convIds = msg.content.match(/conv_[a-zA-Z0-9]+/g) ?? [];
+                      for (const cid of convIds) {
+                        const hit = managedSessionById.get(cid);
+                        if (hit) return hit;
+                      }
+                      const targetTitle = m[1].trim();
+                      const exactWithAgent = managedSessions.find(
+                        (s) => s.title.trim() === targetTitle && (!msg.sender_id || s.manager_agent_id === msg.sender_id),
+                      );
+                      return exactWithAgent ?? managedSessions.find((s) => s.title.trim() === targetTitle) ?? null;
+                    })();
 
                     return (
                       <div className={`flex flex-col gap-1.5 ${isSelf ? "items-end" : "items-start"}`}>
@@ -825,12 +854,54 @@ export const GroupTimeline = React.memo(function GroupTimeline({
                             )}
 
                             {isAgent ? (
-                              <AssistantMessageContent
-                                session={session}
-                                runId={msg.run_id}
-                                content={msg.content}
-                                onSelectCitation={onSelectCitation}
-                              />
+                              milestoneSession && onOpenManagedSession ? (() => {
+                                const borderClass =
+                                  milestoneSession.session_status === "completed"
+                                    ? "border-emerald-500/55 hover:border-emerald-500/80 dark:border-emerald-400/50 dark:hover:border-emerald-400/75"
+                                    : milestoneSession.session_status === "running"
+                                      ? "border-sky-500/55 hover:border-sky-500/80 dark:border-sky-400/50 dark:hover:border-sky-400/75"
+                                      : milestoneSession.session_status === "waiting" || milestoneSession.session_status === "paused"
+                                        ? "border-amber-500/55 hover:border-amber-500/80 dark:border-amber-400/50 dark:hover:border-amber-400/75"
+                                        : milestoneSession.session_status === "failed"
+                                          ? "border-rose-500/55 hover:border-rose-500/80 dark:border-rose-400/50 dark:hover:border-rose-400/75"
+                                          : "border-black/15 hover:border-black/25 dark:border-white/20 dark:hover:border-white/35";
+                                const statusSuffix =
+                                  milestoneSession.session_status === "completed"
+                                    ? "已完成"
+                                    : milestoneSession.session_status === "running"
+                                      ? "执行中"
+                                      : milestoneSession.session_status === "waiting"
+                                        ? "待处理"
+                                        : milestoneSession.session_status === "paused"
+                                          ? "已暂停"
+                                          : milestoneSession.session_status === "failed"
+                                            ? "执行中断"
+                                            : milestoneSession.session_status === "cancelled"
+                                              ? "已终止"
+                                              : "待命中";
+                                return (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      title={`查看「${milestoneSession.title}」执行过程`}
+                                      data-testid={`group-msg-managed-session-${milestoneSession.conversation_id}`}
+                                      onClick={() => onOpenManagedSession(milestoneSession.conversation_id, milestoneSession.branch_id)}
+                                      className={`inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border bg-black/[0.03] px-2.5 py-0.5 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-black/[0.06] dark:bg-white/[0.05] dark:hover:bg-white/[0.1] ${borderClass}`}
+                                    >
+                                      <Bot className="size-3.5 shrink-0 text-muted-foreground" />
+                                      <span className="max-w-[260px] truncate">{milestoneSession.title}</span>
+                                    </button>
+                                    <span className="text-sm text-foreground/90">{statusSuffix}</span>
+                                  </div>
+                                );
+                              })() : (
+                                <AssistantMessageContent
+                                  session={session}
+                                  runId={msg.run_id}
+                                  content={msg.content}
+                                  onSelectCitation={onSelectCitation}
+                                />
+                              )
                             ) : (
                               hasText && (
                                 <p className="whitespace-pre-wrap break-words">
