@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import { ModalHostProvider } from "@/components/modal/ModalHost";
 import type { AuthSession, WorkflowDSL, WorkflowNodeRunItem, WorkflowRunItem } from "@/lib/api";
-import { LoginAgentShowcase } from "@/features/auth/LoginAgentShowcase";
 import { WorkflowExecutionTrace } from "@/features/workflows/WorkflowExecutionTrace";
 import { WorkflowMiniTopology } from "@/features/workflows/WorkflowMiniTopology";
 import { NodeExecutionDetailsSection } from "@/features/workflows/WorkflowNodeExecution";
@@ -237,32 +236,5 @@ describe("WorkflowExecutionTrace & NodeExecutionDetailsSection progressive discl
 
     // Multi-round history section exists
     expect(screen.getByText(/多轮记录/)).toBeInTheDocument();
-  });
-});
-
-describe("LoginAgentShowcase", () => {
-  it("renders static-first monochrome Agent Core architecture cleanly", () => {
-    render(<LoginAgentShowcase />);
-    expect(screen.getByText("Agent Core")).toBeInTheDocument();
-    expect(screen.getByText("模型")).toBeInTheDocument();
-    expect(screen.getByText("知识库")).toBeInTheDocument();
-    expect(screen.getByText("工具")).toBeInTheDocument();
-    expect(screen.getByText("工作流")).toBeInTheDocument();
-  });
-
-  it("keeps only the names on the nodes and shares the detail line across hover and focus", () => {
-    render(<LoginAgentShowcase />);
-    const nodes = screen.getAllByRole("button");
-    expect(nodes.map((node) => node.textContent)).toEqual(["模型", "知识库", "工具", "工作流"]);
-
-    const caption = screen.getByText("统一调度模型、知识、工具与工作流");
-    fireEvent.focus(nodes[1]);
-    expect(caption).toHaveTextContent("检索授权文档");
-    fireEvent.mouseEnter(nodes[3]);
-    expect(caption).toHaveTextContent("可复用的流程");
-    fireEvent.mouseLeave(nodes[3]);
-    expect(caption).toHaveTextContent("检索授权文档");
-    fireEvent.blur(nodes[1]);
-    expect(caption).toHaveTextContent("统一调度模型、知识、工具与工作流");
   });
 });

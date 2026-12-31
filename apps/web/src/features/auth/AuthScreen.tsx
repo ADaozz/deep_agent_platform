@@ -17,7 +17,7 @@ import {
   AnimatedSegmentedTabs,
 } from "@/components/ui/motion/animated-disclosure";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { LoginAgentShowcase } from "@/features/auth/LoginAgentShowcase";
+import { LoginArtwork } from "@/features/auth/LoginArtwork";
 import {
   clearStoredAuthToken,
   loginWithPassword,
@@ -399,12 +399,10 @@ export function AuthScreen() {
           </div>
         </div>
 
-        {/* Desktop bottom balance spacer aligned with right-column footer */}
         <div aria-hidden="true" className="hidden h-8 lg:block" />
       </div>
 
-      {/* Right column: desktop-only Agent Core collaboration architecture */}
-      <LoginAgentShowcase />
+      <LoginArtwork />
     </main>
   );
 }
