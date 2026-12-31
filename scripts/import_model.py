@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -10,6 +11,14 @@ import yaml
 from apps.api.settings import PlatformSettings
 from packages.platform_core.adapters.models.catalog_factory import PlatformModel
 from packages.platform_core.adapters.openbao.vault import OpenBaoVaultAdapter
+
+
+def context_tokens(value: object) -> int:
+    """Accept a token count or the operator configuration's decimal K/M notation."""
+    match = re.fullmatch(r"([0-9]+)([km]?)", str(value).strip().lower())
+    if not match:
+        raise ValueError("context_window must be a non-negative integer or a count such as 128k or 1m")
+    return int(match[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[match[2]]
 
 
 def main():
@@ -31,7 +40,7 @@ def main():
         principal_id=args.principal,
         base_url=provider["base_url"],
         api=provider["api"],
-        context_window=item.get("context_window", 0),
+        context_window=context_tokens(item.get("context_window", 0)),
         input=item.get("input", ["text"]),
         reasoning_efforts=item.get("reasoning_efforts", []),
         max_retries=provider.get("max_retries", 2),

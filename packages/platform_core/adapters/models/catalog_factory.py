@@ -108,10 +108,19 @@ def _runtime(
     trust_env: bool, streaming: bool = True,
 ) -> RuntimeModel:
     settings = Settings(llm_default=profile.id, llm_profiles=(profile,))
+    # Go forwards DeepSeek's Chat Completions thinking switch. An omitted effort
+    # can still enable thinking on an executor using its default profile.
+    disable_thinking = (
+        profile.source == "opencode-go" and profile.api == "chat_completions"
+        and profile.model.startswith("deepseek-") and profile.reasoning_efforts == ("none",)
+    )
     client = build_chat_model(
-        profile, streaming=streaming, reasoning_effort=_resolve_reasoning_effort(profile, reasoning_effort),
+        profile, streaming=streaming,
+        reasoning_effort=None if disable_thinking else _resolve_reasoning_effort(profile, reasoning_effort),
         trust_env=trust_env, session_id=session_id,
     )
+    if disable_thinking:
+        client.extra_body = {"thinking": {"type": "disabled"}}
     return RuntimeModel(client=client, settings=settings, model_id=profile.id)
 
 

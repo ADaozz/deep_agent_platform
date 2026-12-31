@@ -222,3 +222,21 @@ def test_restricted_default_is_pinned_and_rechecked_on_binding():
     factory.build_model.assert_called_once_with("allowed", ctx=CTX, project_id="p", session_id="s", reasoning_effort=None)
     factory.build_model.return_value = RuntimeModel(Mock(), model_id="allowed")
     assert resolve_model(factory, "default", **kwargs).model_id == "allowed"
+
+
+@pytest.mark.parametrize("level", ["quick", "default"])
+def test_go_flash_non_thinking_profile_disables_thinking_on_coordinator_and_executor(level):
+    model = PlatformModel(
+        id="opencode-go/deepseek-v4.1-flash", source="opencode-go", model="deepseek-v4.1-flash",
+        base_url="https://opencode.ai/inference/go/openai/v1", api="chat_completions",
+        credential="go", reasoning_efforts=("none",),
+    )
+    vault = Mock()
+    vault.get_secret.return_value = {"api_key": "offline", "headers": {"x-opencode-session": "{session_id}"}}
+    runtime = DeepAgentModelFactory((model,), vault).build_model(
+        model.id, ctx=CTX, reasoning_effort=level, session_id="test-session"
+    )
+    payload = runtime.client._get_request_payload("审批核对")
+    assert payload.get("extra_body") == {"thinking": {"type": "disabled"}}
+    assert "reasoning_effort" not in payload
+    assert runtime.client.default_headers["x-opencode-session"] == "test-session"
