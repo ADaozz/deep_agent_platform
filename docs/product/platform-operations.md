@@ -1,6 +1,6 @@
 # 群聊操作覆盖矩阵
 
-扫描到 12 个 Web 页面、261 条 API（含条件开发接口）。其中 35 条有范围受限的同类操作，226 条没有对应群聊动作。目录中 47 个非人工动作有 39 个可对照 API，8 个独立动作另列。另有 22 个人工指引。
+扫描到 12 个 Web 页面、262 条 API（含条件开发接口）。其中 35 条有范围受限的同类操作，227 条没有对应群聊动作。目录中 47 个非人工动作有 39 个可对照 API，8 个独立动作另列。另有 22 个人工指引。
 
 在仓库根目录执行 `python -m scripts.platform_inventory` 更新。依据 [API 注册](../../apps/api/main.py)、[路由](../../apps/api/routers)、[能力目录](../../packages/platform_core/application/platform_capability_catalog.py) 与 Web 源码静态核对。详细执行限制见[群聊能力与执行边界](platform-capabilities.md)。
 
@@ -407,9 +407,9 @@
 | `GET /api/v1/workflows/{workflow_id}/versions/{version_ref}/resource-reconcile/pending` | workflow_invoke | 业务/read_events | identity_service.authenticate_with_claims, identity_service.resolve_tenant_context, resource_lease_service.list_pending_pull_ack, workflow_service.authenticate_api_key, workflow_service.resolve_version_by_ref | — | 版本化业务接入，由获授权调用方操作 | 接口 |
 | `POST /api/v1/workflows/{workflow_id}/versions/{version_ref}/resource-reconcile/{state_id}/ack` | workflow_invoke | 业务/invoke | identity_service.authenticate_with_claims, identity_service.resolve_tenant_context, resource_lease_service.ack_external_reconcile, workflow_service.authenticate_api_key, workflow_service.resolve_version_by_ref | — | 版本化业务接入，由获授权调用方操作 | 接口 |
 | `POST /api/v1/workflows/{workflow_id}/versions/{version_ref}/resource-leases/release` | workflow_invoke | 业务/invoke | identity_service.authenticate_with_claims, identity_service.resolve_tenant_context, resource_lease_service.release_resources, workflow_service.authenticate_api_key, workflow_service.resolve_version_by_ref | — | 版本化业务接入，由获授权调用方操作 | 接口 |
-| `GET /api/v1/workflows` | workflows | TenantCtx | workflow_service.can_edit_workflow, workflow_service.list_workflow_summaries | discover_workflows | 仅可见工作流摘要 | 工作流 |
+| `GET /api/v1/workflows` | workflows | TenantCtx | workflow_service.list_workflow_summaries | discover_workflows | 仅可见工作流摘要 | 工作流 |
 | `POST /api/v1/workflows` | workflows | TenantCtx | workflow_service.create_workflow | create_workflow_draft | 仅本项目或组织草稿 | 工作流 |
-| `GET /api/v1/workflows/{workflow_id}` | workflows | TenantCtx | workflow_service.can_edit_workflow, workflow_service.get_workflow_detail | inspect_workflow | 仅执行会话检查草稿 | 编排 |
+| `GET /api/v1/workflows/{workflow_id}` | workflows | TenantCtx | workflow_service.get_workflow_detail | inspect_workflow | 仅执行会话检查草稿 | 编排 |
 | `GET /api/v1/workflows/{workflow_id}/tools` | workflows | TenantCtx | workflow_service.get_workflow, workflow_service.list_workflow_tools | — | 编排界面专用操作，无对应群聊工具 | 编排 |
 | `PUT /api/v1/workflows/{workflow_id}/draft` | workflows | TenantCtx | workflow_service.update_draft | — | 仅支持带版本校验的增量修改 | 编排 |
 | `PATCH /api/v1/workflows/{workflow_id}/draft` | workflows | TenantCtx | workflow_service.patch_workflow | patch_workflow | 仅带版本的草稿补丁，不启停计划 | 编排 |
@@ -428,6 +428,7 @@
 | `POST /api/v1/workflows/{workflow_id}/api-keys/{api_key_id}/rotate` | workflows | TenantCtx | workflow_service.rotate_api_key | — | 生产部署、接入范围与密钥需人工管理 | 接入 |
 | `POST /api/v1/workflows/{workflow_id}/api-keys/{api_key_id}/bind` | workflows | TenantCtx | workflow_service.bind_legacy_api_key | — | 部署资源及密钥管理 | 接口 |
 | `DELETE /api/v1/workflows/{workflow_id}/api-keys/{api_key_id}` | workflows | TenantCtx | workflow_service.revoke_api_key | — | 生产部署、接入范围与密钥需人工管理 | 接入 |
+| `DELETE /api/v1/workflows/{workflow_id}` | workflows | TenantCtx | workflow_service.delete_workflow | — | 永久删除工作流需本人确认 | 工作流 |
 | `POST /api/v1/workflows/{workflow_id}/archive` | workflows | TenantCtx | workflow_service.archive_workflow | — | 归档影响可用性 | 工作流 |
 | `POST /api/v1/workflows/{workflow_id}/conversation` | workflows | TenantCtx | workflow_service.ensure_workspace_conversation | — | 编排界面专用操作，无对应群聊工具 | 编排 |
 | `POST /api/v1/workflows/{workflow_id}/runs` | workflows | TenantCtx | workflow_service.get_run_detail, workflow_service.start_run | test_workflow run_workflow | 试运行或已发布版本，外部操作及凭证需人工 | 编排 |

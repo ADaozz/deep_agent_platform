@@ -12,6 +12,7 @@ import {
   Loader2,
   Play,
   Settings2,
+  Trash2,
   Upload,
   X,
   XCircle,
@@ -216,6 +217,7 @@ export interface WorkflowTopToolbarProps {
   onPublish: () => void;
   onOpenApi: () => void;
   onToggleArchive?: () => void;
+  deleteAction?: { onSelect: () => void; disabledReason?: string };
   onSelectVersion: (versionId: string | null) => void;
   onRenameVersion: (versionId: string, name: string) => Promise<void>;
   onOpenVersionApi?: (version: WorkflowVersionItem) => void;
@@ -254,6 +256,7 @@ export function WorkflowTopToolbar({
   onPublish,
   onOpenApi,
   onToggleArchive,
+  deleteAction,
   onSelectVersion,
   onRenameVersion,
   onOpenVersionApi,
@@ -758,7 +761,7 @@ export function WorkflowTopToolbar({
             data-testid="workflow-publish-menu"
             style={{ top: publishPos.top, left: publishPos.left, width: 232 }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-[120] overflow-hidden rounded-2xl border border-border/85 bg-popover p-2 text-xs text-popover-foreground shadow-xl"
+            className="fixed z-[120] max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-2xl border border-border/85 bg-popover p-2 text-xs text-popover-foreground shadow-xl"
           >
             <div className="px-2 pt-1 pb-2">
               <div className="text-[11px] text-muted-foreground">
@@ -837,9 +840,7 @@ export function WorkflowTopToolbar({
                     setPublishOpen(false);
                     onToggleArchive();
                   }}
-                  className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent disabled:opacity-50 ${
-                    archived ? "text-foreground" : "text-destructive"
-                  }`}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-foreground transition-colors hover:bg-accent disabled:opacity-50"
                 >
                   {archived ? (
                     <ArchiveRestore className="size-3.5" />
@@ -849,6 +850,22 @@ export function WorkflowTopToolbar({
                   <span>{archived ? "恢复工作流" : "归档工作流"}</span>
                 </button>
               </>
+            )}
+            {deleteAction && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={archiveBusy || versionDisabled || dirty || !!deleteAction.disabledReason}
+                title={deleteAction.disabledReason}
+                onClick={() => {
+                  setPublishOpen(false);
+                  deleteAction.onSelect();
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-destructive transition-colors hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 className="size-3.5" />
+                <span>删除工作流</span>
+              </button>
             )}
           </div>,
           document.body,

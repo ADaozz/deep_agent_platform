@@ -325,7 +325,24 @@ class WorkflowService:
         try:
             self._authorize_workflow_write(ctx, wf)
             return True
-        except AuthorizationError:
+        except (AuthorizationError, ResourceNotFoundError):
+            return False
+
+    def can_delete_workflow(
+        self, ctx: TenantContext, wf: WorkflowRecord, *, projects: ProjectReferences | None = None
+    ) -> bool:
+        if wf.tenant_id != ctx.tenant_id:
+            return False
+        if wf.visibility != "project":
+            return self.can_edit_workflow(ctx, wf)
+        if not wf.project_id:
+            return False
+        if projects is not None:
+            return projects.has_role(wf.project_id, ProjectRole.PROJECT_ADMIN)
+        try:
+            self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+            return True
+        except (AuthorizationError, ResourceNotFoundError):
             return False
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
@@ -876,7 +893,7 @@ class WorkflowService:
             raise ResourceNotFoundError("Workflow unavailable")
         return (
             wf, self._repo.list_versions(ctx, workflow_id), self._repo.list_schedules(ctx, workflow_id=workflow_id),
-            {"can_edit": can_edit, **_version_summary(activity, can_edit)},
+            {"can_edit": can_edit, "can_delete": self.can_delete_workflow(ctx, wf), **_version_summary(activity, can_edit)},
         )
 
     def list_workflows(
@@ -929,6 +946,7 @@ class WorkflowService:
             summaries.append({
                 "workflow": wf,
                 "can_edit": can_edit,
+                "can_delete": self.can_delete_workflow(ctx, wf, projects=projects),
                 **projects.describe(wf.workflow_id, wf.project_id),
                 "definition_status": "archived" if wf.archived else "published" if wf.published_version_id else "draft",
                 **_version_summary(item, can_edit),
@@ -1049,6 +1067,25 @@ class WorkflowService:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
         return self._repo.set_workflow_archived(ctx, workflow_id, archived=archived)
+
+    def delete_workflow(self, ctx: TenantContext, workflow_id: str, *, expected_updated_at: datetime) -> None:
+        try:
+            wf = self.get_workflow(ctx, workflow_id)
+            if not self.can_delete_workflow(ctx, wf):
+                raise AuthorizationError("没有删除此工作流的权限。")
+            if wf.updated_at != expected_updated_at:
+                raise ResourceConflictError("工作流已更新，请刷新后重新确认删除。")
+            self._repo.delete_workflow(ctx, workflow_id, expected_updated_at=expected_updated_at)
+        except (AuthorizationError, ResourceNotFoundError, ResourceConflictError) as exc:
+            audit(
+                self._audits, ctx, "workflow.delete", "workflow", workflow_id,
+                outcome=AuditOutcome.DENY, metadata={"reason": type(exc).__name__},
+            )
+            raise
+        audit(
+            self._audits, ctx, "workflow.delete", "workflow", workflow_id,
+            metadata={"visibility": wf.visibility, "updated_at": wf.updated_at.isoformat()},
+        )
 
     def publish_workflow(self, ctx: TenantContext, workflow_id: str, *, name: str = "") -> WorkflowVersionRecord:
         wf = self.get_workflow(ctx, workflow_id)

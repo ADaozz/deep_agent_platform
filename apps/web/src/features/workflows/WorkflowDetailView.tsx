@@ -1,5 +1,6 @@
 "use client";
 
+import { useWorkflowDeletion } from "./useWorkflowDeletion";
 import { workflowQueries } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -88,6 +89,8 @@ export function WorkflowDetailView({
   initialPrompt = null,
   onConsumeInitialPrompt,
   onNavigateTab,
+  isPinned,
+  onTogglePin,
   onBackToList,
   onSelectCitation,
   onFocusChange,
@@ -125,6 +128,8 @@ export function WorkflowDetailView({
   const [selectedApiVersionId, setSelectedApiVersionId] = useState<string | null>(null);
   const [apiModalOpen, setApiModalOpen] = useState<boolean>(initialOverlay === "api");
   const [settingsModalOpen, setSettingsModalOpen] = useState<boolean>(initialOverlay === "settings");
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const { requestDelete, deletingId, deletedId } = useWorkflowDeletion(session, setDeleteError);
   const [archiveBusy, setArchiveBusy] = useState<boolean>(false);
   const [pendingCanvasPanel, setPendingCanvasPanel] = useState<"debug" | "state" | "env" | null>(() =>
     initialOverlay === "debug" ? "debug" : null,
@@ -236,7 +241,10 @@ export function WorkflowDetailView({
 
     error: wfErrObj,
     refetch: refetchWorkflow,
-  } = useQuery(workflowQueries(session, workflowId).detail);
+  } = useQuery({
+    ...workflowQueries(session, workflowId).detail,
+    enabled: deletingId !== workflowId && deletedId !== workflowId,
+  });
 
   // Ensure a dedicated, group-isolated conversation for this workflow workspace (preserves conversation branch behavior).
   useEffect(() => {
@@ -582,6 +590,8 @@ export function WorkflowDetailView({
     }
   };
 
+  if (deletedId === workflowId) return null;
+
   if (wfLoading && !workflow) {
     return (
       <div className="grid flex-1 place-items-center text-sm text-muted-foreground">
@@ -630,6 +640,20 @@ export function WorkflowDetailView({
     );
   }
 
+  const deleteAction = workflow.can_delete === true ? {
+    disabledReason: draftPending || designSession?.dirty
+      ? "请先保存草稿"
+      : promptInput.trim() || wfAttachments.length
+        ? "请先处理未发送的消息"
+        : sending || isRunning || deletingId
+          ? "请等待当前操作完成"
+          : undefined,
+    onSelect: () => void requestDelete(workflow, () => {
+      if (isPinned) onTogglePin();
+      onBackToList();
+    }),
+  } : undefined;
+
   const handleToggleArchive = async () => {
     if (!workflow || archiveBusy) return;
     if (!workflow.archived) {
@@ -651,7 +675,12 @@ export function WorkflowDetailView({
   };
 
   return (
-    <section data-testid="workflow-detail-view" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <section
+      data-testid="workflow-detail-view"
+      inert={!!deletingId}
+      aria-busy={!!deletingId}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
       {/* Compact Single-Row Top Header: Back + Title + Status + Unified 4-Cluster Toolbar */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -663,8 +692,8 @@ export function WorkflowDetailView({
             onClick={onBackToList}
             className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
           >
-            <ArrowLeft className="size-3.5" />
-            <span className="hidden sm:inline">工作流</span>
+            {deletingId ? <Loader2 className="size-3.5 animate-spin" /> : <ArrowLeft className="size-3.5" />}
+            <span className="hidden sm:inline">{deletingId ? "正在删除…" : "工作流"}</span>
           </button>
           <span className="text-muted-foreground/35">/</span>
           <h1 title={workflow.name} className="max-w-[160px] truncate text-sm font-semibold text-foreground sm:max-w-[230px] lg:max-w-[290px]">
@@ -699,6 +728,7 @@ export function WorkflowDetailView({
               workflowId={workflowId}
               archived={workflow.archived}
               archiveBusy={archiveBusy}
+              deleteAction={deleteAction}
               debugOpen={false}
               runsActive
               envOpen={false}
@@ -740,6 +770,14 @@ export function WorkflowDetailView({
           )}
         </div>
       </header>
+      {deleteError && (
+        <div role="alert" className="flex items-center justify-between gap-2 bg-destructive/5 px-4 py-2 text-xs text-destructive">
+          {deleteError}
+          <button type="button" onClick={() => setDeleteError(null)} aria-label="关闭提示">
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
 
       {currentTab === "runs" ? (
         <WorkflowRunsTabView
@@ -1116,6 +1154,7 @@ export function WorkflowDetailView({
             onOpenSettings={openSettingsOverlay}
             onToggleArchive={() => void handleToggleArchive()}
             archiveBusy={archiveBusy}
+            deleteAction={deleteAction}
             onOpenWorkspaceTab={(tab, opts) => navigateTab(tab, opts)}
             initialRunId={null}
             initialNodeId={selectedNodeIdState}

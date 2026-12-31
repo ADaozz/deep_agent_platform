@@ -9,7 +9,9 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from psycopg.errors import ForeignKeyViolation
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import IntegrityError
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.adapters.postgres.records import record
@@ -21,6 +23,7 @@ from packages.platform_core.domain.workflow_events import (
     stream_key_for,
 )
 from packages.platform_core.domain.workflows import (
+    TERMINAL_WORKFLOW_STATUSES,
     NodeRunRecord,
     ScheduleOccurrence,
     StaleScheduleError,
@@ -360,6 +363,20 @@ _VISIBLE_RUNS = """
 """
 
 
+_WORKFLOW_DELETE_BLOCKERS = """
+    SELECT EXISTS (
+        SELECT 1 FROM workflow.runs
+        WHERE tenant_id=:tid AND workflow_id=:wid AND status <> ALL(:terminal)
+    ) AS running, EXISTS (
+        SELECT 1 FROM workflow.api_keys WHERE tenant_id=:tid AND workflow_id=:wid
+          AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
+    ) AS has_keys, EXISTS (
+        SELECT 1 FROM governance.resource_links
+        WHERE tenant_id=:tid AND resource_type='workflow' AND resource_id=:wid AND revoked_at IS NULL
+    ) AS linked
+"""
+
+
 class PostgresWorkflowRepository(PostgresRepository):
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord:
         row = self._db.row(ctx, """
@@ -525,6 +542,55 @@ class PostgresWorkflowRepository(PostgresRepository):
         if row is None:
             raise ResourceNotFoundError(f"Workflow '{workflow_id}' not found")
         return _to_workflow(row)
+
+    def delete_workflow(self, ctx: TenantContext, workflow_id: str, *, expected_updated_at: datetime) -> None:
+        params = {"wid": workflow_id, "tid": ctx.tenant_id, "terminal": list(TERMINAL_WORKFLOW_STATUSES)}
+        with self._db.tenant_transaction(ctx) as conn:
+            revision = conn.scalar(text("""
+                SELECT updated_at FROM workflow.workflows
+                WHERE tenant_id=:tid AND workflow_id=:wid FOR UPDATE
+            """), params)
+            if revision is None:
+                raise ResourceNotFoundError("工作流不存在。")
+            if revision != expected_updated_at:
+                raise ResourceConflictError("工作流已更新，请刷新后再删除。")
+
+            blockers = conn.execute(text(_WORKFLOW_DELETE_BLOCKERS), params).one()
+            if blockers.running:
+                raise ResourceConflictError("工作流还有未结束的运行，请等待运行结束或取消后再删除。")
+            if blockers.has_keys:
+                raise ResourceConflictError("请先撤销工作流的有效 API 密钥，再删除工作流。")
+            if blockers.linked:
+                raise ResourceConflictError("工作流已共享给其他项目，请先撤销共享再删除。")
+
+            try:
+                deleted = conn.scalar(text("""
+                    DELETE FROM workflow.workflows WHERE tenant_id=:tid AND workflow_id=:wid RETURNING workflow_id
+                """), params)
+            except IntegrityError as exc:
+                if not isinstance(exc.orig, ForeignKeyViolation):
+                    raise
+                if exc.orig.diag.constraint_name == "workflow_caller":
+                    raise ResourceConflictError("其他工作流仍引用此工作流，请先移除引用再删除。") from exc
+                raise ResourceConflictError("工作流的版本或部署仍被引用，请先解除引用再删除。") from exc
+            if deleted is None:
+                raise ResourceNotFoundError("工作流不存在。")
+
+            deleted_dependencies = conn.execute(text("""
+                WITH callbacks AS (
+                    DELETE FROM workflow.webhook_outbox
+                    WHERE tenant_id=:tid AND workflow_id=:wid RETURNING status
+                ), claims AS (
+                    DELETE FROM workflow.resource_claims
+                    WHERE tenant_id=:tid AND owner_workflow_id=:wid RETURNING status
+                )
+                SELECT EXISTS (SELECT 1 FROM callbacks WHERE status <> 'delivered') AS webhooks,
+                       EXISTS (SELECT 1 FROM claims WHERE status='active') AS resources
+            """), params).one()
+            if deleted_dependencies.webhooks:
+                raise ResourceConflictError("工作流还有未送达的回调，请等待投递或重放失败的回调后再删除。")
+            if deleted_dependencies.resources:
+                raise ResourceConflictError("工作流仍占用资源，请先释放资源再删除。")
 
     def set_source_conversation(
         self,

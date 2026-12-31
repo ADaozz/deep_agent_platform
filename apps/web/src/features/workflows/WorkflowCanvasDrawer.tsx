@@ -3,7 +3,7 @@
 import { WorkflowSchedulePanel } from "./WorkflowSchedulePanel";
 import { WorkflowApiIntegrationModal, WorkflowPublishConfirmModal } from "./WorkflowApiIntegrationModal";
 import { WorkflowDebugDrawer } from "./WorkflowDebugDrawer";
-import { WorkflowTopToolbar } from "./WorkflowTopToolbar";
+import { WorkflowTopToolbar, type WorkflowTopToolbarProps } from "./WorkflowTopToolbar";
 import {
   EnvVarEditorCard,
   EnvironmentVariablesPanel,
@@ -175,6 +175,7 @@ interface CanvasProps {
   onOpenApiModal?: (version?: WorkflowVersionItem | null) => void;
   onOpenSettings?: () => void;
   onToggleArchive?: () => void;
+  deleteAction?: WorkflowTopToolbarProps["deleteAction"];
   archiveBusy?: boolean;
   onOpenWorkspaceTab?: (tab: WorkflowWorkspaceTab, opts?: { runId?: string | null; versionId?: string | null }) => void;
   statusHost?: HTMLElement | null;
@@ -280,6 +281,7 @@ function WorkflowCanvasCore({
   onOpenApiModal,
   onOpenSettings,
   onToggleArchive,
+  deleteAction,
   archiveBusy = false,
   onOpenWorkspaceTab,
   statusHost,
@@ -2447,6 +2449,7 @@ function WorkflowCanvasCore({
               }
             }}
             onToggleArchive={onToggleArchive}
+            deleteAction={deleteAction}
             onSelectVersion={handleSelectVersion}
             onRenameVersion={handleRenameVersion}
             onOpenVersionApi={(ver) => handleOpenVersionApi(ver, false)}

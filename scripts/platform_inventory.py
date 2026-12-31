@@ -86,6 +86,7 @@ MANUAL = {
     "workflows": ("编排", "编排界面专用操作，无对应群聊工具"),
     "publish_workflow": ("编排", "用户核对后发布"),
     "rename_workflow_version": ("编排", "人工管理正式版本"),
+    "delete_workflow": ("工作流", "永久删除工作流需本人确认"),
     "archive_workflow": ("工作流", "归档影响可用性"),
     "run_single_workflow_node": ("编排", "单节点调试由用户发起"),
     "update_workflow_draft": ("编排", "仅支持带版本校验的增量修改"),

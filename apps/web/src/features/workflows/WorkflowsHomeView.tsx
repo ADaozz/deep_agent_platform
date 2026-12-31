@@ -6,6 +6,7 @@ import {
   Loader2,
   Plus,
   ShieldAlert,
+  Trash2,
   Workflow,
   X,
 } from "lucide-react";
@@ -22,7 +23,7 @@ import {
 } from "@/components/ui/collection-list";
 import { CollectionScrollArea } from "@/components/ui/collection-scroll-area";
 import { ListPagination } from "@/components/ui/list-pagination";
-import { ListRowActionMenu } from "@/components/ui/list-row-action-menu";
+import { ListRowActionMenu, type ListRowCustomAction } from "@/components/ui/list-row-action-menu";
 import {
   type AuthSession,
   type ProjectItem,
@@ -41,6 +42,7 @@ import { WorkflowMiniTopology } from "./WorkflowMiniTopology";
 import { workflowStatusMeta } from "./workflowRunStatus";
 import { WorkflowExecutionSettingsModal } from "./WorkflowExecutionSettingsModal";
 import { WorkflowListFilters } from "./WorkflowListFilters";
+import { useWorkflowDeletion } from "./useWorkflowDeletion";
 import { WorkflowUsage } from "./WorkflowUsage";
 import {
   defaultFacets, workflowList, workflowSummary, workflowTabs, type WorkflowSelection, type WorkflowTab,
@@ -150,6 +152,7 @@ export function WorkflowsHomeView({
   const [page, setPage] = useState(initialMemory.page ?? 1);
   const [pageSize, setPageSize] = useState(initialMemory.pageSize ?? 10);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { requestDelete, deletingId } = useWorkflowDeletion(session, setActionError);
   const scrollRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const restoredScrollRef = useRef(false);
@@ -464,6 +467,27 @@ export function WorkflowsHomeView({
           <CollectionList testId="workflows-flat-list">
             {pagedWorkflows.map(({ wf, calls, externalOnly, latestAt }) => {
               const isPinned = pinnedWorkflowIds.includes(wf.workflow_id);
+              const customActions: ListRowCustomAction[] = [];
+              if (!wf.archived) {
+                customActions.push({
+                  id: "execution-settings",
+                  label: "执行设置",
+                  icon: <Clock className="size-4 shrink-0" />,
+                  onSelect: () => setScheduleTarget(wf),
+                });
+              }
+              if (wf.can_delete === true) {
+                customActions.push({
+                  id: "delete",
+                  label: "删除工作流",
+                  icon: <Trash2 className="size-4" />,
+                  danger: true,
+                  disabled: deletingId !== null,
+                  onSelect: () => void requestDelete(wf, () => {
+                    if (isPinned) onTogglePin(wf.workflow_id);
+                  }),
+                });
+              }
               const isRenaming = renamingId === wf.workflow_id;
               const menuActive = openMenuId === wf.workflow_id;
               const defStatus = wf.definition_status;
@@ -502,7 +526,7 @@ export function WorkflowsHomeView({
                   active={menuActive}
                   className="duration-150 ease-out"
                   onClick={() => {
-                    if (!isRenaming) onSelectWorkflow(wf.workflow_id);
+                    if (!isRenaming && deletingId !== wf.workflow_id) onSelectWorkflow(wf.workflow_id);
                   }}
                   leading={
                     <div className="flex size-9 items-center justify-center rounded-lg border border-border/60 bg-muted/35 text-foreground/70">
@@ -589,25 +613,14 @@ export function WorkflowsHomeView({
                         itemLabel="工作流"
                         isPinned={isPinned}
                         isArchived={wf.archived}
-                        disabled={mutatingId === wf.workflow_id}
+                        disabled={mutatingId === wf.workflow_id || deletingId === wf.workflow_id}
                         onTogglePin={() => onTogglePin(wf.workflow_id)}
                         onStartRename={() => {
                           setDraftName(wf.name);
                           setRenamingId(wf.workflow_id);
                         }}
                         onToggleArchive={() => void handleToggleArchive(wf)}
-                        customActions={
-                          !wf.archived
-                            ? [
-                                {
-                                  id: "execution-settings",
-                                  label: "执行设置",
-                                  icon: <Clock className="size-4 shrink-0" />,
-                                  onSelect: () => setScheduleTarget(wf),
-                                },
-                              ]
-                            : undefined
-                        }
+                        customActions={customActions}
                         onMenuOpenChange={(open) => setOpenMenuId(open ? wf.workflow_id : null)}
                       />
                     ) : undefined
@@ -647,6 +660,9 @@ export function WorkflowsHomeView({
                       </button>
                     )}
 
+                    {deletingId === wf.workflow_id && (
+                      <span role="status" className="text-xs text-muted-foreground">正在删除…</span>
+                    )}
                     <span
                       data-testid={`workflow-status-badge-${wf.workflow_id}`}
                       className="shrink-0 rounded border border-border/65 px-1.5 py-px text-[11px] font-medium text-foreground/75"

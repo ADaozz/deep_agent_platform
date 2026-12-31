@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
@@ -720,6 +720,14 @@ def revoke_workflow_api_key(
 ) -> dict[str, Any]:
     rec = container.workflow_service.revoke_api_key(ctx, workflow_id, api_key_id)
     return _ser_api_key(rec)
+
+
+@router.delete("/workflows/{workflow_id}", status_code=204)
+def delete_workflow(
+    workflow_id: str, expected_updated_at: AwareDatetime, ctx: TenantCtxDep, container: ContainerDep
+) -> Response:
+    container.workflow_service.delete_workflow(ctx, workflow_id, expected_updated_at=expected_updated_at)
+    return Response(status_code=204)
 
 
 @router.post("/workflows/{workflow_id}/archive")

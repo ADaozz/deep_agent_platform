@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ModalHostProvider } from "@/components/modal/ModalHost";
 import { CredentialsPanel } from "@/features/capabilities/CredentialsPanel";
 import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { ScopeManagementModal } from "@/features/management/ScopeManagementModal";
@@ -409,14 +410,16 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
     const onSelectWorkflow = vi.fn();
     render(
       wrap(
-        <WorkflowsHomeView
-          session={SESSION}
-          projects={PROJECTS}
-          activeProjectId="proj_a"
-          pinnedWorkflowIds={[]}
-          onTogglePin={vi.fn()}
-          onSelectWorkflow={onSelectWorkflow}
-        />,
+        <ModalHostProvider>
+          <WorkflowsHomeView
+            session={SESSION}
+            projects={PROJECTS}
+            activeProjectId="proj_a"
+            pinnedWorkflowIds={[]}
+            onTogglePin={vi.fn()}
+            onSelectWorkflow={onSelectWorkflow}
+          />
+        </ModalHostProvider>,
       ),
     );
 

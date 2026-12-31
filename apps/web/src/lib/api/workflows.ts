@@ -309,6 +309,7 @@ export interface WorkflowItem {
   source_branch_id: string | null;
   archived: boolean;
   can_edit?: boolean;
+  can_delete?: boolean;
   created_at: string;
   updated_at: string;
   validation?: WorkflowValidationReport;
@@ -692,6 +693,8 @@ export function workflowsApi(session: AuthSession) {
       http.post<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys/${segment(apiKeyId)}/rotate`, body ?? {}),
     revokeApiKey: (workflowId: string, apiKeyId: string) =>
       http.delete<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys/${segment(apiKeyId)}`),
+    delete: (workflowId: string, expectedUpdatedAt: string) =>
+      http.delete(`/workflows/${segment(workflowId)}`, { expected_updated_at: expectedUpdatedAt }),
     archive: (workflowId: string, archived = true) =>
       http.post<WorkflowItem>(`/workflows/${segment(workflowId)}/archive?archived=${archived ? "true" : "false"}`, { archived }),
     ensureConversation: (workflowId: string, signal?: AbortSignal) =>

@@ -4,6 +4,7 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MessageActionBar } from "@/components/chat/MessageActionBar";
+import { ModalHostProvider } from "@/components/modal/ModalHost";
 import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { ProjectsHomeView } from "@/features/projects/ProjectsHomeView";
 import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
@@ -186,12 +187,14 @@ function renderUsageList(workspaceId: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const mount = () => render(
     <QueryClientProvider client={client}>
-      <WorkflowsHomeView
-        session={{ ...SESSION, workspaceId }}
-        pinnedWorkflowIds={["wf_1"]}
-        onTogglePin={vi.fn()}
-        onSelectWorkflow={onSelectWorkflow}
-      />
+      <ModalHostProvider>
+        <WorkflowsHomeView
+          session={{ ...SESSION, workspaceId }}
+          pinnedWorkflowIds={["wf_1"]}
+          onTogglePin={vi.fn()}
+          onSelectWorkflow={onSelectWorkflow}
+        />
+      </ModalHostProvider>
     </QueryClientProvider>,
   );
   return { ...mount(), mount, onSelectWorkflow };
@@ -364,12 +367,14 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
 
     render(
       <QueryClientProvider client={qc}>
-        <WorkflowsHomeView
-          session={SESSION}
-          pinnedWorkflowIds={[]}
-          onTogglePin={vi.fn()}
-          onSelectWorkflow={onSelectWorkflow}
-        />
+        <ModalHostProvider>
+          <WorkflowsHomeView
+            session={SESSION}
+            pinnedWorkflowIds={[]}
+            onTogglePin={vi.fn()}
+            onSelectWorkflow={onSelectWorkflow}
+          />
+        </ModalHostProvider>
       </QueryClientProvider>,
     );
 
