@@ -1,0 +1,14 @@
+{
+  "run_id": "wfr_6ae3a13e7fd04874973d",
+  "business_key": "PO-3E024DD3E801344488E8",
+  "version_ref": "v2-b7ff812a8c3c",
+  "revision": [
+    5,
+    7
+  ],
+  "status": "COMPLETED",
+  "budget": "PAYABLE",
+  "approval_step": "财务直通终审\n\n王静 (财务部·财务审核专员) (EMP-2001) · 已批准 · 「合同与预算相符」\n\n6ms\n已完成",
+  "navigations": 0,
+  "decision_and_render_ms": 2327
+}

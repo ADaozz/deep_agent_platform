@@ -1,0 +1,55 @@
+[
+  {
+    "id": "wf_1c5fe315cf02357f0903",
+    "name": "SpringBoot OA · 采购多级审批与财务法务会签",
+    "published": 3,
+    "state": "changed",
+    "calls": [
+      {
+        "application_id": "wfa_5929fd0e34064de39614",
+        "application_name": "Spring Boot OA",
+        "environment": "test",
+        "version_id": "wfv_070b07de93e34289b83c",
+        "version_num": 2,
+        "version_ref": "v2-b7ff812a8c3c",
+        "run_count": 4,
+        "active_count": 1,
+        "waiting_count": 1,
+        "latest_run_id": "wfr_151191da85274cc68abb",
+        "latest_status": "WAITING_APPROVAL",
+        "latest_at": "2026-12-31T07:03:56.128591+00:00",
+        "active_run_id": "wfr_151191da85274cc68abb"
+      }
+    ]
+  },
+  {
+    "id": "wf_1842da2e6fdd4640b27d",
+    "name": "供应商准入审批",
+    "published": null,
+    "state": "draft",
+    "calls": []
+  },
+  {
+    "id": "wf_4557dde58a1654ad6fc9",
+    "name": "SpringBoot OA · 安全批量 IP 定时封禁（资源租约）",
+    "published": 1,
+    "state": "published",
+    "calls": [
+      {
+        "application_id": "wfa_ec58826275e74b4f9881",
+        "application_name": "Spring Boot OA",
+        "environment": "test",
+        "version_id": "wfv_fd80e989094a42d4a64b",
+        "version_num": 1,
+        "version_ref": "v1-a54adc256925",
+        "run_count": 2,
+        "active_count": 0,
+        "waiting_count": 0,
+        "latest_run_id": "wfr_75e2342f2e7f487fb3da",
+        "latest_status": "COMPLETED",
+        "latest_at": "2026-12-31T06:44:32.458500+00:00",
+        "active_run_id": null
+      }
+    ]
+  }
+]

@@ -1,0 +1,114 @@
+{
+  "oa-model-base": [
+    "1 passed, 14 deselected in 0.54s"
+  ],
+  "oa-model-red": [
+    "2 failed, 15 deselected in 0.72s"
+  ],
+  "oa-model-green": [
+    "3 passed, 14 deselected in 0.75s"
+  ],
+  "oa-read-red": [
+    "1 failed, 12 deselected in 1.79s"
+  ],
+  "oa-read-green": [
+    "2 passed, 11 deselected in 1.67s"
+  ],
+  "oa-read-final": [
+    "2 passed, 11 deselected in 3.24s"
+  ],
+  "oa-budget-red": [
+    "2 failed, 1 passed, 41 deselected in 5.40s"
+  ],
+  "oa-budget-green": [
+    "5 passed, 39 deselected in 5.05s"
+  ],
+  "oa_rebind_red": [
+    "2 failed, 44 deselected in 8.54s"
+  ],
+  "oa_rebind_green": [
+    "1 failed, 2 passed, 43 deselected in 23.70s"
+  ],
+  "oa_rebind_final": [
+    "2 passed, 44 deselected in 12.94s"
+  ],
+  "oa_branches_red": [
+    "1 failed, 3 deselected in 0.68s"
+  ],
+  "oa_branches_green": [
+    "3 passed, 9 deselected in 0.61s"
+  ],
+  "oa_detail_red": [
+    "1 failed, 2 deselected in 7.38s"
+  ],
+  "oa_detail_green": [
+    "3 passed in 8.73s"
+  ],
+  "oa_group_red": [
+    "1 failed, 30 deselected in 11.98s"
+  ],
+  "oa_group_green": [
+    "2 passed, 29 deselected in 10.06s"
+  ],
+  "import-red": [
+    "1 failed in 0.80s"
+  ],
+  "import-green": [
+    "1 passed in 0.87s"
+  ],
+  "wf-active-base": [
+    "Tests  1 passed | 10 skipped (11)",
+    "Duration  1.99s (transform 524ms, setup 53ms, collect 1.07s, tests 157ms, environment 323ms, prepare 69ms)"
+  ],
+  "wf-active-red": [
+    "Tests  2 failed | 10 skipped (12)",
+    "Duration  2.34s (transform 683ms, setup 74ms, collect 1.19s, tests 106ms, environment 392ms, prepare 244ms)"
+  ],
+  "wf-active-green": [
+    "Tests  2 passed | 10 skipped (12)",
+    "Duration  1.81s (transform 520ms, setup 40ms, collect 1.04s, tests 246ms, environment 230ms, prepare 77ms)"
+  ],
+  "branch-red": [
+    "Tests  1 failed | 8 skipped (9)",
+    "Duration  6.75s (transform 1.49s, setup 272ms, collect 2.93s, tests 2.14s, environment 696ms, prepare 180ms)"
+  ],
+  "branch-green": [
+    "Tests  2 passed | 11 skipped (13)",
+    "Duration  5.11s (transform 1.14s, setup 138ms, collect 2.10s, tests 2.31s, environment 764ms, prepare 254ms)"
+  ],
+  "branch-validation-red": [
+    "Tests  1 failed | 3 skipped (4)"
+  ],
+  "group-red": [
+    "Tests  1 failed | 25 skipped (26)",
+    "Duration  5.74s (transform 1.03s, setup 198ms, collect 3.61s, tests 198ms, environment 1.03s, prepare 325ms)"
+  ],
+  "group-green": [
+    "Tests  3 passed | 23 skipped (26)",
+    "Duration  4.37s (transform 866ms, setup 67ms, collect 1.88s, tests 1.39s, environment 482ms, prepare 186ms)"
+  ],
+  "detail-red": [
+    "Tests  1 failed | 14 skipped (15)",
+    "Duration  3.82s (transform 1.60s, setup 47ms, collect 655ms, tests 2.47s, environment 299ms, prepare 84ms)"
+  ],
+  "detail-green": [
+    "Tests  2 passed | 13 skipped (15)",
+    "Duration  5.50s (transform 1.98s, setup 61ms, collect 827ms, tests 3.78s, environment 336ms, prepare 119ms)"
+  ],
+  "list-red": [
+    "Tests  1 failed | 7 skipped (8)",
+    "Duration  1.98s (transform 443ms, setup 55ms, collect 1.07s, tests 230ms, environment 295ms, prepare 65ms)"
+  ],
+  "list-green": [
+    "Tests  4 passed | 16 skipped (20)",
+    "Duration  2.65s (transform 1.21s, setup 88ms, collect 3.04s, tests 1.03s, environment 514ms, prepare 239ms)"
+  ],
+  "approval-red": [
+    "Tests  2 failed | 10 skipped (12)",
+    "Duration  3.94s (transform 509ms, setup 47ms, collect 1.05s, tests 2.25s, environment 276ms, prepare 107ms)"
+  ],
+  "approval-green": [
+    "Tests  2 passed | 10 skipped (12)",
+    "Duration  2.00s (transform 551ms, setup 49ms, collect 1.05s, tests 256ms, environment 349ms, prepare 111ms)"
+  ]
+}

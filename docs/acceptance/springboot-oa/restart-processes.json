@@ -1,0 +1,31 @@
+{
+  "started": "2026-12-31T07:04:30.482536+00:00",
+  "before_pid": {
+    "api": 1973173,
+    "workflow_worker": 1973174,
+    "agent_worker": 1973175,
+    "spring": 1981701
+  },
+  "mode": {
+    "spring": "SIGTERM",
+    "api": "SIGTERM",
+    "agent_worker": "SIGTERM",
+    "workflow_worker": "SIGKILL"
+  },
+  "preserved": [
+    "Temporal server",
+    "PostgreSQL",
+    "file-backed H2",
+    "Redis",
+    "OpenBao"
+  ],
+  "platform_up_s": 10.245,
+  "all_up_s": 15.051,
+  "ended": "2026-12-31T07:04:45.533502+00:00",
+  "after_pid": {
+    "api": 1990049,
+    "workflow_worker": 1990050,
+    "agent_worker": 1990051,
+    "spring": 1990298
+  }
+}

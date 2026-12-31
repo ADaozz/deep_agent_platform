@@ -1,0 +1,34 @@
+{
+  "runs": [
+    "wfr_75e2342f2e7f487fb3da",
+    "wfr_5fcf4643dabf48a6a7be"
+  ],
+  "sharedOnly": [
+    {
+      "resource_key": "192.0.2.40",
+      "active": true,
+      "applied_generation": 1,
+      "apply_count": 1
+    },
+    {
+      "resource_key": "198.51.100.8",
+      "active": false,
+      "applied_generation": 2,
+      "apply_count": 2
+    }
+  ],
+  "released": [
+    {
+      "resource_key": "192.0.2.40",
+      "active": false,
+      "applied_generation": 2,
+      "apply_count": 2
+    },
+    {
+      "resource_key": "198.51.100.8",
+      "active": false,
+      "applied_generation": 2,
+      "apply_count": 2
+    }
+  ]
+}

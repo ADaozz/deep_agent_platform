@@ -1,0 +1,80 @@
+{
+  "before": {
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "run_id": "wfr_151191da85274cc68abb",
+    "business_key": "PO-E28B848B0BDD3515B7B2",
+    "version_ref": "v2-b7ff812a8c3c",
+    "environment": "test",
+    "revision": 5,
+    "status": "WAITING_APPROVAL",
+    "pending": [
+      {
+        "node": "fin_small",
+        "id": "wft_5d569b98cdf8463bbadc"
+      }
+    ],
+    "budget": "LOCKED",
+    "approvals": [
+      "dept_rev"
+    ],
+    "commands": [
+      {
+        "id": "cmd_wfr_151191da85274cc68abb_dept_rev_1_1",
+        "code": "LOCK_BUDGET"
+      }
+    ]
+  },
+  "recovered": {
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "run_id": "wfr_151191da85274cc68abb",
+    "business_key": "PO-E28B848B0BDD3515B7B2",
+    "version_ref": "v2-b7ff812a8c3c",
+    "environment": "test",
+    "revision": 5,
+    "status": "WAITING_APPROVAL",
+    "pending": [
+      {
+        "node": "fin_small",
+        "id": "wft_5d569b98cdf8463bbadc"
+      }
+    ],
+    "budget": "LOCKED",
+    "approvals": [
+      "dept_rev"
+    ],
+    "commands": [
+      {
+        "id": "cmd_wfr_151191da85274cc68abb_dept_rev_1_1",
+        "code": "LOCK_BUDGET"
+      }
+    ]
+  },
+  "final": {
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "run_id": "wfr_151191da85274cc68abb",
+    "business_key": "PO-E28B848B0BDD3515B7B2",
+    "version_ref": "v2-b7ff812a8c3c",
+    "environment": "test",
+    "revision": 7,
+    "status": "COMPLETED",
+    "pending": [],
+    "budget": "PAYABLE",
+    "approvals": [
+      "dept_rev",
+      "fin_small"
+    ],
+    "commands": [
+      {
+        "id": "cmd_wfr_151191da85274cc68abb_dept_rev_1_1",
+        "code": "LOCK_BUDGET"
+      },
+      {
+        "id": "cmd_wfr_151191da85274cc68abb_out_approved_1_1",
+        "code": "MARK_PAYABLE"
+      }
+    ]
+  },
+  "replayed_events": 0,
+  "stale_decision_http": 409,
+  "repeat_decision_http": 409
+}

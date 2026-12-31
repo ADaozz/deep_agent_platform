@@ -1,0 +1,77 @@
+[
+  {
+    "order": "PO-171BF9BC853338B5B025",
+    "run": "wfr_b8d568b1e85741208cc0",
+    "status": "COMPLETED",
+    "outcome": "approved",
+    "revision": 7,
+    "events": 7,
+    "commands": [
+      "LOCK_BUDGET",
+      "MARK_PAYABLE"
+    ],
+    "budget": "PAYABLE",
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "application_id": "wfa_5929fd0e34064de39614",
+    "environment": "test",
+    "version": "v2",
+    "deployment": "wfd_f6ab1d184928438c9b15",
+    "hash": "b7ff812a8c3c",
+    "steps": {
+      "dept_rev": "completed",
+      "fin_small": "completed"
+    },
+    "amount": 49999.99
+  },
+  {
+    "order": "PO-EF25C39F322D3D8FAF9B",
+    "run": "wfr_bc8b5cb880cc4ea3b27f",
+    "outcome": "approved",
+    "status": "COMPLETED",
+    "revision": 13,
+    "commands": [
+      "LOCK_BUDGET",
+      "MARK_PAYABLE"
+    ],
+    "budget": "PAYABLE",
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "application_id": "wfa_5929fd0e34064de39614",
+    "environment": "test",
+    "version": "v2",
+    "deployment": "wfd_f6ab1d184928438c9b15",
+    "hash": "b7ff812a8c3c",
+    "steps": {
+      "dept_rev": "completed",
+      "fin_big": "completed",
+      "gm_rev": "completed",
+      "legal_big": "completed"
+    },
+    "amount": 50000.0,
+    "events": 11
+  },
+  {
+    "order": "PO-7C279F4918BB3918B621",
+    "run": "wfr_e557623df60040ccab8c",
+    "outcome": "rejected",
+    "status": "COMPLETED",
+    "revision": 8,
+    "commands": [
+      "LOCK_BUDGET",
+      "RELEASE_BUDGET"
+    ],
+    "budget": "RELEASED",
+    "workflow_id": "wf_1c5fe315cf02357f0903",
+    "application_id": "wfa_5929fd0e34064de39614",
+    "environment": "test",
+    "version": "v2",
+    "deployment": "wfd_f6ab1d184928438c9b15",
+    "hash": "b7ff812a8c3c",
+    "steps": {
+      "dept_rev": "completed",
+      "fin_big": "cancelled",
+      "legal_big": "completed"
+    },
+    "amount": 65000.0,
+    "events": 8
+  }
+]

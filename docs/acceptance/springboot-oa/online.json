@@ -1,0 +1,169 @@
+{
+  "group": "grp_9202c7b26ee34f61bcf7",
+  "tasks": [
+    {
+      "task": "gtk_72f04c34aa214dac8a3c",
+      "executor": false,
+      "role": "统筹",
+      "state": "COMPLETED",
+      "run": "grun_7bc27841931f4b46b8be",
+      "conv": null,
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "COMPLETED",
+      "contract": null,
+      "result": null,
+      "calls": 0,
+      "created": "2026-12-31T06:39:35.251431+00:00",
+      "events": [
+        "RunStateChanged",
+        "RunCompleted"
+      ]
+    },
+    {
+      "task": "gtk_41de6bcf62e45b9d935c93f7",
+      "executor": true,
+      "role": "审计",
+      "state": "COMPLETED",
+      "run": "run_864c8f7f73f25e29b1f3",
+      "conv": "conv_77ed192197a442de88dd",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "COMPLETED",
+      "contract": "file",
+      "result": {
+        "status": "verified",
+        "warnings": [],
+        "verification": [
+          "block_fcd3cf73db805023ae03e464"
+        ],
+        "requires_user_action": false
+      },
+      "calls": 1,
+      "created": "2026-12-31T06:39:43.220125+00:00",
+      "events": [
+        "RunStateChanged",
+        "ActivitySummaryUpdated",
+        "ArtifactAvailable",
+        "RunCompleted"
+      ]
+    },
+    {
+      "task": "gtk_eaa6e6b5619b44f6950e",
+      "executor": false,
+      "role": "统筹",
+      "state": "COMPLETED",
+      "run": "grun_b7401e7492b04d15b319",
+      "conv": null,
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "COMPLETED",
+      "contract": null,
+      "result": null,
+      "calls": 0,
+      "created": "2026-12-31T06:34:23.856468+00:00",
+      "events": [
+        "RunStateChanged",
+        "RunCompleted"
+      ]
+    },
+    {
+      "task": "gtk_fd2d498fb670579cb5a9a20b",
+      "executor": true,
+      "role": "审计",
+      "state": "FAILED",
+      "run": "run_850ff2961bf552668fad",
+      "conv": "conv_77ed192197a442de88dd",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "FAILED",
+      "contract": "file",
+      "result": {
+        "status": "failed",
+        "warnings": [
+          "run_failed"
+        ],
+        "verification": [],
+        "requires_user_action": false
+      },
+      "calls": 0,
+      "created": "2026-12-31T06:34:29.880896+00:00",
+      "events": [
+        "RunStateChanged",
+        "ActivitySummaryUpdated",
+        "RunCompleted"
+      ]
+    },
+    {
+      "task": "gtk_b2aa76ec3cdb4e848803",
+      "executor": false,
+      "role": "统筹",
+      "state": "COMPLETED",
+      "run": "grun_9e8e796f6df9403fb42a",
+      "conv": null,
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "COMPLETED",
+      "contract": null,
+      "result": null,
+      "calls": 0,
+      "created": "2026-12-31T06:27:16.554834+00:00",
+      "events": [
+        "RunStateChanged",
+        "RunCompleted"
+      ]
+    },
+    {
+      "task": "gtk_09b62c16f8c25f32b83ef915",
+      "executor": true,
+      "role": "审计",
+      "state": "FAILED",
+      "run": "run_451a06e00efa5778901e",
+      "conv": "conv_77ed192197a442de88dd",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "run_state": "FAILED",
+      "contract": "file",
+      "result": {
+        "status": "failed",
+        "warnings": [
+          "run_failed"
+        ],
+        "verification": [],
+        "requires_user_action": false
+      },
+      "calls": 1,
+      "created": "2026-12-31T06:27:21.040170+00:00",
+      "events": [
+        "RunStateChanged",
+        "ActivitySummaryUpdated",
+        "RunCompleted"
+      ]
+    }
+  ],
+  "report": "msg_cf5c96dc9f0e55f4a4a2602c",
+  "file": "fil_dae7a8c6b04d4f06b09d",
+  "bytes": 2880,
+  "sha256": "16a3a61187a1ef07d14b86f33523e6453516c685c93a7e00f45b09e44ac65499",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "thinking": "disabled",
+  "calls_seen": 25,
+  "http_ok": 25,
+  "coordinator_calls": 11,
+  "tool_names": {
+    "coordinator": [
+      "query_group_resources",
+      "list_group_agents",
+      "create_managed_session",
+      "list_managed_sessions",
+      "inspect_managed_session",
+      "instruct_managed_session",
+      "query_attention_inbox"
+    ],
+    "executor": [
+      "discover_tools",
+      "ls",
+      "mcp__oa_ledger__http_api_get",
+      "get_current_workspace",
+      "inspect_current_group",
+      "get_current_project",
+      "write",
+      "read"
+    ]
+  },
+  "matching_rows": 3
+}
