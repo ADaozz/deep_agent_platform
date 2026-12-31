@@ -8,6 +8,7 @@ or prompt overhead until the Agent discovers web capability on demand.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from threading import Lock
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
@@ -102,7 +103,7 @@ def _wrap_budgeted_web_tool(
 ) -> BaseTool:
     raw_func = getattr(inner, "func", None)
     if not callable(raw_func):
-        return inner
+        raise TypeError("Web tools must expose a callable function for authorization and budget enforcement")
 
     def _guarded(**kwargs: Any) -> tuple[str, dict[str, object]]:
         try:
@@ -157,6 +158,7 @@ class WebSearchCapabilityProvider:
         self.always_active = bool(always_active)
         self._tool_builder = tool_builder
         self._calls_used: dict[str, int] = {}
+        self._budget_lock = Lock()
 
     def _resolve_live_access(self, scope: RuntimeScope) -> tuple[bool, str | None]:
         try:
@@ -171,11 +173,12 @@ class WebSearchCapabilityProvider:
         return True, (key or None)
 
     def _consume_budget(self, run_id: str) -> int | None:
-        used = self._calls_used.get(run_id, 0)
-        if used >= self._max_calls:
-            return None
-        self._calls_used[run_id] = used + 1
-        return max(0, self._max_calls - (used + 1))
+        with self._budget_lock:
+            used = self._calls_used.get(run_id, 0)
+            if used >= self._max_calls:
+                return None
+            self._calls_used[run_id] = used + 1
+            return self._max_calls - used - 1
 
     def describe(self, scope: RuntimeScope) -> ToolCapabilityManifest | None:
         enabled, _ = self._resolve_live_access(scope)
@@ -212,8 +215,6 @@ class WebSearchCapabilityProvider:
         enabled, _ = self._resolve_live_access(scope)
         if not enabled:
             return False, None, "联网搜索能力当前未开启或授权已失效。"
-        if self.remaining_budget(scope) <= 0:
-            return False, None, "本轮联网搜索与网页抓取预算已用尽。"
         return (
             True,
             {
@@ -225,8 +226,8 @@ class WebSearchCapabilityProvider:
         )
 
     def remaining_budget(self, scope: RuntimeScope) -> int:
-        used = self._calls_used.get(scope.run_id, 0)
-        return max(0, self._max_calls - used)
+        with self._budget_lock:
+            return self._max_calls - self._calls_used.get(scope.run_id, 0)
 
     def build_tools(self, scope: RuntimeScope, record: CapabilityStateRecord) -> Sequence[BaseTool]:
         del record

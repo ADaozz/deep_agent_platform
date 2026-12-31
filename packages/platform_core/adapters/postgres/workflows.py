@@ -13,7 +13,7 @@ from sqlalchemy import Connection, text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.adapters.postgres.records import record
-from packages.platform_core.domain.identity import ResourceNotFoundError
+from packages.platform_core.domain.identity import ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.platform_core.domain.workflow_events import (
     EventCursorExpiredError,
@@ -32,6 +32,7 @@ from packages.platform_core.domain.workflows import (
     WorkflowDispatchIntentRecord,
     WorkflowDomainEventRecord,
     WorkflowEventStreamRecord,
+    WorkflowExternalUsage,
     WorkflowIdempotencyRecord,
     WorkflowProgress,
     WorkflowRecord,
@@ -361,7 +362,7 @@ _VISIBLE_RUNS = """
 
 class PostgresWorkflowRepository(PostgresRepository):
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord:
-        row = self._db.required_row(ctx, """
+        row = self._db.row(ctx, """
             INSERT INTO workflow.workflows (
                 workflow_id, tenant_id, workspace_id, project_id, owner_principal_id,
                 visibility, name, description, draft_dsl, latest_version_num,
@@ -372,6 +373,7 @@ class PostgresWorkflowRepository(PostgresRepository):
                 :vis, :name, :desc, CAST(:dsl AS jsonb), :vnum,
                 :pvid, :scid, :sbid, :arch
             )
+            ON CONFLICT (workflow_id) DO NOTHING
             RETURNING *
         """,
             wid=wf.workflow_id,
@@ -389,6 +391,8 @@ class PostgresWorkflowRepository(PostgresRepository):
             sbid=wf.source_branch_id,
             arch=wf.archived,
         )
+        if row is None:
+            raise ResourceConflictError("该工作流已创建。")
         return _to_workflow(row)
 
     def get_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowRecord | None:
@@ -417,21 +421,30 @@ class PostgresWorkflowRepository(PostgresRepository):
         """Count outstanding work across all runs. Never fetch run inputs, snapshots or outputs for a list."""
         if not workflow_ids:
             return {}
+        waiting = ["WAITING_INPUT", "WAITING_APPROVAL"]
+        active = ["PENDING", "READY", "RUNNING", *waiting]
         with self._db.tenant_transaction(ctx, reuse_plan=True) as conn:
             rows = conn.execute(text("""
                 SELECT w.workflow_id, counts.active_run_count, counts.waiting_human_count,
+                       published.version_num AS published_version_num,
+                       CASE WHEN w.published_version_id IS NULL THEN 'draft'
+                            WHEN w.draft_dsl - 'metadata' = published.dsl - 'metadata' THEN 'published'
+                            ELSE 'changed' END AS publication_state,
                        r.workflow_run_id AS latest_run_id, r.status AS latest_run_status,
                        coalesce(r.started_at,r.created_at) AS latest_run_at, r.trigger_type AS latest_trigger_type,
                        coalesce(s.status,'none') AS schedule_status, s.cron_expr,
                        CASE WHEN s.status='active' THEN s.next_run_at END AS next_run_at,
-                       s.schedule_id, s.timezone AS schedule_timezone, s.last_run_at AS schedule_last_run_at
+                       s.schedule_id, s.timezone AS schedule_timezone, s.last_run_at AS schedule_last_run_at,
+                       usage.*, a.name AS application_name, v.version_num, v.dsl_hash
                 FROM workflow.workflows w
+                LEFT JOIN workflow.versions published ON published.tenant_id=w.tenant_id
+                    AND published.workflow_id=w.workflow_id AND published.version_id=w.published_version_id
                 CROSS JOIN LATERAL (
                     SELECT count(*) AS active_run_count,
-                           count(*) FILTER (WHERE status IN ('WAITING_INPUT','WAITING_APPROVAL')) AS waiting_human_count
+                           count(*) FILTER (WHERE status=ANY(:waiting)) AS waiting_human_count
                     FROM workflow.runs
                     WHERE tenant_id=w.tenant_id AND workflow_id=w.workflow_id
-                      AND status IN ('PENDING','READY','RUNNING','WAITING_INPUT','WAITING_APPROVAL')
+                      AND status=ANY(:active)
                 ) counts
                 LEFT JOIN LATERAL (
                     SELECT workflow_run_id,status,started_at,created_at,trigger_type FROM workflow.runs
@@ -443,9 +456,42 @@ class PostgresWorkflowRepository(PostgresRepository):
                     WHERE tenant_id=w.tenant_id AND workflow_id=w.workflow_id AND status IN ('active','paused')
                     ORDER BY (status='active') DESC,created_at DESC,schedule_id DESC LIMIT 1
                 ) s ON true
+                LEFT JOIN LATERAL (
+                    SELECT DISTINCT ON (application_id, environment, version_id)
+                           application_id, environment, version_id,
+                           count(*) OVER calls AS run_count,
+                           count(*) FILTER (WHERE active) OVER calls AS active_count,
+                           count(*) FILTER (WHERE waiting) OVER calls AS waiting_count,
+                           workflow_run_id AS latest_external_run_id, status AS latest_status,
+                           coalesce(started_at,created_at) AS latest_at,
+                           first_value(CASE WHEN active THEN workflow_run_id END)
+                               OVER (calls ORDER BY waiting DESC,active DESC,created_at DESC,workflow_run_id DESC) AS active_run_id
+                    FROM (
+                        SELECT application_id, environment, version_id, workflow_run_id, status, started_at, created_at,
+                               status=ANY(:active) AS active, status=ANY(:waiting) AS waiting
+                        FROM workflow.runs
+                        WHERE tenant_id=w.tenant_id AND workflow_id=w.workflow_id AND trigger_type='api'
+                    ) external_calls
+                    WINDOW calls AS (PARTITION BY application_id, environment, version_id)
+                    ORDER BY application_id, environment, version_id, created_at DESC, workflow_run_id DESC
+                ) usage ON true
+                LEFT JOIN workflow.applications a ON a.tenant_id=w.tenant_id
+                    AND a.workflow_id=w.workflow_id AND a.application_id=usage.application_id
+                LEFT JOIN workflow.versions v ON v.tenant_id=w.tenant_id
+                    AND v.workflow_id=w.workflow_id AND v.version_id=usage.version_id
                 WHERE w.workflow_id=ANY(:ids)
-            """), {"ids": list(workflow_ids)}).mappings()
-            return {row.workflow_id: WorkflowActivity(**row) for row in rows}
+                ORDER BY usage.active_count>0 DESC, usage.latest_at DESC, usage.latest_external_run_id DESC
+            """), {"ids": list(workflow_ids), "active": active, "waiting": waiting}).mappings()
+            activity: dict[str, WorkflowActivity] = {}
+            for row in rows:
+                if row.workflow_id not in activity:
+                    activity[row.workflow_id] = record(WorkflowActivity, row)
+                if row.run_count is not None:
+                    activity[row.workflow_id].external_usage.append(
+                        record(WorkflowExternalUsage, row, latest_run_id=row.latest_external_run_id,
+                               latest_status=WorkflowRunStatus(row.latest_status))
+                    )
+            return activity
 
     def update_workflow_draft(
         self,
@@ -455,14 +501,20 @@ class PostgresWorkflowRepository(PostgresRepository):
         name: str,
         description: str,
         draft_dsl: dict[str, Any],
+        expected_updated_at: datetime | None = None,
     ) -> WorkflowRecord:
         row = self._db.row(ctx, """
             UPDATE workflow.workflows
-            SET name = :name, description = :desc, draft_dsl = CAST(:dsl AS jsonb), updated_at = now()
-            WHERE workflow_id = :wid
+            SET name = :name, description = :desc, draft_dsl = CAST(:dsl AS jsonb),
+                updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
+            WHERE workflow_id = :wid AND NOT archived
+              AND (CAST(:expected AS timestamptz) IS NULL OR updated_at = :expected)
             RETURNING *
-        """, wid=workflow_id, name=name, desc=description, dsl=json.dumps(draft_dsl, ensure_ascii=False))
+        """, wid=workflow_id, name=name, desc=description, dsl=json.dumps(draft_dsl, ensure_ascii=False),
+            expected=expected_updated_at)
         if row is None:
+            if expected_updated_at is not None:
+                raise ResourceConflictError("草稿已更新或不可编辑，请重新查看后再修改。")
             raise ResourceNotFoundError(f"Workflow '{workflow_id}' not found")
         return _to_workflow(row)
 
@@ -484,7 +536,7 @@ class PostgresWorkflowRepository(PostgresRepository):
     ) -> WorkflowRecord:
         row = self._db.row(ctx, """
             UPDATE workflow.workflows
-            SET source_conversation_id = :scid, source_branch_id = :sbid, updated_at = now()
+            SET source_conversation_id = :scid, source_branch_id = :sbid
             WHERE workflow_id = :wid
             RETURNING *
         """, wid=workflow_id, scid=conversation_id, sbid=branch_id)

@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from packages.platform_core.application.file_service import LibraryFileService
+from packages.platform_core.application.group_blocks import projected_summary
 from packages.platform_core.domain.conversations import FileAttachmentRef, MessageNode
 from packages.platform_core.domain.groups import (
     GroupAgentRecord,
@@ -44,6 +45,20 @@ class GroupMessages:
     files: LibraryFileService
     publish: Callable[[str, str, str, dict[str, Any]], None]
 
+    project_blocks: Callable[[TenantContext, GroupRecord, GroupMessageMeta], list[dict[str, Any]]] | None = None
+
+    def shared_history(self, ctx: TenantContext, group: GroupRecord, limit: int) -> list[dict[str, str]]:
+        """Only the persisted shared text may enter a future coordinator turn."""
+        nodes = self.repo.list_messages(ctx, group.default_branch_id, limit=limit)
+        if not nodes:
+            return []
+        metadata = self.repo.list_message_meta(ctx, group.group_id, node_ids=[n.node_id for n in nodes])
+        return [
+            {"node_id": node.node_id, "sender_name": meta.sender_name, "content": node.content}
+            for node in nodes if (meta := metadata.get(node.node_id)) and meta.schema_version == 1
+            and meta.tenant_id == ctx.tenant_id and meta.group_id == group.group_id
+        ]
+
     def list(self, ctx: TenantContext, group: GroupRecord, limit: int) -> list[dict[str, Any]]:
         messages = self.repo.list_messages(ctx, group.default_branch_id, limit=limit)
         if not messages:
@@ -54,16 +69,20 @@ class GroupMessages:
         result = []
         for node in messages:
             meta = senders.get(node.node_id)
+            if not meta or meta.schema_version != 1:
+                continue
+            blocks = self.project_blocks(ctx, group, meta) if meta.blocks and self.project_blocks else []
+            content = projected_summary(node.content, blocks) if meta.report_for else node.content
             result.append({
-                "node_id": node.node_id, "branch_id": node.branch_id, "role": node.role, "content": node.content,
+                "node_id": node.node_id, "branch_id": node.branch_id, "role": node.role, "content": content,
                 "run_id": node.run_id, "attachments": [vars(a) for a in node.attachments],
                 "created_at": node.created_at.isoformat(),
-                "sender_kind": meta.sender_kind if meta else ("assistant" if node.role == "assistant" else "user"),
-                "sender_id": meta.sender_id if meta else "",
-                "sender_name": meta.sender_name if meta else ("Agent" if node.role == "assistant" else "成员"),
-                "sender_avatar": meta.sender_avatar if meta else "",
-                "reply_to_node_id": meta.reply_to_node_id if meta else None,
-                "mentions": meta.mentions if meta else [], "proactive": meta.proactive if meta else False,
+                "sender_kind": meta.sender_kind, "sender_id": meta.sender_id,
+                "sender_name": meta.sender_name, "sender_avatar": meta.sender_avatar,
+                "reply_to_node_id": None if meta.report_for else meta.reply_to_node_id,
+                "mentions": meta.mentions, "proactive": meta.proactive,
+                "schema_version": meta.schema_version,
+                "blocks": blocks,
                 "reactions": _reactions(reactions.get(node.node_id, ()), ctx.principal_id),
             })
         return result
@@ -72,6 +91,8 @@ class GroupMessages:
         self, ctx: TenantContext, group: GroupRecord, sender: GroupAgentRecord | GroupMemberRecord, content: str, *,
         reply_to: str | None = None, attachment_ids: Sequence[str] = (), proactive: bool = False,
         run_id: str | None = None, task_id: str | None = None, node_id: str | None = None,
+        blocks: Sequence[dict[str, Any]] = (), report_for: str | None = None,
+        queued_task: GroupTaskRecord | None = None,
     ) -> tuple[MessageNode | None, GroupMessageMeta, GroupTaskRecord | None]:
         kind, sender_id, name, avatar = _sender(sender)
         attachments = [self.files.get_file(ctx, fid) for fid in attachment_ids]
@@ -83,9 +104,10 @@ class GroupMessages:
         meta = GroupMessageMeta(
             node_id=node.node_id, tenant_id=ctx.tenant_id, group_id=group.group_id, sender_kind=kind,
             sender_id=sender_id, sender_name=name, sender_avatar=avatar, reply_to_node_id=reply_to,
+            schema_version=1, blocks=list(blocks), report_for=report_for,
             mentions=extract_mentions(content) if kind == "user" else [], proactive=proactive, created_at=node.created_at,
         )
-        saved, task = self.repo.append_message(ctx, node, meta, task_id=task_id)
+        saved, task = self.repo.append_message(ctx, node, meta, task_id=task_id, queued_task=queued_task)
         if saved:
             self.publish(ctx.tenant_id, group.group_id, "message_created", {
                 "node_id": saved.node_id, "sender_kind": kind, **({"proactive": True} if proactive else {}),

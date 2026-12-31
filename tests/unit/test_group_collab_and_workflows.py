@@ -4,6 +4,7 @@ per-agent branch lanes, and same-workspace WorkflowCapabilityProvider tools."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 from packages.contracts.runtime import RuntimeScope
+from packages.platform_core.application.agent_groups import CoordinatorReceipt
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.group_service import GroupService
 from packages.platform_core.domain.groups import (
@@ -250,6 +252,14 @@ class _MemGroupRepo:
     def get_task(self, _ctx: TenantContext, task_id: str) -> GroupTaskRecord | None:
         return self.tasks.get(task_id)
 
+    def claim_queued_task(self, _ctx, task_id, *, expected_fencing_token=None):
+        task = self.tasks[task_id]
+        if task.status != "QUEUED" or expected_fencing_token not in (None, task.fencing_token):
+            return None
+        claimed = replace(task, status="RUNNING", fencing_token=task.fencing_token + 1)
+        self.tasks[task_id] = claimed
+        return claimed
+
     def update_task(
         self,
         _ctx: TenantContext,
@@ -264,25 +274,15 @@ class _MemGroupRepo:
         cur = self.tasks[task_id]
         if if_not_cancelled and cur.status == "CANCELLED":
             return cur
-        updated = GroupTaskRecord(
-            task_id=cur.task_id,
-            tenant_id=cur.tenant_id,
-            group_id=cur.group_id,
-            trigger_message_id=cur.trigger_message_id,
-            initiator_principal_id=cur.initiator_principal_id,
-            owner_agent_id=cur.owner_agent_id,
-            parent_task_id=cur.parent_task_id,
-            status=status or cur.status,
-            round_count=round_count if round_count is not None else cur.round_count,
-            delegation_depth=cur.delegation_depth,
-            max_rounds=cur.max_rounds,
-            max_depth=cur.max_depth,
-            run_id=run_id if run_id is not None else cur.run_id,
-            error_message=error_message if error_message is not None else cur.error_message,
-            created_at=cur.created_at,
-            updated_at=datetime.now(UTC),
+        updated = replace(
+            cur, status=status or cur.status, round_count=round_count if round_count is not None else cur.round_count,
+            run_id=run_id or cur.run_id, error_message=error_message or cur.error_message, updated_at=datetime.now(UTC),
         )
         self.tasks[task_id] = updated
+        if cur.status == "RUNNING" and status == "COMPLETED":
+            successor = updated.next_coordinator([a.agent_id for a in self.agents.values() if a.enabled])
+            if successor:
+                return replace(updated, queued_successor=self.create_task(_ctx, successor))
         return updated
 
     def list_message_meta(self, _ctx: TenantContext, _group_id: str, *, node_ids=None) -> dict[str, GroupMessageMeta]:
@@ -294,8 +294,8 @@ class _MemGroupRepo:
     def list_messages(self, ctx, branch_id, *, limit):
         return self.messages[-limit:]
 
-    def append_message(self, ctx, node, meta, *, task_id=None):
-        task = None
+    def append_message(self, ctx, node, meta, *, task_id=None, queued_task=None):
+        task = self.create_task(ctx, queued_task) if queued_task else None
         if task_id:
             task = self.update_task(ctx, task_id, run_id=node.run_id, status="COMPLETED", if_not_cancelled=True)
             if task.status == "CANCELLED":
@@ -310,7 +310,7 @@ class _StubRuns:
         self.calls: list[dict[str, Any]] = []
         self.handler: Any = None
 
-    def execute_group_agent_turn(self, ctx: TenantContext, **kwargs: Any) -> tuple[str, str, list[str], str, str | None]:
+    def execute_group_agent_turn(self, ctx: TenantContext, **kwargs: Any) -> tuple[str, str, list[CoordinatorReceipt], str, str | None]:
         self.calls.append(kwargs)
         if self.handler is not None:
             return self.handler(ctx, **kwargs)
@@ -343,51 +343,202 @@ def test_broadcast_mentions_route_all_enabled_agents_in_order() -> None:
         assert [a.agent_id for a in decision.target_agents] == ["a1", "a2", "a3"]
 
 
-def test_sequential_three_agents_turn_order_persona_and_no_double_work_on_delegation() -> None:
+def test_ordered_mentions_survive_worker_changes_without_duplicate_replies() -> None:
     agents = [
         _agent("a1", "规划师", role="拆解需求"),
         _agent("a2", "工程师", role="编写实现", is_default=True),
         _agent("a3", "审查员", role="风险审查"),
     ]
     repo = _MemGroupRepo(agents, max_concurrency=2, max_collab_rounds=4)
-    runs = _StubRuns()
-    bus = _StubEventBus()
-    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits(), event_bus=bus)
+    runs, bus = _StubRuns(), _StubEventBus()
+    deliveries = []
 
-    # 1) All 3 mentioned agents run sequentially even when max_concurrency=2,
-    #    and each receives roster + turn order context.
-    res = svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 依次给出方案")
+    def worker():
+        return GroupService(
+            repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn,
+            audits=_StubAudits(), event_bus=bus, dispatch_group=deliveries.append,
+        )
+
+    posted = worker().post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 @工程师 依次给出方案")
+    assert posted["triggered_agent_ids"] == ["a1", "a2", "a3"]
+    assert not runs.calls and len(deliveries) == 1
+    for idx, expected in enumerate(posted["triggered_agent_ids"]):
+        ref = deliveries[idx]
+        token = int(ref["fencing_token"])
+        task = worker().execute_queued_task(_ctx(), "grp_1", ref["task_id"], fencing_token=token)
+        assert task.status == "COMPLETED" and task.owner_agent_id == expected
+        assert task.parent_task_id is None and task.delegation_depth == 0
+        assert task.trigger_message_id == posted["message"]["node_id"]
+        assert worker().execute_queued_task(_ctx(), "grp_1", ref["task_id"], fencing_token=token) is None
+    assert len(deliveries) == 3
     assert [c["agent"].agent_id for c in runs.calls] == ["a1", "a2", "a3"]
     assert "本轮依次发言顺序：规划师 → 工程师 → 审查员，你是第 1/3 位" in runs.calls[0]["agent_instructions"]
     assert "群内其他协作成员：@工程师" in runs.calls[0]["agent_instructions"]
-    assert "前序成员（规划师）已发言" in runs.calls[1]["agent_instructions"]
-    assert "前序成员（规划师、工程师）已发言" in runs.calls[2]["agent_instructions"]
-    assert len(res["replies"]) == 3
+    assert "前序成员（规划师）" in runs.calls[1]["agent_instructions"]
+    assert "前序成员（规划师、工程师）" in runs.calls[2]["agent_instructions"]
+    assert [m.content for m in repo.messages[1:]] == ["reply from a1", "reply from a2", "reply from a3"]
+    events = [e for e in bus.events if e.get("type") == "message_created" and e.get("sender_kind") == "agent"]
+    assert [e["node_id"] for e in events] == [m.node_id for m in repo.messages[1:]]
 
-    # 2) If Agent 1 delegates to Agent 2 during a multi-agent turn, Agent 2 is NOT run twice,
-    #    and delegated reply is published over SSE!
-    runs.calls.clear()
-    bus.events.clear()
 
-    def _delegating_handler(ctx: TenantContext, **kwargs: Any):
-        if kwargs["agent"].agent_id == "a1":
-            d = svc.delegate_to_agent(
-                ctx,
-                "grp_1",
-                target_agent_id="a2",
-                instruction="由工程师先出代码",
-                parent_task_id=kwargs["parent_task_id"],
-            )
-            assert d["status"] == "COMPLETED"
-            return "规划收尾", "grun_a1", [], "COMPLETED", None
-        return f"完成 {kwargs['agent'].agent_id}", f"grun_{kwargs['agent'].agent_id}", [], "COMPLETED", None
+def test_worker_cannot_claim_another_initiators_turn_or_a_session_execution() -> None:
+    repo = _MemGroupRepo([_agent("a1", "工程师", is_default=True)])
+    runs = _StubRuns()
+    svc = GroupService(
+        repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn,
+        audits=_StubAudits(), dispatch_group=lambda ref: None,
+    )
+    posted = svc.post_message(_ctx(), "grp_1", content="帮我整理资料")
+    task_id = posted["tasks"][0]["task_id"]
+    task = repo.tasks[task_id]
+    for invalid in (
+        replace(task, initiator_principal_id="usr_bob"),
+        replace(task, parent_task_id="other", delegation_depth=1, payload={"kind": "execution"}),
+    ):
+        repo.tasks[task_id] = invalid
+        assert svc.execute_queued_task(_ctx(), "grp_1", task_id) is None
+        assert repo.tasks[task_id].status == "QUEUED"
+    assert not runs.calls
 
-    runs.handler = _delegating_handler
-    svc.post_message(_ctx(), "grp_1", content="@规划师 @工程师 @审查员 协作完成")
-    assert [c["agent"].agent_id for c in runs.calls] == ["a1", "a2", "a3"]
-    # Delegated reply by a2 emitted message_created event!
-    agent_msg_events = [e for e in bus.events if e.get("type") == "message_created" and e.get("sender_kind") == "agent"]
-    assert len(agent_msg_events) == 3
+
+def test_only_current_roots_accepted_execution_gets_a_server_acknowledgement() -> None:
+    repo = _MemGroupRepo([_agent("a1", "工程师", is_default=True)])
+    runs, bus = _StubRuns(), _StubEventBus()
+    children = {}
+
+    def dispatch(_ctx, **kwargs):
+        root = repo.tasks[kwargs["parent_task_id"]]
+        children[root.task_id] = [
+            replace(root, task_id="child", parent_task_id=root.task_id, managed_conversation_id="private-session"),
+        ]
+        return "private-tool-metadata", "grun_1", [], "COMPLETED", None
+
+    store = SimpleNamespace(children=lambda ctx, group_id, root: children.get(root, []))
+    svc = GroupService(
+        repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits(),
+        event_bus=bus, execution_store=store,
+    )
+    runs.handler = dispatch
+    posted = svc.post_message(_ctx(), "grp_1", content="创建审批流")
+    first = svc.execute_queued_task(_ctx(), "grp_1", posted["tasks"][0]["task_id"])
+    assert first.status == "COMPLETED"
+    ack = repo.messages[-1]
+    assert ack.content == "已受理 1 项任务。"
+    meta = repo.meta[ack.node_id]
+    assert meta.reply_to_node_id == posted["message"]["node_id"]
+    block, = meta.blocks
+    assert block["type"] == "execution_session" and block["task_id"] == "child"
+    assert "private-tool-metadata" not in str(bus.events)
+    assert "private-session" not in str(bus.events)
+
+    runs.handler = None
+    second = svc.post_message(_ctx(), "grp_1", content="你好")
+    svc.execute_queued_task(_ctx(), "grp_1", second["tasks"][0]["task_id"])
+    assert repo.messages[-1].content == "reply from a1"
+    assert not repo.meta[repo.messages[-1].node_id].blocks
+
+
+def test_status_lookup_never_echoes_model_text_or_private_details_to_the_group() -> None:
+    repo = _MemGroupRepo([_agent("a1", "工程师", is_default=True)])
+    runs, bus = _StubRuns(), _StubEventBus()
+    receipt = CoordinatorReceipt(
+        name="inspect_managed_session", ok=True,
+        resources=({"type": "conversation", "id": "private-session"},),
+    )
+    runs.handler = lambda _ctx, **kw: ("完成，private-session", "grun_status", [receipt], "COMPLETED", None)
+    svc = GroupService(
+        repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn,
+        audits=_StubAudits(), event_bus=bus,
+    )
+    projected = []
+
+    def locators(ctx, group, root, receipts):
+        projected.extend(receipts)
+        return [{"type": "execution_session", "block_id": "safe-block"}]
+
+    svc.blocks.locators = locators
+    posted = svc.post_message(_ctx(), "grp_1", content="查进度")
+    task = svc.execute_queued_task(_ctx(), "grp_1", posted["tasks"][0]["task_id"])
+    assert task.status == "COMPLETED"
+    assert repo.messages[-1].content == "已查询执行会话状态。"
+    assert "private-session" not in str(repo.messages) + str(bus.events)
+    assert projected == [receipt]
+    assert repo.meta[repo.messages[-1].node_id].blocks == [{"type": "execution_session", "block_id": "safe-block"}]
+
+
+def test_trusted_tools_record_only_server_returned_references_and_failed_attempts(tmp_path) -> None:
+    from langchain_core.tools import tool
+
+    from packages.platform_core.application.coordinator_tools import CoordinatorTool
+
+    scope = RuntimeScope(
+        tenant_id="ten_1", principal_id="usr_alice", workspace_id="ws_1", conversation_id="conv_g1",
+        branch_id="br_g1", runtime_thread_id="th_1", run_id="run_1", workspace_root=tmp_path,
+        execution_source="group", execution_role="group_coordinator", agent_id="a1",
+    )
+    receipts = []
+
+    @tool
+    def get_workflow_run(workflow_run_id: str) -> str:
+        """Read workflow metadata."""
+        if workflow_run_id == "revoked":
+            raise PermissionError("private-error")
+        return json.dumps({
+            "workflow_id": "workflow", "workflow_run_id": "trusted-id", "status": "RUNNING", "output": "private",
+        })
+
+    operation = CoordinatorTool(scope, get_workflow_run, lambda name: None, on_result=receipts.append)
+    operation.invoke({"workflow_run_id": "model-chosen-id"})
+    assert receipts[0].ok and receipts[0].name == "get_workflow_run"
+    assert receipts[0].resources == ({"type": "workflow_run", "id": "trusted-id", "workflow_id": "workflow"},)
+    assert "error" in operation.invoke({"workflow_run_id": "revoked"})
+    operation.invoke({})
+    assert len(receipts) == 3
+    assert all(not item.ok and not item.resources for item in receipts[1:])
+    assert "private" not in repr(receipts) and "model-chosen" not in repr(receipts)
+
+
+def test_only_active_roots_can_dispatch_within_round_depth_and_dependency_limits() -> None:
+    from packages.platform_core.domain.conversations import RunConflictError
+    from packages.platform_core.domain.group_execution import check_plan
+
+    repo = _MemGroupRepo([_agent("a1", "工程师", is_default=True)])
+    runs = _StubRuns()
+    svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
+    posted = svc.post_message(_ctx(), "grp_1", content="整理资料")
+    root = repo.claim_queued_task(_ctx(), posted["tasks"][0]["task_id"])
+    child = replace(
+        root, task_id="child", parent_task_id=root.task_id, delegation_depth=1, round_count=2,
+        payload={"kind": "execution", "depends_on": [], "token_budget": 100},
+    )
+    check_plan(repo.group, root, [], child)
+    for parent, assignment in (
+        (child, replace(child, task_id="recursive", parent_task_id=child.task_id)),
+        (replace(root, status="CANCELLED"), child),
+        (root, replace(child, delegation_depth=repo.group.max_delegation_depth + 1)),
+        (root, replace(child, round_count=repo.group.max_collab_rounds + 1)),
+        (root, replace(child, payload={**child.payload, "depends_on": ["another-root-task"]})),
+    ):
+        with pytest.raises(RunConflictError):
+            check_plan(repo.group, parent, [], assignment)
+
+
+def test_coordinator_output_is_never_published_by_terminal_run_event(tmp_path) -> None:
+    from agent.runtime.contracts import RunResult
+
+    from packages.runtime_adapter.event_projector import PresentationProjector
+
+    scope = RuntimeScope(
+        tenant_id="ten_1", principal_id="usr_alice", workspace_id="ws_1", conversation_id="conv_g1",
+        branch_id="br_g1", runtime_thread_id="th_1", run_id="run_1", workspace_root=tmp_path,
+        execution_source="group", execution_role="group_coordinator", agent_id="a1",
+    )
+    result = RunResult(status="completed", output="private-tool-metadata")
+    event = PresentationProjector(scope).on_run_result(result)
+    assert event.payload["status"] == "COMPLETED"
+    assert "private-tool-metadata" not in str(event.payload)
+    executor = PresentationProjector(replace(scope, execution_role="session_executor"))
+    assert executor.on_run_result(result).payload["output"] == "private-tool-metadata"
 
 
 def test_silent_no_reply_does_not_post_synthetic_placeholder() -> None:
@@ -398,8 +549,9 @@ def test_silent_no_reply_does_not_post_synthetic_placeholder() -> None:
     svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
 
     res = svc.post_message(_ctx(), "grp_1", content="好的收到")
-    assert res["tasks"][0]["status"] == "COMPLETED"
-    assert res["replies"] == []
+    assert res["tasks"][0]["status"] == "QUEUED" and not runs.calls
+    task = svc.execute_queued_task(_ctx(), "grp_1", res["tasks"][0]["task_id"])
+    assert task.status == "COMPLETED" and len(runs.calls) == 1
     # Only the user message was appended, zero synthetic "已完成处理。" bubble
     assert len(repo.messages) == 1
 

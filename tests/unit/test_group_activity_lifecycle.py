@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from packages.contracts.runtime import PresentationEvent, PresentationEventType
+from packages.platform_core.application.agent_groups import CoordinatorReceipt
 from packages.platform_core.application.group_service import GroupService
 from packages.platform_core.domain.groups import (
     GroupAgentRecord,
@@ -119,6 +121,17 @@ class _StubGroupRepo:
     def get_member(self, _ctx: TenantContext, group_id: str, principal_id: str) -> GroupMemberRecord | None:
         return self.members.get((group_id, principal_id))
 
+    def list_members(self, _ctx, group_id):
+        return [m for m in self.members.values() if m.group_id == group_id]
+
+    def claim_queued_task(self, _ctx, task_id, *, expected_fencing_token=None):
+        task = self.tasks[task_id]
+        if task.status != "QUEUED" or expected_fencing_token not in (None, task.fencing_token):
+            return None
+        claimed = replace(task, status="RUNNING", fencing_token=task.fencing_token + 1)
+        self.tasks[task_id] = claimed
+        return claimed
+
     def list_agents(self, _ctx: TenantContext, group_id: str) -> list[GroupAgentRecord]:
         return [a for a in self.agents.values() if a.group_id == group_id]
 
@@ -150,23 +163,9 @@ class _StubGroupRepo:
         cur = self.tasks[task_id]
         if if_not_cancelled and cur.status == "CANCELLED":
             return cur
-        updated = GroupTaskRecord(
-            task_id=cur.task_id,
-            tenant_id=cur.tenant_id,
-            group_id=cur.group_id,
-            trigger_message_id=cur.trigger_message_id,
-            initiator_principal_id=cur.initiator_principal_id,
-            owner_agent_id=cur.owner_agent_id,
-            parent_task_id=cur.parent_task_id,
-            status=status or cur.status,
-            round_count=round_count if round_count is not None else cur.round_count,
-            delegation_depth=cur.delegation_depth,
-            max_rounds=cur.max_rounds,
-            max_depth=cur.max_depth,
-            run_id=run_id if run_id is not None else cur.run_id,
-            error_message=error_message if error_message is not None else cur.error_message,
-            created_at=cur.created_at,
-            updated_at=datetime.now(UTC),
+        updated = replace(
+            cur, status=status or cur.status, round_count=round_count if round_count is not None else cur.round_count,
+            run_id=run_id or cur.run_id, error_message=error_message or cur.error_message, updated_at=datetime.now(UTC),
         )
         self.tasks[task_id] = updated
         return updated
@@ -190,8 +189,8 @@ class _StubGroupRepo:
     def list_messages(self, ctx, branch_id, *, limit):
         return self.messages[-limit:]
 
-    def append_message(self, ctx, node, meta, *, task_id=None):
-        task = None
+    def append_message(self, ctx, node, meta, *, task_id=None, queued_task=None):
+        task = self.create_task(ctx, queued_task) if queued_task else None
         if task_id:
             task = self.update_task(ctx, task_id, run_id=node.run_id, status="COMPLETED", if_not_cancelled=True)
             if task.status == "CANCELLED":
@@ -215,10 +214,9 @@ class _StubAgentRuns:
         ctx: TenantContext,
         *,
         on_run_created: Any = None,
-        on_activity_event: Any = None,
         **kwargs: Any,
-    ) -> tuple[str, str, list[str], str, str | None]:
-        return self.turn_impl(ctx, on_run_created=on_run_created, on_activity_event=on_activity_event, **kwargs)
+    ) -> tuple[str, str, list[CoordinatorReceipt], str, str | None]:
+        return self.turn_impl(ctx, on_run_created=on_run_created, **kwargs)
 
 
 class _StubAudits:
@@ -241,25 +239,13 @@ def test_failed_run_not_marked_completed_and_early_run_binding() -> None:
 
     runs.turn_impl = _failing_turn
     svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
-    ctx = _ctx()
-    task, reply = svc._execute_agent_for_group(
-        ctx,
-        group=repo.groups["grp_a"],
-        agent=repo.agents["gag_1"],
-        trigger_message_id="m_trigger",
-        reply_to_node_id=None,
-        prompt="检查日志",
-        parent_task_id=None,
-        round_count=1,
-        delegation_depth=0,
-        proactive=False,
-    )
+    posted = svc.post_message(_ctx(), "grp_a", content="检查日志")
+    task = svc.execute_queued_task(_ctx(), "grp_a", posted["tasks"][0]["task_id"])
     assert bound_during_turn == ["grun_early_1"]
     assert task.status == "FAILED"
     assert task.run_id == "grun_early_1"
     assert task.error_message == "上游模型超时"
-    assert reply is None
-    assert repo.messages == []
+    assert [m.content for m in repo.messages] == ["检查日志"]
 
 
 def test_cancelled_task_not_overwritten_by_late_completion() -> None:
@@ -275,21 +261,10 @@ def test_cancelled_task_not_overwritten_by_late_completion() -> None:
 
     runs.turn_impl = _turn_cancelled_midflight
     svc = GroupService(repo=repo, tenancy=None, agent_runs=runs, turn=runs.execute_group_agent_turn, audits=_StubAudits())
-    task, reply = svc._execute_agent_for_group(
-        _ctx(),
-        group=repo.groups["grp_a"],
-        agent=repo.agents["gag_1"],
-        trigger_message_id="m_trigger",
-        reply_to_node_id=None,
-        prompt="分析数据",
-        parent_task_id=None,
-        round_count=1,
-        delegation_depth=0,
-        proactive=False,
-    )
+    posted = svc.post_message(_ctx(), "grp_a", content="分析数据")
+    task = svc.execute_queued_task(_ctx(), "grp_a", posted["tasks"][0]["task_id"])
     assert task.status == "CANCELLED"
-    assert reply is None
-    assert repo.messages == []
+    assert [m.content for m in repo.messages] == ["分析数据"]
 
 
 def test_real_trace_projection_and_cross_group_isolation() -> None:
@@ -311,6 +286,7 @@ def test_real_trace_projection_and_cross_group_isolation() -> None:
         max_rounds=4,
         max_depth=2,
         run_id="grun_a1",
+        payload={"kind": "coordinator"},
         error_message=None,
         created_at=now,
         updated_at=now,

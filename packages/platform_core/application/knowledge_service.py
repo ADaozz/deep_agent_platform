@@ -1,6 +1,7 @@
 """Extractive answers. Hashed lexical vectors select candidates, exact terms verify them."""
 
 import hashlib
+import json
 import re
 import subprocess
 import threading
@@ -9,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 from weakref import WeakValueDictionary
 
-from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.scope import OrgPermission
 from packages.platform_core.domain.tenancy import ProjectRole
@@ -108,12 +109,24 @@ class KnowledgeService:
         *,
         visibility: str = "personal",
         project_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         visibility = (visibility or "").strip().lower()
         self._authorize_write(ctx, visibility, project_id)
+        options = {}
+        if idempotency_key and visibility == "project":
+            key = json.dumps([ctx.tenant_id, ctx.principal_id, project_id, idempotency_key, name])
+            space_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+            for space in self.index.spaces(ctx, project_id=project_id):
+                if space["visibility"] != "project" or space["project_id"] != project_id or space["name"] != name:
+                    continue
+                if space["space_id"] == space_id and space["owner_principal_id"] == ctx.principal_id:
+                    return space
+                raise ResourceConflictError("项目中已有同名知识库。")
+            options["space_id"] = space_id
         if self._quota_check is not None:
             self._quota_check(ctx, "knowledge_spaces")
-        return self.index.create(ctx, name, visibility=visibility, project_id=project_id)
+        return self.index.create(ctx, name, visibility=visibility, project_id=project_id, **options)
 
     def bind_project_space(self, ctx, project_id: str, space_id: str) -> dict[str, str]:
         if self.tenancy is not None:
@@ -208,6 +221,32 @@ class KnowledgeService:
                 doc["state"] = "pending"
                 requeue_ids.append(str(doc["file_id"]))
         return docs, requeue_ids
+
+    def read_document(self, ctx, space: str, file_id: str, *, version_id: str | None = None, offset: int = 0):
+        """Read only indexed passages from a live shared document, never the uploader's file."""
+        if space == "base" or offset < 0 or (offset and not version_id):
+            raise ValueError("Invalid document page")
+        docs, _ = self.list_documents(ctx, space)
+        doc = next((row for row in docs if row["file_id"] == file_id), None)
+        if (not doc or not doc["indexed"] or str(doc["filename"]).lower().endswith(".log")
+                or (version_id is not None and version_id != doc["version_id"])):
+            raise ResourceNotFoundError("Document unavailable")
+        version = doc["version_id"]
+        # The index rechecks space membership and live version in the same query.
+        # Its five-row window is centred on the anchor. Reserve the last row for lookahead.
+        rows = self.index.passages(ctx, space, anchor=f"{file_id}/{version}/{offset + 2}")
+        if not rows:
+            raise ResourceNotFoundError("Document unavailable")
+        passages = []
+        for ordinal, row in enumerate(rows[:4], offset):
+            if (row["file_id"] != file_id or row["version_id"] != version
+                    or row["source_id"] != f"{file_id}/{version}/{ordinal}" or len(row["text"]) > 800):
+                raise ResourceNotFoundError("Document unavailable")
+            passages.append({"ordinal": ordinal, "text": row["text"]})
+        return {
+            "space_id": space, "file_id": file_id, "version_id": version, "filename": doc["filename"],
+            "passages": passages, "next_offset": offset + 4 if len(rows) > 4 else None,
+        }
 
     def index_documents(self, ctx, space):
         with self._tenant_index_lock(ctx.tenant_id):

@@ -1,37 +1,34 @@
-"""Sprint F4 — Dots-style Group Collaboration application service.
+"""Group membership, human message routing and coordinator turns.
 
-Strictly enforces:
-- Group membership & organization tenant RBAC + RLS.
-- Group Context & Privacy Isolation (Section 11):
-  - ZERO personal memory, personal Base files, personal knowledge spaces,
-    personal connectors, personal credentials, or private conversations are
-    ever injected into any Group Agent.
-  - Only explicitly attached `visibility='tenant'` knowledge spaces and
-    `scope='organization'` connectors are allowed.
-- Controlled Scheduling & Anti-Loop (Section 10):
-  - Direct `@AgentName` wakes ONLY named agent(s).
-  - Unmentioned message wakes at most ONE default agent (never all agents).
-  - Human-only `@User` keeps agents quiet.
-  - Bounded `max_concurrency`, `max_collab_rounds`, `max_delegation_depth`, `token_budget`.
+Only user messages select speaking roles. Assignments run in separate, initiator-owned
+sessions with live grants. The group transcript contains shared text and server-owned
+block descriptors. Each reader gets an independently authorized projection.
 """
 
 from __future__ import annotations
 
 import json
 import secrets
-import threading
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import structlog
 
 from packages.contracts.runtime import PlatformRunStatus
+from packages.platform_core.application.agent_groups import CoordinatorReceipt, coordinator_summary
 from packages.platform_core.application.audit import audit
+from packages.platform_core.application.execution_authority import ExecutionAuthority
+from packages.platform_core.application.group_blocks import GroupBlocks
+from packages.platform_core.application.group_execution import GroupExecutionService
 from packages.platform_core.application.group_messages import GroupMessages
 from packages.platform_core.application.project_references import ProjectReferences, visible_links
+from packages.platform_core.application.session_control import SessionControl
+from packages.platform_core.domain.audit import AuditOutcome
 from packages.platform_core.domain.conversations import RunCommandType, RunConflictError
+from packages.platform_core.domain.group_execution import ExecutionRepository, ExpectedOutput, reference_id
 from packages.platform_core.domain.groups import (
     COMMON_GROUP_COLLAB_PRINCIPLE,
     DEFAULT_GROUP_ROLES,
@@ -47,6 +44,7 @@ from packages.platform_core.domain.groups import (
     GroupRecord,
     GroupRepositoryPort,
     GroupTaskRecord,
+    can_manage_group,
     resolve_group_routing,
 )
 from packages.platform_core.domain.identity import AuthorizationError, Principal, ResourceNotFoundError
@@ -65,7 +63,7 @@ class GroupService:
         repo: GroupRepositoryPort,
         tenancy: Any,
         agent_runs: Any,
-        turn: Callable[..., tuple[str, str, list[str], str, str | None]],
+        turn: Callable[..., tuple[str, str, list[CoordinatorReceipt], str, str | None]],
         audits: Any,
         knowledge: Any = None,
         connectors: Any = None,
@@ -74,7 +72,11 @@ class GroupService:
         quota_check: Callable[[TenantContext, str], None] | None = None,
         resource_links: Any = None,
         dispatch_group: Callable[[dict[str, str]], None] | None = None,
+        execution_store: ExecutionRepository | None = None,
     ) -> None:
+        self.authority = ExecutionAuthority(self)
+        self.execution_store = execution_store
+        self.executions = GroupExecutionService(self, execution_store) if execution_store else None
         self._repo = repo
         self._tenancy = tenancy
         self._agent_runs = agent_runs
@@ -82,14 +84,13 @@ class GroupService:
         self._audits = audits
         self._knowledge = knowledge
         self._connectors = connectors
-        self._messages = GroupMessages(repo, files, self._publish_group_event)
+        self.sessions = SessionControl(self)
+        self.blocks = GroupBlocks(self)
+        self._messages = GroupMessages(repo, files, self._publish_group_event, self.blocks.project)
         self._event_bus = event_bus
         self._quota_check = quota_check
         self._resource_links = resource_links
         self._dispatch_group = dispatch_group
-        self._turn_lock = threading.Lock()
-        self._turn_handled_agents: dict[str, set[str]] = {}
-        self._task_turn_token: dict[str, str] = {}
         self._attention_notifier: Any = None
 
     def set_attention_notifier(self, notifier: Any) -> None:
@@ -110,7 +111,7 @@ class GroupService:
                 json.dumps({"type": event_type, "group_id": group_id, **payload}, ensure_ascii=False),
             )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("group.event_publish_failed", group_id=group_id, event_type=event_type, error=str(exc))
+            logger.debug("group.event_publish_failed", group_id=group_id, event_type=event_type, error_type=type(exc).__name__)
 
     def list_presets(self, ctx: TenantContext | None = None) -> dict[str, Any]:
         custom_roles_payload: list[dict[str, Any]] = []
@@ -424,24 +425,17 @@ class GroupService:
         *,
         require_owner_or_admin: bool = False,
     ) -> tuple[GroupRecord, GroupMemberRecord]:
-        from packages.platform_core.domain.tenancy import ProjectRole
-
         group = self._repo.get_group(ctx, group_id)
         if group is None:
             raise ResourceNotFoundError(f"Group '{group_id}' not found")
         member = self._repo.get_member(ctx, group_id, ctx.principal_id)
         if member is None:
             raise AuthorizationError("You are not a member of this group")
-        if require_owner_or_admin and member.role != "owner":
-            if group.scope == "project" and group.project_id:
-                pm = self._tenancy.get_project_member(ctx, group.project_id, ctx.principal_id)
-                if pm is None or pm.role not in {ProjectRole.PROJECT_OWNER, ProjectRole.PROJECT_ADMIN}:
-                    raise AuthorizationError("Project group management requires group owner or project admin/owner")
-            elif group.scope == "organization":
-                if not ctx.is_org_admin_or_owner:
-                    raise AuthorizationError("Group management requires group owner or org admin/owner")
-            else:
-                raise AuthorizationError("Personal group management requires group owner")
+        pm = self._tenancy.get_project_member(ctx, group.project_id, ctx.principal_id) if group.project_id else None
+        if group.project_id and not pm:
+            raise AuthorizationError("Project membership revoked")
+        if require_owner_or_admin and not can_manage_group(ctx, group.scope, owner=member.role == "owner", project_member=pm):
+            raise AuthorizationError("Group management requires group owner or scope administrator")
         return group, member
 
     def _validate_org_knowledge_spaces(
@@ -509,6 +503,50 @@ class GroupService:
                 clean.append(cid)
         return clean
 
+    def resolve_group_agent_resources(
+        self, ctx: TenantContext, group: GroupRecord, agent: GroupAgentRecord,
+    ) -> tuple[list[str], list[str]]:
+        if group.tenant_id != ctx.tenant_id or agent.group_id != group.group_id or not agent.enabled:
+            raise AuthorizationError("Invalid group role")
+        return (
+            self._resolve_live_group_spaces(
+                ctx, [*group.knowledge_space_ids, *agent.knowledge_space_ids], project_id=group.project_id,
+            ),
+            self._resolve_live_group_connectors(
+                ctx, [*group.connector_ids, *agent.connector_ids], project_id=group.project_id,
+            ),
+        )
+
+    def discover_platform_capabilities(
+        self, ctx: TenantContext, group_id: str, agent_id: str, query: str = "",
+    ) -> list[dict[str, Any]]:
+        from packages.platform_core.application.platform_capabilities import discover_capabilities
+        from packages.platform_core.domain.scope import merge_policies
+
+        group, member = self.require_group_member(ctx, group_id)
+        agent = self._repo.get_agent(ctx, agent_id)
+        if group.archived or not agent or agent.group_id != group_id or not agent.enabled:
+            raise AuthorizationError("Group role unavailable")
+        pid = group.project_id
+        policies = self._agent_runs._policy_service
+        blocked = merge_policies(
+            policies.get_org_policy(ctx), policies.get_project_policy(ctx, pid) if pid else None,
+        ).blocked_tool_patterns
+        return discover_capabilities(
+            query, ctx=ctx, project_id=pid, blocked_tool_patterns=tuple(blocked), group_scope=group.scope,
+            project_member=self._tenancy.get_project_member(ctx, pid, ctx.principal_id) if pid else None,
+            group_owner=member.role == "owner", can_create_project=group.scope == "organization" and self._tenancy.can_create_project(ctx),
+        )
+
+    def dispatch_execution(self, ctx: TenantContext, group_id: str, **request: Any) -> dict[str, Any]:
+        if self.executions is None:
+            raise RunConflictError("Execution store unavailable")
+        try:
+            return self.executions.dispatch(ctx, group_id, **request)
+        except (AuthorizationError, ResourceNotFoundError, RunConflictError):
+            audit(self._audits, ctx, "execution.dispatch", "group", group_id, outcome=AuditOutcome.DENY)
+            raise
+
     def _resolve_live_group_spaces(
         self,
         ctx: TenantContext,
@@ -531,7 +569,7 @@ class GroupService:
                     if lk.granted_actions & {ResourceAction.READ, ResourceAction.USE}:
                         linked_ids.add(lk.resource_id)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("group.linked_spaces_lookup_failed", error=str(exc))
+                logger.debug("group.linked_spaces_lookup_failed", error_type=type(exc).__name__)
         out: list[str] = []
         for sid in space_ids:
             meta = visible.get(sid)
@@ -567,7 +605,7 @@ class GroupService:
                     if ResourceAction.USE in lk.granted_actions:
                         linked_ids.add(lk.resource_id)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("group.linked_connectors_lookup_failed", error=str(exc))
+                logger.debug("group.linked_connectors_lookup_failed", error_type=type(exc).__name__)
         out: list[str] = []
         for cid in connector_ids:
             if cid in out:
@@ -584,18 +622,17 @@ class GroupService:
                 out.append(cid)
         return out
 
-    def _resolve_org_workspace(self, ctx: TenantContext, workspace_id: str | None) -> str:
-        workspaces = self._tenancy.list_workspaces(ctx)
+    def _resolve_workspace(self, ctx: TenantContext, workspace_id: str | None, scope: str) -> str:
+        kind = WorkspaceKind.PERSONAL if scope == "personal" else WorkspaceKind.TEAM
         if workspace_id:
             ws = self._tenancy.get_workspace(ctx, workspace_id)
-            authorize_workspace_access(ctx, ws, write=True)
-            return ws.workspace_id
-        org_ws = next((w for w in workspaces if w.kind is WorkspaceKind.TEAM), None)
-        if org_ws is not None:
-            return org_ws.workspace_id
-        if workspaces:
-            return workspaces[0].workspace_id
-        raise ResourceNotFoundError("No accessible workspace in this tenant")
+        else:
+            ws = next((w for w in self._tenancy.list_workspaces(ctx) if w.kind == kind), None)
+        if not ws or ws.kind != kind:
+            audit(self._audits, ctx, "group.workspace", "workspace", workspace_id or "", outcome=AuditOutcome.DENY)
+            raise AuthorizationError("组织群需要团队工作空间，个人群需要本人工作空间")
+        authorize_workspace_access(ctx, ws, write=True)
+        return ws.workspace_id
 
     # ------------------------------------------------------------------
     # Group CRUD & Membership
@@ -617,6 +654,8 @@ class GroupService:
         max_concurrency: int = 2,
         max_delegation_depth: int = 2,
         token_budget: int = 120000,
+        source_group_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> GroupRecord:
         from packages.platform_core.domain.tenancy import ProjectRole
 
@@ -624,7 +663,10 @@ class GroupService:
         if not clean_name:
             raise ValueError("Group name is required")
         clean_pid = project_id.strip() if project_id and project_id.strip() else None
-        resolved_scope = (scope or ("project" if clean_pid else "organization")).strip().lower()
+        if not scope and not clean_pid:
+            tenant = self._tenancy.get_tenant(ctx)
+            scope = "personal" if tenant and tenant.is_personal else "organization"
+        resolved_scope = (scope or "project").strip().lower()
         if resolved_scope not in {"personal", "project", "organization"}:
             raise ValueError("Group scope must be 'personal', 'project', or 'organization'")
         if resolved_scope == "project":
@@ -634,19 +676,32 @@ class GroupService:
             ws_id = proj.workspace_id
         else:
             clean_pid = None
-            ws_id = self._resolve_org_workspace(ctx, workspace_id)
+            ws_id = self._resolve_workspace(ctx, workspace_id, resolved_scope)
 
         safe_spaces = self._validate_org_knowledge_spaces(ctx, knowledge_space_ids, project_id=clean_pid)
         safe_connectors = self._validate_org_connectors(ctx, connector_ids, project_id=clean_pid)
 
-        # Reuse unified Conversation + Branch so group shares DAG, attachments, artifacts, citations!
-        conv, default_branch = self._agent_runs.create_conversation(
+        creation_key = None
+        if source_group_id is not None or idempotency_key is not None:
+            if not source_group_id or not (idempotency_key or "").strip():
+                raise ValueError("Group creation requires a source and an idempotency key")
+            source, _ = self.require_group_member(ctx, source_group_id)
+            if (source.archived or source.workspace_id != ws_id or source.project_id != clean_pid
+                    or source.scope != resolved_scope or member_principal_ids or safe_spaces or safe_connectors):
+                raise AuthorizationError("Only an empty group in the current scope may be created")
+            creation_key = reference_id("conv", ctx.tenant_id, ctx.principal_id, source_group_id, idempotency_key.strip())
+        conv, default_branch = self._agent_runs.conversation_records(
             ctx,
             workspace_id=ws_id,
             title=f"群组 · {clean_name}",
             project_id=clean_pid,
             memory_policy=GROUP_SAFE_MEMORY_POLICY,
         )
+        if creation_key:
+            conv = replace(conv, conversation_id=creation_key, execution_policy={
+                "source_group_id": source_group_id, "request_key": reference_id("create", clean_name, description.strip()),
+            })
+            default_branch = replace(default_branch, conversation_id=creation_key)
         now = datetime.now(UTC)
         group = GroupRecord(
             group_id=f"grp_{uuid.uuid4().hex[:20]}",
@@ -670,31 +725,18 @@ class GroupService:
             scope=resolved_scope,
             project_id=clean_pid,
         )
-        created = self._repo.create_group(ctx, group)
-        self._repo.add_member(
-            ctx,
-            GroupMemberRecord(
-                group_id=created.group_id,
-                tenant_id=ctx.tenant_id,
-                principal_id=ctx.principal_id,
-                role="owner",
-                joined_at=now,
-            ),
-        )
-        for pid in member_principal_ids:
-            clean_member_pid = str(pid).strip()
-            if clean_member_pid and clean_member_pid != ctx.principal_id:
-                self._verify_tenant_member(ctx, clean_member_pid)
-                self._repo.add_member(
-                    ctx,
-                    GroupMemberRecord(
-                        group_id=created.group_id,
-                        tenant_id=ctx.tenant_id,
-                        principal_id=clean_member_pid,
-                        role="member",
-                        joined_at=now,
-                    ),
-                )
+        members = []
+        for pid in dict.fromkeys([ctx.principal_id, *(p.strip() for p in member_principal_ids if p.strip())]):
+            if pid != ctx.principal_id:
+                self._verify_tenant_member(ctx, pid)
+            members.append(GroupMemberRecord(
+                group_id=group.group_id, tenant_id=ctx.tenant_id, principal_id=pid, joined_at=now,
+                role="owner" if pid == ctx.principal_id else "member",
+            ))
+        created, inserted = self._repo.create_group(ctx, group, conv, default_branch, members)
+        if not inserted:
+            return self.require_group_member(ctx, created.group_id)[0]
+        audit(self._audits, ctx, "conversation.create", "conversation", created.conversation_id)
         audit(
             self._audits, ctx, "group.create", "group", created.group_id,
             metadata={"name": created.name, "scope": created.scope, "project_id": created.project_id},
@@ -786,6 +828,7 @@ class GroupService:
         max_delegation_depth: int | None = None,
         token_budget: int | None = None,
         archived: bool | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> GroupRecord:
         group, _ = self.require_group_member(ctx, group_id, require_owner_or_admin=True)
         safe_spaces = (
@@ -810,7 +853,7 @@ class GroupService:
             max_concurrency=max(1, min(5, int(max_concurrency))) if max_concurrency is not None else None,
             max_delegation_depth=max(1, min(4, int(max_delegation_depth))) if max_delegation_depth is not None else None,
             token_budget=max(8000, min(500000, int(token_budget))) if token_budget is not None else None,
-            archived=archived,
+            archived=archived, expected_updated_at=expected_updated_at,
         )
         audit(self._audits, ctx, "group.update", "group", group_id, metadata={"archived": archived})
         return updated
@@ -1268,7 +1311,7 @@ class GroupService:
         return deleted
 
     # ------------------------------------------------------------------
-    # Group Messages, Controlled Routing, Execution & Bounded Delegation
+    # Group messages, reactions and coordinator routing
     # ------------------------------------------------------------------
 
     def list_messages(self, ctx: TenantContext, group_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
@@ -1287,23 +1330,6 @@ class GroupService:
         """Add, remove, or toggle a human member's lightweight reaction. Never triggers agent runs."""
         group, member = self.require_group_member(ctx, group_id)
         return self._messages.react(ctx, group, member, node_id, emoji, action)
-
-    def set_agent_reaction(
-        self,
-        ctx: TenantContext,
-        group_id: str,
-        *,
-        agent_id: str,
-        node_id: str,
-        emoji: str,
-        action: Literal["add", "remove"] = "add",
-    ) -> dict[str, Any]:
-        """Allow a persistent Group Agent to add or remove a reaction without creating a message or triggering runs."""
-        group, _ = self.require_group_member(ctx, group_id)
-        agent = self._repo.get_agent(ctx, agent_id)
-        if agent is None or agent.group_id != group_id:
-            raise ResourceNotFoundError(f"Agent '{agent_id}' not found in group")
-        return self._messages.react(ctx, group, agent, node_id, emoji, action)
 
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]:
         self.require_group_member(ctx, group_id)
@@ -1395,7 +1421,9 @@ class GroupService:
         """Return strictly authorized Level-1 chronological execution trace for a single GroupTask."""
         group, _ = self.require_group_member(ctx, group_id)
         task = self._repo.get_task(ctx, task_id)
-        if task is None or task.group_id != group_id:
+        if (task is None or task.group_id != group_id or task.payload.get("kind") not in {"coordinator", "execution"}
+                or task.payload.get("kind") == "execution" and task.initiator_principal_id != ctx.principal_id):
+            audit(self._audits, ctx, "execution.trace", "group_task", task_id, outcome=AuditOutcome.DENY)
             raise ResourceNotFoundError(f"Group task '{task_id}' not found")
         active_statuses = {"RUNNING", "WAITING_APPROVAL", "WAITING_INPUT"}
         is_active = task.status in active_statuses
@@ -1420,12 +1448,35 @@ class GroupService:
         }
 
     def stop_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]:
-        """Cancel all active (RUNNING / WAITING_APPROVAL / WAITING_INPUT) tasks in this group."""
+        """Stop this initiator's plan. A bound session owns its own terminal transition."""
         self.require_group_member(ctx, group_id)
-        cancelled = self._repo.cancel_active_tasks(ctx, group_id)
-        for task in cancelled:
-            self._notify_task(task)
-        return cancelled
+        affected = self._repo.cancel_active_tasks(ctx, group_id)
+        conflict = None
+        for task in affected:
+            if task.payload.get("kind") == "coordinator":
+                self._notify_task(task)
+            elif task.run_id:
+                try:
+                    conv, _ = self._agent_runs.get_conversation(ctx, task.managed_conversation_id)
+                    if conv.manager_group_id != group_id or conv.owner_principal_id != ctx.principal_id:
+                        raise AuthorizationError("Invalid session owner")
+                    run = self._agent_runs.get_run(ctx, task.run_id)
+                    if run.completed_at:
+                        self.executions.on_run(ctx, run.run_id)
+                        continue
+                    self._agent_runs.submit_command(
+                        ctx, run_id=task.run_id, command_type=RunCommandType.CANCEL,
+                        expected_version=conv.control_version,
+                        idempotency_key=reference_id("stop", task.task_id, task.run_id, str(conv.control_version)),
+                    )
+                except (RunConflictError, AuthorizationError, ResourceNotFoundError) as exc:
+                    # A concurrent handover in one session must not prevent stopping the other sessions.
+                    conflict = exc
+        if affected:
+            self._notify_activity_changed(ctx)
+        if conflict:
+            raise conflict
+        return affected
 
     def _notify_task(self, task: GroupTaskRecord) -> None:
         self._publish_group_event(task.tenant_id, task.group_id, "task_updated", {
@@ -1442,7 +1493,6 @@ class GroupService:
         attachment_ids: Sequence[str] = (),
         trigger_agents: bool = True,
         idempotency_key: str | None = None,
-        execute_inline: bool | None = None,
     ) -> dict[str, Any]:
         """Post a human message into the group's shared Conversation, then dispatch controlled Agent routing."""
         group, member = self.require_group_member(ctx, group_id)
@@ -1452,146 +1502,46 @@ class GroupService:
         if not clean_text and not attachment_ids:
             raise ValueError("Message content or attachments required")
 
-        deterministic_node_id: str | None = None
-        if idempotency_key and idempotency_key.strip():
-            deterministic_node_id = (
-                f"msg_{uuid.uuid5(uuid.NAMESPACE_URL, f'dap-gmsg:{ctx.tenant_id}:{group_id}:{ctx.principal_id}:{idempotency_key.strip()}').hex[:20]}"
+        key = (idempotency_key or "").strip()
+        node_id = (reference_id("msg", ctx.tenant_id, group_id, ctx.principal_id, key)
+                   if key else f"msg_{uuid.uuid4().hex[:20]}")
+        replay = self._repo.get_user_post(ctx, group_id, node_id) if key else None
+        if not replay:
+            routing = resolve_group_routing(
+                clean_text, self._repo.list_agents(ctx, group_id), self._repo.list_members(ctx, group_id),
+                default_agent_id=group.default_agent_id,
             )
-            existing_meta = self._repo.list_message_meta(ctx, group_id, node_ids=[deterministic_node_id]).get(
-                deterministic_node_id
+            selected = routing.target_agents[:min(6, group.max_collab_rounds)] if trigger_agents else []
+            queued = self._coordinator_task(
+                ctx, group=group, agent=selected[0], trigger_message_id=node_id, prompt=clean_text,
+                quoted_node_id=reply_to_node_id, turn_agent_ids=[a.agent_id for a in selected],
+            ) if selected else None
+            user_node, user_meta, task = self._messages.append(
+                ctx, group, member, clean_text, attachment_ids=attachment_ids,
+                reply_to=reply_to_node_id, node_id=node_id, queued_task=queued,
             )
-            if existing_meta is not None:
-                existing_msgs = self._messages.list(ctx, group, limit=50)
-                matched = next((m for m in existing_msgs if m["node_id"] == deterministic_node_id), None)
-                return {
-                    "message": matched
-                    or {
-                        "node_id": deterministic_node_id,
-                        "branch_id": group.default_branch_id,
-                        "role": "user",
-                        "content": clean_text,
-                        "created_at": existing_meta.created_at.isoformat(),
-                        "sender_kind": existing_meta.sender_kind,
-                        "sender_id": existing_meta.sender_id,
-                        "sender_name": existing_meta.sender_name,
-                        "reply_to_node_id": existing_meta.reply_to_node_id,
-                        "mentions": existing_meta.mentions,
-                    },
-                    "routing_mode": "idempotent_replay",
-                    "triggered_agent_ids": [],
-                    "tasks": [],
-                    "replies": [],
-                }
-
-        user_node, user_meta, _ = self._messages.append(
-            ctx,
-            group,
-            member,
-            clean_text,
-            attachment_ids=attachment_ids,
-            reply_to=reply_to_node_id,
-            node_id=deterministic_node_id,
-        )
-        assert user_node is not None
-
-        agents = self._repo.list_agents(ctx, group_id)
-        members = self._repo.list_members(ctx, group_id)
-        routing = resolve_group_routing(
-            clean_text,
-            agents,
-            members,
-            default_agent_id=group.default_agent_id,
-        )
-
-        triggered_tasks: list[dict[str, Any]] = []
-        agent_replies: list[dict[str, Any]] = []
-        max_turn_agents = min(6, max(1, group.max_collab_rounds, group.max_concurrency))
-        selected_agents = routing.target_agents[:max_turn_agents] if (trigger_agents and routing.target_agents) else []
-
-        use_async = self._dispatch_group is not None and execute_inline is not True
-        if selected_agents and use_async:
-            turn_order_names = [a.name for a in selected_agents]
-            first_agent = selected_agents[0]
-            remaining_ids = [a.agent_id for a in selected_agents[1:]]
-            task = self._enqueue_agent_task(
-                ctx,
-                group=group,
-                agent=first_agent,
-                trigger_message_id=user_node.node_id,
-                prompt=clean_text,
-                reply_to_node_id=user_node.node_id,
-                quoted_node_id=reply_to_node_id,
-                parent_task_id=None,
-                round_count=1,
-                delegation_depth=0,
-                proactive=False,
-                turn_order_names=turn_order_names,
-                turn_index=1,
-                remaining_agent_ids=remaining_ids,
-                idempotency_key=f"msg:{user_node.node_id}:ag:{first_agent.agent_id}",
-            )
-            triggered_tasks.append(
-                {
-                    "task_id": task.task_id,
-                    "owner_agent_id": task.owner_agent_id,
-                    "status": task.status,
-                    "round_count": task.round_count,
-                    "delegation_depth": task.delegation_depth,
-                    "run_id": task.run_id,
-                    "error_message": task.error_message,
-                }
-            )
-        elif selected_agents:
-            turn_order_names = [a.name for a in selected_agents]
-            turn_token = user_node.node_id
-            with self._turn_lock:
-                self._turn_handled_agents[turn_token] = set()
-            try:
-                for idx, agent in enumerate(selected_agents, start=1):
-                    with self._turn_lock:
-                        handled = self._turn_handled_agents.get(turn_token, set())
-                        if agent.agent_id in handled:
-                            continue
-                        handled.add(agent.agent_id)
-                    task, reply_msg = self._execute_agent_for_group(
-                        ctx,
-                        group=group,
-                        agent=agent,
-                        trigger_message_id=user_node.node_id,
-                        prompt=clean_text,
-                        reply_to_node_id=user_node.node_id,
-                        quoted_node_id=reply_to_node_id,
-                        parent_task_id=None,
-                        round_count=1,
-                        delegation_depth=0,
-                        proactive=False,
-                        turn_order_names=turn_order_names,
-                        turn_index=idx,
-                        turn_token=turn_token,
-                    )
-                    triggered_tasks.append(
-                        {
-                            "task_id": task.task_id,
-                            "owner_agent_id": task.owner_agent_id,
-                            "status": task.status,
-                            "round_count": task.round_count,
-                            "delegation_depth": task.delegation_depth,
-                            "run_id": task.run_id,
-                            "error_message": task.error_message,
-                        }
-                    )
-                    if reply_msg is not None:
-                        agent_replies.append(reply_msg)
-                    if task.status == "CANCELLED":
-                        break
-            finally:
-                with self._turn_lock:
-                    self._turn_handled_agents.pop(turn_token, None)
-                    stale_task_ids = [tid for tid, tok in self._task_turn_token.items() if tok == turn_token]
-                    for tid in stale_task_ids:
-                        self._task_turn_token.pop(tid, None)
-
-        self._notify_activity_changed(ctx)
+            if user_node is None:
+                # A concurrent request committed while we waited for the shared branch lock.
+                replay = self._repo.get_user_post(ctx, group_id, node_id)
+                if not replay:
+                    raise RunConflictError("Message unavailable")
+            else:
+                if task:
+                    self._dispatch_coordinator(ctx, task)
+                self._notify_activity_changed(ctx)
+        if replay:
+            user_node, user_meta, task = replay
+            if (
+                user_node.content != clean_text or user_meta.reply_to_node_id != reply_to_node_id
+                or [a.file_id for a in user_node.attachments] != list(attachment_ids)
+                or (task is not None and not trigger_agents)
+            ):
+                raise RunConflictError("Message key already used with different inputs")
+        triggered_tasks = [{
+            "task_id": task.task_id, "owner_agent_id": task.owner_agent_id, "status": task.status,
+            "round_count": task.round_count, "delegation_depth": task.delegation_depth,
+            "run_id": task.run_id, "error_message": task.error_message,
+        }] if task else []
         return {
             "message": {
                 "node_id": user_node.node_id,
@@ -1604,68 +1554,33 @@ class GroupService:
                 "sender_name": user_meta.sender_name,
                 "reply_to_node_id": user_meta.reply_to_node_id,
                 "mentions": user_meta.mentions,
+                "schema_version": 1, "blocks": [],
             },
-            "routing_mode": routing.mode,
-            "triggered_agent_ids": [a.agent_id for a in selected_agents],
+            "routing_mode": "idempotent_replay" if replay else routing.mode,
+            "triggered_agent_ids": task.payload["turn_agent_ids"] if task else [],
             "tasks": triggered_tasks,
-            "replies": agent_replies,
         }
 
-    def _enqueue_agent_task(
+    def _coordinator_task(
         self,
         ctx: TenantContext,
         *,
         group: GroupRecord,
         agent: GroupAgentRecord,
-        trigger_message_id: str | None,
+        trigger_message_id: str,
         prompt: str,
-        reply_to_node_id: str | None,
         quoted_node_id: str | None,
-        parent_task_id: str | None,
-        round_count: int,
-        delegation_depth: int,
-        proactive: bool,
-        turn_order_names: Sequence[str] = (),
-        turn_index: int = 0,
-        remaining_agent_ids: Sequence[str] = (),
-        idempotency_key: str | None = None,
+        turn_agent_ids: Sequence[str],
     ) -> GroupTaskRecord:
         if self._quota_check is not None:
             self._quota_check(ctx, "group_concurrency")
-        now = datetime.now(UTC)
-        payload = {
-            "prompt": prompt,
-            "reply_to_node_id": reply_to_node_id,
-            "quoted_node_id": quoted_node_id,
-            "proactive": proactive,
-            "turn_order_names": list(turn_order_names),
-            "turn_index": turn_index,
-            "remaining_agent_ids": list(remaining_agent_ids),
-        }
-        task = self._repo.create_task(
-            ctx,
-            GroupTaskRecord(
-                task_id=f"gtk_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                group_id=group.group_id,
-                trigger_message_id=trigger_message_id,
-                initiator_principal_id=ctx.principal_id,
-                owner_agent_id=agent.agent_id,
-                parent_task_id=parent_task_id,
-                status="QUEUED",
-                round_count=round_count,
-                delegation_depth=delegation_depth,
-                max_rounds=group.max_collab_rounds,
-                max_depth=group.max_delegation_depth,
-                run_id=None,
-                error_message=None,
-                created_at=now,
-                updated_at=now,
-                idempotency_key=idempotency_key,
-                payload=payload,
-                fencing_token=1,
-            ),
+        return GroupTaskRecord.coordinator(
+            tenant_id=ctx.tenant_id, group_id=group.group_id, principal_id=ctx.principal_id,
+            source=trigger_message_id, agent_id=agent.agent_id, prompt=prompt, quoted_node_id=quoted_node_id,
+            order=turn_agent_ids, max_rounds=group.max_collab_rounds, max_depth=group.max_delegation_depth,
         )
+
+    def _dispatch_coordinator(self, ctx: TenantContext, task: GroupTaskRecord) -> None:
         self._notify_task(task)
         if self._dispatch_group is not None and task.status == "QUEUED":
             try:
@@ -1673,14 +1588,13 @@ class GroupService:
                     {
                         "tenant": ctx.tenant_id,
                         "principal": ctx.principal_id,
-                        "group_id": group.group_id,
+                        "group_id": task.group_id,
                         "task_id": task.task_id,
                         "fencing_token": str(task.fencing_token),
                     }
                 )
             except Exception as exc:  # noqa: BLE001 - Reconciler will retry orphaned QUEUED tasks
                 logger.warning("group.async_dispatch_failed", task_id=task.task_id, error=type(exc).__name__)
-        return task
 
     def execute_queued_task(
         self,
@@ -1690,87 +1604,53 @@ class GroupService:
         *,
         fencing_token: int | None = None,
     ) -> GroupTaskRecord | None:
-        """Execute a durably queued GroupTask inside the Temporal worker, independent of HTTP requests."""
-        group, _member = self.require_group_member(ctx, group_id)
-        if group.archived:
-            cancelled = self._repo.update_task(ctx, task_id, status="CANCELLED", if_not_cancelled=True)
-            self._notify_task(cancelled)
-            return cancelled
+        """Claim only a human-triggered coordinator turn. Session workers own execution tasks."""
+        group, _ = self.require_group_member(ctx, group_id)
+        queued = self._repo.get_task(ctx, task_id)
+        if (
+            queued is None or queued.group_id != group_id or queued.tenant_id != ctx.tenant_id
+            or queued.initiator_principal_id != ctx.principal_id or queued.status != "QUEUED"
+            or not queued.is_coordinator()
+        ):
+            return None
         claimed = self._repo.claim_queued_task(ctx, task_id, expected_fencing_token=fencing_token)
         if claimed is None:
             return None
         self._notify_task(claimed)
-        agent = self._repo.get_agent(ctx, claimed.owner_agent_id) if claimed.owner_agent_id else None
-        if agent is None or not agent.enabled or agent.group_id != group_id:
-            cancelled = self._repo.update_task(ctx, claimed.task_id, status="CANCELLED", if_not_cancelled=True)
+        enabled = {
+            a.agent_id: a for a in self._repo.list_agents(ctx, group_id)
+            if a.enabled and a.group_id == group_id and a.tenant_id == ctx.tenant_id
+        }
+        order = [enabled[aid] for aid in claimed.payload["turn_agent_ids"] if aid in enabled]
+        agent = enabled.get(claimed.owner_agent_id)
+        if group.archived or agent is None or agent not in order:
+            cancelled = self._repo.update_task(ctx, task_id, status="CANCELLED", if_not_cancelled=True)
             self._notify_task(cancelled)
             return cancelled
 
-        payload = dict(claimed.payload or {})
-        turn_token = claimed.trigger_message_id or claimed.task_id
-        with self._turn_lock:
-            handled = self._turn_handled_agents.setdefault(turn_token, set())
-            handled.add(agent.agent_id)
-        try:
-            finished, _reply = self._run_claimed_task(
-                ctx,
-                group=group,
-                agent=agent,
-                task=claimed,
-                prompt=str(payload.get("prompt") or ""),
-                reply_to_node_id=payload.get("reply_to_node_id"),
-                quoted_node_id=payload.get("quoted_node_id"),
-                proactive=bool(payload.get("proactive", False)),
-                turn_order_names=list(payload.get("turn_order_names") or []),
-                turn_index=int(payload.get("turn_index") or 0),
-                turn_token=turn_token,
-            )
-            remaining = list(payload.get("remaining_agent_ids") or [])
-            if finished.status != "CANCELLED" and remaining:
-                with self._turn_lock:
-                    already = set(self._turn_handled_agents.get(turn_token, set()))
-                next_ids = [aid for aid in remaining if aid not in already]
-                if next_ids:
-                    next_agent = self._repo.get_agent(ctx, next_ids[0])
-                    if next_agent is not None and next_agent.enabled and next_agent.group_id == group_id:
-                        self._enqueue_agent_task(
-                            ctx,
-                            group=group,
-                            agent=next_agent,
-                            trigger_message_id=claimed.trigger_message_id,
-                            prompt=str(payload.get("prompt") or ""),
-                            reply_to_node_id=payload.get("reply_to_node_id"),
-                            quoted_node_id=payload.get("quoted_node_id"),
-                            parent_task_id=None,
-                            round_count=claimed.round_count,
-                            delegation_depth=claimed.delegation_depth,
-                            proactive=bool(payload.get("proactive", False)),
-                            turn_order_names=list(payload.get("turn_order_names") or []),
-                            turn_index=int(payload.get("turn_index") or 1) + 1,
-                            remaining_agent_ids=next_ids[1:],
-                            idempotency_key=(
-                                f"msg:{claimed.trigger_message_id}:ag:{next_agent.agent_id}"
-                                if claimed.trigger_message_id
-                                else None
-                            ),
-                        )
-            return finished
-        finally:
-            with self._turn_lock:
-                self._turn_handled_agents.pop(turn_token, None)
-                stale = [tid for tid, tok in self._task_turn_token.items() if tok == turn_token]
-                for tid in stale:
-                    self._task_turn_token.pop(tid, None)
+        index = order.index(agent)
+        finished = self._run_claimed_task(
+            ctx, group=group, agent=agent, task=claimed,
+            peers=[a for a in enabled.values() if a != agent],
+            turn_order_names=[a.name for a in order], turn_index=index + 1,
+        )
+        if finished.queued_successor:
+            self._dispatch_coordinator(ctx, finished.queued_successor)
+        return finished
 
     def fail_queued_task(self, ctx: TenantContext, group_id: str, task_id: str, error_message: str) -> None:
         try:
             self.require_group_member(ctx, group_id)
+            task = self._repo.get_task(ctx, task_id)
+            if (not task or task.group_id != group_id or task.initiator_principal_id != ctx.principal_id
+                    or not task.is_coordinator()):
+                return
             failed = self._repo.update_task(
-                ctx, task_id, status="FAILED", error_message=(error_message or "执行失败")[:400], if_not_cancelled=True,
+                ctx, task_id, status="FAILED", error_message="执行失败", if_not_cancelled=True,
             )
             self._notify_task(failed)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("group.fail_queued_task_error", task_id=task_id, error=str(exc))
+            logger.warning("group.fail_queued_task_error", task_id=task_id, error_type=type(exc).__name__)
 
     # ------------------------------------------------------------------
     # Role-Managed Sessions (reuses Conversation / Branch / Run / Temporal)
@@ -1783,20 +1663,7 @@ class GroupService:
             ctx.tenant_id,
             conv.manager_group_id,
             "managed_session_updated",
-            {
-                "conversation_id": conv.conversation_id,
-                "branch_id": conv.default_branch_id,
-                "project_id": conv.project_id,
-                "agent_id": conv.manager_agent_id,
-                "title": conv.title,
-                "session_status": conv.session_status,
-                "control_owner": conv.control_owner,
-                "control_principal_id": conv.control_principal_id,
-                "control_version": conv.control_version,
-                "last_summary": conv.last_summary,
-                "run_id": run_id,
-                "updated_at": conv.updated_at.isoformat(),
-            },
+            {"project_id": conv.project_id},
         )
         self._notify_activity_changed(ctx)
 
@@ -1807,12 +1674,11 @@ class GroupService:
         *,
         group: GroupRecord,
         agents_by_id: dict[str, GroupAgentRecord],
+        head: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         agent = agents_by_id.get(conv.manager_agent_id or "")
-        latest_run = None
-        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
-        if runs:
-            latest_run = runs[0]
+        if head is None:
+            head = self.sessions.position(ctx, conv.conversation_id)
         return {
             "conversation_id": conv.conversation_id,
             "branch_id": conv.default_branch_id,
@@ -1828,12 +1694,10 @@ class GroupService:
             "control_principal_id": conv.control_principal_id,
             "control_version": conv.control_version,
             "trigger_source": conv.trigger_source,
-            "session_status": conv.session_status,
+            **head,
             "last_summary": conv.last_summary,
-            "execution_policy": dict(conv.execution_policy or {}),
+            "coordinator_agent_id": conv.execution_policy.get("coordinator_agent_id"),
             "model_id": conv.model_id,
-            "latest_run_id": latest_run.run_id if latest_run else None,
-            "latest_run_status": latest_run.status.value if latest_run else None,
             "has_messages": bool(getattr(conv, "has_messages", False)),
             "created_at": conv.created_at.isoformat(),
             "updated_at": conv.updated_at.isoformat(),
@@ -1850,7 +1714,6 @@ class GroupService:
         trigger_source: str = "user",
         model_id: str | None = None,
         max_runs: int = 12,
-        notify_group_on_milestone: bool = True,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         group, _member = self.require_group_member(ctx, group_id)
@@ -1863,22 +1726,16 @@ class GroupService:
         if not clean_title:
             raise ValueError("Managed session title is required")
         clean_idem = (idempotency_key or "").strip() or None
-        if clean_idem:
-            existing_list = self._agent_runs._conversations.list_managed_sessions(
-                ctx, group_id, agent_id=agent_id, limit=100,
-            )
-            for ex in existing_list:
-                if (ex.execution_policy or {}).get("create_idempotency_key") == clean_idem:
-                    return self._serialize_managed_session(
-                        ctx, ex, group=group, agents_by_id={agent.agent_id: agent},
-                    )
-        clamped_max_runs = max(1, min(50, int(max_runs or 12)))
-        policy: dict[str, Any] = {
-            "max_runs": clamped_max_runs,
-            "notify_group_on_milestone": bool(notify_group_on_milestone),
+        policy = {
+            **self.authority.snapshot(ctx, group, agent),
+            "max_runs": max(1, min(50, int(max_runs))),
+            "initiator_principal_id": ctx.principal_id, "coordinator_agent_id": agent.agent_id,
         }
         if clean_idem:
-            policy["create_idempotency_key"] = clean_idem
+            policy["creation_key"] = reference_id("create", ctx.tenant_id, ctx.principal_id, group_id, agent_id, clean_idem)
+            policy["request_key"] = reference_id(
+                "args", clean_title, initial_instruction.strip(), model_id or agent.model_id, str(policy["max_runs"]),
+            )
         conv, branch = self._agent_runs.create_managed_conversation(
             ctx,
             group_id=group.group_id,
@@ -1887,26 +1744,16 @@ class GroupService:
             project_id=group.project_id,
             title=clean_title,
             model_id=model_id or agent.model_id or "default",
-            trigger_source=trigger_source if trigger_source in {"user", "group_message", "group_agent", "schedule", "workflow"} else "group_agent",
+            trigger_source=trigger_source,
             execution_policy=policy,
         )
         run = None
         if initial_instruction and initial_instruction.strip():
-            try:
-                run = self._agent_runs.start_run(
-                    ctx,
-                    branch_id=branch.branch_id,
-                    prompt=initial_instruction.strip(),
-                    model_id=model_id or agent.model_id or None,
-                    idempotency_key=f"init:{clean_idem}" if clean_idem else None,
-                    as_agent=True,
-                )
-            except Exception:
-                try:
-                    self._agent_runs._conversations.delete_conversation(ctx, conv.conversation_id)
-                except Exception:  # noqa: BLE001
-                    logger.debug("group.managed_session_rollback_skipped", conversation_id=conv.conversation_id)
-                raise
+            run = self._agent_runs.start_run(
+                ctx, branch_id=branch.branch_id, prompt=initial_instruction.strip(), model_id=conv.model_id,
+                idempotency_key=f"init:{clean_idem}" if clean_idem else None, as_agent=True,
+                expected_version=conv.control_version,
+            )
             conv = self._agent_runs._conversations.get_conversation(ctx, conv.conversation_id) or conv
         self.notify_managed_session_updated(ctx, conv, run_id=run.run_id if run else None)
         dto = self._serialize_managed_session(ctx, conv, group=group, agents_by_id={agent.agent_id: agent})
@@ -1921,6 +1768,7 @@ class GroupService:
         *,
         agent_id: str | None = None,
         limit: int = 50,
+        coordinator_agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         group, _member = self.require_group_member(ctx, group_id)
         agents = self._repo.list_agents(ctx, group_id)
@@ -1928,7 +1776,14 @@ class GroupService:
         sessions = self._agent_runs._conversations.list_managed_sessions(
             ctx, group_id, agent_id=agent_id, limit=limit,
         )
-        return [self._serialize_managed_session(ctx, c, group=group, agents_by_id=agents_by_id) for c in sessions]
+        heads = self.execution_store.session_heads(ctx, [c.conversation_id for c in sessions])
+        return [
+            self._serialize_managed_session(ctx, c, group=group, agents_by_id=agents_by_id, head=heads[c.conversation_id])
+            for c in sessions if not coordinator_agent_id or (
+                c.owner_principal_id == ctx.principal_id
+                and c.execution_policy.get("coordinator_agent_id") == coordinator_agent_id
+            )
+        ]
 
     def inspect_managed_session(
         self,
@@ -1937,15 +1792,21 @@ class GroupService:
         conversation_id: str,
         *,
         expected_agent_id: str | None = None,
+        include_messages: bool = True,
     ) -> dict[str, Any]:
         group, _member = self.require_group_member(ctx, group_id)
         conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
         if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
             raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
-        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
+        if expected_agent_id and (
+            conv.execution_policy.get("coordinator_agent_id") != expected_agent_id
+            or conv.owner_principal_id != ctx.principal_id
+        ):
             raise AuthorizationError("Cannot inspect a session managed by another role")
         agents = {a.agent_id: a for a in self._repo.list_agents(ctx, group_id)}
         dto = self._serialize_managed_session(ctx, conv, group=group, agents_by_id=agents)
+        if not include_messages:
+            return dto
         messages = self._agent_runs.list_messages(ctx, conv.default_branch_id)
         dto["recent_messages"] = [
             {"node_id": m.node_id, "role": m.role, "content": m.content[:800], "created_at": m.created_at.isoformat()}
@@ -1960,35 +1821,34 @@ class GroupService:
         conversation_id: str,
         *,
         instruction: str,
+        expected_run_id: str | None,
         expected_agent_id: str | None = None,
         mode: str = "auto",
+        expected_output: ExpectedOutput = "resource",
+        draft_only: bool = False,
         idempotency_key: str | None = None,
         as_agent: bool = True,
+        expected_version: int | None = None,
+        parent_task_id: str | None = None,
     ) -> dict[str, Any]:
-        group, _member = self.require_group_member(ctx, group_id)
-        if group.archived:
-            raise RunConflictError("Group is archived")
-        conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
-        if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
-            raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
-        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
-            raise AuthorizationError("Cannot instruct a session managed by another role")
-        if as_agent and conv.control_owner != "agent":
-            raise RunConflictError("该会话已由用户接管，角色不可再发送指令")
+        conv, latest, head = self.sessions.authorize(
+            ctx, group_id, conversation_id, as_agent=as_agent, expected_agent_id=expected_agent_id,
+            expected_version=expected_version, parent_task_id=parent_task_id, expected_run_id=expected_run_id,
+        )
         clean_inst = instruction.strip()
         if not clean_inst:
             raise ValueError("Instruction cannot be empty")
-        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
-        latest = runs[0] if runs else None
+        if head["execution_status"] == "QUEUED":
+            raise RunConflictError("Cannot skip a queued assignment")
         if latest is not None and latest.status is PlatformRunStatus.RUNNING and mode in {"auto", "steer", "follow_up"}:
             cmd_type = RunCommandType.FOLLOW_UP if mode == "follow_up" else RunCommandType.STEER
             cmd = self._agent_runs.submit_command(
                 ctx,
                 run_id=latest.run_id,
                 command_type=cmd_type,
-                idempotency_key=(idempotency_key or f"inst-{uuid.uuid4().hex[:12]}"),
-                payload={"text": clean_inst},
-                as_agent=as_agent,
+                idempotency_key=idempotency_key or reference_id("inst", parent_task_id, latest.run_id, mode, clean_inst),
+                payload={"text": clean_inst, **({"draft_only": True} if draft_only else {})},
+                as_agent=as_agent, expected_version=expected_version,
             )
             return {
                 "conversation_id": conv.conversation_id,
@@ -1997,33 +1857,29 @@ class GroupService:
                 "command_id": cmd.command_id,
                 "status": latest.status.value,
             }
-        if latest is not None and latest.status is PlatformRunStatus.PAUSED:
-            self._agent_runs.submit_command(
-                ctx,
-                run_id=latest.run_id,
-                command_type=RunCommandType.CONTINUE,
-                idempotency_key=f"resume-{(idempotency_key or uuid.uuid4().hex[:10])}",
-                as_agent=as_agent,
-            )
-            return {
-                "conversation_id": conv.conversation_id,
-                "run_id": latest.run_id,
-                "action": "resumed",
-                "status": "RECOVERING",
-                "note": "已恢复暂停中的运行，待其进入运行或完成后可继续发送下一条指导。",
-            }
         if latest is not None and latest.status not in {
             PlatformRunStatus.COMPLETED,
             PlatformRunStatus.FAILED,
             PlatformRunStatus.CANCELLED,
         }:
             raise RunConflictError(f"托管会话当前处于 {latest.status.value} 状态，暂无法发起新轮次")
+        if latest and head["execution_status"] == "RUNNING":
+            self.executions.on_run(ctx, latest.run_id)
+            if self.sessions.position(ctx, conversation_id)["execution_status"] == "RUNNING":
+                raise RunConflictError("关联任务尚未结束")
+        if as_agent:
+            return self.dispatch_execution(
+                ctx, group_id, parent_task_id=parent_task_id, coordinator_agent_id=expected_agent_id,
+                executor_agent_id=conv.manager_agent_id, conversation_id=conv.conversation_id, title=conv.title,
+                initial_instruction=clean_inst, expected_version=expected_version, idempotency_key=idempotency_key,
+                expected_output=expected_output, expected_run_id=expected_run_id, draft_only=draft_only,
+            )
         run = self._agent_runs.start_run(
             ctx,
             branch_id=conv.default_branch_id,
             prompt=clean_inst,
             idempotency_key=idempotency_key,
-            as_agent=as_agent,
+            as_agent=as_agent, expected_version=expected_version,
         )
         return {
             "conversation_id": conv.conversation_id,
@@ -2039,38 +1895,45 @@ class GroupService:
         conversation_id: str,
         *,
         action: str,
+        idempotency_key: str | None = None,
+        expected_run_id: str | None,
+        expected_task_id: str | None = None,
         expected_agent_id: str | None = None,
         as_agent: bool = True,
+        expected_version: int | None = None,
+        parent_task_id: str | None = None,
     ) -> dict[str, Any]:
-        group, _member = self.require_group_member(ctx, group_id)
-        if group.archived:
-            raise RunConflictError("Group is archived")
-        conv, _branches = self._agent_runs.get_conversation(ctx, conversation_id)
-        if conv.manager_kind != "group_agent" or conv.manager_group_id != group_id:
-            raise ResourceNotFoundError(f"Managed session '{conversation_id}' not found in group '{group_id}'")
-        if expected_agent_id and conv.manager_agent_id != expected_agent_id:
-            raise AuthorizationError("Cannot control a session managed by another role")
-        if as_agent and conv.control_owner != "agent":
-            raise RunConflictError("该会话已由用户接管，角色不可再控制")
+        conv, latest, head = self.sessions.authorize(
+            ctx, group_id, conversation_id, as_agent=as_agent, expected_agent_id=expected_agent_id,
+            expected_version=expected_version, parent_task_id=parent_task_id, expected_run_id=expected_run_id,
+            cancel_task_id=expected_task_id if action.strip().lower() == "cancel" else None,
+        )
+        if ((latest is None and not expected_task_id)
+                or (expected_task_id is not None and expected_task_id != head["task_id"])):
+            audit(self._audits, ctx, "execution.control", "conversation", conversation_id, outcome=AuditOutcome.DENY)
+            raise RunConflictError("Session assignment changed")
         act = action.strip().lower()
         mapping = {
             "pause": RunCommandType.PAUSE,
             "resume": RunCommandType.CONTINUE,
-            "continue": RunCommandType.CONTINUE,
             "cancel": RunCommandType.CANCEL,
         }
         if act not in mapping:
             raise ValueError("action must be one of pause, resume, cancel")
-        runs = self._agent_runs._runs.list_runs_for_branch(ctx, conv.default_branch_id, limit=1)
-        if not runs:
-            raise RunConflictError("托管会话暂无可控制的运行记录")
-        latest = runs[0]
+        key = idempotency_key or reference_id("control", parent_task_id, conversation_id, expected_version, act)
+        if latest is None:
+            if act != "cancel":
+                raise RunConflictError("No active run")
+            self.sessions.cancel_queued(ctx, conv, head, key)
+            return {"conversation_id": conversation_id, "run_id": None, "action": act, "status": "CANCELLED"}
+        if act == "cancel" and latest.status == PlatformRunStatus.COMPLETED:
+            return self.sessions.cancel_external(ctx, conv, latest, key)
         cmd = self._agent_runs.submit_command(
             ctx,
             run_id=latest.run_id,
             command_type=mapping[act],
-            idempotency_key=f"ctrl-{act}-{uuid.uuid4().hex[:12]}",
-            as_agent=as_agent,
+            idempotency_key=key,
+            as_agent=as_agent, expected_version=expected_version,
         )
         return {
             "conversation_id": conv.conversation_id,
@@ -2080,179 +1943,6 @@ class GroupService:
             "status": cmd.status,
         }
 
-    def delegate_to_agent(
-        self,
-        ctx: TenantContext,
-        group_id: str,
-        *,
-        target_agent_id: str,
-        instruction: str,
-        parent_task_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Bounded agent-to-agent delegation enforcing max_delegation_depth and max_collab_rounds (anti-loop)."""
-        group, _ = self.require_group_member(ctx, group_id)
-        target = self._repo.get_agent(ctx, target_agent_id)
-        if target is None or target.group_id != group_id or not target.enabled:
-            raise ResourceNotFoundError(f"Enabled agent '{target_agent_id}' not found in group '{group_id}'")
-
-        next_depth = 1
-        next_round = 1
-        parent_run_id: str | None = None
-        parent_initiator_principal_id: str | None = None
-        parent_allowed_space_ids: list[str] | None = None
-        parent_allowed_connector_ids: list[str] | None = None
-        if parent_task_id:
-            parent = self._repo.get_task(ctx, parent_task_id)
-            if parent is None or parent.group_id != group_id:
-                raise ResourceNotFoundError(f"Parent task '{parent_task_id}' not found")
-            if parent.status == "CANCELLED":
-                raise RunConflictError("Parent task was cancelled")
-            parent_run_id = parent.run_id
-            parent_initiator_principal_id = parent.initiator_principal_id
-            parent_agent = self._repo.get_agent(ctx, parent.owner_agent_id)
-            if parent_agent is not None:
-                parent_allowed_space_ids = self._resolve_live_group_spaces(
-                    ctx,
-                    list(dict.fromkeys([*group.knowledge_space_ids, *parent_agent.knowledge_space_ids])),
-                    project_id=group.project_id,
-                )
-                parent_allowed_connector_ids = self._resolve_live_group_connectors(
-                    ctx,
-                    list(dict.fromkeys([*group.connector_ids, *parent_agent.connector_ids])),
-                    project_id=group.project_id,
-                )
-            next_depth = parent.delegation_depth + 1
-            next_round = parent.round_count + 1
-            if next_depth > group.max_delegation_depth:
-                raise RunConflictError(
-                    f"Delegation depth limit exceeded ({next_depth} > {group.max_delegation_depth}); stopped to prevent infinite agent loop"
-                )
-            if next_round > group.max_collab_rounds:
-                raise RunConflictError(
-                    f"Collaboration round limit exceeded ({next_round} > {group.max_collab_rounds})"
-                )
-
-        inherited_turn_token: str | None = None
-        if parent_task_id:
-            with self._turn_lock:
-                inherited_turn_token = self._task_turn_token.get(parent_task_id)
-                if inherited_turn_token and inherited_turn_token in self._turn_handled_agents:
-                    self._turn_handled_agents[inherited_turn_token].add(target.agent_id)
-
-        task, reply_msg = self._execute_agent_for_group(
-            ctx,
-            group=group,
-            agent=target,
-            trigger_message_id=None,
-            prompt=instruction.strip(),
-            reply_to_node_id=None,
-            parent_task_id=parent_task_id,
-            round_count=next_round,
-            delegation_depth=next_depth,
-            proactive=False,
-            turn_token=inherited_turn_token,
-            parent_run_id=parent_run_id,
-            initiator_principal_id=parent_initiator_principal_id,
-            parent_allowed_space_ids=parent_allowed_space_ids,
-            parent_allowed_connector_ids=parent_allowed_connector_ids,
-        )
-        return {
-            "task_id": task.task_id,
-            "status": task.status,
-            "round_count": task.round_count,
-            "delegation_depth": task.delegation_depth,
-            "error_message": task.error_message,
-            "reply": reply_msg,
-        }
-
-    def post_proactive_update(
-        self,
-        ctx: TenantContext,
-        group_id: str,
-        *,
-        agent_id: str,
-        content: str,
-    ) -> dict[str, Any]:
-        """Post a meaningful proactive update (background/scheduled completion, confirmation needed, or alert)."""
-        group, _ = self.require_group_member(ctx, group_id)
-        agent = self._repo.get_agent(ctx, agent_id)
-        if agent is None or agent.group_id != group_id:
-            raise ResourceNotFoundError(f"Agent '{agent_id}' not found in group")
-        node, meta, _ = self._messages.append(ctx, group, agent, content.strip(), proactive=True)
-        assert node is not None
-        return {
-            "node_id": node.node_id,
-            "content": node.content,
-            "sender_name": meta.sender_name,
-            "proactive": True,
-            "created_at": node.created_at.isoformat(),
-        }
-
-    def _execute_agent_for_group(
-        self,
-        ctx: TenantContext,
-        *,
-        group: GroupRecord,
-        agent: GroupAgentRecord,
-        trigger_message_id: str | None,
-        prompt: str,
-        reply_to_node_id: str | None,
-        parent_task_id: str | None,
-        round_count: int,
-        delegation_depth: int,
-        proactive: bool,
-        quoted_node_id: str | None = None,
-        turn_order_names: Sequence[str] = (),
-        turn_index: int = 0,
-        turn_token: str | None = None,
-        parent_run_id: str | None = None,
-        initiator_principal_id: str | None = None,
-        parent_allowed_space_ids: Sequence[str] | None = None,
-        parent_allowed_connector_ids: Sequence[str] | None = None,
-    ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
-        if self._quota_check is not None:
-            self._quota_check(ctx, "group_concurrency")
-        now = datetime.now(UTC)
-        task = self._repo.create_task(
-            ctx,
-            GroupTaskRecord(
-                task_id=f"gtk_{uuid.uuid4().hex[:20]}",
-                tenant_id=ctx.tenant_id,
-                group_id=group.group_id,
-                trigger_message_id=trigger_message_id,
-                initiator_principal_id=ctx.principal_id,
-                owner_agent_id=agent.agent_id,
-                parent_task_id=parent_task_id,
-                status="RUNNING",
-                round_count=round_count,
-                delegation_depth=delegation_depth,
-                max_rounds=group.max_collab_rounds,
-                max_depth=group.max_delegation_depth,
-                run_id=None,
-                error_message=None,
-                created_at=now,
-                updated_at=now,
-            ),
-        )
-        self._notify_task(task)
-        return self._run_claimed_task(
-            ctx,
-            group=group,
-            agent=agent,
-            task=task,
-            prompt=prompt,
-            reply_to_node_id=reply_to_node_id,
-            quoted_node_id=quoted_node_id,
-            proactive=proactive,
-            turn_order_names=turn_order_names,
-            turn_index=turn_index,
-            turn_token=turn_token,
-            parent_run_id=parent_run_id,
-            initiator_principal_id=initiator_principal_id,
-            parent_allowed_space_ids=parent_allowed_space_ids,
-            parent_allowed_connector_ids=parent_allowed_connector_ids,
-        )
-
     def _run_claimed_task(
         self,
         ctx: TenantContext,
@@ -2260,25 +1950,15 @@ class GroupService:
         group: GroupRecord,
         agent: GroupAgentRecord,
         task: GroupTaskRecord,
-        prompt: str,
-        reply_to_node_id: str | None,
-        proactive: bool,
-        quoted_node_id: str | None = None,
-        turn_order_names: Sequence[str] = (),
-        turn_index: int = 0,
-        turn_token: str | None = None,
-        parent_run_id: str | None = None,
-        initiator_principal_id: str | None = None,
-        parent_allowed_space_ids: Sequence[str] | None = None,
-        parent_allowed_connector_ids: Sequence[str] | None = None,
-    ) -> tuple[GroupTaskRecord, dict[str, Any] | None]:
-        if turn_token:
-            with self._turn_lock:
-                self._task_turn_token[task.task_id] = turn_token
-
+        peers: Sequence[GroupAgentRecord],
+        turn_order_names: Sequence[str],
+        turn_index: int,
+    ) -> GroupTaskRecord:
         try:
+            prompt = task.payload["prompt"]
+            quoted_node_id = task.payload["quoted_node_id"]
             # Build strictly group-scoped conversation history (ONLY messages visible inside this group!)
-            recent_msgs = self.list_messages(ctx, group.group_id, limit=40)
+            recent_msgs = self._messages.shared_history(ctx, group, limit=40)
             transcript_lines = [
                 f"[node_id={m['node_id']}] [{m['sender_name']}]: {m['content'][:600]}"
                 for m in recent_msgs[-12:]
@@ -2293,31 +1973,12 @@ class GroupService:
                         f"{quoted_msg['content'][:600]}"
                     )
             # Re-check LIVE org/project/linked knowledge spaces & connectors — NEVER personal!
-            # When delegated from a parent agent task, strictly intersect with parent's allowed envelope!
-            live_spaces = self._resolve_live_group_spaces(
-                ctx,
-                list(dict.fromkeys([*group.knowledge_space_ids, *agent.knowledge_space_ids])),
-                project_id=group.project_id,
-            )
-            if parent_allowed_space_ids is not None:
-                parent_space_set = set(parent_allowed_space_ids)
-                live_spaces = [sid for sid in live_spaces if sid in parent_space_set]
-            live_connectors = self._resolve_live_group_connectors(
-                ctx,
-                list(dict.fromkeys([*group.connector_ids, *agent.connector_ids])),
-                project_id=group.project_id,
-            )
-            if parent_allowed_connector_ids is not None:
-                parent_conn_set = set(parent_allowed_connector_ids)
-                live_connectors = [cid for cid in live_connectors if cid in parent_conn_set]
-
-            all_group_agents = self._repo.list_agents(ctx, group.group_id)
-            peer_agents = [a for a in all_group_agents if a.enabled and a.agent_id != agent.agent_id]
+            live_spaces, live_connectors = self.resolve_group_agent_resources(ctx, group, agent)
             roster_section = ""
-            if peer_agents:
+            if peers:
                 peer_desc = "；".join(
                     f"@{a.name}（{a.role_description[:48]}）" if a.role_description else f"@{a.name}"
-                    for a in peer_agents[:6]
+                    for a in peers[:6]
                 )
                 roster_section = f"群内其他协作成员：{peer_desc}\n"
 
@@ -2329,11 +1990,11 @@ class GroupService:
                 parts = [f"本轮依次发言顺序：{seq_str}，你是第 {turn_index}/{len(turn_order_names)} 位。"]
                 if prev_names:
                     parts.append(
-                        f"前序成员（{'、'.join(prev_names)}）已发言，请直接承接其结论，严禁复述或重做他们已完成的工作。"
+                        f"前序成员（{'、'.join(prev_names)}）如已发言，请承接其结论，不要重复已完成的工作。"
                     )
                 if next_names:
                     parts.append(
-                        f"后续还有 {'、'.join(next_names)} 接力，请严格聚焦你自己的职责范围，不要越界替后续成员作答，也不要重复委派已排队的后续成员。"
+                        f"后续还有 {'、'.join(next_names)} 接力，请严格聚焦你自己的职责范围，不要越界替后续成员作答，避免重复派发相同任务。"
                     )
                 turn_section = "协作分工要求：" + "".join(parts) + "\n"
 
@@ -2349,8 +2010,12 @@ class GroupService:
                 "- 你的定位是群组内的异步统筹与调度，只负责快速查询定位与派发/跟进异步 Agent 任务，不直接在群聊回合中阻塞执行重操作。\n"
                 "- 当成员询问工作流异常、待人工审批、连接器授权状态或现有任务进展时，优先调用 query_attention_inbox、discover_workflows、list_workflow_runs、get_workflow_run、list_managed_sessions、inspect_managed_session、query_group_resources 快速定位并简洁回复。\n"
                 "- 当需要实际执行任务（如代码编写、文件处理、深度调研、外部采集或连接器调用、工作流搭建/修改、多步分析）时，立即调用 create_managed_session 创建独立异步任务会话在后台执行；若已有相关会话则用 instruct_managed_session 或 control_managed_session 调整跟进。\n"
-                "- 派发任务后，在群聊中简洁说明已启动的任务标题、目标与会话 ID（保留原始 conv_... ID 以便成员一键进入对话界面查看实时执行过程）。\n"
-                "若判断无需文字回复（或仅需表情回应），请直接输出 [NO_REPLY]，系统不会发送多余文本消息。\n"
+                "- 普通交流直接回复。用 discover_platform_capabilities、list_group_agents 定位能力和执行角色。\n"
+                "- 需要本人操作时，用 discover_platform_capabilities 按具体操作名称或能力 ID 查找人工入口，不替用户确认。\n"
+                "- 独立任务可并行，后续任务以 depends_on_task_ids 引用本轮已派发的任务。指定 expected_output 需要的产物类型，纯分析用 analysis。追加要求优先复用原会话。\n"
+                "- 若只要求工作流草稿，派发或追加指令时传 draft_only=true。不得自行放宽用户约束。\n"
+                "- 派发完成即结束本轮，平台会发送受理、状态与最终汇报。不要输出资源标识、链接或私有结果。\n"
+                "无需发言时请直接输出 [NO_REPLY]。\n"
                 "隐私约束：仅依据本群组对话、同工作空间工作流及群组明确授权的组织共享资料作答，"
                 "绝不可推测、编造或引用任何成员的个人长期记忆、个人私有文件或个人凭证。"
             )
@@ -2365,51 +2030,32 @@ class GroupService:
                 bound = self._repo.update_task(ctx, task.task_id, run_id=bound_run_id, if_not_cancelled=True)
                 self._notify_task(bound)
 
-            def _on_activity_event(evt: Any) -> None:
-                summary = str((getattr(evt, "payload", None) or {}).get("summary") or "").strip()
-                self._publish_group_event(
-                    ctx.tenant_id,
-                    group.group_id,
-                    "task_activity",
-                    {
-                        "task_id": task.task_id,
-                        "run_id": getattr(evt, "run_id", None),
-                        "owner_agent_id": agent.agent_id,
-                        "summary": summary,
-                    },
-                )
-
-            output, run_id, artifacts, status, error = self._turn(
+            output, run_id, receipts, status, error = self._turn(
                 ctx, group=group, agent=agent, agent_instructions=system_persona, prompt=full_prompt,
                 authorized_knowledge_space_ids=live_spaces, authorized_connector_ids=live_connectors,
-                group_service=self, parent_task_id=task.task_id, parent_run_id=parent_run_id,
-                initiator_principal_id=initiator_principal_id or task.initiator_principal_id,
-                on_run_created=_on_run_created, on_activity_event=_on_activity_event,
+                group_service=self, parent_task_id=task.task_id,
+                initiator_principal_id=task.initiator_principal_id,
+                on_run_created=_on_run_created,
                 active=lambda: self._repo.task_active(ctx, task.task_id),
             )
-            text = (output or "").strip()
-            if status != "COMPLETED" or (text in {"", "[NO_REPLY]", "[SILENT]", "NO_REPLY"} and not artifacts):
-                finished = self._repo.update_task(
+            text = coordinator_summary(receipts) if receipts else output.strip()
+            if self.executions and self.execution_store.children(ctx, group.group_id, task.task_id):
+                _, _, done = self.executions.acknowledge(
+                    ctx, group, agent, task, run_id=run_id, reply_to=task.trigger_message_id,
+                )
+            elif status != "COMPLETED" or text in {"", "[NO_REPLY]"}:
+                done = self._repo.update_task(
                     ctx, task.task_id, status=status, run_id=run_id, if_not_cancelled=True,
                     error_message=(error or "执行失败") if status == "FAILED" else None,
                 )
-                self._notify_task(finished)
-                return finished, None
-
-            node, meta, done = self._messages.append(
-                ctx, group, agent, text or "已生成交付文件。", reply_to=reply_to_node_id, proactive=proactive,
-                run_id=run_id, task_id=task.task_id,
-            )
+            else:
+                _, _, done = self._messages.append(
+                    ctx, group, agent, text, reply_to=task.trigger_message_id, run_id=run_id, task_id=task.task_id,
+                    blocks=self.blocks.locators(ctx, group, task, receipts) if receipts else (),
+                )
             assert done is not None
             self._notify_task(done)
-            if node is None:
-                return done, None
-            return done, {
-                "node_id": node.node_id, "branch_id": node.branch_id, "role": node.role, "content": node.content,
-                "run_id": run_id, "artifact_ids": artifacts, "sender_kind": meta.sender_kind, "sender_id": meta.sender_id,
-                "sender_name": meta.sender_name, "sender_avatar": meta.sender_avatar, "reply_to_node_id": meta.reply_to_node_id,
-                "proactive": meta.proactive, "created_at": node.created_at.isoformat(),
-            }
+            return done
         except Exception as exc:  # noqa: BLE001 - finalize the task even on provider failures
             raw_err = str(exc).strip()
             friendly_err = (
@@ -2422,4 +2068,4 @@ class GroupService:
             )
             self._notify_task(failed)
             logger.warning("group.agent_turn_failed", group_id=group.group_id, agent_id=agent.agent_id, error_type=type(exc).__name__)
-            return failed, None
+            return failed

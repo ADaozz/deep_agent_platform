@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from apps.api.dependencies import ContainerDep, PrincipalDep, TenantCtxDep
@@ -139,13 +139,12 @@ class UpdateGroupAgentBody(BaseModel):
     enabled: bool | None = None
 
 
-class PostGroupMessageBody(BaseModel):
+class PostGroupMessageBody(BaseModel, extra="forbid"):
     content: str = ""
     reply_to_node_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list)
     trigger_agents: bool = True
     idempotency_key: str | None = Field(default=None, max_length=128)
-    execute_inline: bool | None = None
 
 
 class CreateManagedSessionBody(BaseModel):
@@ -153,24 +152,29 @@ class CreateManagedSessionBody(BaseModel):
     initial_instruction: str = ""
     model_id: str | None = None
     max_runs: int = Field(default=12, ge=1, le=50)
-    notify_group_on_milestone: bool = True
     idempotency_key: str | None = Field(default=None, max_length=128)
 
 
-class InstructManagedSessionBody(BaseModel):
+class SessionCommand(BaseModel, extra="forbid"):
+    expected_version: int = Field(ge=1)
+    expected_run_id: str | None = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^\S+$")
+
+
+class InstructManagedSessionBody(SessionCommand):
     instruction: str = Field(min_length=1, max_length=16000)
     mode: Literal["auto", "steer", "follow_up"] = "auto"
-    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
-class ControlManagedSessionBody(BaseModel):
+class ControlManagedSessionBody(SessionCommand):
     action: Literal["pause", "resume", "cancel"]
+    expected_task_id: str | None = Field(default=None, min_length=1, max_length=128)
 
-
-class DelegateGroupBody(BaseModel):
-    target_agent_id: str
-    instruction: str
-    parent_task_id: str | None = None
+    @model_validator(mode="after")
+    def identify_assignment(self):
+        if self.expected_run_id is None and not self.expected_task_id:
+            raise ValueError("Queued control requires the displayed task ID")
+        return self
 
 
 class ReactionBody(BaseModel):
@@ -429,14 +433,11 @@ def post_group_message(
     return container.group_service.post_message(ctx, group_id, **body.model_dump())
 
 
-@router.post("/{group_id}/delegate", status_code=201)
-def delegate_group_task(
-    group_id: str,
-    body: DelegateGroupBody,
-    ctx: TenantCtxDep,
-    container: ContainerDep,
+@router.get("/{group_id}/messages/{node_id}/blocks/{block_id}")
+def resolve_group_block(
+    group_id: str, node_id: str, block_id: str, ctx: TenantCtxDep, container: ContainerDep,
 ) -> dict[str, Any]:
-    return container.group_service.delegate_to_agent(ctx, group_id, **body.model_dump())
+    return container.group_service.blocks.resolve(ctx, group_id, node_id, block_id)
 
 
 @router.post("/{group_id}/messages/{node_id}/reactions")

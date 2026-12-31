@@ -182,11 +182,11 @@ class ActiveMCPSession:
         try:
             self.bridge.call(close_client(self.loaded.client), timeout=5.0)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("MCP client close ignored: %s", exc)
+            logger.debug("MCP client close ignored: %s", type(exc).__name__)
         try:
             self.bridge.shutdown()
         except Exception as exc:  # noqa: BLE001
-            logger.debug("MCP bridge shutdown ignored: %s", exc)
+            logger.debug("MCP bridge shutdown ignored: %s", type(exc).__name__)
 
 
 class ConnectorService:
@@ -978,7 +978,7 @@ class ConnectorService:
                 self._notify_attention(ctx)
                 audit(
                     self._audits, ctx, "connector.oauth.refresh", "connector_connection", conn.connection_id,
-                    metadata={"error": str(exc)[:160]},
+                    metadata={"error": type(exc).__name__},
                     outcome=AuditOutcome.DENY,
                 )
                 raise AuthorizationError("OAuth token refresh failed; reconnect required") from exc
@@ -1094,6 +1094,26 @@ class ConnectorService:
         project_id: str | None = None,
     ) -> AuthorizedConnectorContext | None:
         """Return live authorization context, or None if unauthorized/revoked/disconnected/blocked by policy."""
+        decision = self._runtime_access(ctx, installation_id, project_id=project_id)
+        return decision if isinstance(decision, AuthorizedConnectorContext) else None
+
+    def requires_reauthorization(
+        self, ctx: TenantContext, installation_id: str, *, project_id: str | None = None
+    ) -> bool:
+        """Check an explicitly selected installation without revealing denied resources or resolving secrets."""
+        decision = self._runtime_access(ctx, installation_id, project_id=project_id)
+        if isinstance(decision, ConnectionStatus):
+            return decision in (ConnectionStatus.EXPIRED, ConnectionStatus.ERROR, ConnectionStatus.REVOKED)
+        if decision is None or decision.connection is None or not decision.credential_id:
+            return False
+        try:
+            return self._vault_service.get_credential(ctx, decision.credential_id).is_revoked
+        except ResourceNotFoundError:
+            return True
+
+    def _runtime_access(
+        self, ctx: TenantContext, installation_id: str, *, project_id: str | None
+    ) -> AuthorizedConnectorContext | ConnectionStatus | None:
         from packages.platform_core.domain.rbac import AuthorizationResolver
         from packages.platform_core.domain.scope import ResourceAction, ResourceType
 
@@ -1188,13 +1208,12 @@ class ConnectorService:
             ConnectorAuthMode.MEMBER_OAUTH,
         }:
             connection = self._repo.get_user_connection(ctx, installation_id)
-            if (
-                connection is None
-                or connection.revoked_at is not None
-                or connection.status is not ConnectionStatus.ACTIVE
-            ):
-                # CRITICAL INVARIANT: Fail closed! NEVER fall back to service_credential_id!
+            if connection is None:
                 return None
+            if connection.revoked_at is not None:
+                return ConnectionStatus.REVOKED
+            if connection.status is not ConnectionStatus.ACTIVE:
+                return connection.status
             credential_id = connection.credential_id
             if defn.auth_type is not ConnectorAuthType.NONE and not credential_id:
                 return None
@@ -2118,11 +2137,21 @@ class ConnectorService:
         tool_name: str,
         arguments: Mapping[str, Any] | None = None,
         project_id: str | None = None,
+        expected_binding: AuthorizedConnectorContext | None = None,
     ) -> Any:
         """Invoke a single authorized MCP tool on an installation, re-checking live grants."""
         auth_ctx = self.authorize_runtime(ctx, installation_id, project_id=project_id)
         if auth_ctx is None:
             raise AuthorizationError(f"Connector '{installation_id}' is not authorized or connected")
+        if expected_binding is not None and (
+            auth_ctx.definition != expected_binding.definition
+            or auth_ctx.installation != expected_binding.installation
+            or auth_ctx.credential_id != expected_binding.credential_id
+            or auth_ctx.allowed_remote_tools != expected_binding.allowed_remote_tools
+            or auth_ctx.tool_policies != expected_binding.tool_policies
+            or auth_ctx.max_calls_per_run != expected_binding.max_calls_per_run
+        ):
+            raise AuthorizationError("连接器配置或授权已变更，请重新检查任务权限。")
         if auth_ctx.definition.transport is ConnectorTransport.STDIO and not self._allow_stdio_exec:
             raise AuthorizationError("Untrusted stdio MCP cannot be executed in this process")
         effective_policy = self._effective_policy(ctx, project_id=project_id or auth_ctx.installation.project_id)

@@ -60,6 +60,7 @@ class Conversation:
     project_id: str | None = None
     memory_policy: MemoryPolicy = field(default_factory=MemoryPolicy)
     status: str = "active"
+    group_transcript: bool = False
     manager_kind: ManagerKind = "user"
     manager_group_id: str | None = None
     manager_agent_id: str | None = None

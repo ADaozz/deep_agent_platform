@@ -283,8 +283,10 @@ def test_group_post_message_idempotency_key_avoids_duplicate_post() -> None:
         mentions=[],
         created_at=now,
     )
-    repo.list_message_meta.side_effect = lambda ctx, gid, node_ids: {node_ids[0]: existing_meta}
-    repo.list_messages.return_value = []
+    repo.get_user_post.return_value = (
+        SimpleNamespace(node_id="msg_1", role="user", content="hello", branch_id="br_1", attachments=(), created_at=now),
+        existing_meta, None,
+    )
 
     svc = GroupService(
         repo=repo,

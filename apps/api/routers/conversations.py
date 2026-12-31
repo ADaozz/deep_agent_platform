@@ -107,7 +107,7 @@ def create_conversation(
 
 
 class ControlTransferRequest(BaseModel):
-    expected_version: int | None = None
+    expected_version: int = Field(ge=1)
 
 
 def _managed_meta(ctx: TenantCtxDep, container: ContainerDep, conv: Any) -> dict[str, Any]:
@@ -121,9 +121,12 @@ def _managed_meta(ctx: TenantCtxDep, container: ContainerDep, conv: Any) -> dict
         "trigger_source": conv.trigger_source,
         "session_status": conv.session_status,
         "last_summary": conv.last_summary,
-        "execution_policy": dict(conv.execution_policy or {}),
+        "task_id": conv.execution_policy.get("task_id"),
+        "source_message_id": conv.execution_policy.get("source_message_id"),
+        "coordinator_agent_id": conv.execution_policy.get("coordinator_agent_id"),
     }
     if conv.manager_kind == "group_agent" and conv.manager_group_id:
+        base.update(container.group_service.sessions.position(ctx, conv.conversation_id))
         try:
             group = container.group_service._repo.get_group(ctx, conv.manager_group_id)
             agent = (
@@ -131,6 +134,10 @@ def _managed_meta(ctx: TenantCtxDep, container: ContainerDep, conv: Any) -> dict
                 if conv.manager_agent_id
                 else None
             )
+            coordinator_id = base["coordinator_agent_id"]
+            coordinator = (container.group_service._repo.get_agent(ctx, coordinator_id)
+                           if coordinator_id and coordinator_id != conv.manager_agent_id else agent)
+            base["coordinator_name"] = coordinator.name if coordinator else None
             base["group_name"] = group.name if group else None
             base["agent_name"] = agent.name if agent else None
             base["agent_avatar"] = agent.avatar if agent else None
@@ -208,10 +215,10 @@ def takeover_conversation(
     conversation_id: str,
     ctx: TenantCtxDep,
     container: ContainerDep,
-    body: ControlTransferRequest | None = None,
+    body: ControlTransferRequest,
 ) -> dict[str, Any]:
     conv = container.agent_run_service.takeover_conversation(
-        ctx, conversation_id, expected_version=body.expected_version if body else None,
+        ctx, conversation_id, expected_version=body.expected_version,
     )
     return public_fields(
         conv,
@@ -226,10 +233,10 @@ def redelegate_conversation(
     conversation_id: str,
     ctx: TenantCtxDep,
     container: ContainerDep,
-    body: ControlTransferRequest | None = None,
+    body: ControlTransferRequest,
 ) -> dict[str, Any]:
     conv = container.agent_run_service.redelegate_conversation(
-        ctx, conversation_id, expected_version=body.expected_version if body else None,
+        ctx, conversation_id, expected_version=body.expected_version,
     )
     return public_fields(
         conv,

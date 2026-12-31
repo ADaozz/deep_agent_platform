@@ -68,17 +68,17 @@ def test_core_runtime_enables_group_checkpoint_and_lease_without_personal_archiv
         run_id="run_1",
         workspace_root=tmp_path,
         memory_policy=GROUP_SAFE_MEMORY_POLICY,
-        execution_source=ExecutionSource.GROUP.value,
+        execution_source=ExecutionSource.GROUP.value, execution_role="session_executor",
     )
     model = SimpleNamespace(client="LLM", settings=None)
     res = runtime.create_runner(_ctx(), scope, model, providers=(), event_sink=None)
 
     assert res == "RUNNER"
-    assert seen_vis == ["group"]
+    assert seen_vis == ["private"]
     assert captured["lease_provider"] == "PG_LEASE"
     kwargs = captured["create_kwargs"]
     assert isinstance(kwargs, dict)
-    assert kwargs["checkpointer"] == "saver:group"
+    assert kwargs["checkpointer"] == "saver:private"
     assert kwargs["archive_sink"] is None
 
 
@@ -144,6 +144,9 @@ def test_managed_session_capability_provider_lazy_and_fail_closed(tmp_path: Path
         run_id="grun_1",
         workspace_root=tmp_path,
     )
+    assert provider.describe(scope) is None
+    assert not provider.build_tools(replace(scope, execution_source="group", execution_role="session_executor"), None)
+    scope = replace(scope, execution_source="group", execution_role="group_coordinator", agent_id="ag_1")
     assert provider.pre_discovery_hint(scope) is None
     assert provider.describe(scope) is not None
     ok, _, _ = provider.authorize(scope)
@@ -176,7 +179,7 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
         control_owner="agent",
         control_principal_id=None,
         control_version=1,
-        execution_policy={"max_runs": 2},
+        execution_policy={"max_runs": 2, "initiator_principal_id": "usr_1", "allowed_skill_ids": []},
     )
     branch = Branch(
         branch_id="br_m1",
@@ -208,7 +211,7 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
 
     conv_repo.update_managed_control.side_effect = _update_ctrl
 
-    group = SimpleNamespace(group_id="grp_1", archived=False, project_id=None, knowledge_space_ids=[])
+    group = SimpleNamespace(group_id="grp_1", archived=False, project_id=None, workspace_id="ws_1", knowledge_space_ids=[])
     agent = SimpleNamespace(agent_id="ag_1", enabled=True, knowledge_space_ids=[], skill_ids=[])
     group_svc = MagicMock()
     group_svc.require_group_member.return_value = (group, SimpleNamespace(role="member"))
@@ -239,20 +242,22 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
     )
     svc.set_group_service(group_svc)
 
-    ctx = _ctx("usr_2")
+    with pytest.raises(AuthorizationError):
+        svc.takeover_conversation(_ctx("usr_2"), "conv_m1", expected_version=1)
+    ctx = _ctx()
     # 1. Human cannot directly start_run while control_owner == 'agent' and session is idle/running
     with pytest.raises(RunConflictError, match="接手会话"):
-        svc.start_run(ctx, branch_id="br_m1", prompt="直接发消息", as_agent=False)
+        svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="直接发消息", as_agent=False)
 
     # 1b. Running managed session also blocks human start_run
     store["conv"] = replace(store["conv"], session_status="running")
     with pytest.raises(RunConflictError, match="接手会话"):
-        svc.start_run(ctx, branch_id="br_m1", prompt="直接发消息", as_agent=False)
+        svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="直接发消息", as_agent=False)
     store["conv"] = replace(store["conv"], session_status="idle")
 
     # 2. Agent respects max_runs budget
     with pytest.raises(RunConflictError, match="最大运行轮数上限"):
-        svc.start_run(ctx, branch_id="br_m1", prompt="继续执行", as_agent=True)
+        svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="继续执行", as_agent=True)
 
     # 3. Updating memory policy on managed session fails closed
     with pytest.raises(AuthorizationError):
@@ -261,7 +266,7 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
     # 4. Takeover transitions agent -> user and bumps control_version
     taken = svc.takeover_conversation(ctx, "conv_m1", expected_version=1)
     assert taken.control_owner == "user"
-    assert taken.control_principal_id == "usr_2"
+    assert taken.control_principal_id == "usr_1"
     assert taken.control_version == 2
 
     # 5. Stale expected_version fails closed with RunConflictError
@@ -271,7 +276,7 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
     # 6. While user holds control, agent cannot start_run
     run_repo.count_runs_for_conversation.return_value = 0
     with pytest.raises(RunConflictError, match="已由用户接管"):
-        svc.start_run(ctx, branch_id="br_m1", prompt="角色插嘴", as_agent=True)
+        svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="角色插嘴", as_agent=True)
 
     # 7. Redelegate returns control to agent cleanly
     back = svc.redelegate_conversation(ctx, "conv_m1", expected_version=2)
@@ -285,18 +290,18 @@ def test_takeover_redelegate_and_control_exclusivity() -> None:
     store["conv"] = replace(store["conv"], session_status="completed")
     run_repo.list_runs_for_branch.return_value = [SimpleNamespace(status=PlatformRunStatus.RUNNING)]
     with pytest.raises(RunConflictError, match="持续执行中"):
-        svc.start_run(ctx, branch_id="br_m1", prompt="插队消息", as_agent=False)
+        svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="插队消息", as_agent=False)
 
     # 9. Completed managed session with no active run automatically restores user control on send
     run_repo.list_runs_for_branch.return_value = [SimpleNamespace(status=PlatformRunStatus.COMPLETED)]
-    run_repo.create_run.side_effect = lambda _c, r: r
+    run_repo.create_run.side_effect = lambda _c, r, *, control_version: r
     conv_repo.list_messages.return_value = []
     svc._models.list_models.return_value = [SimpleNamespace(model_id="default")]
     svc._files.materialize_attachments_to_workspace.return_value = ([], {})
-    created = svc.start_run(ctx, branch_id="br_m1", prompt="完成后继续追问", as_agent=False)
+    created = svc.start_run(ctx, branch_id="br_m1", expected_version=store["conv"].control_version, prompt="完成后继续追问", as_agent=False)
     assert created.prompt_text == "完成后继续追问"
     assert store["conv"].control_owner == "user"
-    assert store["conv"].control_principal_id == "usr_2"
+    assert store["conv"].control_principal_id == "usr_1"
     assert store["conv"].control_version == 4
 
 
@@ -345,3 +350,38 @@ def test_reconciler_redispatches_orphaned_queued_group_tasks() -> None:
             "fencing_token": "1",
         }
     ]
+
+
+def test_coordinator_cannot_read_session_text_or_replay_a_stale_control(tmp_path: Path) -> None:
+    group = SimpleNamespace(group_id="grp", archived=False, workspace_id="ws", project_id=None, conversation_id="gconv")
+    agent = SimpleNamespace(agent_id="bot", enabled=True)
+    service = MagicMock()
+    service.get_group_detail.return_value = {"group": group, "agents": [agent]}
+    session = {"conversation_id": "conv", "control_version": 3, "control_owner": "agent",
+               "last_summary": "private", "recent_messages": [{"content": "private"}],
+               "execution_policy": {"allowed_connector_ids": ["private"]}}
+    service.inspect_managed_session.return_value = session
+    service.list_managed_sessions.return_value = [session]
+    scope = RuntimeScope(
+        tenant_id="ten_1", principal_id="usr_1", workspace_id="ws", conversation_id="gconv",
+        branch_id="gb", runtime_thread_id="gth", run_id="grun", workspace_root=tmp_path,
+        execution_source="group", execution_role="group_coordinator", agent_id="bot",
+    )
+    provider = ManagedSessionCapabilityProvider(
+        group_service=service, group_id="grp", agent_id="bot", resolve_context=lambda pid, tid: _ctx(pid),
+    )
+    tools = {tool.name: tool for tool in provider.build_tools(scope, MagicMock())}
+    result = tools["inspect_managed_session"].invoke({"conversation_id": "conv"})
+    assert result == {"conversation_id": "conv", "control_version": 3, "control_owner": "agent"}
+    assert tools["list_managed_sessions"].invoke({}) == [result]
+    for name in ("control_managed_session", "instruct_managed_session"):
+        required = tools[name].args_schema.model_json_schema()["required"]
+        assert {"expected_version", "expected_run_id"} <= set(required)
+    assert "parent_task_id" not in tools["create_managed_session"].args
+    assert "error" in tools["create_managed_session"].invoke({"title": "x", "initial_instruction": "y"})
+    service.create_managed_session.assert_not_called()
+
+
+def test_group_source_cannot_fall_back_to_interactive(tmp_path):
+    with pytest.raises(ValueError, match="explicit"):
+        RuntimeScope("tenant", "u", "w", "c", "b", "thread", "r", tmp_path, execution_source="group")

@@ -1,7 +1,7 @@
-"""Lazy Dynamic Capability Provider for AI-native Workflow authoring, patching, distillation, and execution.
+"""Bind workflow discovery, authoring and execution to the current runtime role.
 
-Zero default Tool Schema and zero default System Prompt overhead on ordinary conversations.
-Loaded ONLY when `discover_tools` matches workflow/automation intent.
+Ordinary conversations load the provider on demand. Group coordination binds
+only the status tools. Managed executors get scoped operations with live checks.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -20,15 +21,53 @@ from packages.contracts.capabilities import (
     ToolCapabilityManifest,
 )
 from packages.contracts.runtime import RuntimeScope
+from packages.platform_core.application.platform_capability_catalog import WORKFLOW_TOOLS
 from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
+    ResourceConflictError,
     ResourceNotFoundError,
 )
+from packages.platform_core.domain.scope import matches_policy_pattern
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.platform_core.domain.workflow_events import compute_request_fingerprint, sanitize_dsl_snapshot
+from packages.platform_core.domain.workflows import (
+    NodeRunRecord,
+    WorkflowConfirmationRequired,
+    WorkflowDSL,
+    WorkflowRunStatus,
+)
 
 WORKFLOW_CAPABILITY_ID = "workflow.automation"
 WORKFLOW_CAPABILITY_VERSION = "1.0.0"
+
+_NODE_CHECKS = {
+    "input": ("input_contract", "核对必填字段、字段类型和输入格式。"),
+    "file_parse": ("file_parsing", "核对文件类型、读取权限和解析模式。"),
+    "knowledge": ("knowledge_retrieval", "检查知识库授权、索引状态和检索条件。"),
+    "tool": ("connector_call", "核对连接器授权、工具参数和外部操作记录。"),
+    "llm": ("model_call", "检查模型可用性、预算和输出格式约束。"),
+    "code": ("code_execution", "核对输入映射、脚本入口和返回字段类型。"),
+    "condition": ("branch_selection", "核对条件引用的字段和分支标签。"),
+    "merge": ("branch_merge", "核对上游分支状态和汇合条件。"),
+    "human_review": ("human_review", "核对审批人规则、表单字段和决策分支。"),
+    "subworkflow": ("subworkflow", "核对子工作流版本、执行权限和入参映射。"),
+    "timer": ("timer", "核对等待时长或目标时间。"),
+    "for_each": ("iteration", "核对列表来源、单项映射和失败策略。"),
+    "resource_lease": ("resource_lease", "核对资源键、租约时限和当前占用状态。"),
+    "output": ("output_contract", "核对输出字段映射、类型和交付格式。"),
+}
+
+
+def _failed_node(node: NodeRunRecord) -> dict[str, Any]:
+    category, suggestion = _NODE_CHECKS.get(node.node_type, ("node_execution", "核对节点配置和上游状态。"))
+    if node.side_effect_committed:
+        suggestion = "该节点已提交外部操作，请先核实结果，避免重复执行。" + suggestion
+    return {
+        "node_id": node.node_id, "node_type": node.node_type, "status": node.status.value,
+        "attempt": node.attempt, "category": category, "suggestion": suggestion,
+    }
+
 
 _WORKFLOW_KEYWORDS = (
     "workflow",
@@ -133,12 +172,12 @@ class _CreateFromTemplateArgs(BaseModel):
     template_id: str = Field(description="内置模板 ID（通过 list_workflow_templates 获取）")
     name: str | None = Field(default=None, description="可选自定义工作流名称")
     description: str | None = Field(default=None, description="可选自定义工作流描述")
-    visibility: str = Field(default="personal", description="'personal' | 'project' | 'tenant'")
+    visibility: str | None = Field(default=None, description="群聊使用当前项目或组织，普通对话默认 personal")
 
 
 class _CreateDraftArgs(BaseModel):
     dsl: dict[str, Any] = Field(description="完整结构化 WorkflowDSL（含 schema_version='1.0', name, description, inputs, nodes, edges）")
-    visibility: str = Field(default="personal", description="'personal' 或 'tenant'")
+    visibility: str | None = Field(default=None, description="群聊使用当前项目或组织，普通对话默认 personal")
 
 
 class _InspectWorkflowArgs(BaseModel):
@@ -147,6 +186,7 @@ class _InspectWorkflowArgs(BaseModel):
 
 class _PatchWorkflowArgs(BaseModel):
     workflow_id: str = Field(description="待修改的工作流 ID")
+    expected_updated_at: str | None = Field(default=None, description="群聊必填，来自 inspect_workflow 或创建结果的 updated_at")
     operations: list[dict[str, Any]] = Field(
         description="结构化补丁操作列表，支持 add_node / update_node / remove_node / add_edge / remove_edge / set_metadata / set_schedule / set_inputs / set_state_schema / set_budget"
     )
@@ -219,7 +259,7 @@ class WorkflowCapabilityProvider:
 
     capability_id = WORKFLOW_CAPABILITY_ID
     capability_version = WORKFLOW_CAPABILITY_VERSION
-    tool_names = (
+    interactive_tool_names = (
         "discover_workflows",
         "list_workflow_templates",
         "create_workflow_from_template",
@@ -239,16 +279,9 @@ class WorkflowCapabilityProvider:
         "extract_workflow_from_conversation",
     )
 
-    coordinator_tool_names = (
-        "discover_workflows",
-        "inspect_workflow",
-        "list_workflow_runs",
-        "get_workflow_run",
-        "run_workflow",
-        "cancel_workflow_run",
-        "resume_workflow_run",
-        "respond_workflow_human_review",
-    )
+    coordinator_tool_names = tuple(item.id for item in WORKFLOW_TOOLS if item.mode == "coordinator")
+    executor_tool_names = tuple(item.id for item in WORKFLOW_TOOLS)
+    tool_names = tuple(dict.fromkeys((*interactive_tool_names, *executor_tool_names)))
 
     def __init__(
         self,
@@ -264,7 +297,11 @@ class WorkflowCapabilityProvider:
         allowed_knowledge_space_ids: Sequence[str] | None = None,
         allowed_connector_ids: Sequence[str] | None = None,
         coordinator_only: bool = False,
+        on_resource: Callable[[dict[str, Any]], None] | None = None,
+        on_outcome: Callable[[str], None] | None = None,
     ) -> None:
+        self._on_resource = on_resource
+        self._on_outcome = on_outcome
         self._workflows = workflow_service
         self._workspace_id = workspace_id
         self._project_id = project_id
@@ -287,63 +324,42 @@ class WorkflowCapabilityProvider:
             else None
         )
 
-    def _ensure_same_workspace(self, resource_workspace_id: str | None) -> None:
-        if self._restrict_to_workspace and resource_workspace_id != self._workspace_id:
-            raise AuthorizationError("该工作流不属于当前工作空间，无法在当前上下文中访问或修改。")
-
-    def _linked_workflow_ids_for_project(self, ctx: TenantContext, project_id: str | None) -> set[str]:
-        if not project_id or getattr(self._workflows, "_resource_links", None) is None:
-            return set()
-        from packages.platform_core.domain.scope import ResourceAction, ResourceType
-
-        visible_actions = frozenset(
-            {ResourceAction.DISCOVER, ResourceAction.READ, ResourceAction.USE, ResourceAction.EDIT}
-        )
-        try:
-            return {
-                lk.resource_id
-                for lk in self._workflows._resource_links.list_links(
-                    ctx, resource_type=ResourceType.WORKFLOW, target_project_id=project_id
-                )
-                if lk.granted_actions & visible_actions
-            }
-        except Exception:  # noqa: BLE001
-            return set()
+    def _names_for_scope(self, scope: RuntimeScope) -> tuple[str, ...]:
+        if self._coordinator_only:
+            names = self.coordinator_tool_names
+        elif scope.execution_source == "group":
+            names = tuple(
+                item.id for item in WORKFLOW_TOOLS
+                if scope.scope_type != "personal" or item.side_effects == "none"
+            )
+        else:
+            names = self.interactive_tool_names
+        return tuple(name for name in names if not matches_policy_pattern(name, scope.blocked_tool_patterns))
 
     def _is_workflow_allowed_in_scope(
         self,
         ctx: TenantContext,
         wf: Any,
         scope: RuntimeScope,
-        *,
-        linked_ids: set[str] | None = None,
     ) -> bool:
-        if self._restrict_to_workspace and getattr(wf, "workspace_id", None) != self._workspace_id:
+        if self._restrict_to_workspace and wf.workspace_id != self._workspace_id:
             return False
-        exec_src = str(getattr(scope, "execution_source", "") or "").strip().lower()
-        vis = str(getattr(wf, "visibility", "personal") or "personal").strip().lower()
-        if exec_src == "group":
-            # STRICT PRIVACY BOUNDARY: Group Agents can NEVER discover, inspect, edit, or execute personal workflows!
-            if vis == "personal":
-                return False
-            active_pid = self._project_id or getattr(scope, "project_id", None)
-            if active_pid:
-                if vis == "tenant" or getattr(wf, "project_id", None) == active_pid:
-                    return True
-                lids = linked_ids if linked_ids is not None else self._linked_workflow_ids_for_project(ctx, active_pid)
-                return getattr(wf, "workflow_id", None) in lids
-            return vis == "tenant"
+        if scope.execution_source == "group" or self._coordinator_only:
+            return (
+                wf.tenant_id == ctx.tenant_id and wf.workspace_id == self._workspace_id
+                and not wf.archived and wf.project_id == self._project_id
+                and wf.visibility == ("project" if self._project_id else "tenant")
+            )
         return True
 
     def _ensure_workflow_allowed_in_scope(self, ctx: TenantContext, wf: Any, scope: RuntimeScope) -> None:
-        self._ensure_same_workspace(getattr(wf, "workspace_id", None))
         if not self._is_workflow_allowed_in_scope(ctx, wf, scope):
-            if str(getattr(scope, "execution_source", "") or "").lower() == "group":
+            if scope.execution_source == "group":
                 raise AuthorizationError("群聊上下文禁止访问个人私有工作流或未授权的其他项目工作流。")
             raise AuthorizationError("该工作流不属于当前授权作用域，无法访问或执行。")
 
     def _build_parent_execution_auth(self, scope: RuntimeScope) -> dict[str, Any]:
-        exec_src = str(getattr(scope, "execution_source", "") or "chat").strip().lower()
+        exec_src = scope.execution_source
         forbid_personal = bool(
             exec_src == "group"
             or (getattr(scope, "memory_policy", None) is not None and not scope.memory_policy.base_library_search)
@@ -371,9 +387,15 @@ class WorkflowCapabilityProvider:
     def _live_ctx(self, scope: RuntimeScope) -> TenantContext | None:
         try:
             ctx = self._resolve_context(scope.principal_id, scope.tenant_id)
+            if ctx.tenant_id != scope.tenant_id or ctx.principal_id != scope.principal_id:
+                return None
+            if scope.execution_source == "group" and (
+                scope.execution_role != ("group_coordinator" if self._coordinator_only else "session_executor")
+                or scope.workspace_id != self._workspace_id or self._project_id != scope.project_id
+                or scope.conversation_id != self._conversation_id or scope.branch_id != self._branch_id
+            ):
+                return None
         except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
-            return None
-        if ctx.tenant_id != scope.tenant_id or ctx.principal_id != scope.principal_id:
             return None
         return ctx
 
@@ -392,23 +414,30 @@ class WorkflowCapabilityProvider:
             ("publish_workflow", "将校验通过的草稿发布为不可变版本"),
             ("run_workflow", "执行已发布的工作流并交付成果"),
             ("list_workflow_runs", "列出指定工作流的历史及当前运行记录与状态"),
-            ("get_workflow_run", "查询工作流运行状态、各节点结果、报错原因及待审核项"),
+            ("get_workflow_run", "查询工作流运行状态"),
+            ("diagnose_workflow_run", "查看本人发起的运行版本和输入契约，定位失败节点并获取排查建议"),
+            ("list_workflow_versions", "列出工作流已发布的版本"),
+            ("list_workflow_schedules", "查看工作流计划和触发状态"),
             ("cancel_workflow_run", "取消运行中的工作流"),
             ("resume_workflow_run", "恢复失败或中断的工作流运行（安全跳过已提交外部副作用节点）"),
             ("respond_workflow_human_review", "响应等待人工审核或输入的工作流节点（通过/拒绝/跳过）"),
             ("manage_workflow_schedule", "创建、查看、暂停、恢复或取消定时自动化调度"),
             ("extract_workflow_from_conversation", "从当前对话或分支提炼可复用的工作流蓝图"),
         )
-        allowed_names = set(self.coordinator_tool_names) if self._coordinator_only else None
-        summaries = tuple(item for item in all_summaries if allowed_names is None or item[0] in allowed_names)
+        allowed_names = self._names_for_scope(scope)
+        summaries = tuple(item for item in all_summaries if item[0] in allowed_names)
+        if not summaries:
+            return None
         return ToolCapabilityManifest(
             capability_id=self.capability_id,
             capability_version=self.capability_version,
             kind=CapabilityKind.TOOL,
-            title="工作流状态查询与调度" if self._coordinator_only else "AI 原生工作流与定时自动化",
+            title="工作流状态查询" if self._coordinator_only else "AI 原生工作流与定时自动化",
             description=(
-                "查询当前空间工作流与运行状态、定位报错或待审批节点，并异步启动、恢复、取消或响应工作流运行。"
+                "只读查询当前范围的工作流和运行状态。"
                 if self._coordinator_only
+                else "创建、修改、校验和试运行草稿，查询版本、计划和运行状态，执行已发布版本。"
+                if scope.execution_source == "group"
                 else "用自然语言创建、修改、校验、测试、发布和运行可重复执行的自动化工作流，"
                 "从成功对话或分支收束提炼参数化工作流，以及创建、暂停、恢复或取消定时自动化任务。"
             ),
@@ -437,8 +466,79 @@ class WorkflowCapabilityProvider:
         del record
         if self._live_ctx(scope) is None:
             return ()
+        group = scope.execution_source == "group" or self._coordinator_only
+
+        def run_key(wf: Any, inputs: dict[str, Any] | None, version: str | None) -> str:
+            return compute_request_fingerprint(inputs=inputs or {}, extra={
+                "parent_run_id": scope.run_id, "conversation_id": self._conversation_id, "principal": scope.principal_id,
+                "workflow": wf.workflow_id, "version": version or wf.updated_at.isoformat(),
+            })
+
+        def draft_view(wf: Any) -> dict[str, Any]:
+            if not group:
+                return wf.draft_dsl
+            draft = sanitize_dsl_snapshot(wf.draft_dsl) or {}
+            draft.pop("metadata", None)
+            for env in draft.get("env_vars", []):
+                if env.get("value_type") == "secret":
+                    env.pop("value", None)
+            for node in draft.get("nodes", []):
+                node.pop("notify_channels", None)
+                node.pop("tool_args", None)
+            return draft
+
+        def record_draft(wf: Any, report: Any, action: str) -> None:
+            if not report.valid and self._on_outcome:
+                self._on_outcome("failed")
+            if self._on_resource:
+                self._on_resource({
+                    "type": "workflow", "id": wf.workflow_id, "verified": report.valid, "action": action,
+                    "status": "draft" if report.valid else "invalid", "updated_at": wf.updated_at.isoformat(),
+                })
+
+        def run_summary(run: Any) -> dict[str, Any]:
+            if group and (run.workspace_id != self._workspace_id or run.tenant_id != scope.tenant_id):
+                raise AuthorizationError("工作流运行不在当前范围内")
+            return {"workflow_run_id": run.workflow_run_id, "workflow_id": run.workflow_id,
+                    "version_id": run.version_id, "status": run.status.value, "trigger_type": run.trigger_type}
+
+        def record_run(run: Any, *, diagnosis: dict[str, Any] | None = None) -> str:
+            summary = run_summary(run)
+            location = {}
+            if diagnosis is not None:
+                summary.update(diagnosis)
+                if not diagnosis["failed_nodes"]:
+                    return json.dumps(summary, ensure_ascii=False)
+                location = {"action": "located", "node_id": diagnosis["failed_nodes"][0]["node_id"]}
+            if self._on_resource:
+                self._on_resource({
+                    "type": "workflow_run", "id": run.workflow_run_id, "workflow_id": run.workflow_id,
+                    "version_id": run.version_id, "status": run.status.value.lower(),
+                    "verified": diagnosis is None and run.status == WorkflowRunStatus.COMPLETED, **location,
+                })
+            return json.dumps(summary, ensure_ascii=False)
+
+        def require_own_run(run: Any) -> None:
+            if group:
+                run_summary(run)
+                auth = (run.dsl_snapshot.get("metadata") or {}).get("execution_auth") or {}
+                if (run.principal_id != scope.principal_id or auth.get("execution_source") != "group"
+                        or auth.get("parent_conversation_id") != self._conversation_id
+                        or auth.get("parent_agent_id") != scope.agent_id):
+                    raise AuthorizationError("仅可控制当前托管会话发起的工作流运行。")
 
         def _err(exc: Exception) -> str:
+            if self._on_outcome:
+                if isinstance(exc, WorkflowConfirmationRequired):
+                    self._on_outcome("requires_user")
+                elif isinstance(exc, (PermissionError, ResourceNotFoundError)):
+                    self._on_outcome("blocked")
+                elif isinstance(exc, ResourceConflictError):
+                    self._on_outcome("conflict")
+                else:
+                    self._on_outcome("failed")
+            if self._coordinator_only or (group and not isinstance(exc, (ValueError, ResourceConflictError, AuthorizationError))):
+                return json.dumps({"status": "error", "error": "资源不可用或操作失败。"}, ensure_ascii=False)
             return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
 
         def discover_workflows(query: str = "") -> str:
@@ -447,70 +547,42 @@ class WorkflowCapabilityProvider:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 q = query.strip().casefold()
-                active_pid = self._project_id or getattr(scope, "project_id", None)
-                linked_ids = self._linked_workflow_ids_for_project(ctx, active_pid)
-                if hasattr(self._workflows, "list_workflow_summaries"):
-                    summaries = self._workflows.list_workflow_summaries(ctx, workspace_id=self._workspace_id)
+                summaries = self._workflows.list_workflow_summaries(ctx, workspace_id=self._workspace_id)
+                summaries = [
+                    s
+                    for s in summaries
+                    if self._is_workflow_allowed_in_scope(ctx, s["workflow"], scope)
+                ]
+                if q:
                     summaries = [
                         s
                         for s in summaries
-                        if self._is_workflow_allowed_in_scope(ctx, s["workflow"], scope, linked_ids=linked_ids)
+                        if q in s["workflow"].name.casefold() or q in s["workflow"].description.casefold()
                     ]
-                    if q:
-                        summaries = [
-                            s
-                            for s in summaries
-                            if q in s["workflow"].name.casefold() or q in s["workflow"].description.casefold()
-                        ]
-                    return json.dumps(
-                        {
-                            "workspace_id": self._workspace_id,
-                            "workflows": [
-                                {
-                                    "workflow_id": s["workflow"].workflow_id,
-                                    "name": s["workflow"].name,
-                                    "description": s["workflow"].description,
-                                    "visibility": getattr(s["workflow"], "visibility", "personal"),
-                                    "project_id": getattr(s["workflow"], "project_id", None),
-                                    "definition_status": s["definition_status"],
-                                    "latest_version_num": s["workflow"].latest_version_num,
-                                    "published_version_id": s["workflow"].published_version_id,
-                                    "node_count": s["node_count"],
-                                    "trigger_type": s["trigger_type"],
-                                    "schedule_status": s["schedule_status"],
-                                    "cron_expr": s["cron_expr"],
-                                    "latest_run_id": s["latest_run_id"],
-                                    "latest_run_status": s["latest_run_status"],
-                                    "latest_run_at": s["latest_run_at"],
-                                    "active_run_count": s["active_run_count"],
-                                    "waiting_human_count": s["waiting_human_count"],
-                                }
-                                for s in summaries[:20]
-                            ],
-                        },
-                        ensure_ascii=False,
-                    )
-                items = self._workflows.list_workflows(ctx, workspace_id=self._workspace_id)
-                items = [
-                    w for w in items if self._is_workflow_allowed_in_scope(ctx, w, scope, linked_ids=linked_ids)
-                ]
-                if q:
-                    items = [w for w in items if q in w.name.casefold() or q in w.description.casefold()]
                 return json.dumps(
                     {
                         "workspace_id": self._workspace_id,
                         "workflows": [
                             {
-                                "workflow_id": w.workflow_id,
-                                "name": w.name,
-                                "description": w.description,
-                                "visibility": getattr(w, "visibility", "personal"),
-                                "project_id": getattr(w, "project_id", None),
-                                "latest_version_num": w.latest_version_num,
-                                "published_version_id": w.published_version_id,
-                                "node_count": len((w.draft_dsl or {}).get("nodes") or []),
+                                "workflow_id": s["workflow"].workflow_id,
+                                "name": s["workflow"].name,
+                                **({} if group else {"description": s["workflow"].description}),
+                                "visibility": getattr(s["workflow"], "visibility", "personal"),
+                                "project_id": getattr(s["workflow"], "project_id", None),
+                                "definition_status": s["definition_status"],
+                                "latest_version_num": s["workflow"].latest_version_num,
+                                "published_version_id": s["workflow"].published_version_id,
+                                "node_count": s["node_count"],
+                                "trigger_type": s["trigger_type"],
+                                "schedule_status": s["schedule_status"],
+                                "cron_expr": s["cron_expr"],
+                                "latest_run_id": s["latest_run_id"],
+                                "latest_run_status": s["latest_run_status"],
+                                "latest_run_at": s["latest_run_at"],
+                                "active_run_count": s["active_run_count"],
+                                "waiting_human_count": s["waiting_human_count"],
                             }
-                            for w in items[:20]
+                            for s in summaries[:20]
                         ],
                     },
                     ensure_ascii=False,
@@ -519,6 +591,8 @@ class WorkflowCapabilityProvider:
                 return _err(exc)
 
         def list_workflow_templates(category: str = "") -> str:
+            if group and self._live_ctx(scope) is None:
+                return _err(AuthorizationError("权限已失效"))
             from packages.platform_core.domain.workflow_templates import list_workflow_templates as _list_tpls
 
             cat = category.strip()
@@ -546,7 +620,7 @@ class WorkflowCapabilityProvider:
             template_id: str,
             name: str | None = None,
             description: str | None = None,
-            visibility: str = "personal",
+            visibility: str | None = None,
         ) -> str:
             ctx = self._live_ctx(scope)
             if ctx is None:
@@ -566,18 +640,17 @@ class WorkflowCapabilityProvider:
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
-        def create_workflow_draft(dsl: dict[str, Any], visibility: str = "personal") -> str:
+        def create_workflow_draft(dsl: dict[str, Any], visibility: str | None = None) -> str:
             ctx = self._live_ctx(scope)
             if ctx is None:
                 return _err(AuthorizationError("权限已失效"))
             try:
-                exec_src = str(getattr(scope, "execution_source", "") or "").lower()
                 active_pid = self._project_id or getattr(scope, "project_id", None)
-                req_vis = (visibility or "").strip().lower()
-                if exec_src == "group":
-                    if req_vis == "personal":
-                        raise AuthorizationError("群聊上下文禁止创建个人私有工作流，请使用 project 或 tenant 作用域。")
-                    vis = "tenant" if req_vis == "tenant" else ("project" if active_pid else "tenant")
+                req_vis = (visibility or ("" if group else "personal")).strip().lower()
+                if group:
+                    vis = "project" if active_pid else "tenant"
+                    if scope.scope_type == "personal" or (req_vis and req_vis != vis):
+                        raise AuthorizationError("仅可在当前项目或组织范围内创建草稿。")
                 elif req_vis == "tenant":
                     vis = "tenant"
                 elif req_vis == "project" or (active_pid and req_vis != "personal"):
@@ -590,12 +663,15 @@ class WorkflowCapabilityProvider:
                     project_id=active_pid if vis == "project" else None,
                     dsl=dsl,
                     visibility=vis,
-                    source_conversation_id=self._conversation_id if self._attach_source_conversation else None,
-                    source_branch_id=self._branch_id if self._attach_source_conversation else None,
+                    source_conversation_id=self._conversation_id if self._attach_source_conversation and not group else None,
+                    source_branch_id=self._branch_id if self._attach_source_conversation and not group else None,
+                    **({"idempotency_key": self._conversation_id} if group else {}),
                 )
+                record_draft(wf, report, "created")
                 return json.dumps(
                     {
                         "workflow_id": wf.workflow_id,
+                        "updated_at": wf.updated_at.isoformat(),
                         "name": wf.name,
                         "description": wf.description,
                         "visibility": wf.visibility,
@@ -626,27 +702,33 @@ class WorkflowCapabilityProvider:
                         "visibility": getattr(wf, "visibility", "personal"),
                         "project_id": getattr(wf, "project_id", None),
                         "archived": bool(wf.archived),
+                        "updated_at": wf.updated_at.isoformat(),
                         "can_edit": self._workflows.can_edit_workflow(ctx, wf),
                         "latest_version_num": wf.latest_version_num,
                         "published_version_id": wf.published_version_id,
-                        "draft_dsl": wf.draft_dsl,
+                        "draft_dsl": draft_view(wf),
                     },
                     ensure_ascii=False,
                 )
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
-        def patch_workflow(workflow_id: str, operations: list[dict[str, Any]]) -> str:
+        def patch_workflow(workflow_id: str, operations: list[dict[str, Any]], expected_updated_at: str | None = None) -> str:
             ctx = self._live_ctx(scope)
             if ctx is None:
                 return _err(AuthorizationError("权限已失效"))
             try:
                 existing = self._workflows.get_workflow(ctx, workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, existing, scope)
-                wf, report, changes = self._workflows.patch_workflow(ctx, workflow_id, operations)
+                if group and not expected_updated_at:
+                    raise ValueError("请先用 inspect_workflow 获取更新版本 updated_at。")
+                options = {"expected_updated_at": datetime.fromisoformat(expected_updated_at)} if expected_updated_at else {}
+                wf, report, changes = self._workflows.patch_workflow(ctx, workflow_id, operations, **options)
+                record_draft(wf, report, "updated")
                 return json.dumps(
                     {
                         "workflow_id": wf.workflow_id,
+                        "updated_at": wf.updated_at.isoformat(),
                         "name": wf.name,
                         "changes": changes,
                         "validation": report.to_dict(),
@@ -668,8 +750,9 @@ class WorkflowCapabilityProvider:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 _, report = self._workflows.validate_dsl(
-                    ctx, wf.draft_dsl, visibility=wf.visibility, project_id=wf.project_id
+                    ctx, wf.draft_dsl, visibility=wf.visibility, project_id=wf.project_id, current_workflow_id=workflow_id
                 )
+                record_draft(wf, report, "validated")
                 return json.dumps({"workflow_id": workflow_id, **report.to_dict()}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
@@ -688,9 +771,15 @@ class WorkflowCapabilityProvider:
                     inputs=inputs or {},
                     trigger_type="test",
                     execute_inline=True,
+                    **({
+                        "debug_review_mode": "pause", "idempotency_key": run_key(wf, inputs, None),
+                        "expected_draft_updated_at": wf.updated_at,
+                    } if group else {}),
                     parent_scope=scope,
                     execution_auth=parent_exec_auth,
                 )
+                if group:
+                    return record_run(run)
                 _, nodes = self._workflows.get_run_detail(ctx, run.workflow_run_id)
                 return json.dumps(
                     {
@@ -740,6 +829,10 @@ class WorkflowCapabilityProvider:
             try:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                if group:
+                    version_id = version_id or wf.published_version_id
+                    if not version_id:
+                        raise WorkflowConfirmationRequired("请由用户在工作流编辑器中确认并发布版本后再运行。")
                 parent_exec_auth = self._build_parent_execution_auth(scope)
                 run = self._workflows.start_run(
                     ctx,
@@ -748,9 +841,12 @@ class WorkflowCapabilityProvider:
                     version_id=version_id,
                     trigger_type="manual",
                     execute_inline=False,
+                    **({"idempotency_key": run_key(wf, inputs, version_id)} if group else {}),
                     parent_scope=scope,
                     execution_auth=parent_exec_auth,
                 )
+                if group:
+                    return record_run(run)
                 return json.dumps(
                     {
                         "workflow_run_id": run.workflow_run_id,
@@ -771,6 +867,10 @@ class WorkflowCapabilityProvider:
                 wf = self._workflows.get_workflow(ctx, workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
                 runs = self._workflows.list_runs(ctx, workflow_id, limit=max(1, min(30, limit)))
+                if group:
+                    return json.dumps({"workflow_id": workflow_id, "workflow_name": wf.name,
+                                       "runs": [run_summary(r) for r in runs if r.workflow_id == workflow_id]},
+                                      ensure_ascii=False)
                 return json.dumps(
                     {
                         "workflow_id": workflow_id,
@@ -798,6 +898,11 @@ class WorkflowCapabilityProvider:
             if ctx is None:
                 return _err(AuthorizationError("权限已失效"))
             try:
+                if group:
+                    run = self._workflows.get_run(ctx, workflow_run_id)
+                    wf = self._workflows.get_workflow(ctx, run.workflow_id)
+                    self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                    return json.dumps(run_summary(run), ensure_ascii=False)
                 run, nodes = self._workflows.get_run_detail(ctx, workflow_run_id)
                 wf = self._workflows.get_workflow(ctx, run.workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
@@ -827,6 +932,44 @@ class WorkflowCapabilityProvider:
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
+        def diagnose_workflow_run(workflow_run_id: str) -> str:
+            ctx = self._live_ctx(scope)
+            if ctx is None or scope.execution_role != "session_executor":
+                return _err(AuthorizationError("工作流运行不可用。"))
+            try:
+                run, nodes = self._workflows.get_run_detail(ctx, workflow_run_id)
+                if (run.workflow_run_id != workflow_run_id or run.tenant_id != ctx.tenant_id
+                        or run.workspace_id != self._workspace_id or run.principal_id != ctx.principal_id
+                        or run.caller_principal_type != "user"
+                        or run.principal_id != (scope.initiator_principal_id or scope.principal_id)):
+                    raise AuthorizationError()
+                wf = self._workflows.get_workflow(ctx, run.workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                snapshot = WorkflowDSL.model_validate(run.dsl_snapshot)
+                auth = snapshot.metadata["execution_auth"]
+                if (wf.workflow_id != run.workflow_id or auth["initiator_principal_id"] != ctx.principal_id
+                        or auth["execution_principal_id"] != run.principal_id
+                        or auth["workflow_project_id"] != wf.project_id or auth["workflow_visibility"] != wf.visibility):
+                    raise AuthorizationError()
+                specs = {spec.id: spec.type for spec in snapshot.nodes}
+                if any(n.tenant_id != ctx.tenant_id or n.workflow_run_id != workflow_run_id
+                       or specs[n.node_id] != n.node_type for n in nodes):
+                    raise AuthorizationError()
+                fields = {
+                    name: {"type": spec.type, "required": spec.required}
+                    for name, spec in snapshot.inputs.items() if len(name) <= 64 and name.replace("-", "_").isidentifier()
+                }
+                return record_run(run, diagnosis={
+                    "published_version_id": wf.published_version_id,
+                    "input_contract": {"format": snapshot.input_contract.format, "fields": fields},
+                    "failed_nodes": [_failed_node(n) for n in nodes if n.status == WorkflowRunStatus.FAILED],
+                })
+            except (PermissionError, LookupError, ValueError, TypeError):
+                # Snapshot validation errors may include values from the private run.
+                return _err(AuthorizationError("工作流运行不可用。"))
+            except Exception:  # noqa: BLE001
+                return _err(RuntimeError())
+
         def cancel_workflow_run(workflow_run_id: str) -> str:
             ctx = self._live_ctx(scope)
             if ctx is None:
@@ -835,7 +978,10 @@ class WorkflowCapabilityProvider:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
                 wf = self._workflows.get_workflow(ctx, existing.workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                require_own_run(existing)
                 run = self._workflows.cancel_run(ctx, workflow_run_id)
+                if group:
+                    return record_run(run)
                 return json.dumps({"workflow_run_id": run.workflow_run_id, "status": run.status.value}, ensure_ascii=False)
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
@@ -848,12 +994,15 @@ class WorkflowCapabilityProvider:
                 existing = self._workflows.get_run(ctx, workflow_run_id)
                 wf = self._workflows.get_workflow(ctx, existing.workflow_id)
                 self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                require_own_run(existing)
                 run = self._workflows.resume_run(
                     ctx,
                     workflow_run_id,
                     retry_failed=retry_failed,
                     execute_inline=False,
                 )
+                if group:
+                    return record_run(run)
                 return json.dumps(
                     {
                         "workflow_run_id": run.workflow_run_id,
@@ -1011,7 +1160,40 @@ class WorkflowCapabilityProvider:
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
+        def list_workflow_versions(workflow_id: str) -> str:
+            ctx = self._live_ctx(scope)
+            if ctx is None:
+                return _err(AuthorizationError("权限已失效"))
+            try:
+                wf = self._workflows.get_workflow(ctx, workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                versions = self._workflows.list_versions(ctx, workflow_id)
+                return json.dumps({"workflow_id": workflow_id, "versions": [
+                    {"version_id": v.version_id, "version_num": v.version_num, "created_at": v.created_at.isoformat()}
+                    for v in versions[:30] if v.workflow_id == workflow_id
+                ]}, ensure_ascii=False)
+            except (PermissionError, ResourceNotFoundError, ValueError) as exc:
+                return _err(exc)
+
+        def list_workflow_schedules(workflow_id: str) -> str:
+            ctx = self._live_ctx(scope)
+            if ctx is None:
+                return _err(AuthorizationError("权限已失效"))
+            try:
+                wf = self._workflows.get_workflow(ctx, workflow_id)
+                self._ensure_workflow_allowed_in_scope(ctx, wf, scope)
+                schedules = self._workflows.list_schedules(ctx, workflow_id=workflow_id)
+                return json.dumps({"workflow_id": workflow_id, "schedules": [
+                    {"schedule_id": s.schedule_id, "status": s.status,
+                     "next_run_at": s.next_run_at.isoformat() if s.next_run_at else None}
+                    for s in schedules[:30] if s.workflow_id == workflow_id and s.workspace_id == self._workspace_id
+                ]}, ensure_ascii=False)
+            except (PermissionError, ResourceNotFoundError, ValueError) as exc:
+                return _err(exc)
+
         all_tools = (
+            StructuredTool.from_function(list_workflow_versions, description="查询工作流已发布的版本。", args_schema=_InspectWorkflowArgs),
+            StructuredTool.from_function(list_workflow_schedules, description="查询工作流计划及状态。", args_schema=_InspectWorkflowArgs),
             StructuredTool.from_function(discover_workflows, name="discover_workflows", description="列出或检索当前空间已有的工作流。", args_schema=_DiscoverWorkflowsArgs),
             StructuredTool.from_function(list_workflow_templates, name="list_workflow_templates", description="查看内置工作流模板列表（多级审批、会签、或签、批量资源租约、定时跟进）。", args_schema=_ListTemplatesArgs),
             StructuredTool.from_function(create_workflow_from_template, name="create_workflow_from_template", description="基于内置模板一键创建工作流草稿，之后可用 patch_workflow 增量微调。", args_schema=_CreateFromTemplateArgs),
@@ -1023,20 +1205,31 @@ class WorkflowCapabilityProvider:
             StructuredTool.from_function(publish_workflow, name="publish_workflow", description="将校验通过的工作流草稿发布为不可变版本。", args_schema=_PublishWorkflowArgs),
             StructuredTool.from_function(run_workflow, name="run_workflow", description="启动运行已发布的工作流。", args_schema=_RunWorkflowArgs),
             StructuredTool.from_function(list_workflow_runs, name="list_workflow_runs", description="列出指定工作流的历史与运行中记录及其状态。", args_schema=_ListWorkflowRunsArgs),
-            StructuredTool.from_function(get_workflow_run, name="get_workflow_run", description="查询工作流运行进度、各节点输出、报错原因、待审核项与交付文件。", args_schema=_GetWorkflowRunArgs),
+            StructuredTool.from_function(get_workflow_run, name="get_workflow_run", description="查询工作流运行状态。" if group else "查询工作流运行进度、各节点输出、报错原因、待审核项与交付文件。", args_schema=_GetWorkflowRunArgs),
+            StructuredTool.from_function(diagnose_workflow_run, name="diagnose_workflow_run", description="查看本人发起的运行版本和输入契约，定位失败节点并获取排查建议。", args_schema=_GetWorkflowRunArgs),
             StructuredTool.from_function(cancel_workflow_run, name="cancel_workflow_run", description="取消运行中的工作流。", args_schema=_CancelWorkflowRunArgs),
             StructuredTool.from_function(resume_workflow_run, name="resume_workflow_run", description="恢复失败或中断的工作流运行（安全跳过已提交外部副作用的节点）。", args_schema=_ResumeWorkflowRunArgs),
             StructuredTool.from_function(respond_workflow_human_review, name="respond_workflow_human_review", description="响应等待人工审核或输入的工作流节点（通过、拒绝或跳过）。", args_schema=_RespondWorkflowHumanReviewArgs),
             StructuredTool.from_function(manage_workflow_schedule, name="manage_workflow_schedule", description="创建、查看、暂停、恢复或取消工作流定时触发任务。", args_schema=_ManageScheduleArgs),
             StructuredTool.from_function(extract_workflow_from_conversation, name="extract_workflow_from_conversation", description="从当前对话或分支提炼参数化的工作流蓝图（自动脱敏私有凭证）。", args_schema=_ExtractFromConvArgs),
         )
-        if self._coordinator_only:
-            allowed = set(self.coordinator_tool_names)
-            return tuple(t for t in all_tools if t.name in allowed)
-        return all_tools
+        allowed = self._names_for_scope(scope)
+        return tuple(t for t in all_tools if t.name in allowed)
 
     def instructions(self, scope: RuntimeScope, record: CapabilityStateRecord) -> str:
-        del scope, record
+        if self._coordinator_only:
+            return "仅查询当前范围内工作流及运行状态。创建、修改和运行工作流须通过独立托管会话。"
+        if scope.execution_source == "group":
+            return (
+                "仅操作当前范围的工作流。先 discover_workflows 定位目标，inspect_workflow 读取草稿，"
+                "patch_workflow 必须传入其 updated_at 作为 expected_updated_at。版本冲突时重新查看。"
+                "新建优先 list_workflow_templates，使用 create_workflow_from_template 或 create_workflow_draft。"
+                "修改后 validate_workflow，试运行 test_workflow，必要时查询 get_workflow_run。"
+                "用 diagnose_workflow_run 查看本人发起的运行契约与失败节点，排查建议不能当作已证实的原因。"
+                "set_schedule 只修改草稿，未启动计划。外部操作、通知、凭据和子工作流需用户在工作流页面确认执行。"
+                "人工审批、发布、启停定时计划需用户在工作流页面完成。仅运行已发布版本，"
+                "仅控制本会话发起的运行。等待、失败和已启动均不得报告为完成。"
+            )
         return WORKFLOW_INSTRUCTIONS
 
     def pre_discovery_hint(self, scope: RuntimeScope) -> str | None:

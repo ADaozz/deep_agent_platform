@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -12,8 +13,9 @@ from apps.api.composition import build_container
 from apps.api.main import create_app
 from apps.api.settings import PlatformSettings
 from packages.contracts.runtime import RuntimeScope
-from packages.platform_core.application.agent_groups import GroupCapabilityProvider
+from packages.platform_core.application.agent_groups import CoordinatorReceipt, group_roster_tool
 from packages.platform_core.domain.groups import extract_mentions, resolve_group_routing
+from packages.platform_core.domain.identity import AuthorizationError
 
 
 def _login(client: TestClient, *, email: str, display_name: str) -> dict[str, str]:
@@ -33,14 +35,14 @@ def _login(client: TestClient, *, email: str, display_name: str) -> dict[str, st
 
 
 @pytest.mark.integration
-def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> None:
+def test_f4_group_collaboration_queued_routing_privacy_and_revocation() -> None:
     """End-to-end F4 verification: 2 users + 2 persistent Agents, @mention routing, anti-loop, privacy wall & revocation."""
 
-    # Deterministic stub runner executor to verify routing/privacy/delegation cleanly without LLM flake.
+    # Keep actual membership, queue claim, message persistence and isolation checks deterministic.
     container = build_container(PlatformSettings(knowledge_model_id=None))
     recorded_calls: list[dict[str, Any]] = []
 
-    def _fake_group_turn(ctx, **kwargs: Any) -> tuple[str, str, list[str], str, str | None]:
+    def _fake_group_turn(ctx, **kwargs: Any) -> tuple[str, str, list[CoordinatorReceipt], str, str | None]:
         recorded_calls.append(
             {
                 "principal_id": ctx.principal_id,
@@ -53,6 +55,23 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
         return f"[{kwargs['agent'].agent_id}] 已收到并完成处理（授权知识库={len(kwargs.get('authorized_knowledge_space_ids') or [])}）", f"grun_{uuid.uuid4().hex[:10]}", [], "COMPLETED", None
 
     container.group_service._turn = _fake_group_turn  # type: ignore[method-assign]
+    deliveries = []
+    container.group_service._dispatch_group = deliveries.append
+
+    def deliver(posted, principal):
+        assert not recorded_calls
+        (ref,) = deliveries
+        deliveries.clear()
+        assert ref["principal"] == principal
+        assert ref["task_id"] == posted.json()["tasks"][0]["task_id"]
+        ctx = container.identity_service.worker_context(principal, ref["tenant"])
+        task = container.group_service.execute_queued_task(
+            ctx, ref["group_id"], ref["task_id"], fencing_token=int(ref["fencing_token"]),
+        )
+        assert task.status == "COMPLETED" and task.delegation_depth == 0
+        assert task.trigger_message_id == posted.json()["message"]["node_id"]
+        assert not deliveries
+
     app = create_app(container)
 
     try:
@@ -131,6 +150,7 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
             assert m1.status_code == 201, m1.text
             assert m1.json()["routing_mode"] == "direct_mention"
             assert m1.json()["triggered_agent_ids"] == [qa_id]
+            deliver(m1, a["principal_id"])
             assert len(recorded_calls) == 1
             assert recorded_calls[0]["agent_id"] == qa_id
             assert recorded_calls[0]["spaces"] == [org_sid]
@@ -144,7 +164,7 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
             assert m2.status_code == 201, m2.text
             assert m2.json()["routing_mode"] == "none"
             assert m2.json()["triggered_agent_ids"] == []
-            assert len(recorded_calls) == 0
+            assert not recorded_calls and not deliveries
 
             # 3) Unmentioned message from Bob -> wakes ONLY default agent (@架构师), never all agents!
             recorded_calls.clear()
@@ -152,33 +172,19 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
             assert m3.status_code == 201, m3.text
             assert m3.json()["routing_mode"] == "default_router"
             assert m3.json()["triggered_agent_ids"] == [arch_id]
+            deliver(m3, b["principal_id"])
             assert len(recorded_calls) == 1
             assert recorded_calls[0]["agent_id"] == arch_id
 
-            # 4) Bounded delegation & Anti-loop protection (max_delegation_depth=2)
-            root_task_id = m3.json()["tasks"][0]["task_id"]
-            d1 = bob.post(
+            # Clients cannot manufacture child tasks or run the coordinator inside HTTP.
+            legacy = bob.post(
                 f"/api/v1/groups/{gid}/delegate",
-                json={"target_agent_id": qa_id, "instruction": "补充灰度回滚验证点", "parent_task_id": root_task_id},
+                json={"target_agent_id": qa_id, "instruction": "复核", "parent_task_id": m3.json()["tasks"][0]["task_id"]},
             )
-            assert d1.status_code == 201, d1.text
-            d1_task = d1.json()["task_id"]
-            assert d1.json()["delegation_depth"] == 1
-
-            d2 = bob.post(
-                f"/api/v1/groups/{gid}/delegate",
-                json={"target_agent_id": arch_id, "instruction": "二次复核", "parent_task_id": d1_task},
-            )
-            assert d2.status_code == 201, d2.text
-            d2_task = d2.json()["task_id"]
-            assert d2.json()["delegation_depth"] == 2
-
-            # Depth 3 MUST BE BLOCKED (409 Conflict) to guarantee zero infinite agent-to-agent loops!
-            d3 = bob.post(
-                f"/api/v1/groups/{gid}/delegate",
-                json={"target_agent_id": qa_id, "instruction": "无限循环测试", "parent_task_id": d2_task},
-            )
-            assert d3.status_code == 409
+            assert legacy.status_code == 404
+            inline = bob.post(f"/api/v1/groups/{gid}/messages", json={"content": "复核", "execute_inline": True})
+            assert inline.status_code == 422
+            assert len(recorded_calls) == 1 and not deliveries
 
             # 5) Cross-tenant isolation: Carol cannot see the group at all!
             assert carol.get(f"/api/v1/groups/{gid}").status_code == 404
@@ -191,14 +197,7 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
             assert bob.get(f"/api/v1/groups/{gid}/messages").status_code == 403
             assert bob.post(f"/api/v1/groups/{gid}/messages", json={"content": "已被移出后尝试发言"}).status_code == 403
 
-            # 7) Lazy capability check: GroupCapabilityProvider has ZERO default pre_discovery_hint!
-            provider = GroupCapabilityProvider(
-                group_service=container.group_service,
-                group_id=gid,
-                current_agent_id=arch_id,
-                parent_task_id=None,
-                resolve_context=container.identity_service.worker_context,
-            )
+            # Only coordinators can query enabled peers. Ordinary sessions have no roster tool.
             scope = RuntimeScope(
                 tenant_id=org_tid,
                 principal_id=a["principal_id"],
@@ -209,8 +208,12 @@ def test_f4_group_collaboration_routing_delegation_privacy_and_revocation() -> N
                 run_id="run_grp",
                 workspace_root=container.settings.runtime_data_dir,  # type: ignore[arg-type]
             )
-            assert provider.pre_discovery_hint(scope) is None
-            assert callable(provider.instructions)
+            with pytest.raises(AuthorizationError):
+                group_roster_tool(scope, gid, list)
+            coordinator = replace(scope, execution_source="group", execution_role="group_coordinator", agent_id=arch_id)
+            ctx = container.identity_service.worker_context(a["principal_id"], org_tid)
+            roster = group_roster_tool(coordinator, gid, lambda: container.group_service.get_group_detail(ctx, gid)["agents"])
+            assert [row["agent_id"] for row in roster.invoke({})] == [qa_id]
             assert extract_mentions("@架构师 @测试官 你好") == ["架构师", "测试官"]
             assert resolve_group_routing("普通消息", []).mode == "none"
     finally:

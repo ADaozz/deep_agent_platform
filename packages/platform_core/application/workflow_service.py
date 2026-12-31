@@ -15,10 +15,10 @@ import json
 import os
 import re
 import secrets
-import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -43,7 +43,13 @@ from packages.platform_core.domain.identity import (
 )
 from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
-from packages.platform_core.domain.scope import ResourceType
+from packages.platform_core.domain.scope import (
+    EffectiveCapabilityEnvelope,
+    ResourceAction,
+    ResourceType,
+    ScopeType,
+    matches_policy_pattern,
+)
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
 from packages.platform_core.domain.workflow_events import (
     IdempotencyConflictError,
@@ -74,9 +80,11 @@ from packages.platform_core.domain.workflows import (
     NodeRunRecord,
     ScheduleOccurrence,
     StaleScheduleError,
+    WorkflowActivity,
     WorkflowApiKeyRecord,
     WorkflowApplicationRecord,
     WorkflowApprovalTaskRecord,
+    WorkflowConfirmationRequired,
     WorkflowDeploymentRecord,
     WorkflowDSL,
     WorkflowEnvironment,
@@ -105,6 +113,33 @@ from packages.platform_core.domain.workflows import (
 __all__ = ["WorkflowService", "compute_next_cron_run"]
 
 logger = structlog.get_logger(__name__)
+
+
+def _version_summary(item: WorkflowActivity, can_edit: bool) -> dict[str, Any]:
+    """Expose observed usage without business data or editor-only application names."""
+    return {
+        "publication_state": item.publication_state,
+        "published_version_num": item.published_version_num,
+        "external_usage": [
+            {
+                "application_id": call.application_id,
+                "application_name": call.application_name if can_edit else None,
+                "environment": call.environment,
+                "version_id": call.version_id,
+                "version_num": call.version_num,
+                "version_ref": version_ref_slug(call.version_num, call.dsl_hash)
+                if call.version_num is not None and call.dsl_hash else None,
+                "run_count": call.run_count,
+                "active_count": call.active_count,
+                "waiting_count": call.waiting_count,
+                "latest_run_id": call.latest_run_id,
+                "latest_status": call.latest_status.value,
+                "latest_at": call.latest_at.isoformat(),
+                "active_run_id": call.active_run_id,
+            }
+            for call in item.external_usage
+        ],
+    }
 
 
 def _build_output_artifact_bytes(artifact_type: str, title: str, content: str, data: dict[str, Any]) -> tuple[bytes, str, str]:
@@ -235,6 +270,9 @@ class WorkflowService:
         resource_links: Any = None,
         event_cursor_secret: str | None = None,
         wake_bus: WorkflowRunWakeBus | None = None,
+        authorize_group_workflow: Callable[
+            [TenantContext, WorkflowRunRecord, Mapping[str, Any]], EffectiveCapabilityEnvelope
+        ] | None = None,
     ) -> None:
         self._repo = repo
         self._tenancy = tenancy
@@ -246,6 +284,7 @@ class WorkflowService:
         self._skills = skill_service
         self._connectors = connector_service
         self._resolve_context = resolve_context
+        self._authorize_group_workflow = authorize_group_workflow
         self._dispatch_workflow = dispatch_workflow
         self._quotas = quota_service
         self._policy_service = policy_service
@@ -409,7 +448,7 @@ class WorkflowService:
                 try:
                     linked_ids.update(str(s) for s in self._knowledge.bound_project_space_ids(ctx, project_id))
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("workflow.bound_project_spaces_lookup_failed", error=str(exc))
+                    logger.debug("workflow.bound_project_spaces_lookup_failed", error_type=type(exc).__name__)
             if self._resource_links is not None:
                 from packages.platform_core.domain.scope import ResourceAction, ResourceType
 
@@ -420,7 +459,7 @@ class WorkflowService:
                         if lk.granted_actions & {ResourceAction.READ, ResourceAction.USE}:
                             linked_ids.add(lk.resource_id)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("workflow.linked_spaces_lookup_failed", error=str(exc))
+                    logger.debug("workflow.linked_spaces_lookup_failed", error_type=type(exc).__name__)
 
         for sp in all_visible:
             sid = str(sp.get("space_id") or "").strip()
@@ -486,7 +525,7 @@ class WorkflowService:
                     WorkflowValidationIssue(
                         "unauthorized_subworkflow",
                         "error",
-                        f"当前账号无权执行子工作流「{target_wf.name}」",
+                        "当前账号无权执行该子工作流",
                         node.id,
                     )
                 )
@@ -496,7 +535,7 @@ class WorkflowService:
                     WorkflowValidationIssue(
                         "unauthorized_subworkflow",
                         "error",
-                        f"组织或项目工作流不可引用个人私有工作流「{target_wf.name}」",
+                        "组织或项目工作流不可引用个人私有工作流",
                         node.id,
                     )
                 )
@@ -615,7 +654,7 @@ class WorkflowService:
                                     )
                                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.validate_policy_lookup_failed", error=str(exc))
+                logger.debug("workflow.validate_policy_lookup_failed", error_type=type(exc).__name__)
 
         has_connector_refs = any(
             node.type == "tool"
@@ -758,6 +797,7 @@ class WorkflowService:
         visibility: WorkflowVisibility = "personal",
         source_conversation_id: str | None = None,
         source_branch_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[WorkflowRecord, WorkflowValidationReport]:
         clean_pid = project_id.strip() if project_id and project_id.strip() else None
         if visibility == "project":
@@ -778,8 +818,15 @@ class WorkflowService:
         if any(n.type == "http_request" for n in parsed.nodes):
             raise ValueError("数据接口请求与网页采集节点当前已禁用，不可创建包含该节点的工作流")
         now = datetime.now(UTC)
+        if idempotency_key:
+            identity = compute_request_fingerprint(inputs={
+                "tenant": ctx.tenant_id, "principal": ctx.principal_id, "workspace": workspace_id,
+                "project": clean_pid, "visibility": visibility, "key": idempotency_key, "name": parsed.name,
+            })
+        else:
+            identity = uuid.uuid4().hex
         rec = WorkflowRecord(
-            workflow_id=f"wf_{uuid.uuid4().hex[:20]}",
+            workflow_id=f"wf_{identity[:20]}",
             tenant_id=ctx.tenant_id,
             workspace_id=workspace_id,
             project_id=clean_pid,
@@ -796,7 +843,17 @@ class WorkflowService:
             created_at=now,
             updated_at=now,
         )
-        created = self._repo.create_workflow(ctx, rec)
+        try:
+            created = self._repo.create_workflow(ctx, rec)
+        except ResourceConflictError:
+            if not idempotency_key:
+                raise
+            current = self.get_workflow(ctx, rec.workflow_id)
+            if (current.archived or current.owner_principal_id != ctx.principal_id
+                    or current.workspace_id != workspace_id or current.project_id != clean_pid
+                    or current.visibility != visibility or current.draft_dsl != rec.draft_dsl):
+                raise ResourceConflictError("同名草稿已变更，请查看当前版本后再修改。") from None
+            return current, report
         audit(
             self._audits, ctx, "workflow.create", "workflow", created.workflow_id,
             metadata={"name": created.name, "valid": report.valid, "visibility": visibility, "project_id": clean_pid},
@@ -811,9 +868,16 @@ class WorkflowService:
 
     def get_workflow_detail(
         self, ctx: TenantContext, workflow_id: str
-    ) -> tuple[WorkflowRecord, list[WorkflowVersionRecord], list[WorkflowScheduleRecord]]:
+    ) -> tuple[WorkflowRecord, list[WorkflowVersionRecord], list[WorkflowScheduleRecord], dict[str, Any]]:
         wf = self.get_workflow(ctx, workflow_id)
-        return wf, self._repo.list_versions(ctx, workflow_id), self._repo.list_schedules(ctx, workflow_id=workflow_id)
+        can_edit = self.can_edit_workflow(ctx, wf)
+        activity = self._repo.list_activity(ctx, [workflow_id]).get(workflow_id)
+        if activity is None:
+            raise ResourceNotFoundError("Workflow unavailable")
+        return (
+            wf, self._repo.list_versions(ctx, workflow_id), self._repo.list_schedules(ctx, workflow_id=workflow_id),
+            {"can_edit": can_edit, **_version_summary(activity, can_edit)},
+        )
 
     def list_workflows(
         self,
@@ -858,10 +922,16 @@ class WorkflowService:
             if not item:
                 continue
             nodes = (wf.draft_dsl or {}).get("nodes")
+            if wf.visibility == "project":
+                can_edit = projects.has_role(wf.project_id, ProjectRole.EDITOR)
+            else:
+                can_edit = self.can_edit_workflow(ctx, wf)
             summaries.append({
                 "workflow": wf,
+                "can_edit": can_edit,
                 **projects.describe(wf.workflow_id, wf.project_id),
                 "definition_status": "archived" if wf.archived else "published" if wf.published_version_id else "draft",
+                **_version_summary(item, can_edit),
                 "node_count": len(nodes) if isinstance(nodes, list) else 0,
                 "schedule_id": item.schedule_id,
                 "schedule_status": item.schedule_status,
@@ -889,14 +959,13 @@ class WorkflowService:
         if wf.source_conversation_id and wf.source_branch_id:
             try:
                 conv, branches = self._agent_runs.get_conversation(ctx, wf.source_conversation_id)
-                # Never bind a group chat conversation to a workflow workspace!
-                if not (conv.title or "").startswith("群组 · "):
-                    if any(b.branch_id == wf.source_branch_id for b in branches):
-                        return wf.source_conversation_id, wf.source_branch_id
-                    if conv.default_branch_id:
-                        return conv.conversation_id, conv.default_branch_id
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.source_conversation_lookup_failed", workflow_id=workflow_id, error=str(exc))
+                if (conv.manager_kind == "user" and not conv.group_transcript and conv.status == "active"
+                        and conv.owner_principal_id == ctx.principal_id and conv.workspace_id == wf.workspace_id
+                        and conv.project_id == wf.project_id and conv.tenant_id == ctx.tenant_id
+                        and any(b.branch_id == wf.source_branch_id and not b.archived for b in branches)):
+                    return wf.source_conversation_id, wf.source_branch_id
+            except (AuthorizationError, ResourceNotFoundError):
+                pass
 
         self._authorize_workflow_write(ctx, wf)
         conv, default_branch = self._agent_runs.create_conversation(
@@ -905,13 +974,9 @@ class WorkflowService:
             title=f"工作流 · {wf.name}",
             project_id=wf.project_id,
         )
-        if hasattr(self._repo, "set_source_conversation"):
-            self._repo.set_source_conversation(
-                ctx,
-                workflow_id,
-                conversation_id=conv.conversation_id,
-                branch_id=default_branch.branch_id,
-            )
+        self._repo.set_source_conversation(
+            ctx, workflow_id, conversation_id=conv.conversation_id, branch_id=default_branch.branch_id,
+        )
         return conv.conversation_id, default_branch.branch_id
 
     def update_draft(
@@ -952,11 +1017,15 @@ class WorkflowService:
         ctx: TenantContext,
         workflow_id: str,
         operations: Sequence[Mapping[str, Any]],
+        *,
+        expected_updated_at: datetime | None = None,
     ) -> tuple[WorkflowRecord, WorkflowValidationReport, list[str]]:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
         if wf.archived:
             raise AuthorizationError("Workflow is archived and read-only")
+        if expected_updated_at is not None and expected_updated_at != wf.updated_at:
+            raise ResourceConflictError("草稿已更新，请重新查看后再修改。")
         current_dsl = WorkflowDSL.model_validate(wf.draft_dsl)
         patched_dsl, changes = apply_workflow_patch(current_dsl, operations)
         _, report = self.validate_dsl(
@@ -968,6 +1037,7 @@ class WorkflowService:
             name=patched_dsl.name,
             description=patched_dsl.description,
             draft_dsl=patched_dsl.model_dump(mode="json"),
+            **({"expected_updated_at": expected_updated_at} if expected_updated_at is not None else {}),
         )
         audit(
             self._audits, ctx, "workflow.patch", "workflow", workflow_id,
@@ -1014,7 +1084,7 @@ class WorkflowService:
                         elif sk_key in active_pins:
                             pinned_skills[sk_key] = active_pins[sk_key]
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.publish_skill_pin_lookup_failed", workflow_id=workflow_id, error=str(exc))
+                logger.debug("workflow.publish_skill_pin_lookup_failed", workflow_id=workflow_id, error_type=type(exc).__name__)
         if pinned_skills:
             meta = dict(dsl_snapshot.get("metadata") or {})
             meta["pinned_skill_versions"] = pinned_skills
@@ -1624,7 +1694,7 @@ class WorkflowService:
             else:
                 fn(api_key_id, now)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("workflow.api_key_touch_failed", api_key_id=api_key_id, error=str(exc))
+            logger.debug("workflow.api_key_touch_failed", api_key_id=api_key_id, error_type=type(exc).__name__)
 
     def authenticate_api_key(
         self,
@@ -2571,10 +2641,28 @@ class WorkflowService:
                     pol_models = {str(m).strip() for m in eff_policy.allowed_model_ids if str(m).strip()}
                     allowed_models = pol_models if allowed_models is None else (allowed_models & pol_models)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.exec_auth_policy_lookup_failed", workflow_id=wf.workflow_id, error=str(exc))
+                logger.debug("workflow.exec_auth_policy_lookup_failed", workflow_id=wf.workflow_id, error_type=type(exc).__name__)
 
         allowed_spaces = raw_extra.get("allowed_knowledge_space_ids")
         allowed_conns = raw_extra.get("allowed_connector_ids")
+        group_origin = {}
+        if exec_source == "group" or getattr(parent_scope, "execution_source", None) == "group":
+            if (
+                exec_source != "group" or getattr(parent_scope, "execution_source", None) != "group"
+                or getattr(parent_scope, "execution_role", None) != "session_executor"
+                or parent_scope.tenant_id != ctx.tenant_id or parent_scope.principal_id != ctx.principal_id
+                or initiator != ctx.principal_id or parent_scope.workspace_id != wf.workspace_id
+                or parent_scope.project_id != wf.project_id or parent_scope.scope_type != caller_scope_type
+                or parent_run_id != parent_scope.run_id or parent_agent_id != parent_scope.agent_id
+                or parent_node_id or not parent_agent_id or not parent_scope.conversation_id
+            ):
+                raise AuthorizationError("群组工作流缺少有效的执行会话。")
+            group_origin = {
+                "parent_conversation_id": parent_scope.conversation_id,
+                "parent_branch_id": parent_scope.branch_id,
+            }
+            allowed_spaces = allowed_spaces or ()
+            allowed_conns = allowed_conns or ()
         sub_ancestry = [str(w) for w in (raw_extra.get("subworkflow_ancestry") or ()) if str(w).strip()]
         if wf.workflow_id not in sub_ancestry:
             sub_ancestry.append(wf.workflow_id)
@@ -2583,6 +2671,7 @@ class WorkflowService:
             "initiator_principal_id": initiator,
             "execution_principal_id": ctx.principal_id,
             "parent_run_id": str(parent_run_id) if parent_run_id else None,
+            **group_origin,
             "parent_node_id": str(parent_node_id) if parent_node_id else None,
             "parent_agent_id": str(parent_agent_id) if parent_agent_id else None,
             "caller_scope_type": caller_scope_type,
@@ -2609,19 +2698,7 @@ class WorkflowService:
         snap = getattr(run, "dsl_snapshot", None)
         meta = snap.get("metadata") if isinstance(snap, Mapping) else None
         raw = meta.get("execution_auth") if isinstance(meta, Mapping) else None
-        if isinstance(raw, Mapping):
-            return dict(raw)
-        trigger = str(getattr(run, "trigger_type", "manual") or "manual")
-        return {
-            "execution_source": "api" if trigger == "api" else ("schedule" if trigger == "schedule" else "workflow"),
-            "environment": getattr(run, "environment", "legacy") or "legacy",
-            "forbid_personal_resources": trigger in {"schedule", "api"},
-            "blocked_tool_patterns": [],
-            "allowed_model_ids": None,
-            "allowed_knowledge_space_ids": None,
-            "allowed_connector_ids": None,
-            "connector_bindings": {},
-        }
+        return dict(raw) if isinstance(raw, Mapping) else {}
 
     def start_run(
         self,
@@ -2646,6 +2723,7 @@ class WorkflowService:
         request_fingerprint: str | None = None,
         debug_review_mode: str | None = None,
         dsl_override: Mapping[str, Any] | None = None,
+        expected_draft_updated_at: datetime | None = None,
     ) -> WorkflowRunRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_execute(ctx, wf)
@@ -2701,9 +2779,19 @@ class WorkflowService:
             debug_review_mode=eff_debug_review_mode,
             connector_bindings=env_bindings,
         )
-        # Group-originated runs MUST NEVER execute a personal workflow!
-        if exec_auth_meta.get("execution_source") == "group" and wf.visibility == "personal":
-            raise AuthorizationError("群聊 Agent 禁止调用成员的个人私有工作流")
+        managed = exec_auth_meta.get("execution_source") == "group"
+        if managed:
+            if wf.visibility == "personal" or exec_auth_meta["caller_project_id"] != wf.project_id:
+                raise AuthorizationError("当前工作流不属于群组授权范围。")
+            if (dsl_override is not None or deployment_id or api_key_id or application_id or occurrence
+                    or caller_principal_type not in (None, "user")):
+                raise AuthorizationError("群组执行不支持覆盖草稿或切换调用身份。")
+            if trigger_type == "test" and resolved_env == "debug" and version_id is None:
+                if wf.updated_at != expected_draft_updated_at:
+                    raise ResourceConflictError("工作流草稿已更新，请重新查看后再试运行。")
+                exec_auth_meta["debug_review_mode"] = "pause"
+            elif trigger_type != "manual" or resolved_env != "prod" or not version_id:
+                raise WorkflowConfirmationRequired("请由用户在工作流编辑器中确认并发布版本后再运行。")
 
         if resolved_env == "debug" or trigger_type == "test":
             if dsl_override is not None:
@@ -2716,7 +2804,7 @@ class WorkflowService:
             target_vid = version_id or (dep_rec.version_id if dep_rec is not None else None) or wf.published_version_id
             if target_vid:
                 ver = self._repo.get_version(ctx, target_vid)
-                if ver is None or ver.workflow_id != workflow_id:
+                if ver is None or ver.workflow_id != workflow_id or ver.version_id != target_vid:
                     raise ResourceNotFoundError(f"Workflow version '{target_vid}' not found")
                 if dep_rec is not None and ver.version_id != dep_rec.version_id:
                     raise AuthorizationError("指定版本与部署绑定的不可变版本不一致")
@@ -2740,6 +2828,8 @@ class WorkflowService:
         if parsed is None or not report.valid:
             errs = "; ".join(i.message for i in report.issues if i.severity == "error")
             raise ValueError(f"Workflow cannot run due to validation errors: {errs}")
+        if managed:
+            self._authorize_managed_execution(parsed, exec_auth_meta)
 
         merged_inputs = {}
         raw_inputs = dict(inputs or {})
@@ -2792,6 +2882,9 @@ class WorkflowService:
             revision=1,
             caller_principal_type=eff_caller_type,
         )
+        if managed:
+            exec_auth_meta.update(self._group_run_binding(run, parsed))
+            run = self._live_workflow_run(ctx, run, parsed, wf)
 
         idem_rec: WorkflowIdempotencyRecord | None = None
         if idempotency_key:
@@ -2855,6 +2948,87 @@ class WorkflowService:
 
         return self._dispatch_run(ctx, created, execute_inline, allow_inline_fallback=allow_inline_fallback)
 
+    @staticmethod
+    def _authorize_managed_execution(dsl: WorkflowDSL, auth: Mapping[str, Any]) -> None:
+        allowed_spaces = set(auth.get("allowed_knowledge_space_ids") or ())
+        if any(var.value_type == "secret" for var in dsl.env_vars):
+            raise WorkflowConfirmationRequired("含密钥的工作流需用户在工作流页面确认执行。")
+        for node in dsl.nodes:
+            if (node.type in {"tool", "subworkflow", "resource_lease", "http_request"}
+                    or (node.type == "for_each" and node.for_each_mode != "code")
+                    or node.notify_channels or node.credential_slot or node.has_side_effect):
+                raise WorkflowConfirmationRequired("含外部操作、凭据或子工作流的流程需用户在工作流页面确认执行。")
+            if not allowed_spaces.issuperset(node.knowledge_space_ids):
+                raise AuthorizationError("工作流包含未授权给该群组的知识库。")
+
+    @staticmethod
+    def _group_run_binding(run: WorkflowRunRecord, dsl: WorkflowDSL) -> dict[str, Any]:
+        return {
+            "workflow_run_id": run.workflow_run_id,
+            "workflow_id": run.workflow_id,
+            "workflow_version_id": run.version_id,
+            "workflow_trigger_type": run.trigger_type,
+            "workflow_dsl_hash": dsl.canonical_hash(),
+            "environment": run.environment,
+        }
+
+    def _live_workflow_run(
+        self, ctx: TenantContext, run: WorkflowRunRecord, dsl: WorkflowDSL | None, wf: WorkflowRecord,
+    ) -> WorkflowRunRecord:
+        """Narrow the immutable group snapshot for this attempt only, including retries."""
+        auth = self._get_execution_auth(run)
+        if not auth.get("execution_source") or auth.get("execution_principal_id") != run.principal_id:
+            raise AuthorizationError("工作流执行身份不可用。")
+        if auth.get("execution_source") != "group":
+            if "parent_conversation_id" in auth or "workflow_dsl_hash" in auth:
+                raise AuthorizationError("群组工作流调用身份已变更。")
+            return run
+        dsl = dsl or WorkflowDSL.model_validate(run.dsl_snapshot)
+        trial = run.trigger_type == "test"
+        scope = ScopeType.PROJECT if wf.project_id else ScopeType.ORGANIZATION
+        origin = ("parent_run_id", "parent_conversation_id", "parent_branch_id", "parent_agent_id")
+        if (
+            self._authorize_group_workflow is None or not all(auth.get(key) for key in origin)
+            or not (run.tenant_id == wf.tenant_id == ctx.tenant_id)
+            or not (run.principal_id == ctx.principal_id == auth.get("initiator_principal_id"))
+            or run.workflow_id != wf.workflow_id or run.workspace_id != wf.workspace_id or wf.archived
+            or wf.visibility != ("project" if wf.project_id else "tenant")
+            or wf.visibility != auth.get("workflow_visibility") or scope.value != auth.get("caller_scope_type")
+            or not (wf.project_id == auth.get("caller_project_id") == auth.get("workflow_project_id"))
+            or auth.get("forbid_personal_resources") is not True
+        ):
+            raise AuthorizationError("群组工作流的原始授权无效。")
+        if (
+            not self._group_run_binding(run, dsl).items() <= auth.items()
+            or run.trigger_type not in {"test", "manual"} or trial != (run.version_id is None)
+            or run.environment != ("debug" if trial else "prod") or (trial and auth.get("debug_review_mode") != "pause")
+            or run.caller_principal_type != "user" or run.deployment_id or run.api_key_id or run.application_id
+            or run.schedule_id
+        ):
+            raise AuthorizationError("群组工作流的运行版本或触发方式无效。")
+        try:
+            current = self._authorize_group_workflow(ctx, run, auth)
+            if (not isinstance(current, EffectiveCapabilityEnvelope) or current.tenant_id != ctx.tenant_id
+                    or current.project_id != wf.project_id or current.scope_type != scope
+                    or ResourceAction.USE not in current.allowed_actions or current.allowed_knowledge_space_ids is None):
+                raise AuthorizationError("群组工作流执行权限已失效。")
+            ceiling = EffectiveCapabilityEnvelope(
+                ctx.tenant_id, scope, project_id=wf.project_id,
+                allowed_knowledge_space_ids=frozenset(auth["allowed_knowledge_space_ids"]),
+                allowed_connector_ids=frozenset(auth["allowed_connector_ids"]),
+                allowed_model_ids=frozenset(auth["allowed_model_ids"]) if auth["allowed_model_ids"] is not None else None,
+                blocked_tool_patterns=frozenset(auth["blocked_tool_patterns"]),
+            )
+        except (PermissionError, ResourceNotFoundError, RunConflictError, KeyError, TypeError, ValueError) as exc:
+            raise AuthorizationError("群组工作流执行权限已失效。") from exc
+        effective = current.attenuate_with_parent(ceiling)
+        if matches_policy_pattern("test_workflow" if trial else "run_workflow", effective.blocked_tool_patterns):
+            raise AuthorizationError("当前安全策略禁止执行该工作流。")
+        auth.update(effective.to_metadata())
+        self._authorize_managed_execution(dsl, auth)
+        metadata = {**dsl.metadata, "execution_auth": auth}
+        return replace(run, dsl_snapshot={**run.dsl_snapshot, "metadata": metadata})
+
     def _mark_dispatch_intent_safe(
         self,
         ctx: TenantContext,
@@ -2876,7 +3050,7 @@ class WorkflowService:
                     retry_delay_seconds=retry_delay_seconds,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.mark_dispatch_intent_failed", run_id=workflow_run_id, error=str(exc))
+                logger.debug("workflow.mark_dispatch_intent_failed", run_id=workflow_run_id, error_type=type(exc).__name__)
 
     def _dispatch_run(
         self,
@@ -3007,7 +3181,7 @@ class WorkflowService:
                     "workflow.dispatch_intent_reconcile_failed",
                     intent_id=intent.intent_id,
                     run_id=intent.workflow_run_id,
-                    error=str(exc),
+                    error_type=type(exc).__name__,
                 )
         return dispatched_count
 
@@ -3104,7 +3278,7 @@ class WorkflowService:
                     "workflow.stuck_node_reconcile_failed",
                     run_id=item.get("workflow_run_id"),
                     node_id=item.get("node_id"),
-                    error=str(exc),
+                    error_type=type(exc).__name__,
                 )
         return recovered
 
@@ -3259,7 +3433,7 @@ class WorkflowService:
                 if pm is not None:
                     caller_roles.add(pm.role.value.lower())
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.human_review_role_lookup_failed", project_id=wf.project_id, error=str(exc))
+                logger.debug("workflow.human_review_role_lookup_failed", project_id=wf.project_id, error_type=type(exc).__name__)
         if caller_roles & allowed_roles:
             return
         raise AuthorizationError(
@@ -3282,7 +3456,7 @@ class WorkflowService:
                 if dname or email:
                     return dname or email
         except Exception as exc:  # noqa: BLE001
-            logger.debug("workflow.reviewer_label_lookup_failed", principal_id=principal_id, error=str(exc))
+            logger.debug("workflow.reviewer_label_lookup_failed", principal_id=principal_id, error_type=type(exc).__name__)
         return None
 
     def list_approval_tasks(
@@ -3775,7 +3949,7 @@ class WorkflowService:
                         ],
                     )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.recover_save_draft_skipped", workflow_id=wf.workflow_id, error=str(exc))
+                logger.debug("workflow.recover_save_draft_skipped", workflow_id=wf.workflow_id, error_type=type(exc).__name__)
 
         actor = self._execution_context(ctx, run, wf)
         now = datetime.now(UTC)
@@ -3879,6 +4053,11 @@ class WorkflowService:
         """Settle local control flow, yielding to workers before any external call."""
         try:
             wf, has_loops = self._active_workflow(ctx, workflow_run_id)
+            # Resolve external grants outside the progress row lock.
+            active = self.get_run(ctx, workflow_run_id)
+            if active.principal_id != ctx.principal_id or (fencing_token is not None and active.fencing_token != fencing_token):
+                return {"action": "stop", "status": active.status.value, "ready_nodes": []}
+            self._live_workflow_run(ctx, active, None, wf)
         except AuthorizationError as exc:
             failed = self.fail_run(ctx, workflow_run_id, f"执行权限已失效：{exc}", fencing_token=fencing_token)
             return {"action": "stop", "status": failed.status.value, "ready_nodes": []}
@@ -3944,7 +4123,7 @@ class WorkflowService:
     def execute_single_node(
         self, ctx: TenantContext, workflow_run_id: str, node_id: str, *, fencing_token: int | None = None,
     ) -> dict[str, Any]:
-        self._active_workflow(ctx, workflow_run_id)
+        wf, _ = self._active_workflow(ctx, workflow_run_id)
         with self._repo.edit_run(ctx, workflow_run_id) as progress:
             run = progress.run
             if progress.expired(fencing_token) or run.status in TERMINAL_WORKFLOW_STATUSES:
@@ -3959,7 +4138,12 @@ class WorkflowService:
             dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
             spec = next(n for n in dsl.nodes if n.id == node_id)
             attempt = NodeAttempt(progress, dsl, spec)
-        result = attempt.perform(ctx, self._run_node_body)
+
+        def perform_node(actor: TenantContext, *, run: WorkflowRunRecord, dsl: WorkflowDSL, **kwargs: Any):
+            authorized = self._live_workflow_run(actor, run, dsl, wf)
+            return self._run_node_body(actor, run=authorized, dsl=dsl, **kwargs)
+
+        result = attempt.perform(ctx, perform_node)
         with self._repo.edit_run(ctx, workflow_run_id, node_id=node_id) as progress:
             committed = attempt.commit(progress, result)
             node_channel = execution_channel_of(progress.run.trigger_type)
@@ -3984,7 +4168,7 @@ class WorkflowService:
                     if sub_run is not None and sub_run.status in TERMINAL_WORKFLOW_STATUSES:
                         self._notify_parent_subworkflow_settled(ctx, sub_run)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("workflow.subworkflow_post_commit_recheck_ignored", error=str(exc))
+                    logger.debug("workflow.subworkflow_post_commit_recheck_ignored", error_type=type(exc).__name__)
         response = {"node_id": node_id, "status": committed.status.value}
         if committed.status == WorkflowRunStatus.FAILED:
             response["error"] = committed.error_message
@@ -4585,6 +4769,11 @@ class WorkflowService:
                 raise ValueError("文件解析节点未获取到有效的文件 ID（请通过输入变量传入文件或绑定资料库文件）")
             downloaded: list[tuple[str, bytes]] = []
             for fid in file_ids[:10]:
+                if exec_auth.get("execution_source") == "group":
+                    item = self._files.get_file(ctx, fid)
+                    if (not item.project_id or item.project_id != exec_auth.get("caller_project_id")
+                            or item.workspace_id != run.workspace_id):
+                        raise AuthorizationError("工作流仅可读取当前项目的文件。")
                 stored_file, raw_bytes = self._files.download_file(ctx, fid)
                 if forbid_personal and stored_file.workspace_id != run.workspace_id:
                     raise AuthorizationError(
@@ -4952,7 +5141,7 @@ class WorkflowService:
                             else:
                                 entry["inline_omitted_reason"] = "file_exceeds_inline_limit"
                         except Exception as exc:  # noqa: BLE001
-                            logger.debug("workflow.output_file_base64_failed", file_id=fid, error=str(exc))
+                            logger.debug("workflow.output_file_base64_failed", file_id=fid, error_type=type(exc).__name__)
                     response_files.append(entry)
                 out_data["response_files"] = response_files
             return (body_text, out_data, art_ids, None, None, False)
@@ -5017,9 +5206,13 @@ class WorkflowService:
                 try:
                     meta = self._files.get_file(ctx, fid)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("workflow.review_attachment_lookup_failed", file_id=fid, error=str(exc))
+                    logger.debug("workflow.review_attachment_lookup_failed", file_id=fid, error_type=type(exc).__name__)
                     continue
                 if forbid_personal and meta.workspace_id != run.workspace_id:
+                    continue
+                if exec_auth.get("execution_source") == "group" and (
+                    not meta.project_id or meta.project_id != exec_auth.get("caller_project_id")
+                ):
                     continue
                 attachments.append(
                     {
@@ -5046,8 +5239,6 @@ class WorkflowService:
     ) -> Any:
         if self._connectors is None:
             raise RuntimeError("Connector service is unavailable")
-        from packages.platform_core.domain.scope import matches_policy_pattern
-
         wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
         exec_auth = self._get_execution_auth(run)
         project_id = wf_record.project_id if wf_record is not None else exec_auth.get("workflow_project_id")
@@ -5304,7 +5495,7 @@ class WorkflowService:
                 "workflow.notify_parent_subworkflow_failed",
                 parent_run_id=parent_run_id,
                 child_run_id=child_run.workflow_run_id,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
 
     def _execute_subworkflow_node(
@@ -5469,7 +5660,7 @@ class WorkflowService:
             raw_until = str(resolve_templates(spec.timer_until, context)).strip()
             if not raw_until:
                 raise ValueError("定时等待节点目标时间为空")
-            fire_at = datetime.fromisoformat(raw_until.replace("Z", "+00:00"))
+            fire_at = datetime.fromisoformat(raw_until)
             if fire_at.tzinfo is None:
                 fire_at = fire_at.replace(tzinfo=UTC)
             delay_seconds = max(0, int((fire_at - now).total_seconds()))
@@ -5534,7 +5725,7 @@ class WorkflowService:
                     pi = nr.pending_interaction if isinstance(nr.pending_interaction, Mapping) else {}
                     fire_raw = str(pi.get("fire_at") or "").strip()
                     if fire_raw:
-                        fire_dt = datetime.fromisoformat(fire_raw.replace("Z", "+00:00"))
+                        fire_dt = datetime.fromisoformat(fire_raw)
                         if fire_dt.tzinfo is None:
                             fire_dt = fire_dt.replace(tzinfo=UTC)
                         if fire_dt > current:
@@ -5562,7 +5753,7 @@ class WorkflowService:
                 if should_dispatch and resumed_run is not None:
                     self._dispatch_run(ctx, resumed_run, execute_inline, allow_inline_fallback=execute_inline)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("workflow.timer_wake_failed", run_id=item.get("workflow_run_id"), error=str(exc))
+                logger.warning("workflow.timer_wake_failed", run_id=item.get("workflow_run_id"), error_type=type(exc).__name__)
         return woken
 
     @staticmethod
@@ -6084,8 +6275,8 @@ class WorkflowService:
                 run_id = self._fire_due_schedule(plan, current, execute_inline)
                 if run_id:
                     fired.append(run_id)
-            except Exception:
-                logger.exception("workflow.schedule_tick_failed", schedule_id=plan.schedule_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("workflow.schedule_tick_failed", schedule_id=plan.schedule_id, error_type=type(exc).__name__)
         return fired
 
     # Distill Reusable Parameterized Workflow from Conversation / Branch

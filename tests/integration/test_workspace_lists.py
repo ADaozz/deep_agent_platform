@@ -40,8 +40,8 @@ def create_group(client, db, ctx, size):
                 FROM generate_series(1, :size) AS n
             """), params)
             conn.execute(text("""
-                INSERT INTO collab.message_meta (node_id, tenant_id, group_id, sender_kind, sender_id, sender_name)
-                SELECT node_id, tenant_id, :group_id, 'user', :created_by, '测试成员'
+                INSERT INTO collab.message_meta (node_id, tenant_id, group_id, sender_kind, sender_id, sender_name, schema_version)
+                SELECT node_id, tenant_id, :group_id, 'user', :created_by, '测试成员', 1
                 FROM conversation.message_nodes WHERE branch_id = :default_branch_id
             """), params)
             conn.execute(text("""
@@ -142,10 +142,10 @@ def test_group_activity_includes_latest_completion_while_older_tasks_are_active(
         gid = create_group(client, db, ctx, 0)
         with db.tenant_transaction(ctx) as conn:
             changed = conn.execute(text("""
-                INSERT INTO collab.group_tasks (task_id,tenant_id,group_id,initiator_principal_id,status,updated_at)
+                INSERT INTO collab.group_tasks (task_id,tenant_id,group_id,initiator_principal_id,status,updated_at,payload)
                 SELECT :gid || '-' || n,:tid,:gid,:pid,
                        CASE WHEN n=7 THEN 'COMPLETED' WHEN n=1 THEN 'WAITING_APPROVAL' ELSE 'RUNNING' END,
-                       now() + n * interval '1 second' FROM generate_series(1,7) n
+                       now() + n * interval '1 second', jsonb_build_object('kind','coordinator') FROM generate_series(1,7) n
                 RETURNING updated_at
             """), {"gid": gid, "tid": ctx.tenant_id, "pid": ctx.principal_id}).scalars().all()
         row, = client.get("/api/v1/groups").raise_for_status().json()

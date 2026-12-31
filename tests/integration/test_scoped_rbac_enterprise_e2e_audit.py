@@ -492,7 +492,7 @@ def test_enterprise_full_stack_scoped_rbac_audit_e2e(live_stack) -> None:
             memory_policy=GROUP_SAFE_MEMORY_POLICY,
             scope_type="project",
             project_id=proj_a_id,
-            execution_source="group",
+            execution_source="group", execution_role="session_executor",
             initiator_principal_id=lisi["principal_id"],
             agent_id="gagt_audit_1",
             blocked_tool_patterns=("prod_*",),

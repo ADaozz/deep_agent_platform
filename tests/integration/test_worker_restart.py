@@ -93,7 +93,10 @@ def test_worker_loss_blocks_branch_without_replaying_turn(monkeypatch):
             first.kill()
             first.join(10)
             with isolated_worker(HumanInputModelFactory(), settings):
-                interrupted = _wait_for_status(api, headers, run_id, {"CLEANUP_PENDING", "FAILED", "WAITING_INPUT"})
+                # The last heartbeat may leave a 60s lease, followed by a 60s reconciliation interval.
+                interrupted = _wait_for_status(
+                    api, headers, run_id, {"CLEANUP_PENDING", "FAILED", "WAITING_INPUT"}, timeout=130,
+                )
                 assert interrupted["status"] == "CLEANUP_PENDING"
                 branch = running["branch_id"]
                 competing = api.post(f"/api/v1/branches/{branch}/runs", headers=headers, json={"prompt": "重复"})

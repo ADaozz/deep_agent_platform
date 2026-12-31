@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
-from packages.platform_core.adapters.postgres.conversations import branch_messages, insert_message, lock_branch
+from packages.platform_core.adapters.postgres.conversations import (
+    PostgresConversationRepository,
+    branch_messages,
+    insert_message,
+    lock_branch,
+    message_from_row,
+)
 from packages.platform_core.adapters.postgres.db import PostgresRepository
 from packages.platform_core.adapters.postgres.records import record
-from packages.platform_core.domain.conversations import MessageNode, RunConflictError
+from packages.platform_core.domain.conversations import Branch, Conversation, MessageNode, RunConflictError
 from packages.platform_core.domain.groups import (
     CustomRoleRecord,
     CustomTeamRecord,
@@ -27,7 +34,7 @@ from packages.platform_core.domain.groups import (
     GroupTaskStatus,
     ReactionAction,
 )
-from packages.platform_core.domain.identity import ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.tenancy import TenantContext
 
 
@@ -115,6 +122,24 @@ def _lock_tasks(conn: Any, ctx: TenantContext, group_id: str) -> None:
                  {"key": f"tasks:{ctx.tenant_id}:{group_id}"})
 
 
+def revoke_group_tasks(conn: Connection, ctx: TenantContext, principal_id: str, group_ids: Sequence[str]) -> None:
+    """Fence reservations in the membership transaction. Private runs remain under their owner's RLS."""
+    if not group_ids:
+        return
+    for group_id in sorted(group_ids):
+        _lock_tasks(conn, ctx, group_id)
+    conn.execute(text("""
+        UPDATE collab.group_tasks
+        SET status=CASE WHEN status IN ('COMPLETED','FAILED') THEN status ELSE 'CANCELLED' END,
+            payload=(payload - 'report_pending' - 'dispatch_pending') || jsonb_build_object('cancel_requested', true),
+            updated_at=now()
+        WHERE tenant_id=:tid AND group_id=ANY(:gids) AND initiator_principal_id=:pid
+          AND payload->>'kind' IN ('coordinator','execution')
+          AND (status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+               OR payload->>'report_pending'='true' OR payload->>'dispatch_pending'='true')
+    """), {"tid": ctx.tenant_id, "gids": list(group_ids), "pid": principal_id})
+
+
 def _require_message(conn: Any, group_id: str, node_id: str) -> None:
     # Serialize momentary toggle requests on this target only. No 500-message history scan.
     found = conn.execute(text("""
@@ -127,9 +152,53 @@ def _require_message(conn: Any, group_id: str, node_id: str) -> None:
         raise ResourceNotFoundError(f"Message '{node_id}' not found in group")
 
 
+def insert_task(conn: Any, params: dict[str, Any]) -> GroupTaskRecord:
+    row = conn.execute(text("""
+        INSERT INTO collab.group_tasks (
+            task_id, tenant_id, group_id, trigger_message_id, initiator_principal_id,
+            owner_agent_id, parent_task_id, status, round_count, delegation_depth,
+            max_rounds, max_depth, run_id, managed_conversation_id, managed_branch_id,
+            idempotency_key, payload, fencing_token, error_message
+        ) VALUES (
+            :task_id, :tenant_id, :group_id, :trigger_message_id, :initiator_principal_id,
+            :owner_agent_id, :parent_task_id, :status, :round_count, :delegation_depth,
+            :max_rounds, :max_depth, :run_id, :managed_conversation_id, :managed_branch_id,
+            :idempotency_key, CAST(:payload_json AS jsonb), :fencing_token, :error_message
+        ) RETURNING *
+    """), params).mappings().one()
+    return _to_task(row)
+
 class PostgresGroupRepository(PostgresRepository):
-    def create_group(self, ctx: TenantContext, group: GroupRecord) -> GroupRecord:
+    def create_group(
+        self, ctx: TenantContext, group: GroupRecord, conversation: Conversation, branch: Branch,
+        members: Sequence[GroupMemberRecord],
+    ) -> tuple[GroupRecord, bool]:
         with self._db.tenant_transaction(ctx) as conn:
+            source = conversation.execution_policy.get("source_group_id")
+            if source:
+                params = {"source": source, "cid": conversation.conversation_id, "pid": ctx.principal_id,
+                          "wid": group.workspace_id, "project": group.project_id, "scope": group.scope}
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:cid, 0))"), params)
+                if not conn.scalar(text("""
+                    SELECT 1 FROM collab.groups g JOIN collab.group_members m USING (tenant_id, group_id)
+                    WHERE g.group_id=:source AND NOT g.archived AND m.principal_id=:pid AND g.scope=:scope
+                      AND g.workspace_id=:wid AND g.project_id IS NOT DISTINCT FROM :project FOR SHARE OF g,m
+                """), params):
+                    raise AuthorizationError("Source group unavailable")
+                # The soft-deleted transcript remains the receipt even after dissolution.
+                prior = conn.execute(text("""
+                    SELECT c.status, c.execution_policy, g.* FROM conversation.conversations c
+                    LEFT JOIN collab.groups g USING (tenant_id, conversation_id)
+                    WHERE c.conversation_id=:cid AND c.owner_principal_id=:pid
+                """), params).mappings().first()
+                if prior:
+                    if (prior["status"] != "active" or not prior["group_id"] or prior["archived"]
+                            or prior["created_by"] != ctx.principal_id or prior["workspace_id"] != group.workspace_id
+                            or prior["scope"] != group.scope or prior["project_id"] != group.project_id
+                            or prior["execution_policy"] != conversation.execution_policy):
+                        raise ResourceConflictError("Group request changed or no longer available")
+                    return _to_group(prior), False
+            PostgresConversationRepository.insert_conversation(conn, conversation, branch)
             row = conn.execute(
                 text(
                     """
@@ -168,7 +237,12 @@ class PostgresGroupRepository(PostgresRepository):
                     "proj_id": group.project_id,
                 },
             ).mappings().one()
-            return _to_group(row)
+            conn.execute(text("""
+                INSERT INTO collab.group_members (group_id, tenant_id, principal_id, role)
+                VALUES (:gid, :tid, :pid, :role)
+            """), [{"gid": group.group_id, "tid": ctx.tenant_id, "pid": m.principal_id, "role": m.role}
+                   for m in members])
+            return _to_group(row), True
 
     def get_group(self, ctx: TenantContext, group_id: str) -> GroupRecord | None:
         with self._db.tenant_transaction(ctx) as conn:
@@ -220,24 +294,25 @@ class PostgresGroupRepository(PostgresRepository):
                     SELECT
                         (SELECT count(*) FROM collab.group_tasks t
                          WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
-                           AND t.status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT'))
+                           AND t.payload->>'kind'='coordinator' AND t.status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT'))
                         + (SELECT count(*) FROM conversation.conversations mc
                            WHERE mc.tenant_id=g.tenant_id AND mc.manager_kind='group_agent'
-                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted'
+                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted' AND mc.owner_principal_id=:pid
                              AND mc.session_status IN ('running','waiting'))
                             AS running_agent_count,
                         (SELECT count(*) FROM collab.group_tasks t
                          WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
-                           AND t.status IN ('WAITING_APPROVAL','WAITING_INPUT'))
+                           AND t.payload->>'kind'='coordinator' AND t.status IN ('WAITING_APPROVAL','WAITING_INPUT'))
                         + (SELECT count(*) FROM conversation.conversations mc
                            WHERE mc.tenant_id=g.tenant_id AND mc.manager_kind='group_agent'
-                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted'
+                             AND mc.manager_group_id=g.group_id AND mc.status != 'deleted' AND mc.owner_principal_id=:pid
                              AND mc.session_status = 'waiting')
                             AS waiting_action_count
                 ) tasks
                 LEFT JOIN LATERAL (
                     SELECT updated_at,status FROM collab.group_tasks t
                     WHERE t.tenant_id=g.tenant_id AND t.group_id=g.group_id
+                      AND (t.payload->>'kind'='coordinator' OR (t.payload->>'kind'='execution' AND t.initiator_principal_id=:pid))
                     ORDER BY updated_at DESC, created_at DESC, task_id LIMIT 1
                 ) latest ON true
                 LEFT JOIN conversation.conversations c ON c.tenant_id=g.tenant_id
@@ -275,6 +350,7 @@ class PostgresGroupRepository(PostgresRepository):
         max_delegation_depth: int | None = None,
         token_budget: int | None = None,
         archived: bool | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> GroupRecord:
         sets = ["updated_at = NOW()"]
         params: dict[str, Any] = {"gid": group_id}
@@ -311,11 +387,18 @@ class PostgresGroupRepository(PostgresRepository):
             sets.append("archived = :arch")
             params["arch"] = archived
 
+        condition = ""
+        if expected_updated_at is not None:
+            params.update(revision=expected_updated_at, pid=ctx.principal_id)
+            condition = """ AND NOT archived AND updated_at=:revision AND EXISTS (
+                SELECT 1 FROM collab.group_members m WHERE m.group_id=groups.group_id AND m.principal_id=:pid)"""
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
-                text(f"UPDATE collab.groups SET {', '.join(sets)} WHERE group_id = :gid RETURNING *"),
+                text(f"UPDATE collab.groups SET {', '.join(sets)} WHERE group_id = :gid{condition} RETURNING *"),
                 params,
             ).mappings().first()
+            if row is None and expected_updated_at is not None:
+                raise ResourceConflictError("Group revision changed")
             if row is None:
                 raise ResourceNotFoundError(f"Group '{group_id}' not found")
             return _to_group(row)
@@ -352,6 +435,8 @@ class PostgresGroupRepository(PostgresRepository):
                 text("DELETE FROM collab.group_members WHERE group_id = :gid AND principal_id = :pid"),
                 {"gid": group_id, "pid": principal_id},
             )
+            if res.rowcount:
+                revoke_group_tasks(conn, ctx, principal_id, [group_id])
             return res.rowcount > 0
 
     def get_member(self, ctx: TenantContext, group_id: str, principal_id: str) -> GroupMemberRecord | None:
@@ -518,96 +603,70 @@ class PostgresGroupRepository(PostgresRepository):
             return res.rowcount > 0
 
     def create_task(self, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord:
-        params = {
-            **vars(task),
-            "tenant_id": ctx.tenant_id,
-            "payload_json": json.dumps(dict(task.payload or {}), ensure_ascii=False),
-        }
         with self._db.tenant_transaction(ctx) as conn:
-            # A member can start a task without the group UPDATE privilege required by FOR UPDATE.
-            # Read after the lock in a new READ COMMITTED statement so waiters see prior reservations.
-            _lock_tasks(conn, ctx, task.group_id)
-            if task.idempotency_key:
-                existing = conn.execute(
-                    text(
-                        "SELECT * FROM collab.group_tasks "
-                        "WHERE group_id = :group_id AND idempotency_key = :idem"
-                    ),
-                    {"group_id": task.group_id, "idem": task.idempotency_key},
-                ).mappings().first()
-                if existing is not None:
-                    return _to_task(existing)
-            limit = conn.execute(text("""
-                SELECT g.max_concurrency FROM collab.groups g
-                JOIN collab.group_members m ON m.group_id=g.group_id AND m.principal_id=:principal
-                WHERE g.group_id=:group_id AND NOT g.archived
-            """), {"group_id": task.group_id, "principal": ctx.principal_id}).scalar_one_or_none()
-            if limit is None:
-                raise RunConflictError("Group unavailable")
-            if task.parent_task_id:
-                parent_status = conn.execute(
-                    text("SELECT status FROM collab.group_tasks WHERE group_id=:group_id AND task_id=:pid"),
-                    {"group_id": task.group_id, "pid": task.parent_task_id},
-                ).scalar_one_or_none()
-                if parent_status is None or parent_status == "CANCELLED":
-                    raise RunConflictError("Parent task was cancelled")
-            # Cap total tasks spawned under a single root trigger to prevent 6^depth delegation fan-out storms.
-            root_budget = max(12, int(limit) * 4)
-            if task.parent_task_id or task.trigger_message_id:
-                root_count = conn.execute(text("""
-                    WITH RECURSIVE chain AS (
-                        SELECT task_id, parent_task_id, trigger_message_id FROM collab.group_tasks
-                        WHERE group_id=:group_id AND task_id=:parent_task_id
-                        UNION
-                        SELECT t.task_id, t.parent_task_id, t.trigger_message_id FROM collab.group_tasks t
-                        JOIN chain c ON t.task_id=c.parent_task_id WHERE t.group_id=:group_id
-                    ),
-                    root_msg AS (
-                        SELECT COALESCE(
-                            (SELECT trigger_message_id FROM chain WHERE trigger_message_id IS NOT NULL LIMIT 1),
-                            :trigger_message_id
-                        ) AS mid
-                    ),
-                    tree AS (
-                        SELECT t.task_id FROM collab.group_tasks t, root_msg r
-                        WHERE t.group_id=:group_id AND r.mid IS NOT NULL AND t.trigger_message_id=r.mid
-                        UNION
-                        SELECT child.task_id FROM collab.group_tasks child
-                        JOIN tree tr ON child.parent_task_id=tr.task_id
-                        WHERE child.group_id=:group_id
-                    )
-                    SELECT count(*) FROM tree
-                """), params).scalar_one()
-                if root_count >= root_budget:
-                    raise RunConflictError(f"Group delegation budget exceeded ({root_count}/{root_budget})")
-            active = conn.execute(text("""
-                WITH RECURSIVE ancestors AS (
-                    SELECT task_id, parent_task_id FROM collab.group_tasks
-                    WHERE group_id=:group_id AND task_id=:parent_task_id
-                    UNION
-                    SELECT t.task_id, t.parent_task_id FROM collab.group_tasks t
-                    JOIN ancestors a ON t.task_id=a.parent_task_id WHERE t.group_id=:group_id
-                )
-                SELECT count(*) FROM collab.group_tasks t WHERE group_id=:group_id
-                  AND status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT')
-                  AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.task_id=t.task_id)
-            """), params).scalar_one()
-            if active >= limit:
-                raise RunConflictError(f"Group concurrency limit reached ({active}/{limit})")
-            row = conn.execute(text("""
-                INSERT INTO collab.group_tasks (
-                    task_id, tenant_id, group_id, trigger_message_id, initiator_principal_id,
-                    owner_agent_id, parent_task_id, status, round_count, delegation_depth,
-                    max_rounds, max_depth, run_id, managed_conversation_id, managed_branch_id,
-                    idempotency_key, payload, fencing_token, error_message
-                ) VALUES (
-                    :task_id, :tenant_id, :group_id, :trigger_message_id, :initiator_principal_id,
-                    :owner_agent_id, :parent_task_id, :status, :round_count, :delegation_depth,
-                    :max_rounds, :max_depth, :run_id, :managed_conversation_id, :managed_branch_id,
-                    :idempotency_key, CAST(:payload_json AS jsonb), :fencing_token, :error_message
-                ) RETURNING *
-            """), params).mappings().one()
-            return _to_task(row)
+            return self._reserve_coordinator(conn, ctx, task)
+
+    @staticmethod
+    def _eligible_coordinators(conn: Connection, task: GroupTaskRecord, candidates: list[str]) -> Sequence[Any]:
+        return conn.execute(text("""
+            SELECT a.agent_id, g.max_concurrency FROM collab.groups g
+            JOIN collab.group_members m ON m.group_id=g.group_id AND m.principal_id=:initiator_principal_id
+            JOIN collab.group_agents a ON a.group_id=g.group_id AND a.agent_id=ANY(:candidates) AND a.enabled
+            JOIN collab.message_meta mm ON mm.group_id=g.group_id AND mm.node_id=:trigger_message_id
+                AND mm.schema_version=1 AND mm.sender_kind='user' AND mm.sender_id=m.principal_id
+            JOIN conversation.message_nodes n ON n.node_id=mm.node_id AND n.branch_id=g.default_branch_id
+                AND n.conversation_id=g.conversation_id AND n.role='user'
+            WHERE g.group_id=:group_id AND NOT g.archived AND n.content=:prompt AND :turns<=g.max_collab_rounds
+                AND (g.project_id IS NULL OR EXISTS (
+                    SELECT 1 FROM identity.project_members pm WHERE pm.project_id=g.project_id
+                      AND pm.tenant_id=g.tenant_id AND pm.principal_id=m.principal_id))
+                AND mm.reply_to_node_id IS NOT DISTINCT FROM CAST(:quoted AS text)
+            FOR SHARE OF a
+        """), {**vars(task), "prompt": task.payload["prompt"], "quoted": task.payload["quoted_node_id"],
+               "candidates": candidates, "turns": len(task.payload["turn_agent_ids"])}).all()
+
+    def _handoff(self, conn: Connection, task: GroupTaskRecord) -> GroupTaskRecord:
+        """Transfer this turn's slot while the group lock and completed task row are both held."""
+        remaining = task.remaining_agents()
+        if not remaining:
+            return task
+        eligible = self._eligible_coordinators(conn, task, remaining)
+        successor = task.next_coordinator([a.agent_id for a in eligible])
+        if not successor:
+            return task
+        saved = insert_task(conn, {**vars(successor), "payload_json": json.dumps(successor.payload)})
+        return replace(task, queued_successor=saved)
+
+    def _reserve_coordinator(self, conn: Connection, ctx: TenantContext, task: GroupTaskRecord) -> GroupTaskRecord:
+        if (
+            not task.is_coordinator() or task.initiator_principal_id != ctx.principal_id
+            or task.tenant_id != ctx.tenant_id or task.status != "QUEUED" or task.run_id
+            or task.round_count != 1 or task.fencing_token != 1
+            or task.owner_agent_id != task.payload["turn_agent_ids"][0]
+            or task.idempotency_key != f"msg:{task.trigger_message_id}:ag:{task.owner_agent_id}"
+        ):
+            raise RunConflictError("Invalid coordinator task")
+        # Reads after the group lock see prior reservations, including other members' turns.
+        _lock_tasks(conn, ctx, task.group_id)
+        eligible = self._eligible_coordinators(conn, task, [task.owner_agent_id])
+        if not eligible:
+            raise RunConflictError("Group or coordinator request unavailable")
+        limit = eligible[0].max_concurrency
+        params = {**vars(task), "payload_json": json.dumps(task.payload)}
+        existing = conn.execute(text("""
+            SELECT * FROM collab.group_tasks
+            WHERE group_id=:group_id AND trigger_message_id=:trigger_message_id AND initiator_principal_id=:initiator_principal_id
+              AND payload->>'kind'='coordinator' AND parent_task_id IS NULL
+            ORDER BY created_at, task_id LIMIT 1
+        """), params).mappings().first()
+        if existing:
+            if existing["idempotency_key"] != task.idempotency_key:
+                raise RunConflictError("Message already has a coordinator")
+            return _to_task(existing)
+        active = self._occupied_slots(conn, task.group_id)
+        if active >= limit:
+            raise RunConflictError(f"Group concurrency limit reached ({active}/{limit})")
+        return insert_task(conn, params)
 
     def claim_queued_task(
         self, ctx: TenantContext, task_id: str, *, expected_fencing_token: int | None = None,
@@ -620,13 +679,18 @@ class PostgresGroupRepository(PostgresRepository):
                     SET status = 'RUNNING',
                         fencing_token = fencing_token + 1,
                         updated_at = NOW()
-                    WHERE task_id = :tid
-                      AND status = 'QUEUED'
+                    WHERE task_id = :tid AND initiator_principal_id=:pid
+                      AND status='QUEUED' AND payload->>'kind'='coordinator'
+                      AND parent_task_id IS NULL AND delegation_depth=0 AND run_id IS NULL
+                      AND EXISTS (SELECT 1 FROM collab.message_meta mm JOIN collab.group_members m
+                          ON m.group_id=mm.group_id AND m.principal_id=mm.sender_id
+                          WHERE mm.node_id=group_tasks.trigger_message_id AND mm.group_id=group_tasks.group_id
+                            AND mm.schema_version=1 AND mm.sender_kind='user' AND mm.sender_id=:pid)
                       AND (CAST(:ftok AS integer) IS NULL OR fencing_token = :ftok)
                     RETURNING *
                     """
                 ),
-                {"tid": task_id, "ftok": expected_fencing_token},
+                {"tid": task_id, "ftok": expected_fencing_token, "pid": ctx.principal_id},
             ).mappings().first()
             return _to_task(row) if row is not None else None
 
@@ -635,14 +699,18 @@ class PostgresGroupRepository(PostgresRepository):
             rows = conn.execute(
                 text(
                     """
-                    SELECT * FROM collab.group_tasks
-                    WHERE status = 'QUEUED'
-                      AND updated_at <= NOW() - make_interval(secs => :stale)
-                    ORDER BY updated_at ASC
-                    LIMIT 20
+                    WITH due AS (
+                        SELECT task_id FROM collab.group_tasks
+                        WHERE status='QUEUED' AND payload->>'kind'='coordinator' AND initiator_principal_id=:pid
+                          AND parent_task_id IS NULL AND delegation_depth=0 AND run_id IS NULL
+                          AND updated_at <= NOW() - make_interval(secs => :stale)
+                        ORDER BY updated_at, task_id LIMIT 20 FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE collab.group_tasks t SET updated_at=now()
+                    FROM due WHERE t.task_id=due.task_id RETURNING t.*
                     """
                 ),
-                {"stale": max(5, int(stale_after_seconds))},
+                {"stale": max(5, int(stale_after_seconds)), "pid": ctx.principal_id},
             ).mappings().all()
             return [_to_task(r) for r in rows]
 
@@ -653,7 +721,8 @@ class PostgresGroupRepository(PostgresRepository):
                 JOIN collab.groups g ON g.group_id=t.group_id AND NOT g.archived
                 JOIN collab.group_agents a ON a.agent_id=t.owner_agent_id AND a.group_id=t.group_id AND a.enabled
                 JOIN collab.group_members m ON m.group_id=t.group_id AND m.principal_id=:principal
-                WHERE t.task_id=:tid AND t.status IN ('QUEUED', 'RUNNING')
+                WHERE t.task_id=:tid AND t.status='RUNNING' AND t.initiator_principal_id=:principal
+                  AND t.payload->>'kind'='coordinator' AND t.parent_task_id IS NULL
             )
         """, principal=ctx.principal_id, tid=task_id))
 
@@ -690,23 +759,33 @@ class PostgresGroupRepository(PostgresRepository):
         if error_message is not None:
             sets.append("error_message = :err")
             params["err"] = error_message
-        where_clause = "WHERE task_id = :tkid"
+        params["pid"] = ctx.principal_id
+        where_clause = "WHERE task_id=:tkid AND initiator_principal_id=:pid AND payload->>'kind'='coordinator' AND parent_task_id IS NULL"
         if if_not_cancelled:
             where_clause += " AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
         with self._db.tenant_transaction(ctx) as conn:
+            if status == "COMPLETED":
+                group_id = conn.scalar(text("""
+                    SELECT group_id FROM collab.group_tasks WHERE task_id=:tkid AND initiator_principal_id=:pid
+                """), params)
+                if group_id:
+                    _lock_tasks(conn, ctx, group_id)
+                where_clause += " AND status='RUNNING'"
             row = conn.execute(
                 text(f"UPDATE collab.group_tasks SET {', '.join(sets)} {where_clause} RETURNING *"),
                 params,
             ).mappings().first()
             if row is None:
                 existing = conn.execute(
-                    text("SELECT * FROM collab.group_tasks WHERE task_id = :tkid"),
-                    {"tkid": task_id},
+                    text("SELECT * FROM collab.group_tasks WHERE task_id=:tkid AND initiator_principal_id=:pid "
+                         "AND payload->>'kind'='coordinator' AND parent_task_id IS NULL"),
+                    params,
                 ).mappings().first()
                 if existing is not None:
                     return _to_task(existing)
                 raise ResourceNotFoundError(f"Group task '{task_id}' not found")
-            return _to_task(row)
+            task = _to_task(row)
+            return self._handoff(conn, task) if status == "COMPLETED" else task
 
     def get_task(self, ctx: TenantContext, task_id: str) -> GroupTaskRecord | None:
         with self._db.tenant_transaction(ctx) as conn:
@@ -717,35 +796,28 @@ class PostgresGroupRepository(PostgresRepository):
             return _to_task(row) if row else None
 
     def reconcile_orphaned_tasks(self, ctx: TenantContext, *, stale_after_seconds: int = 900) -> int:
-        """Fail RUNNING group tasks whose linked runtime.runs already terminated or vanished past staleness threshold."""
-        with self._db.tenant_transaction(ctx) as conn:
-            res = conn.execute(
-                text(
-                    """
-                    UPDATE collab.group_tasks t
-                       SET status = 'FAILED',
-                           error_message = COALESCE(t.error_message, 'Worker interrupted before task completed'),
-                           updated_at = NOW()
-                     WHERE t.status = 'RUNNING'
-                       AND (
-                           (
-                               t.run_id IS NOT NULL
-                               AND EXISTS (
-                                   SELECT 1 FROM runtime.runs r
-                                   WHERE r.run_id = t.run_id
-                                     AND r.status IN ('FAILED', 'CANCELLED', 'CLEANUP_PENDING')
-                               )
-                           )
-                           OR (
-                               t.run_id IS NULL
-                               AND t.updated_at < NOW() - make_interval(secs => :secs)
-                           )
-                       )
-                    """
-                ),
-                {"secs": max(60, int(stale_after_seconds))},
+        """Close interrupted turns without invoking the model again. Recover committed assignments by receipt."""
+        return self._db.execute(ctx, """
+            WITH interrupted AS (
+                SELECT t.task_id, t.payload->>'report_pending'='true' AS accepted,
+                       r.status='CANCELLED' AS cancelled
+                FROM collab.group_tasks t
+                LEFT JOIN runtime.runs r ON r.run_id=t.run_id AND r.principal_id=t.initiator_principal_id
+                WHERE t.status='RUNNING' AND t.payload->>'kind'='coordinator'
+                  AND t.parent_task_id IS NULL AND t.initiator_principal_id=:pid
+                  AND (r.status IN ('FAILED','CANCELLED','CLEANUP_PENDING') OR
+                    ((r.run_id IS NULL OR r.completed_at IS NOT NULL)
+                     AND t.updated_at < now() - make_interval(secs => :secs)))
+                FOR UPDATE OF t SKIP LOCKED
             )
-            return int(res.rowcount or 0)
+            UPDATE collab.group_tasks t SET
+                status=CASE WHEN i.cancelled THEN 'CANCELLED' WHEN i.accepted THEN 'COMPLETED' ELSE 'FAILED' END,
+                payload=CASE WHEN i.accepted AND i.cancelled IS NOT TRUE
+                    THEN t.payload || jsonb_build_object('dispatch_pending', true) ELSE t.payload END,
+                error_message=CASE WHEN i.accepted OR i.cancelled THEN NULL ELSE '执行中断' END,
+                updated_at=now()
+            FROM interrupted i WHERE t.task_id=i.task_id
+        """, secs=max(60, int(stale_after_seconds)), pid=ctx.principal_id)
 
     def list_tasks(self, ctx: TenantContext, group_id: str, *, limit: int = 30) -> list[GroupTaskRecord]:
         items, _ = self.list_tasks_page(ctx, group_id, limit=limit, offset=0)
@@ -767,10 +839,11 @@ class PostgresGroupRepository(PostgresRepository):
                 conn.execute(
                     text(
                         "SELECT * FROM collab.group_tasks "
-                        "WHERE group_id = :gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "WHERE group_id = :gid AND (payload->>'kind'='coordinator' OR (payload->>'kind'='execution' AND initiator_principal_id=:pid)) "
+                        "AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
                         "ORDER BY updated_at DESC"
                     ),
-                    {"gid": group_id},
+                    {"pid": ctx.principal_id, "gid": group_id},
                 )
                 .mappings()
                 .all()
@@ -781,10 +854,11 @@ class PostgresGroupRepository(PostgresRepository):
                 conn.execute(
                     text(
                         "SELECT * FROM collab.group_tasks "
-                        "WHERE group_id = :gid AND status NOT IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
+                        "WHERE group_id = :gid AND (payload->>'kind'='coordinator' OR (payload->>'kind'='execution' AND initiator_principal_id=:pid)) "
+                        "AND status NOT IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT') "
                         "ORDER BY updated_at DESC, created_at DESC LIMIT :lim OFFSET :off"
                     ),
-                    {"gid": group_id, "lim": safe_limit + 1, "off": safe_offset},
+                    {"pid": ctx.principal_id, "gid": group_id, "lim": safe_limit + 1, "off": safe_offset},
                 )
                 .mappings()
                 .all()
@@ -793,52 +867,121 @@ class PostgresGroupRepository(PostgresRepository):
         tasks = [_to_task(r) for r in active_rows] + [_to_task(r) for r in history_rows[:safe_limit]]
         return tasks, has_more
 
+    @staticmethod
+    def _occupied_slots(conn: Connection, group_id: str) -> int:
+        # Recovery retains the slot until acknowledgement only if another turn follows.
+        return conn.execute(text("""
+            SELECT count(*) FROM collab.group_tasks
+            WHERE group_id=:gid AND payload->>'kind'='coordinator' AND parent_task_id IS NULL
+              AND (status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                   OR (status='COMPLETED' AND payload->>'dispatch_pending'='true'
+                       AND payload->'turn_agent_ids'->> -1 <> owner_agent_id))
+        """), {"gid": group_id}).scalar_one()
+
     def count_active_tasks(self, ctx: TenantContext, group_id: str) -> int:
         with self._db.tenant_transaction(ctx) as conn:
-            val = conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM collab.group_tasks WHERE group_id = :gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')"
-                ),
-                {"gid": group_id},
-            ).scalar_one()
-            return int(val or 0)
+            return self._occupied_slots(conn, group_id)
 
     def cancel_active_tasks(self, ctx: TenantContext, group_id: str) -> list[GroupTaskRecord]:
         with self._db.tenant_transaction(ctx) as conn:
             _lock_tasks(conn, ctx, group_id)
             rows = conn.execute(text("""
-                WITH stopped AS (
-                    UPDATE collab.group_tasks SET status='CANCELLED', updated_at=NOW()
-                    WHERE group_id=:gid AND status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
+                WITH active_plans AS (
+                    SELECT parent_task_id FROM collab.group_tasks
+                    WHERE group_id=:gid AND initiator_principal_id=:pid
+                      AND payload->>'kind'='execution' AND status IN ('QUEUED','RUNNING')
+                ), stopped AS (
+                    UPDATE collab.group_tasks
+                    SET status=CASE WHEN status IN ('COMPLETED','FAILED') THEN status ELSE 'CANCELLED' END,
+                        payload=(payload - 'dispatch_pending') || jsonb_build_object('cancel_requested', true),
+                        updated_at=NOW()
+                    WHERE group_id=:gid AND initiator_principal_id=:pid
+                      AND ((payload->>'kind'='coordinator' AND parent_task_id IS NULL
+                             AND (status IN ('QUEUED','RUNNING','WAITING_APPROVAL','WAITING_INPUT')
+                                  OR payload->>'dispatch_pending'='true'
+                                  OR (task_id IN (SELECT parent_task_id FROM active_plans)
+                                      AND payload->>'cancel_requested' IS DISTINCT FROM 'true')))
+                        OR (payload->>'kind'='execution' AND status='QUEUED' AND run_id IS NULL))
                     RETURNING *
+                ), cancelled_sessions AS (
+                    UPDATE conversation.conversations c SET session_status='cancelled', updated_at=now()
+                    FROM stopped s WHERE s.payload->>'kind'='execution' AND c.conversation_id=s.managed_conversation_id
+                      AND c.owner_principal_id=:pid AND c.manager_group_id=:gid
+                      AND c.execution_policy->>'task_id'=s.task_id AND c.control_owner='agent'
+                      AND c.control_version=CAST(s.payload->>'control_version' AS integer)
                 ), cancelled_runs AS (
                     UPDATE runtime.runs r SET status='CANCELLED', completed_at=NOW(), updated_at=NOW(), pending_interaction=NULL
                     FROM stopped s JOIN collab.groups g ON g.group_id=s.group_id
                     WHERE r.run_id=s.run_id AND r.conversation_id=g.conversation_id AND r.completed_at IS NULL
-                      AND r.status IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT')
+                      AND r.principal_id=:pid AND s.payload->>'kind'='coordinator'
                 )
-                SELECT * FROM stopped ORDER BY created_at DESC
-            """), {"gid": group_id}).mappings().all()
+                SELECT * FROM stopped
+                UNION ALL
+                SELECT t.* FROM collab.group_tasks t JOIN runtime.runs r ON r.run_id=t.run_id
+                  AND r.principal_id=:pid AND r.conversation_id=t.managed_conversation_id
+                  AND r.branch_id=t.managed_branch_id
+                WHERE t.group_id=:gid AND t.initiator_principal_id=:pid AND t.payload->>'kind'='execution'
+                  AND t.status='RUNNING'
+                ORDER BY created_at DESC
+            """), {"gid": group_id, "pid": ctx.principal_id}).mappings().all()
         return [_to_task(row) for row in rows]
 
     def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int) -> list[MessageNode]:
         return branch_messages(self._db, ctx, branch_id, limit)
 
+    def get_user_post(
+        self, ctx: TenantContext, group_id: str, node_id: str,
+    ) -> tuple[MessageNode, GroupMessageMeta, GroupTaskRecord | None] | None:
+        params = {"gid": group_id, "nid": node_id, "pid": ctx.principal_id}
+        with self._db.tenant_transaction(ctx) as conn:
+            row = conn.execute(text("""
+                SELECT n.*, mm.group_id, mm.sender_kind, mm.sender_id, mm.sender_name, mm.sender_avatar,
+                    mm.reply_to_node_id, mm.mentions, mm.proactive, mm.schema_version
+                FROM collab.message_meta mm JOIN conversation.message_nodes n ON n.node_id=mm.node_id
+                JOIN collab.groups g ON g.group_id=mm.group_id AND g.default_branch_id=n.branch_id
+                    AND g.conversation_id=n.conversation_id AND NOT g.archived
+                JOIN collab.group_members m ON m.group_id=g.group_id AND m.principal_id=:pid
+                WHERE mm.node_id=:nid AND mm.group_id=:gid AND mm.sender_kind='user'
+                  AND mm.sender_id=:pid AND mm.schema_version=1 AND n.role='user'
+            """), params).mappings().first()
+            if not row:
+                return None
+            root = conn.execute(text("""
+                SELECT * FROM collab.group_tasks WHERE trigger_message_id=:nid AND group_id=:gid
+                  AND payload->>'kind'='coordinator' AND parent_task_id IS NULL AND initiator_principal_id=:pid
+                ORDER BY created_at, task_id LIMIT 1
+            """), params).mappings().first()
+            return message_from_row(row), _to_meta(row), _to_task(root) if root else None
+
     def append_message(
         self, ctx: TenantContext, node: MessageNode, meta: GroupMessageMeta, *, task_id: str | None = None,
+        queued_task: GroupTaskRecord | None = None,
     ) -> tuple[MessageNode | None, GroupTaskRecord | None]:
         with self._db.tenant_transaction(ctx) as conn:
             branch = lock_branch(conn, node.branch_id)
             if branch["archived"] or branch["conversation_id"] != node.conversation_id:
                 raise RunConflictError("Group branch unavailable")
+            if meta.sender_kind == "user":
+                if meta.sender_id != ctx.principal_id or node.role != "user":
+                    raise RunConflictError("Invalid message sender")
+                if conn.scalar(text("SELECT 1 FROM collab.message_meta WHERE node_id=:nid"), {"nid": node.node_id}):
+                    return None, None
             if meta.reply_to_node_id is not None:
                 _require_message(conn, meta.group_id, meta.reply_to_node_id)
             task = None
             if task_id:
-                params = {"tid": task_id, "gid": meta.group_id, "rid": node.run_id}
+                if meta.sender_kind != "agent" or node.role != "assistant":
+                    raise RunConflictError("Invalid coordinator reply")
+                _lock_tasks(conn, ctx, meta.group_id)
+                params = {"tid": task_id, "gid": meta.group_id, "rid": node.run_id,
+                          "pid": ctx.principal_id, "agent": meta.sender_id, "source": meta.reply_to_node_id}
                 row = conn.execute(text("""
-                    UPDATE collab.group_tasks SET status='COMPLETED', run_id=:rid, updated_at=NOW()
-                    WHERE task_id=:tid AND group_id=:gid AND status='RUNNING' RETURNING *
+                    UPDATE collab.group_tasks SET status='COMPLETED', run_id=:rid, updated_at=NOW(),
+                        payload=payload-'dispatch_pending'
+                    WHERE task_id=:tid AND group_id=:gid AND initiator_principal_id=:pid AND owner_agent_id=:agent
+                      AND payload->>'kind'='coordinator' AND parent_task_id IS NULL AND trigger_message_id=:source
+                      AND (status='RUNNING' OR (status='COMPLETED' AND payload->>'dispatch_pending'='true'))
+                    RETURNING *
                 """), params).mappings().first()
                 if row is None:
                     current = conn.execute(text("""
@@ -847,17 +990,38 @@ class PostgresGroupRepository(PostgresRepository):
                     if current is None:
                         raise ResourceNotFoundError("Group task unavailable")
                     return None, _to_task(current)
-                task = _to_task(row)
+                task = self._handoff(conn, _to_task(row))
+            if meta.report_for:
+                # The delivery receipt and the message commit together. A failed insert keeps the root pending.
+                consumed = conn.scalar(text("""
+                    UPDATE collab.group_tasks p SET payload=payload-'report_pending', updated_at=now()
+                    WHERE p.task_id=:root AND p.group_id=:gid AND p.owner_agent_id=:bot
+                      AND p.initiator_principal_id=:pid AND p.payload->>'report_pending'='true'
+                      AND p.payload->>'kind'='coordinator' AND NOT (p.payload ? 'dispatch_pending')
+                      AND p.status IN ('COMPLETED','FAILED','CANCELLED')
+                      AND NOT EXISTS (SELECT 1 FROM collab.group_tasks t WHERE t.parent_task_id=p.task_id
+                        AND t.payload->>'kind'='execution' AND t.status NOT IN ('COMPLETED','FAILED','CANCELLED'))
+                    RETURNING p.task_id
+                """), {"root": meta.report_for, "gid": meta.group_id, "bot": meta.sender_id, "pid": ctx.principal_id})
+                if not consumed:
+                    return None, None
             saved = insert_message(conn, replace(node, tenant_id=ctx.tenant_id, parent_node_id=branch["head_node_id"]))
             conn.execute(text("""
                 INSERT INTO collab.message_meta (
                     node_id, tenant_id, group_id, sender_kind, sender_id,
-                    sender_name, sender_avatar, reply_to_node_id, mentions, proactive
+                    sender_name, sender_avatar, reply_to_node_id, mentions, proactive, schema_version, blocks, report_for
                 ) VALUES (
                     :node_id, :tenant_id, :group_id, :sender_kind, :sender_id,
-                    :sender_name, :sender_avatar, :reply_to_node_id, CAST(:mentions AS jsonb), :proactive
+                    :sender_name, :sender_avatar, :reply_to_node_id, CAST(:mentions AS jsonb), :proactive,
+                    :schema_version, CAST(:blocks AS jsonb), :report_for
                 )
-            """), {**vars(meta), "tenant_id": ctx.tenant_id, "node_id": saved.node_id, "mentions": json.dumps(meta.mentions)})
+            """), {**vars(meta), "tenant_id": ctx.tenant_id, "node_id": saved.node_id,
+                   "mentions": json.dumps(meta.mentions), "blocks": json.dumps(meta.blocks)})
+            if queued_task:
+                if (meta.sender_kind != "user" or queued_task.group_id != meta.group_id
+                        or queued_task.trigger_message_id != saved.node_id):
+                    raise RunConflictError("Invalid coordinator origin")
+                task = self._reserve_coordinator(conn, ctx, queued_task)
             return saved, task
 
     def list_message_meta(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, GroupMessageMeta]:

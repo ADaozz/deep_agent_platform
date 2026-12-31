@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.groups import revoke_group_tasks
 from packages.platform_core.adapters.postgres.records import record
-from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.rbac import AuthorizationResolver
 from packages.platform_core.domain.scope import OrgPermission, ProjectPermission
 from packages.platform_core.domain.tenancy import (
@@ -104,14 +106,51 @@ def _pause_schedules(conn: Connection, member: ProjectMember, reason: str) -> No
 
 
 class PostgresProjectRepository(PostgresRepository):
+    @staticmethod
+    def _insert_project(conn: Connection, project: Project, creator_member: ProjectMember) -> Project:
+        row = conn.execute(text("""
+            INSERT INTO identity.projects (project_id, tenant_id, workspace_id, name, description)
+            VALUES (:project_id, :tenant_id, :workspace_id, :name, :description) RETURNING *
+        """), vars(project)).mappings().one()
+        _write_member(conn, creator_member)
+        return record(Project, row)
+
     def create_project(self, ctx: TenantContext, project: Project, creator_member: ProjectMember) -> Project:
         with self._db.tenant_transaction(ctx) as conn:
+            return self._insert_project(conn, project, creator_member)
+
+    def create_project_once(
+        self, ctx: TenantContext, project: Project, creator_member: ProjectMember, *,
+        group_id: str, key_digest: str, creation_fingerprint: str,
+    ) -> tuple[Project, bool]:
+        params = {"tid": ctx.tenant_id, "uid": ctx.principal_id, "wid": project.workspace_id, "gid": group_id,
+                  "key": key_digest, "fingerprint": creation_fingerprint, "pid": project.project_id}
+        with self._db.tenant_transaction(ctx) as conn:
+            if not conn.scalar(text("""
+                SELECT 1 FROM collab.groups g JOIN collab.group_members m USING (tenant_id, group_id)
+                WHERE g.tenant_id = :tid AND g.group_id = :gid AND g.workspace_id = :wid
+                  AND g.scope = 'organization' AND g.project_id IS NULL AND NOT g.archived
+                  AND m.principal_id = :uid FOR SHARE OF g, m
+            """), params):
+                raise AuthorizationError("Group unavailable")
+            inserted = conn.scalar(text("""
+                INSERT INTO identity.project_creation_requests
+                    (tenant_id, principal_id, workspace_id, group_id, key_digest, request_fingerprint, project_id)
+                VALUES (:tid, :uid, :wid, :gid, :key, :fingerprint, :pid)
+                ON CONFLICT DO NOTHING RETURNING project_id
+            """), params)
+            if inserted:
+                return self._insert_project(conn, project, creator_member), True
             row = conn.execute(text("""
-                INSERT INTO identity.projects (project_id, tenant_id, workspace_id, name, description)
-                VALUES (:project_id, :tenant_id, :workspace_id, :name, :description) RETURNING *
-            """), vars(project)).mappings().one()
-            _write_member(conn, creator_member)
-        return record(Project, row)
+                SELECT p.*, r.request_fingerprint FROM identity.project_creation_requests r
+                JOIN identity.projects p USING (tenant_id, workspace_id, project_id)
+                JOIN identity.project_members m USING (tenant_id, project_id, principal_id)
+                WHERE r.tenant_id = :tid AND r.principal_id = :uid AND r.workspace_id = :wid
+                  AND r.group_id = :gid AND r.key_digest = :key AND NOT p.archived
+            """), params).mappings().first()
+            if not row or row["request_fingerprint"] != creation_fingerprint:
+                raise ResourceConflictError("Project creation request changed or no longer available")
+            return record(Project, row), False
 
     def get_project(self, ctx: TenantContext, project_id: str) -> Project | None:
         row = self._db.row(
@@ -163,6 +202,7 @@ class PostgresProjectRepository(PostgresRepository):
         name: str | None = None,
         description: str | None = None,
         archived: bool | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> Project | None:
         sets = ["updated_at = NOW()"]
         params: dict[str, Any] = {"pid": project_id}
@@ -176,9 +216,20 @@ class PostgresProjectRepository(PostgresRepository):
             sets.append("archived = :archived")
             sets.append("archived_at = CASE WHEN :archived THEN NOW() ELSE NULL END")
             params["archived"] = archived
-        row = self._db.row(ctx, f"""
-            UPDATE identity.projects SET {', '.join(sets)} WHERE project_id = :pid RETURNING *
-        """, **params)
+        where = "project_id = :pid"
+        if expected_updated_at is not None:
+            where += " AND updated_at = :expected AND NOT archived"
+            params["expected"] = expected_updated_at
+        with self._db.tenant_transaction(ctx) as conn:
+            if expected_updated_at is not None:
+                members, _ = _locked_members(conn, ctx, project_id, ctx.principal_id)
+                AuthorizationResolver.require_project_permission(
+                    ctx, project_tenant_id=ctx.tenant_id, membership=members.get(ctx.principal_id),
+                    permission=ProjectPermission.MANAGE_RESOURCES,
+                )
+            row = conn.execute(text(f"""
+                UPDATE identity.projects SET {', '.join(sets)} WHERE {where} RETURNING *
+            """), params).mappings().first()
         return record(Project, row) if row else None
 
     def delete_project(self, ctx: TenantContext, project_id: str) -> bool:
@@ -225,6 +276,11 @@ class PostgresProjectRepository(PostgresRepository):
             conn.execute(text("""
                 DELETE FROM identity.project_members WHERE project_id = :pid AND principal_id = :uid
             """), {"pid": project_id, "uid": principal_id})
+            group_ids = conn.scalars(text("""
+                SELECT g.group_id FROM collab.groups g JOIN collab.group_members m USING (tenant_id, group_id)
+                WHERE g.project_id=:pid AND m.principal_id=:uid
+            """), {"pid": project_id, "uid": principal_id}).all()
+            revoke_group_tasks(conn, ctx, principal_id, group_ids)
             _pause_schedules(conn, members[principal_id], "project_member_removed")
             return True
 

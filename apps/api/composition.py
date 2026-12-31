@@ -32,6 +32,7 @@ from packages.platform_core.adapters.postgres.conversations import PostgresConve
 from packages.platform_core.adapters.postgres.credentials import PostgresCredentialRepository
 from packages.platform_core.adapters.postgres.db import PostgresDatabase
 from packages.platform_core.adapters.postgres.files import PostgresFileRepository
+from packages.platform_core.adapters.postgres.group_execution import PostgresExecutionRepository
 from packages.platform_core.adapters.postgres.groups import PostgresGroupRepository
 from packages.platform_core.adapters.postgres.identity import PostgresPrincipalRepository
 from packages.platform_core.adapters.postgres.knowledge import KnowledgeIndex
@@ -85,7 +86,7 @@ from packages.platform_core.application.workflow_resource_lease import ResourceL
 from packages.platform_core.application.workflow_service import WorkflowService
 from packages.platform_core.application.workflow_webhook_outbox import WebhookOutboxService
 from packages.platform_core.domain.attention import AttentionInbox
-from packages.platform_core.domain.ports import ArtifactPreviewPort, ModelFactoryPort, RunRepository
+from packages.platform_core.domain.ports import ArtifactPreviewPort, AuditRepository, ModelFactoryPort, RunRepository
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.runtime_adapter.agent_runtime import CoreRuntime
 from packages.runtime_adapter.skill_packages import SkillPackages
@@ -107,6 +108,7 @@ class PlatformContainer:
     settings: PlatformSettings
     db: PostgresDatabase
     runs: RunRepository
+    audits: AuditRepository
     attention: AttentionInbox
     attention_service: AttentionService
     runtime: CoreRuntime
@@ -259,6 +261,7 @@ def build_container(
     )
     previewer = LibreOfficePreviewAdapter()
     file_service = LibraryFileService(
+        require_conversation=lambda ctx, cid: agent_run_service._require_conversation(ctx, cid),
         files=files, storage=s3_adapter, tenancy=tenancy, workspace=WorkspaceFiles(), audits=audits,
         upload_limit_mib=cfg.upload_limit_mib,
         quota_check=quota_service.enforce,
@@ -267,7 +270,6 @@ def build_container(
         artifacts=artifacts,
         file_service=file_service,
         storage=s3_adapter,
-        workspaces=workspaces,
         previewer=previewer,
     )
 
@@ -375,6 +377,7 @@ def build_container(
     )
     workflow_wake_bus = WorkflowRunWakeBus(redis_adapter)
     workflow_service = WorkflowService(
+        authorize_group_workflow=lambda ctx, run, auth: group_service.authority.workflow(ctx, run, auth),
         workflow_model=WorkflowModel(factory, complete),
         repo=PostgresWorkflowRepository(db),
         tenancy=tenancy,
@@ -408,6 +411,7 @@ def build_container(
     group_dispatch = TemporalGroupDispatch(cfg.temporal_target, cfg.agent_queue)
     group_service = GroupService(
         repo=groups_repo,
+        execution_store=PostgresExecutionRepository(db),
         tenancy=tenancy,
         agent_runs=agent_run_service,
         turn=GroupTurnExecutor(
@@ -449,6 +453,7 @@ def build_container(
         attention_service=attention_service,
         runtime=runtime,
         runs=runs,
+        audits=audits,
         settings=cfg,
         db=db,
         checkpoint_pool=checkpoint_pool,

@@ -190,7 +190,9 @@ class TemporalDispatch:
             client = await _CLIENTS.get_client(self.target)
             await client.start_workflow(
                 AgentTurn.run, ref, id=f"agent-{digest}", task_queue=self.queue,
-                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                # A failed activity can precede the DB claim. execute_turn still requires
+                # the original pending revision and atomically claims it before any work.
+                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
             )
         except Exception as exc:
             if type(exc).__name__ != "WorkflowAlreadyStartedError":

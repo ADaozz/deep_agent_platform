@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 from packages.platform_core.application.audit import audit
 from packages.platform_core.domain.audit import AuditEvent
-from packages.platform_core.domain.identity import AuthorizationError, Principal, ResourceNotFoundError
+from packages.platform_core.domain.identity import (
+    AuthorizationError,
+    Principal,
+    ResourceConflictError,
+    ResourceNotFoundError,
+)
 from packages.platform_core.domain.ports import (
     AuditRepository,
     ProjectRepository,
@@ -100,7 +108,11 @@ class TenancyService:
             role=TenantRole.ORG_OWNER,
         )
         personal_ws = _personal_workspace(tenant.tenant_id, creator.principal_id)
-        created = self._tenants.create_tenant_with_admin(tenant, membership, personal_ws)
+        team_ws = None if inferred_personal else Workspace(
+            workspace_id=f"ws_{uuid.uuid4().hex[:20]}", tenant_id=tenant.tenant_id,
+            name=tenant.name, kind=WorkspaceKind.TEAM, owner_principal_id=creator.principal_id,
+        )
+        created = self._tenants.create_tenant_with_admin(tenant, membership, personal_ws, team_ws)
         ctx = TenantContext(
             tenant_id=created.tenant_id,
             principal_id=creator.principal_id,
@@ -238,6 +250,11 @@ class TenancyService:
     # Projects & Project RBAC (Independent of Org Rank)
     # ------------------------------------------------------------------
 
+    def can_create_project(self, ctx: TenantContext) -> bool:
+        return AuthorizationResolver.has_org_permission(
+            ctx, OrgPermission.CREATE_PROJECT, org_policy=self._get_org_policy(ctx),
+        )
+
     def create_project(
         self,
         ctx: TenantContext,
@@ -245,6 +262,8 @@ class TenancyService:
         workspace_id: str,
         name: str,
         description: str = "",
+        group_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> Project:
         ws = self.get_workspace(ctx, workspace_id)
         # Ordinary org members CAN create projects if organization policy allows it;
@@ -270,7 +289,19 @@ class TenancyService:
             principal_id=ctx.principal_id,
             role=ProjectRole.PROJECT_OWNER,
         )
-        created = self._projects.create_project(ctx, project, creator_member)
+        if group_id is not None or idempotency_key is not None:
+            key = (idempotency_key or "").strip()
+            if not group_id or not key:
+                raise ValueError("Group project creation requires a group and idempotency key")
+            payload = json.dumps([project.name, project.description]).encode()
+            created, inserted = self._projects.create_project_once(
+                ctx, project, creator_member, group_id=group_id, key_digest=hashlib.sha256(key.encode()).hexdigest(),
+                creation_fingerprint=hashlib.sha256(payload).hexdigest(),
+            )
+            if not inserted:
+                return created
+        else:
+            created = self._projects.create_project(ctx, project, creator_member)
         audit(self._audits, ctx, "project.create", "project", created.project_id)
         return created
 
@@ -299,8 +330,14 @@ class TenancyService:
         name: str | None = None,
         description: str | None = None,
         archived: bool | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> Project:
-        self.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        project = self.require_project_access(ctx, project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
+        if expected_updated_at is not None:
+            if archived is not None or (name is None and description is None) or expected_updated_at.tzinfo is None:
+                raise ValueError("A versioned update requires project metadata and an aware timestamp")
+            if project.archived or project.updated_at != expected_updated_at:
+                raise ResourceConflictError("Project changed")
         clean_name = name.strip() if name is not None else None
         if clean_name is not None and not clean_name:
             raise ValueError("Project name cannot be empty")
@@ -310,7 +347,10 @@ class TenancyService:
             name=clean_name,
             description=description.strip() if description is not None else None,
             archived=archived,
+            expected_updated_at=expected_updated_at,
         )
+        if updated is None and expected_updated_at is not None:
+            raise ResourceConflictError("Project changed")
         if updated is None:
             raise ResourceNotFoundError(f"Project '{project_id}' not found")
         audit(

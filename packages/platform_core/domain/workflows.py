@@ -19,6 +19,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from packages.platform_core.domain.identity import AuthorizationError
 from packages.platform_core.domain.tenancy import TenantContext
 from packages.platform_core.domain.workflow_masking import validate_custom_regex
 from packages.platform_core.domain.workflow_wire import validate_xml_tag
@@ -57,6 +58,10 @@ WorkflowFileTransferMode = Literal["multipart", "base64", "file_id", "download_u
 MaskingScope = Literal["input_to_llm", "node_output", "logs_and_trace", "api_response"]
 MaskingStrategy = Literal["mask_partial", "redact", "placeholder_token"]
 MaskingPreset = Literal["phone_cn", "id_card_cn", "bank_card", "email", "ipv4", "secret_key"]
+
+
+class WorkflowConfirmationRequired(AuthorizationError):
+    """The user must confirm an operation in the workflow UI."""
 
 
 class WorkflowRunStatus(StrEnum):
@@ -774,6 +779,13 @@ class WorkflowGraph:
             if edge.source == edge.target:
                 issues.append(WorkflowValidationIssue("self_loop", "error", f"Self-loop on node '{edge.source}'", edge.source))
                 continue
+            source = node_by_id[edge.source]
+            if source.type == "condition" and source.cases and edge.condition_label is not None:
+                label = edge.condition_label.strip().lower()
+                if label != "else" and all(case.id.lower() != label for case in source.cases):
+                    issues.append(WorkflowValidationIssue(
+                        "unknown_condition_branch", "error", f"Unknown condition branch '{label}'", source.id,
+                    ))
             key = (edge.source, edge.target, edge.condition_label, edge.edge_kind)
             if key in edge_pairs:
                 issues.append(WorkflowValidationIssue("duplicate_edge", "warning", f"Duplicate edge {edge.source}->{edge.target}"))
@@ -1055,9 +1067,9 @@ def validate_workflow_dsl(
             if node.cases:
                 seen_case_ids: set[str] = set()
                 for case in node.cases:
-                    if case.id in seen_case_ids:
+                    if case.id.lower() in seen_case_ids:
                         issues.append(WorkflowValidationIssue("duplicate_condition_case", "error", f"Duplicate condition case '{case.id}'", node.id))
-                    seen_case_ids.add(case.id)
+                    seen_case_ids.add(case.id.lower())
                     try:
                         validate_safe_condition(case.expression)
                     except UnsafeExpressionError as exc:
@@ -1516,6 +1528,23 @@ class StaleScheduleError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class WorkflowExternalUsage:
+    application_id: str | None
+    application_name: str | None
+    environment: WorkflowEnvironment
+    version_id: str | None
+    version_num: int | None
+    dsl_hash: str | None
+    run_count: int
+    active_count: int
+    waiting_count: int
+    latest_run_id: str
+    latest_status: WorkflowRunStatus
+    latest_at: datetime
+    active_run_id: str | None
+
+
+@dataclass(frozen=True)
 class WorkflowActivity:
     workflow_id: str
     active_run_count: int
@@ -1530,6 +1559,9 @@ class WorkflowActivity:
     schedule_id: str | None = None
     schedule_timezone: str | None = None
     schedule_last_run_at: datetime | None = None
+    published_version_num: int | None = None
+    publication_state: Literal["draft", "published", "changed"] = "draft"
+    external_usage: list[WorkflowExternalUsage] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1664,7 +1696,10 @@ class WorkflowRepositoryPort(Protocol):
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord: ...
     def get_workflow(self, ctx: TenantContext, workflow_id: str) -> WorkflowRecord | None: ...
     def list_workflows(self, ctx: TenantContext, *, workspace_id: str | None = None, include_archived: bool = False) -> list[WorkflowRecord]: ...
-    def update_workflow_draft(self, ctx: TenantContext, workflow_id: str, *, name: str, description: str, draft_dsl: dict[str, Any]) -> WorkflowRecord: ...
+    def set_source_conversation(
+        self, ctx: TenantContext, workflow_id: str, *, conversation_id: str, branch_id: str,
+    ) -> WorkflowRecord: ...
+    def update_workflow_draft(self, ctx: TenantContext, workflow_id: str, *, name: str, description: str, draft_dsl: dict[str, Any], expected_updated_at: datetime | None = None) -> WorkflowRecord: ...
     def set_workflow_archived(self, ctx: TenantContext, workflow_id: str, *, archived: bool) -> WorkflowRecord: ...
     def publish_version(self, ctx: TenantContext, workflow_id: str, version: WorkflowVersionRecord) -> WorkflowVersionRecord: ...
     def update_version_name(self, ctx: TenantContext, version_id: str, *, name: str) -> WorkflowVersionRecord: ...

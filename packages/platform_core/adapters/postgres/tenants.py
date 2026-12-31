@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.groups import revoke_group_tasks
 from packages.platform_core.adapters.postgres.records import record
 from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.rbac import AuthorizationResolver
@@ -63,7 +64,9 @@ def _scope_member(conn: Connection, principal_id: str) -> None:
 
 
 class PostgresTenantRepository(PostgresRepository):
-    def create_tenant_with_admin(self, tenant: Tenant, admin_membership: Membership, personal_workspace: Workspace) -> Tenant:
+    def create_tenant_with_admin(
+        self, tenant: Tenant, admin_membership: Membership, personal_workspace: Workspace, team_workspace: Workspace | None,
+    ) -> Tenant:
         with self._db.raw_scoped_transaction(
             tenant_id=tenant.tenant_id, principal_id=admin_membership.principal_id,
         ) as conn:
@@ -73,6 +76,11 @@ class PostgresTenantRepository(PostgresRepository):
             """), vars(tenant)).mappings().one()
             _write_member(conn, admin_membership)
             _personal_workspace(conn, personal_workspace)
+            if team_workspace:
+                conn.execute(text("""
+                    INSERT INTO identity.workspaces (workspace_id, tenant_id, name, kind, owner_principal_id)
+                    VALUES (:workspace_id, :tenant_id, :name, :kind, :owner_principal_id)
+                """), vars(team_workspace))
         return record(Tenant, row)
 
     def get_tenant(self, ctx: TenantContext) -> Tenant | None:
@@ -231,10 +239,11 @@ class PostgresTenantRepository(PostgresRepository):
                 text("DELETE FROM identity.project_members WHERE principal_id = :pid"),
                 {"pid": target_principal_id},
             )
-            conn.execute(
-                text("DELETE FROM collab.group_members WHERE principal_id = :pid"),
+            group_ids = conn.scalars(
+                text("DELETE FROM collab.group_members WHERE principal_id = :pid RETURNING group_id"),
                 {"pid": target_principal_id},
-            )
+            ).all()
+            revoke_group_tasks(conn, ctx, target_principal_id, group_ids)
             conn.execute(
                 text(
                     "UPDATE capability.connector_grants "

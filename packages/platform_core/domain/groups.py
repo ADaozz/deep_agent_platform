@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 from packages.contracts.runtime import MemoryPolicy
-from packages.platform_core.domain.conversations import MessageNode
-from packages.platform_core.domain.tenancy import TenantContext
+from packages.platform_core.domain.conversations import Branch, Conversation, MessageNode
+from packages.platform_core.domain.tenancy import ProjectMember, ProjectRole, TenantContext
 
 GroupMemberRole = Literal["owner", "member"]
 GroupSenderKind = Literal["user", "agent", "system"]
@@ -20,12 +21,12 @@ GroupTaskStatus = Literal["QUEUED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPU
 
 COMMON_GROUP_COLLAB_PRINCIPLE = (
     "# 群聊交互协议\n\n"
-    "你是群组中的常驻协作成员，而不是客服机器人。像正常团队成员一样参与交流。\n\n"
+    "你在群里负责协调任务，像团队成员一样参与交流。\n\n"
     "## 发言原则\n\n"
     "- 仅在被询问、被分配任务、需要提供有效信息或有必要推进协作时发言。\n"
     "- 不强制参与每一轮对话。没有新增价值时保持沉默。\n"
     "- 不重复其他成员已经表达的观点，不进行无意义的相互确认。\n"
-    "- 简单确认、感谢和赞同优先使用表情回应，若不具备该能力，可以简短回复或保持沉默。\n\n"
+    "- 简单确认、感谢和赞同可以简短回复或保持沉默。\n\n"
     "## 表达原则\n\n"
     "- 直接回应当前消息，回复长度与实际信息需求匹配。\n"
     "- 寒暄、问候、确认等简单消息通常只需几个字或一句话。\n"
@@ -34,10 +35,10 @@ COMMON_GROUP_COLLAB_PRINCIPLE = (
     "- 不使用客服式套话、模板化开场白及结束语。\n"
     "- 不为简单回复使用标题、列表、总结等结构化排版。\n"
     "- 不重复提及已通过回复关系明确的接收者。\n"
-    "- 复杂问题、专业分析及正式交付物应充分展开，不因追求简短而损失必要信息。\n\n"
+    "- 复杂分析和正式交付物由独立执行会话完成。\n\n"
     "## 协作原则\n\n"
-    "- 收到明确的执行指令后直接行动，避免仅口头承诺。\n"
-    "- 汇报任务时优先提供结果、新增进展、阻塞和需要决策的事项。\n"
+    "- 明确的执行任务应派发给独立执行会话，群里只做查询和协调。\n"
+    "- 受理和结果由平台自动汇报，避免复述私有会话内容。\n"
     "- 不重复汇报未发生变化的信息。\n"
     "- 仅在缺少必要信息且无法合理推进时提出问题。\n"
     "- 保持独立判断，避免迎合、过度赞美和无意义附和。\n\n"
@@ -269,6 +270,53 @@ class GroupTaskRecord:
     idempotency_key: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     fencing_token: int = 1
+    # Completion receipt for immediate delivery. The successor itself is a durable queue row.
+    queued_successor: GroupTaskRecord | None = field(default=None, compare=False, repr=False)
+
+    @classmethod
+    def coordinator(
+        cls, *, tenant_id: str, group_id: str, principal_id: str, source: str, agent_id: str,
+        prompt: str, quoted_node_id: str | None, order: Sequence[str], max_rounds: int, max_depth: int,
+    ) -> GroupTaskRecord:
+        now = datetime.now(UTC)
+        return cls(
+            task_id=f"gtk_{uuid4().hex[:20]}", tenant_id=tenant_id, group_id=group_id,
+            trigger_message_id=source, initiator_principal_id=principal_id, owner_agent_id=agent_id,
+            parent_task_id=None, status="QUEUED", round_count=1, delegation_depth=0,
+            max_rounds=max_rounds, max_depth=max_depth, run_id=None, error_message=None,
+            created_at=now, updated_at=now, idempotency_key=f"msg:{source}:ag:{agent_id}",
+            payload={"kind": "coordinator", "prompt": prompt, "quoted_node_id": quoted_node_id,
+                     "turn_agent_ids": list(order)},
+        )
+
+    def remaining_agents(self) -> list[str]:
+        if self.status != "COMPLETED" or self.payload.get("cancel_requested") or not self.is_coordinator():
+            return []
+        order = self.payload["turn_agent_ids"]
+        return order[order.index(self.owner_agent_id) + 1:]
+
+    def next_coordinator(self, enabled: Sequence[str]) -> GroupTaskRecord | None:
+        agent_id = next((aid for aid in self.remaining_agents() if aid in enabled), None)
+        if not agent_id or not self.trigger_message_id:
+            return None
+        return self.coordinator(
+            tenant_id=self.tenant_id, group_id=self.group_id, principal_id=self.initiator_principal_id,
+            source=self.trigger_message_id, agent_id=agent_id, prompt=self.payload["prompt"],
+            quoted_node_id=self.payload["quoted_node_id"], order=self.payload["turn_agent_ids"],
+            max_rounds=self.max_rounds, max_depth=self.max_depth,
+        )
+
+    def is_coordinator(self) -> bool:
+        order = self.payload.get("turn_agent_ids")
+        return (
+            self.payload.get("kind") == "coordinator" and self.parent_task_id is None
+            and self.delegation_depth == 0 and bool(self.trigger_message_id)
+            and self.managed_conversation_id is None and self.managed_branch_id is None
+            and isinstance(self.payload.get("prompt"), str) and "quoted_node_id" in self.payload
+            and isinstance(order, list) and 0 < len(order) <= min(6, self.max_rounds)
+            and all(isinstance(a, str) for a in order) and len(order) == len(set(order))
+            and self.owner_agent_id in order
+        )
 
 
 @dataclass(frozen=True)
@@ -284,6 +332,9 @@ class GroupMessageMeta:
     mentions: list[str]
     proactive: bool
     created_at: datetime
+    schema_version: int | None = None
+    blocks: list[dict[str, Any]] = field(default_factory=list)
+    report_for: str | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +354,16 @@ class GroupRoutingDecision:
     mode: Literal["direct_mention", "default_router", "none"]
     target_agents: list[GroupAgentRecord] = field(default_factory=list)
     mentioned_names: list[str] = field(default_factory=list)
+
+
+def can_manage_group(
+    ctx: TenantContext, scope: str, *, owner: bool, project_member: ProjectMember | None,
+) -> bool:
+    if owner:
+        return True
+    if scope == "project":
+        return project_member is not None and project_member.role in {ProjectRole.PROJECT_OWNER, ProjectRole.PROJECT_ADMIN}
+    return scope == "organization" and ctx.is_org_admin_or_owner
 
 
 def extract_mentions(text: str) -> list[str]:
@@ -393,7 +454,10 @@ class GroupActivity:
 
 class GroupRepositoryPort(Protocol):
     def list_activity(self, ctx: TenantContext, group_ids: Sequence[str]) -> dict[str, GroupActivity]: ...
-    def create_group(self, ctx: TenantContext, group: GroupRecord) -> GroupRecord: ...
+    def create_group(
+        self, ctx: TenantContext, group: GroupRecord, conversation: Conversation, branch: Branch,
+        members: Sequence[GroupMemberRecord],
+    ) -> tuple[GroupRecord, bool]: ...
     def get_group(self, ctx: TenantContext, group_id: str) -> GroupRecord | None: ...
     def list_groups_for_principal(self, ctx: TenantContext, *, include_archived: bool = False) -> list[GroupRecord]: ...
     def update_group(
@@ -412,6 +476,7 @@ class GroupRepositoryPort(Protocol):
         max_delegation_depth: int | None = None,
         token_budget: int | None = None,
         archived: bool | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> GroupRecord: ...
 
     def add_member(self, ctx: TenantContext, member: GroupMemberRecord) -> GroupMemberRecord: ...
@@ -469,8 +534,12 @@ class GroupRepositoryPort(Protocol):
         self, ctx: TenantContext, group_id: str, *, limit: int = 30, offset: int = 0,
     ) -> tuple[list[GroupTaskRecord], bool]: ...
     def list_messages(self, ctx: TenantContext, branch_id: str, *, limit: int) -> list[MessageNode]: ...
+    def get_user_post(
+        self, ctx: TenantContext, group_id: str, node_id: str,
+    ) -> tuple[MessageNode, GroupMessageMeta, GroupTaskRecord | None] | None: ...
     def append_message(
         self, ctx: TenantContext, node: MessageNode, meta: GroupMessageMeta, *, task_id: str | None = None,
+        queued_task: GroupTaskRecord | None = None,
     ) -> tuple[MessageNode | None, GroupTaskRecord | None]: ...
     def list_message_meta(self, ctx: TenantContext, group_id: str, *, node_ids: Sequence[str] | None = None) -> dict[str, GroupMessageMeta]: ...
 

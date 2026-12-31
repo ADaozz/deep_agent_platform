@@ -6,16 +6,15 @@ import mimetypes
 import uuid
 from pathlib import Path
 
+from packages.contracts.runtime import ExecutionCheck, RuntimeScope
 from packages.platform_core.application.file_service import LibraryFileService
 from packages.platform_core.domain.conversations import Artifact, ArtifactVersion
-from packages.platform_core.domain.identity import ResourceNotFoundError
+from packages.platform_core.domain.identity import AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.ports import (
     ArtifactPreviewPort,
     ArtifactRepository,
     ObjectStoragePort,
-    WorkspaceRepository,
 )
-from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.tenancy import TenantContext
 
 
@@ -28,34 +27,31 @@ class ArtifactService:
         artifacts: ArtifactRepository,
         file_service: LibraryFileService,
         storage: ObjectStoragePort,
-        workspaces: WorkspaceRepository,
         previewer: ArtifactPreviewPort | None = None,
     ) -> None:
         self._artifacts = artifacts
         self._files = file_service
         self._storage = storage
-        self._workspaces = workspaces
         self._previewer = previewer
 
     def capture_workspace_deliverables(
         self,
         ctx: TenantContext,
         *,
-        workspace_id: str,
-        conversation_id: str,
-        branch_id: str,
-        run_id: str,
-        sandbox_workspace_root: Path,
+        scope: RuntimeScope,
+        require_active: ExecutionCheck | None,
         baseline_hashes: dict[str, str],
         current_hashes: dict[str, str],
     ) -> list[tuple[Artifact, ArtifactVersion]]:
         """Detect new or modified files in `<workspace>/files/` and persist versioned Artifacts."""
+        if scope.tenant_id != ctx.tenant_id or scope.principal_id != ctx.principal_id:
+            raise AuthorizationError("Artifact run identity mismatch")
         captured: list[tuple[Artifact, ArtifactVersion]] = []
         for rel_path, digest in current_hashes.items():
             if baseline_hashes.get(rel_path) == digest:
                 continue
             raw_bytes = self._files.workspace.read(
-                sandbox_workspace_root, rel_path, digest, limit=self._files.max_upload_bytes,
+                scope.workspace_root, rel_path, digest, limit=self._files.max_upload_bytes,
             )
             if not raw_bytes:
                 continue
@@ -63,13 +59,9 @@ class ArtifactService:
             guessed_ct, _ = mimetypes.guess_type(filename)
             content_type = guessed_ct or "application/octet-stream"
 
-            stored_file = self._files.upload_file(
-                ctx,
-                workspace_id=workspace_id,
-                filename=filename,
-                data=raw_bytes,
-                content_type=content_type,
-                source="artifact",
+            stored_file = self._files.store_deliverable(
+                ctx, scope=scope, require_active=require_active,
+                filename=filename, data=raw_bytes, content_type=content_type,
             )
 
             preview_key: str | None = None
@@ -80,7 +72,7 @@ class ArtifactService:
                     preview_bytes, preview_ct = preview_result
                     preview_ext = ".pdf" if preview_ct == "application/pdf" else ".bin"
                     preview_key = (
-                        f"tenants/{ctx.tenant_id}/workspaces/{workspace_id}/previews/"
+                        f"tenants/{ctx.tenant_id}/workspaces/{scope.workspace_id}/previews/"
                         f"{stored_file.file_id}{preview_ext}"
                     )
                     self._storage.put_object(preview_key, preview_bytes, content_type=preview_ct)
@@ -88,10 +80,10 @@ class ArtifactService:
             artifact = Artifact(
                 artifact_id=f"art_{uuid.uuid4().hex[:20]}",
                 tenant_id=ctx.tenant_id,
-                workspace_id=workspace_id,
-                conversation_id=conversation_id,
-                branch_id=branch_id,
-                run_id=run_id,
+                workspace_id=scope.workspace_id,
+                conversation_id=scope.conversation_id,
+                branch_id=scope.branch_id,
+                run_id=scope.run_id,
                 owner_principal_id=ctx.principal_id,
                 filename=filename,
                 relative_path=rel_path,
@@ -120,16 +112,29 @@ class ArtifactService:
         conversation_id: str | None = None,
         branch_id: str | None = None,
     ) -> list[Artifact]:
-        return self._artifacts.list_artifacts(ctx, conversation_id=conversation_id, branch_id=branch_id)
+        items = self._artifacts.list_artifacts(ctx, conversation_id=conversation_id, branch_id=branch_id)
+        visible: dict[tuple[str, str], bool] = {}
+        result = []
+        for art in items:
+            if art.owner_principal_id != ctx.principal_id:
+                continue
+            key = art.conversation_id, art.workspace_id
+            if key not in visible:
+                try:
+                    self._files.require_artifact_conversation(ctx, *key)
+                except (AuthorizationError, ResourceNotFoundError):
+                    visible[key] = False
+                else:
+                    visible[key] = True
+            if visible[key]:
+                result.append(art)
+        return result
 
     def get_artifact(self, ctx: TenantContext, artifact_id: str) -> tuple[Artifact, list[ArtifactVersion]]:
         art = self._artifacts.get_artifact(ctx, artifact_id)
-        if art is None:
+        if art is None or art.owner_principal_id != ctx.principal_id:
             raise ResourceNotFoundError(f"Artifact '{artifact_id}' not found")
-        ws = self._workspaces.get_workspace(ctx, art.workspace_id)
-        if ws is None:
-            raise ResourceNotFoundError(f"Workspace '{art.workspace_id}' not found")
-        authorize_workspace_access(ctx, ws, write=False)
+        self._files.require_artifact_conversation(ctx, art.conversation_id, art.workspace_id)
         versions = self._artifacts.list_versions(ctx, art.artifact_id)
         return art, versions
 

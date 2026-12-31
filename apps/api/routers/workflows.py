@@ -480,7 +480,6 @@ def list_workflows(
     return [
         {
             **_ser_workflow(item["workflow"]),
-            "can_edit": container.workflow_service.can_edit_workflow(ctx, item["workflow"]),
             **{k: v for k, v in item.items() if k != "workflow"},
         }
         for item in items
@@ -506,10 +505,10 @@ def create_workflow(body: CreateWorkflowRequest, ctx: TenantCtxDep, container: C
 
 @router.get("/workflows/{workflow_id}")
 def get_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    wf, versions, schedules = container.workflow_service.get_workflow_detail(ctx, workflow_id)
+    wf, versions, schedules, summary = container.workflow_service.get_workflow_detail(ctx, workflow_id)
     return {
         **_ser_workflow(wf),
-        "can_edit": container.workflow_service.can_edit_workflow(ctx, wf),
+        **summary,
         "versions": [_ser_version(v) for v in versions],
         "schedules": [_ser_schedule(s) for s in schedules],
     }
@@ -1021,7 +1020,7 @@ def create_workflow_from_template(
         project_id=body.project_id,
         visibility=body.visibility,  # type: ignore[arg-type]
     )
-    return {**_ser_workflow(wf), "validation": _ser_validation(report)}
+    return {**_ser_workflow(wf), "validation": report.to_dict()}
 
 
 @router.get("/workflows/{workflow_id}/resource-states")

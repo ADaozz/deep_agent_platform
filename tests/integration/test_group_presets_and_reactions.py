@@ -1,5 +1,5 @@
 """Integration verification for group role/team presets, common collaboration principle,
-lightweight message reactions (human + agent), real-time event sync, and quoted replies."""
+lightweight member reactions, real-time event sync, and quoted replies."""
 
 from __future__ import annotations
 
@@ -51,7 +51,6 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         assert {a["name"] for a in agents} == {"规划师", "工程师", "审查员"}
         defaults = [a for a in agents if a["is_default"]]
         assert len(defaults) == 1 and defaults[0]["name"] == "工程师"
-        engineer_id = defaults[0]["agent_id"]
         reviewer_id = next(a["agent_id"] for a in agents if a["name"] == "审查员")
 
         # Switching default responder enforces single-default invariant
@@ -92,7 +91,19 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         assert m2.json()["message"]["reply_to_node_id"] == node1
         assert len(m2.json()["tasks"]) == 0
 
-        # 4. Real-time event bus subscription + human & agent reactions + aggregation + toggle/revoke
+        # Check that independent members can aggregate and withdraw their own reactions.
+        peer_token = client.post("/api/v1/auth/dev-token", json={
+            "email": f"grp-peer-{uuid.uuid4().hex[:8]}@example.com", "display_name": "同事",
+        }).json()["access_token"]
+        peer_headers = {"Authorization": f"Bearer {peer_token}"}
+        peer = client.get("/api/v1/me", headers=peer_headers).json()["principal_id"]
+        peer_headers["X-Tenant-Id"] = tenant_id
+        assert client.post("/api/v1/tenants/members", headers=headers, json={
+            "principal_id": peer, "role": "member",
+        }).status_code == 201
+        assert client.post(f"/api/v1/groups/{group_id}/members", headers=headers, json={
+            "principal_id": peer,
+        }).status_code == 201
         container = app.state.container
         received_events: list[dict] = []
         sub_gen = container.event_bus.subscribe_run(tenant_id, f"group:{group_id}", poll_timeout=0.3)
@@ -125,21 +136,17 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         assert rx1.json()["reactions"][0]["count"] == 1
         assert rx1.json()["reactions"][0]["reacted_by_me"] is True
 
-        # Agent adds 👍 via GroupService (same path as react_to_group_message tool)
-        ctx = container.identity_service.worker_context(principal_id, tenant_id)
-        agent_rx = container.group_service.set_agent_reaction(
-            ctx,
-            group_id,
-            agent_id=engineer_id,
-            node_id=node1,
-            emoji="👍",
-            action="add",
+        peer_rx = client.post(
+            f"/api/v1/groups/{group_id}/messages/{node1}/reactions",
+            json={"emoji": "👍", "action": "add"},
+            headers=peer_headers,
         )
-        assert agent_rx["reactions"][0]["count"] == 2
-        reactor_kinds = {r["kind"] for r in agent_rx["reactions"][0]["reactors"]}
-        assert reactor_kinds == {"user", "agent"}
+        assert peer_rx.status_code == 200
+        reaction = peer_rx.json()["reactions"][0]
+        assert reaction["count"] == 2
+        assert {(r["kind"], r["id"]) for r in reaction["reactors"]} == {("user", principal_id), ("user", peer)}
 
-        # Human toggles 👍 -> removes human's 👍, leaving Agent's 👍
+        # The first member's toggle leaves their colleague's reaction untouched.
         rx_toggle = client.post(
             f"/api/v1/groups/{group_id}/messages/{node1}/reactions",
             json={"emoji": "👍", "action": "toggle"},
@@ -149,6 +156,7 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         assert rx_toggle.json()["action"] == "remove"
         assert rx_toggle.json()["reactions"][0]["count"] == 1
         assert rx_toggle.json()["reactions"][0]["reacted_by_me"] is False
+        assert rx_toggle.json()["reactions"][0]["reactors"][0]["id"] == peer
 
         t.join(timeout=2.0)
         assert any(e.get("type") == "reaction_updated" and e.get("node_id") == node1 for e in received_events)
@@ -159,9 +167,8 @@ def test_group_presets_reactions_and_quote_reply_end_to_end() -> None:
         tasks_after = client.get(f"/api/v1/groups/{group_id}/tasks", headers=headers).json()
         assert len(tasks_after) == 0
 
-        # Verify COMMON_GROUP_COLLAB_PRINCIPLE encodes natural team communication principles
-        assert "真实协作成员" in COMMON_GROUP_COLLAB_PRINCIPLE
-        assert "不重复自我介绍" in COMMON_GROUP_COLLAB_PRINCIPLE
-        assert "表情回应" in COMMON_GROUP_COLLAB_PRINCIPLE
-        assert "活动面板" in COMMON_GROUP_COLLAB_PRINCIPLE
-        assert "不限制回复长度" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "直接回应当前消息" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "不主动介绍身份" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "保持沉默" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "独立执行会话" in COMMON_GROUP_COLLAB_PRINCIPLE
+        assert "受理和结果由平台自动汇报" in COMMON_GROUP_COLLAB_PRINCIPLE

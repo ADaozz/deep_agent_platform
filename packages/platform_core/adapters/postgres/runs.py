@@ -41,15 +41,21 @@ class PostgresRunRepository(PostgresRepository):
             return self._to_cmd(row)
 
     def quarantine(self, ctx: TenantContext, run_id: str, revision: str) -> bool:
-        # A disconnected worker might still own live processes. Retain the branch reservation.
+        # Lock the lease before testing expiry so a concurrent renewal wins if it commits first.
+        # A disconnected worker might still own processes. Retain the branch reservation.
         with self._db.tenant_transaction(ctx) as conn:
             res = conn.execute(text("""
-                UPDATE runtime.runs SET status='CLEANUP_PENDING', updated_at=NOW(),
+                UPDATE runtime.runs r SET status='CLEANUP_PENDING', updated_at=NOW(),
                     error_message='执行连接中断，等待核实运行状态'
-                WHERE run_id=:run AND principal_id=:owner AND completed_at IS NULL
-                AND ((status IN ('PREPARING','RUNNING') AND COALESCE(turn_revision, updated_at)=CAST(:rev AS timestamptz))
-                  OR (status IN ('QUEUED','RECOVERING') AND updated_at=CAST(:rev AS timestamptz)))
-            """), {"run": run_id, "owner": ctx.principal_id, "rev": revision})
+                WHERE r.tenant_id=:tenant AND r.run_id=:run AND r.principal_id=:owner
+                  AND r.completed_at IS NULL AND r.status IN ('PREPARING','RUNNING')
+                  AND COALESCE(r.turn_revision, r.updated_at)=CAST(:rev AS timestamptz)
+                  AND COALESCE((
+                      SELECT l.expires_at <= NOW() FROM runtime.run_leases l
+                      WHERE l.tenant_id=r.tenant_id AND l.thread_id=r.runtime_thread_id
+                      FOR UPDATE
+                  ), TRUE)
+            """), {"tenant": ctx.tenant_id, "run": run_id, "owner": ctx.principal_id, "rev": revision})
             return int(res.rowcount or 0) == 1
 
     def list_reconciliation_candidates(
@@ -59,50 +65,41 @@ class PostgresRunRepository(PostgresRepository):
         stale_after_seconds: int = 20,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """List orphaned queued/recovering runs and expired-lease preparing/running runs under tenant RLS."""
+        params = {"tenant": ctx.tenant_id, "owner": ctx.principal_id, "stale": max(0, stale_after_seconds)}
         with self._db.tenant_transaction(ctx) as conn:
             orphans = [
                 dict(row)
-                for row in conn.execute(
-                    text(
-                        """
-                        SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
-                               (SELECT c.command_id FROM runtime.run_commands c
-                                WHERE c.run_id = r.run_id AND c.status = 'accepted'
-                                  AND c.command_type IN ('continue', 'retry')
-                                ORDER BY c.created_at DESC LIMIT 1) AS pending_cmd
-                        FROM runtime.runs r
-                        LEFT JOIN runtime.run_leases l
-                          ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
-                        WHERE r.status IN ('QUEUED', 'RECOVERING')
-                          AND r.completed_at IS NULL
-                          AND r.updated_at <= NOW() - make_interval(secs => :stale)
-                          AND (l.expires_at IS NULL OR l.expires_at <= NOW())
-                        ORDER BY r.updated_at ASC
-                        LIMIT 20
-                        """
-                    ),
-                    {"stale": stale_after_seconds},
-                ).mappings()
+                for row in conn.execute(text("""
+                    SELECT r.run_id, r.tenant_id, r.principal_id, r.updated_at,
+                           (SELECT c.command_id FROM runtime.run_commands c
+                            WHERE r.status='RECOVERING' AND c.tenant_id=r.tenant_id
+                              AND c.principal_id=r.principal_id AND c.run_id=r.run_id
+                              AND c.status='accepted' AND c.command_type IN ('continue','retry')
+                              AND c.created_at <= r.updated_at AND (r.turn_revision IS NULL OR c.created_at > r.turn_revision)
+                            ORDER BY c.created_at DESC, c.command_id DESC LIMIT 1) AS pending_cmd
+                    FROM runtime.runs r
+                    LEFT JOIN runtime.run_leases l
+                      ON l.tenant_id=r.tenant_id AND l.thread_id=r.runtime_thread_id
+                    WHERE r.tenant_id=:tenant AND r.principal_id=:owner AND r.completed_at IS NULL
+                      AND (r.status='RECOVERING' OR (r.status='QUEUED' AND r.started_at IS NULL AND r.turn_revision IS NULL))
+                      AND r.updated_at <= NOW() - make_interval(secs => :stale)
+                      AND (l.expires_at IS NULL OR l.expires_at <= NOW())
+                    ORDER BY r.updated_at, r.run_id LIMIT 20
+                """), params).mappings()
             ]
             expired_active = [
                 dict(row)
-                for row in conn.execute(
-                    text(
-                        """
-                        SELECT r.run_id, r.turn_revision, r.updated_at
-                        FROM runtime.runs r
-                        LEFT JOIN runtime.run_leases l
-                          ON l.tenant_id = r.tenant_id AND l.thread_id = r.runtime_thread_id
-                        WHERE r.status IN ('PREPARING', 'RUNNING')
-                          AND r.completed_at IS NULL
-                          AND r.updated_at <= NOW() - make_interval(secs => :stale)
-                          AND (l.expires_at IS NULL OR l.expires_at <= NOW())
-                        ORDER BY r.updated_at ASC
-                        LIMIT 20
-                        """
-                    ),
-                    {"stale": stale_after_seconds},
-                ).mappings()
+                for row in conn.execute(text("""
+                    SELECT r.run_id, r.turn_revision, r.updated_at
+                    FROM runtime.runs r
+                    LEFT JOIN runtime.run_leases l
+                      ON l.tenant_id=r.tenant_id AND l.thread_id=r.runtime_thread_id
+                    WHERE r.tenant_id=:tenant AND r.principal_id=:owner AND r.completed_at IS NULL
+                      AND r.status IN ('PREPARING','RUNNING')
+                      AND r.updated_at <= NOW() - make_interval(secs => :stale)
+                      AND (l.expires_at IS NULL OR l.expires_at <= NOW())
+                    ORDER BY r.updated_at, r.run_id LIMIT 20
+                """), params).mappings()
             ]
         return orphans, expired_active
 
@@ -114,45 +111,127 @@ class PostgresRunRepository(PostgresRepository):
             """), {"run": run_id}).mappings()
             return [self._to_cmd(row) for row in rows]
 
-    def create_run(self, ctx: TenantContext, run: RunRecord) -> RunRecord:
+    @staticmethod
+    def _lock_control(conn, ctx, run: RunRecord, version: int | None) -> None:
+        if version is not None and not conn.scalar(text("""
+            SELECT 1 FROM conversation.conversations WHERE conversation_id=:cid AND status='active'
+              AND manager_kind='group_agent' AND owner_principal_id=:pid AND control_version=:version FOR UPDATE
+        """), {"cid": run.conversation_id, "pid": ctx.principal_id, "version": version}):
+            raise RunConflictError("Session control state changed concurrently")
+
+    def create_run(self, ctx: TenantContext, run: RunRecord, *, control_version: int | None = None) -> RunRecord:
         with self._db.tenant_transaction(ctx) as conn:
-            if lock_branch(conn, run.branch_id)["archived"]:
-                raise RunConflictError("Branch is archived")
-            row = conn.execute(
-                text(
-                    """
-                    INSERT INTO runtime.runs (
-                        run_id, tenant_id, principal_id, conversation_id, branch_id,
-                        runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text
-                    )
-                    VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, CAST(:skills AS jsonb), :knowledge, :prompt)
-                    ON CONFLICT (tenant_id, branch_id)
-                    WHERE status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') DO NOTHING
-                    RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
-                              runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text,
-                              output_text, error_message, pending_interaction,
-                              created_at, started_at, completed_at, updated_at
-                    """
-                ),
-                {
-                    "rid": run.run_id,
-                    "tid": run.tenant_id,
-                    "pid": run.principal_id,
-                    "cid": run.conversation_id,
-                    "bid": run.branch_id,
-                    "rtid": run.runtime_thread_id,
-                    "status": run.status.value,
-                    "mid": run.model_id,
-                    "pmode": run.permission_mode,
-                    "effort": run.reasoning_effort,
-                    "skills": json.dumps(dict(run.skill_versions)),
-                    "knowledge": run.knowledge_space_id,
-                    "prompt": run.prompt_text,
-                },
-            ).mappings().one_or_none()
-            if row is None:
-                raise RunConflictError("This branch already has an active run")
-        return self._to_run(row)
+            if control_version is not None:
+                lock_branch(conn, run.branch_id)
+                self._lock_control(conn, ctx, run, control_version)
+            return self.insert_run(conn, run)
+
+    def create_managed_retry(
+        self, ctx: TenantContext, run: RunRecord, *, failed: RunRecord, control_version: int,
+    ) -> tuple[RunRecord, bool]:
+        """Reserve the branch only while the displayed failure is still its last, safe assignment."""
+        from packages.platform_core.adapters.postgres.conversations import insert_message
+        from packages.platform_core.domain.group_execution import reference_id
+
+        with self._db.tenant_transaction(ctx) as conn:
+            head = lock_branch(conn, run.branch_id)
+            self._lock_control(conn, ctx, run, control_version)
+            latest = conn.execute(text("""
+                SELECT * FROM runtime.runs WHERE branch_id=:bid ORDER BY created_at DESC, run_id DESC LIMIT 1
+            """), {"bid": run.branch_id}).mappings().first()
+            if latest and latest["run_id"] == run.run_id and latest["principal_id"] == ctx.principal_id:
+                return self._to_run(latest), False
+            if not latest or latest["run_id"] != failed.run_id:
+                raise RunConflictError("会话已有新进展，请核实最新结果后发送新指令。")
+            safe = conn.scalar(text("""
+                SELECT 1 FROM runtime.runs r
+                JOIN conversation.conversations c ON c.conversation_id=r.conversation_id
+                JOIN conversation.message_nodes m ON m.node_id=:head AND m.run_id=r.run_id
+                JOIN collab.group_agents a ON a.agent_id=c.manager_agent_id AND a.group_id=c.manager_group_id AND a.enabled
+                JOIN collab.groups g ON g.group_id=c.manager_group_id AND NOT g.archived
+                JOIN collab.group_members gm ON gm.group_id=g.group_id AND gm.principal_id=:pid
+                JOIN collab.group_tasks t ON t.run_id=r.run_id AND t.group_id=c.manager_group_id
+                    AND t.owner_agent_id=c.manager_agent_id AND t.initiator_principal_id=r.principal_id
+                    AND t.managed_conversation_id=c.conversation_id AND t.managed_branch_id=r.branch_id
+                WHERE c.conversation_id=:cid AND c.default_branch_id=:bid
+                  AND c.control_owner='user' AND c.control_principal_id=:pid
+                  AND r.run_id=:source AND r.updated_at=:revision AND r.principal_id=:pid
+                  AND r.branch_id=:bid AND r.runtime_thread_id=:thread AND r.prompt_text=:prompt
+                  AND r.model_id=:model AND r.skill_versions=CAST(:skills AS jsonb)
+                  AND r.knowledge_space_id IS NOT DISTINCT FROM CAST(:space AS text)
+                  AND r.status='FAILED' AND r.completed_at IS NOT NULL AND r.pending_interaction IS NULL
+                  AND r.connector_calls='{}'::jsonb AND r.output_text=''
+                  AND m.role='user' AND m.branch_id=:bid AND m.content=r.prompt_text
+                  AND t.status='FAILED' AND t.payload->>'kind'='execution'
+                  AND t.payload->'draft_only'='false'::jsonb
+                  AND t.payload->'grant' = c.execution_policy - ARRAY[
+                      'task_id','assignment_id','parent_task_id','source_message_id',
+                      'coordinator_agent_id','initiator_principal_id','max_runs'
+                  ]::text[]
+                  AND t.payload->'operations_started'='false'::jsonb AND t.payload->'valid_output'='false'::jsonb
+                  AND COALESCE(t.payload->'resources', '{}'::jsonb)='{}'::jsonb
+                  AND COALESCE(t.payload->'warnings', '{}'::jsonb)='{}'::jsonb
+                  AND t.payload->'result'=CAST(:failure AS jsonb)
+                  AND t.task_id=(SELECT task_id FROM collab.group_tasks WHERE managed_branch_id=:bid
+                                 AND payload->>'kind'='execution' ORDER BY created_at DESC, task_id DESC LIMIT 1)
+            """), {
+                "head": head["head_node_id"], "cid": run.conversation_id, "bid": run.branch_id,
+                "pid": ctx.principal_id, "source": failed.run_id, "revision": failed.updated_at,
+                "thread": run.runtime_thread_id, "prompt": run.prompt_text,
+                "model": run.model_id, "skills": json.dumps(dict(run.skill_versions)), "space": run.knowledge_space_id,
+                "failure": json.dumps({
+                    "status": "failed", "verification": [], "warnings": ["run_failed"], "requires_user_action": False,
+                }),
+            })
+            if not safe:
+                raise RunConflictError("上次执行的状态或结果无法确认，请先核实，再发送新指令。")
+            saved = self.insert_run(conn, run)
+            insert_message(conn, MessageNode(
+                node_id=reference_id("msg", run.run_id), conversation_id=run.conversation_id,
+                branch_id=run.branch_id, tenant_id=ctx.tenant_id, parent_node_id=head["head_node_id"],
+                role="user", content=run.prompt_text, run_id=run.run_id,
+            ))
+            return saved, True
+
+    @classmethod
+    def insert_run(cls, conn: Any, run: RunRecord) -> RunRecord:
+        if lock_branch(conn, run.branch_id)["archived"]:
+            raise RunConflictError("Branch is archived")
+        row = conn.execute(
+            text(
+                """
+                INSERT INTO runtime.runs (
+                    run_id, tenant_id, principal_id, conversation_id, branch_id,
+                    runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text
+                )
+                VALUES (:rid, :tid, :pid, :cid, :bid, :rtid, :status, :mid, :pmode, :effort, CAST(:skills AS jsonb), :knowledge, :prompt)
+                ON CONFLICT (tenant_id, branch_id)
+                WHERE status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED') DO NOTHING
+                RETURNING run_id, tenant_id, principal_id, conversation_id, branch_id,
+                          runtime_thread_id, status, model_id, permission_mode, reasoning_effort, skill_versions, knowledge_space_id, prompt_text,
+                          output_text, error_message, pending_interaction,
+                          created_at, started_at, completed_at, updated_at
+                """
+            ),
+            {
+                "rid": run.run_id,
+                "tid": run.tenant_id,
+                "pid": run.principal_id,
+                "cid": run.conversation_id,
+                "bid": run.branch_id,
+                "rtid": run.runtime_thread_id,
+                "status": run.status.value,
+                "mid": run.model_id,
+                "pmode": run.permission_mode,
+                "effort": run.reasoning_effort,
+                "skills": json.dumps(dict(run.skill_versions)),
+                "knowledge": run.knowledge_space_id,
+                "prompt": run.prompt_text,
+            },
+        ).mappings().one_or_none()
+        if row is None:
+            raise RunConflictError("This branch already has an active run")
+        return cls._to_run(row)
 
     def get_run(self, ctx: TenantContext, run_id: str) -> RunRecord | None:
         row = self._db.row(ctx, """
@@ -170,11 +249,13 @@ class PostgresRunRepository(PostgresRepository):
         run_id: str,
         *,
         expected: RunRecord,
+        control_version: int | None = None,
     ) -> RunRecord | None:
         """Atomically reopen the branch's latest FAILED run back to RECOVERING without adding a duplicate user turn."""
         with self._db.tenant_transaction(ctx) as conn:
             if lock_branch(conn, expected.branch_id)["archived"]:
                 raise RunConflictError("Branch is archived")
+            self._lock_control(conn, ctx, expected, control_version)
             latest_rid = conn.execute(
                 text(
                     "SELECT run_id FROM runtime.runs WHERE branch_id = :bid ORDER BY created_at DESC LIMIT 1"
@@ -244,6 +325,7 @@ class PostgresRunRepository(PostgresRepository):
         expected: RunRecord | None = None,
         fencing_token: int | None = None,
         claim_fencing_token: int | None = None,
+        control_version: int | None = None,
     ) -> RunRecord | None:
         pending_json = (
             json.dumps(dict(pending_interaction), ensure_ascii=False, default=str)
@@ -251,6 +333,12 @@ class PostgresRunRepository(PostgresRepository):
             else None
         )
         row = self._db.row(ctx, """
+            WITH verified AS (
+                SELECT c.conversation_id FROM conversation.conversations c
+                WHERE CAST(:version AS integer) IS NOT NULL AND c.control_version=:version
+                  AND c.conversation_id=(SELECT r.conversation_id FROM runtime.runs r WHERE r.run_id=:rid)
+                  AND c.manager_kind='group_agent' AND c.status='active' FOR UPDATE
+            )
             UPDATE runtime.runs
             SET status = :status,
                 turn_revision = CASE WHEN :started THEN updated_at ELSE turn_revision END,
@@ -265,6 +353,7 @@ class PostgresRunRepository(PostgresRepository):
                 completed_at = CASE WHEN :completed THEN NOW() ELSE completed_at END,
                 updated_at = NOW()
             WHERE run_id = :rid AND completed_at IS NULL AND status <> 'CLEANUP_PENDING'
+              AND (CAST(:version AS integer) IS NULL OR conversation_id IN (SELECT conversation_id FROM verified))
               AND (CAST(:previous AS text) IS NULL OR
                    (status = :previous AND updated_at = :revision))
               AND (CAST(:claim_ftok AS bigint) IS NULL OR fencing_token <= CAST(:claim_ftok AS bigint))
@@ -275,7 +364,7 @@ class PostgresRunRepository(PostgresRepository):
                       created_at, started_at, completed_at, updated_at
         """,
             rid=run_id,
-            status=status.value,
+            status=status.value, version=control_version,
             out=output_text,
             err=error_message,
             pending=pending_json,
@@ -416,6 +505,14 @@ class PostgresRunRepository(PostgresRepository):
 
     def record_command(self, ctx: TenantContext, command: RunCommand) -> tuple[RunCommand, bool]:
         with self._db.tenant_transaction(ctx) as conn:
+            if "_control_version" in command.payload and not conn.scalar(text("""
+                SELECT 1 FROM conversation.conversations c JOIN runtime.runs r ON c.conversation_id=r.conversation_id
+                WHERE r.run_id=:run AND c.status='active' AND c.manager_kind='group_agent'
+                  AND c.control_version=:version AND (NOT :agent OR c.control_owner='agent')
+                FOR UPDATE OF c
+            """), {"run": command.run_id, "version": command.payload["_control_version"],
+                   "agent": command.payload["_agent"]}):
+                raise RunConflictError("Session control state changed concurrently")
             inserted = conn.execute(
                 text(
                     """
@@ -441,6 +538,16 @@ class PostgresRunRepository(PostgresRepository):
                 },
             ).mappings().first()
             if inserted is not None:
+                if command.payload.get("draft_only") is True and not conn.scalar(text("""
+                    UPDATE collab.group_tasks t SET payload=jsonb_set(t.payload, '{draft_only}', 'true'::jsonb),
+                        updated_at=now()
+                    WHERE t.run_id=:rid AND t.initiator_principal_id=:pid AND t.status='RUNNING'
+                      AND t.payload->>'kind'='execution' AND EXISTS (
+                        SELECT 1 FROM runtime.runs r WHERE r.run_id=t.run_id AND r.status='RUNNING'
+                          AND r.principal_id=:pid AND r.completed_at IS NULL)
+                    RETURNING task_id
+                """), {"rid": command.run_id, "pid": ctx.principal_id}):
+                    raise RunConflictError("Assignment no longer active")
                 return self._to_cmd(inserted), True
             existing = conn.execute(
                 text(
@@ -454,7 +561,7 @@ class PostgresRunRepository(PostgresRepository):
 
     def mark_command_processed(self, ctx: TenantContext, command_id: str, *, status: str = "processed") -> None:
         self._db.execute(ctx, """
-            UPDATE runtime.run_commands SET status = :st, processed_at = NOW() WHERE command_id = :cid
+            UPDATE runtime.run_commands SET status = :st, processed_at = NOW() WHERE command_id = :cid AND status='accepted'
         """, st=status, cid=command_id)
 
     @staticmethod

@@ -23,6 +23,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from packages.contracts.runtime import (
     ContextArchiveSink,
+    ExecutionCheck,
     ExecutionLease,
     ExecutionLeaseProvider,
     PlatformRunStatus,
@@ -30,7 +31,9 @@ from packages.contracts.runtime import (
     RuntimeScope,
 )
 from packages.runtime_adapter.context_archive_hook import sync_archives
+from packages.runtime_adapter.coordinator_runner import CoordinatorRunner
 from packages.runtime_adapter.event_projector import PresentationProjector, map_run_result_status
+from packages.runtime_adapter.execution_budget import EXECUTOR_FORBIDDEN_TOOLS, SessionExecutionGuard
 from packages.runtime_adapter.leases import InMemoryExecutionLeaseProvider, LeaseConflictError
 from packages.runtime_adapter.sandbox import tenant_backend
 from packages.runtime_adapter.session_store import PlatformSessionStoreAdapter
@@ -246,7 +249,8 @@ class PlatformRunnerFactory:
         extra_read_only_mounts: tuple[BindMount, ...] = (),
         sandbox_env_set: Mapping[str, str] | None = None,
         on_session_summary_requested: Callable[[Any], None] | None = None,
-    ) -> ScopedAgentRunner:
+        require_active: ExecutionCheck | None = None,
+    ) -> ScopedAgentRunner | CoordinatorRunner:
         lease = self._lease_provider.try_acquire(scope.runtime_thread_id, owner_id=self._owner_id)
         if lease is None:
             raise LeaseConflictError(f"Runtime thread already leased: {scope.runtime_thread_id}")
@@ -254,6 +258,11 @@ class PlatformRunnerFactory:
         skill_snapshot_dir = None
         skill_snapshot_lock = None
         try:
+            if scope.is_coordinator:
+                return CoordinatorRunner(
+                    scope=scope, model=model, instructions=instructions, lease=lease,
+                    tools=extra_tools or (), event_sink=event_sink,
+                )
             scope.workspace_root.mkdir(parents=True, exist_ok=True)
             tenant_state_dir = self._runtime_data_dir / "tenants" / scope.tenant_id / scope.branch_id
             tenant_state_dir.mkdir(parents=True, exist_ok=True)
@@ -303,6 +312,10 @@ class PlatformRunnerFactory:
                             break
             # Guard SubAgent model against scope.allowed_model_ids so subagents can NEVER bypass the org/project model whitelist.
             effective_subagents = base_settings.subagents
+            if scope.execution_role == "session_executor":
+                effective_subagents = replace(effective_subagents, enabled=False)
+                merged_hidden.extend(sorted(EXECUTOR_FORBIDDEN_TOOLS.difference(merged_hidden)))
+                extra_middleware = [SessionExecutionGuard(scope, lease, require_active), *(extra_middleware or ())]
             if scope.allowed_model_ids is not None and effective_subagents.model is not None:
                 allowed_lower = {m.strip().lower() for m in scope.allowed_model_ids if m.strip()}
                 sub_prof = next((p for p in base_settings.llm_profiles if p.id == effective_subagents.model), None)
@@ -373,8 +386,8 @@ class PlatformRunnerFactory:
                 ):
                     try:
                         on_session_summary_requested(getattr(event, "result", None))
-                    except Exception:
-                        logger.debug("on_session_summary_requested callback failed", exc_info=True)
+                    except Exception as exc:  # noqa: BLE001 - optional summary must not break execution
+                        logger.debug("on_session_summary_requested callback failed: %s", type(exc).__name__)
                 projector.on_event(event)
 
             runner = AgentRunner(

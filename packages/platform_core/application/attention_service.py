@@ -201,18 +201,18 @@ class AttentionService:
     def notify_blocking_change(self, ctx: TenantContext, *, broadcast_tenant: bool = False) -> None:
         """Best-effort sync & real-time push triggered after blocking/resolution state transitions."""
         try:
-            items, events = self._repo.sync_and_list_open(ctx, record_events=True)
+            _, events = self._repo.sync_and_list_open(ctx, record_events=True)
             if events:
-                self._fanout_delta_events(ctx, events, broadcast_tenant=broadcast_tenant)
+                self._fanout_delta_events(ctx, events)
             elif broadcast_tenant:
                 self._publish(
                     ctx.tenant_id,
                     principal_id=None,
                     event_type="attention.reconcile",
-                    payload={"count": len(items)},
+                    payload={},
                 )
         except Exception as exc:  # noqa: BLE001 - never fail primary workflow/agent/connector mutation
-            logger.debug("attention.notify_blocking_failed", tenant_id=ctx.tenant_id, error=str(exc))
+            logger.debug("attention.notify_blocking_failed", tenant_id=ctx.tenant_id, error=type(exc).__name__)
 
     def notify_activity_changed(self, ctx: TenantContext) -> None:
         """Broadcast lightweight cache invalidation for Dashboard Overview; never rings the bell."""
@@ -227,16 +227,20 @@ class AttentionService:
         self,
         ctx: TenantContext,
         events: list[dict[str, Any]],
-        *,
-        broadcast_tenant: bool = False,
     ) -> None:
         if self._bus is None or not events:
             return
         for ev in events:
             item: BlockingAttentionItem = ev["item"]
             ev_type = str(ev["event_type"])
+            if item.group_id and item.session_id:
+                # SSE reloads the current authorized snapshot. Keep session metadata off the bus.
+                if (item.tenant_id == ctx.tenant_id and item.visibility_scope == "assignee"
+                        and item.assignee_id == ctx.principal_id):
+                    self._publish(ctx.tenant_id, principal_id=ctx.principal_id, event_type=ev_type, payload={})
+                continue
             payload = {"item": serialize_blocking_item(item, viewer_principal_id=ctx.principal_id)}
-            if broadcast_tenant or item.visibility_scope in {"group", "workflow_reviewers"}:
+            if item.visibility_scope in {"group", "workflow_reviewers"}:
                 self._publish(ctx.tenant_id, principal_id=None, event_type=ev_type, payload=payload)
             else:
                 targets = set(item.eligible_principal_ids or ())

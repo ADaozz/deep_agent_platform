@@ -75,6 +75,7 @@ class Project:
     archived: bool = False
     pending_owner_reassignment: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, kw_only=True)

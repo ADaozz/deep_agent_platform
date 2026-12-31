@@ -12,6 +12,7 @@ import pytest
 from agent.runtime.contracts import RunEvent
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool, ToolException
+from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from packages.contracts.capabilities import CapabilityActivationState, CapabilityStateRecord
 from packages.contracts.runtime import RuntimeScope
@@ -229,7 +230,8 @@ def test_parallel_mcp_streamable_http_handshake_tools_and_rate_limit(monkeypatch
     assert attempt_counter["rate"] == 2
 
 
-def test_web_search_provider_budget_disable_and_artifact_preservation(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_web_search_provider_budget_disable_and_artifact_preservation(tmp_path: Path) -> None:
     scope = _scope(tmp_path)
     active_enabled: list[bool] = [True]
 
@@ -304,13 +306,18 @@ def test_web_search_provider_budget_disable_and_artifact_preservation(tmp_path: 
 
     # Restore enable flag, consume last budget slot, then verify exhaustion
     active_enabled[0] = True
-    msg2 = tools[WEB_FETCH_TOOL_NAME].invoke(
-        {"name": WEB_FETCH_TOOL_NAME, "args": {"urls": ["https://example.com"]}, "id": "tc_3", "type": "tool_call"}
+    middleware = DynamicCapabilityMiddleware(scope=scope, providers=[provider])
+    request = ToolCallRequest(
+        tool_call={"name": WEB_FETCH_TOOL_NAME, "args": {"urls": ["https://example.com"]}, "id": "tc_3", "type": "tool_call"},
+        tool=None, state={}, runtime=None,
     )
-    assert msg2.status == "success"
+    result = await middleware.awrap_tool_call(request, lambda resolved: resolved.tool.ainvoke(resolved.tool_call))
+    [msg2] = result.update["messages"]
+    assert msg2.status == "success" and msg2.artifact["provider"] == "parallel"
     assert provider.remaining_budget(scope) == 0
-    ok2, _, _ = provider.authorize(scope, record)
-    assert ok2 is False
+    assert result.update["_dynamic_capabilities"][WEB_SEARCH_CAPABILITY_ID]["activation_state"] == "deactivated"
+    modified, _ = middleware._prepare_model_request(_FakeModelRequest(state=result.update, tools=[]))
+    assert not modified.tools
     over = tools[WEB_SEARCH_TOOL_NAME].invoke(
         {"name": WEB_SEARCH_TOOL_NAME, "args": {"objective": "more"}, "id": "tc_4", "type": "tool_call"}
     )

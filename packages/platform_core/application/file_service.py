@@ -7,15 +7,16 @@ import logging
 import mimetypes
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryFile
 from typing import Any, BinaryIO
 
+from packages.contracts.runtime import ExecutionCheck, RuntimeScope
 from packages.platform_core.application.audit import audit
 from packages.platform_core.application.tenancy_service import TenancyService
-from packages.platform_core.domain.conversations import FileAttachmentRef, StoredFile
+from packages.platform_core.domain.conversations import Conversation, FileAttachmentRef, StoredFile
 from packages.platform_core.domain.identity import AuthorizationError, ResourceConflictError, ResourceNotFoundError
 from packages.platform_core.domain.ports import (
     AuditRepository,
@@ -52,6 +53,7 @@ class LibraryFileService:
         audits: AuditRepository,
         upload_limit_mib: int = DEFAULT_UPLOAD_MIB,
         quota_check: Any = None,
+        require_conversation: Callable[[TenantContext, str], Conversation] | None = None,
     ) -> None:
         self.max_upload_bytes = upload_limit_mib * 1024**2
         self.workspace = workspace
@@ -60,6 +62,36 @@ class LibraryFileService:
         self._tenancy = tenancy
         self._audits = audits
         self._quota_check = quota_check
+        self._require_conversation = require_conversation
+
+    def require_artifact_conversation(
+        self, ctx: TenantContext, conversation_id: str, workspace_id: str,
+    ) -> Conversation:
+        """Apply the originating conversation's live access rules to every file version."""
+        if self._require_conversation is None:
+            raise AuthorizationError("Conversation access unavailable")
+        conv = self._require_conversation(ctx, conversation_id)
+        if (conv.tenant_id != ctx.tenant_id or conv.owner_principal_id != ctx.principal_id
+                or conv.workspace_id != workspace_id or conv.conversation_id != conversation_id):
+            raise AuthorizationError("Artifact conversation unavailable")
+        return conv
+
+    def store_deliverable(
+        self, ctx: TenantContext, *, scope: RuntimeScope, require_active: ExecutionCheck | None,
+        filename: str, data: bytes, content_type: str,
+    ) -> StoredFile:
+        if scope.execution_role == "session_executor":
+            conv = self.require_artifact_conversation(ctx, scope.conversation_id, scope.workspace_id)
+            if (require_active is None or scope.initiator_principal_id != ctx.principal_id
+                    or conv.manager_kind != "group_agent" or conv.manager_agent_id != scope.agent_id
+                    or conv.project_id != scope.project_id):
+                raise AuthorizationError("Invalid artifact execution scope")
+            require_active("write_file")
+        else:
+            self._tenancy.get_workspace(ctx, scope.workspace_id, write=True)
+        return self._store_file(
+            ctx, workspace_id=scope.workspace_id, filename=filename, data=data, content_type=content_type, source="artifact",
+        )
 
     def upload_file(
         self,
@@ -80,6 +112,14 @@ class LibraryFileService:
             workspace = self._tenancy.get_workspace(ctx, workspace_id, write=True)
             if source == "knowledge" and workspace.kind != WorkspaceKind.PERSONAL and not ctx.is_org_admin_or_owner:
                 raise AuthorizationError("Private knowledge requires a personal workspace")
+        return self._store_file(
+            ctx, workspace_id=workspace_id, filename=filename, data=data, content_type=content_type, source=source,
+        )
+
+    def _store_file(
+        self, ctx: TenantContext, *, workspace_id: str, filename: str, data: bytes | BinaryIO,
+        content_type: str | None, source: str,
+    ) -> StoredFile:
         if isinstance(data, bytes):
             size = len(data)
             digest = hashlib.sha256(data).hexdigest()
@@ -186,6 +226,14 @@ class LibraryFileService:
         item = self._files.get_file(ctx, file_id)
         if item is None or item.status != "ready":
             raise ResourceNotFoundError(f"File '{file_id}' not found")
+        if item.source == "artifact":
+            # Standalone workflow outputs have no conversation version.
+            conversation_id = self._files.artifact_conversation_id(ctx, file_id)
+            if conversation_id is not None:
+                if item.owner_principal_id != ctx.principal_id:
+                    raise ResourceNotFoundError(f"File '{file_id}' not found")
+                self.require_artifact_conversation(ctx, conversation_id, item.workspace_id)
+                return item
         self._tenancy.get_workspace(ctx, item.workspace_id, write=False)
         return item
 

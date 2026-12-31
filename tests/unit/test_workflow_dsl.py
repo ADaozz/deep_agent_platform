@@ -40,6 +40,23 @@ def _sample_dsl() -> dict:
     }
 
 
+def test_condition_routes_must_match_the_selected_branch_mode() -> None:
+    draft = _sample_dsl()
+    check = draft["nodes"][2]
+    check["cases"] = [{"id": "contract", "expression": check.pop("expression")}]
+    edge = draft["edges"][2]
+    for label in ("true", "false", "other"):
+        edge["condition_label"] = label
+        _, report = validate_workflow_dsl(draft)
+        assert not report.valid
+        assert any(i.code == "unknown_condition_branch" and i.node_id == "check" for i in report.issues)
+    for label in ("contract", "else"):
+        edge["condition_label"] = label
+        assert validate_workflow_dsl(draft)[1].valid
+    check["cases"].append({"id": "Contract", "expression": "True"})
+    assert any(i.code == "duplicate_condition_case" for i in validate_workflow_dsl(draft)[1].issues)
+
+
 def test_safe_condition_evaluator_allows_safe_ops_and_blocks_rce() -> None:
     ctx = {"inputs": {"env": "prod", "threshold": 10}, "nodes": {"collect": {"count": 15, "tags": ["urgent", "ops"]}}}
     assert evaluate_safe_condition("nodes.collect.count > inputs.threshold and inputs.env == 'prod'", ctx) is True

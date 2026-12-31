@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from packages.platform_core.adapters.postgres.db import PostgresRepository
+from packages.platform_core.adapters.postgres.session_visibility import MANAGED_SESSION_ACCESS
 from packages.platform_core.domain.attention import (
     ActivityOverview,
     AttentionItem,
@@ -85,7 +86,23 @@ def _workflow_node_meta(dsl_snapshot: Any, node_id: str | None) -> tuple[list[st
     return [], [], ""
 
 
-_CANDIDATE_RUNS = """
+_LIVE_MANAGED_SESSION = f"c.status = 'active' AND {MANAGED_SESSION_ACCESS}"
+
+# An existing projection can outlive its source grant. RLS on the item alone checks its stored assignee.
+_VISIBLE_ITEM = f"""
+    ai.tenant_id = :tid AND ai.status = 'open'
+    AND (ai.group_id IS NULL OR (
+        ai.visibility_scope = 'assignee' AND ai.assignee_id = :pid AND EXISTS (
+            SELECT 1 FROM conversation.conversations c
+            JOIN runtime.runs r USING (tenant_id, conversation_id)
+            WHERE c.tenant_id = ai.tenant_id AND c.conversation_id = ai.session_id
+              AND c.manager_group_id = ai.group_id AND r.run_id = ai.run_id AND r.principal_id = :pid
+              AND {_LIVE_MANAGED_SESSION}
+        )
+    ))
+"""
+
+_CANDIDATE_RUNS = f"""
     SELECT r.run_id,
            r.tenant_id,
            r.principal_id,
@@ -101,6 +118,8 @@ _CANDIDATE_RUNS = """
            c.project_id,
            p.name AS project_name,
            c.manager_kind,
+           c.execution_policy->>'initiator_principal_id' AS initiator_id,
+           cd.display_name AS connector_name,
            c.manager_group_id AS group_id,
            g.name AS group_name,
            c.manager_agent_id AS agent_id,
@@ -115,24 +134,21 @@ _CANDIDATE_RUNS = """
     LEFT JOIN identity.projects p ON p.tenant_id = c.tenant_id AND p.project_id = c.project_id
     LEFT JOIN collab.groups g ON g.tenant_id = c.tenant_id AND g.group_id = c.manager_group_id
     LEFT JOIN collab.group_agents ga ON ga.tenant_id = c.tenant_id AND ga.agent_id = c.manager_agent_id
+    LEFT JOIN capability.connector_installations ci
+      ON ci.tenant_id = r.tenant_id AND r.pending_interaction->>'kind' = 'connector_auth'
+     AND ci.installation_id = r.pending_interaction->>'installation_id'
+    LEFT JOIN capability.connector_definitions cd
+      ON cd.tenant_id = ci.tenant_id AND cd.definition_id = ci.definition_id AND cd.deleted_at IS NULL
     LEFT JOIN identity.users u ON u.principal_id = r.principal_id
     WHERE r.tenant_id = :tid
-      AND r.status IN ('WAITING_INPUT', 'FAILED')
+      AND (r.status IN ('WAITING_INPUT', 'FAILED') OR
+           (c.manager_kind = 'group_agent' AND r.status IN ('CLEANUP_PENDING', 'WAITING_APPROVAL')))
       AND NOT b.archived
       AND c.status <> 'deleted'
-      AND (
-          (c.manager_kind = 'user' AND r.principal_id = :pid)
-          OR (
-              c.manager_kind = 'group_agent'
-              AND c.manager_group_id IS NOT NULL
-              AND EXISTS (
-                  SELECT 1 FROM collab.group_members gm
-                  WHERE gm.tenant_id = c.tenant_id
-                    AND gm.group_id = c.manager_group_id
-                    AND gm.principal_id = :pid
-              )
-          )
-      )
+      AND r.principal_id = :pid
+      AND ((c.manager_kind = 'user' AND NOT EXISTS (
+          SELECT 1 FROM collab.groups cg WHERE cg.tenant_id = c.tenant_id AND cg.conversation_id = c.conversation_id
+      )) OR ({_LIVE_MANAGED_SESSION}))
       AND NOT EXISTS (
           SELECT 1 FROM runtime.runs newer
           WHERE newer.tenant_id = r.tenant_id
@@ -227,7 +243,7 @@ _CANDIDATE_WORKFLOWS = """
     LIMIT 50
 """
 
-_CANDIDATE_CONNECTIONS = """
+_CANDIDATE_CONNECTIONS = f"""
     SELECT cc.connection_id,
            cc.installation_id,
            cd.display_name,
@@ -258,6 +274,7 @@ _CANDIDATE_CONNECTIONS = """
               SELECT 1 FROM runtime.runs r
               JOIN conversation.conversations c USING (tenant_id, conversation_id)
               WHERE r.tenant_id = :tid AND r.principal_id = :pid AND c.status <> 'deleted'
+                AND (c.manager_kind = 'user' OR ({_LIVE_MANAGED_SESSION}))
                 AND r.status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED')
                 AND r.updated_at >= now() - interval '24 hours'
                 AND (r.connector_calls ? (:prefix || ci.installation_id)
@@ -416,30 +433,44 @@ class PostgresAttentionInbox(PostgresRepository):
     def _collect_candidates(self, conn: Any, ctx: TenantContext) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
+        waiting_installations: set[str] = set()
 
         # 1. Agent & Managed Session Runs (HITL wait + unrecoverable failed)
         run_rows = conn.execute(text(_CANDIDATE_RUNS), {"tid": ctx.tenant_id, "pid": ctx.principal_id}).mappings()
         for r in run_rows:
-            is_managed = r["manager_kind"] == "group_agent" and bool(r["group_id"])
-            if r["status"] == "FAILED":
+            is_managed = r["manager_kind"] == "group_agent"
+            if is_managed and (not r["group_id"] or r["initiator_id"] != ctx.principal_id
+                               or r["principal_id"] != ctx.principal_id):
+                continue
+            installation_id = None
+            if r["status"] in {"FAILED", "CLEANUP_PENDING"}:
                 dedup_key = f"run:{r['run_id']}:failed"
                 att_type: AttentionType = "execution_failed"
                 severity: AttentionSeverity = "high"
                 reason_code = "agent_execution_failed"
-                desc = "任务未完成，需要核对后重试"
+                desc = "执行中断，请核实已有结果" if r["status"] == "CLEANUP_PENDING" else "任务未完成，请检查执行会话"
                 interaction_id = None
                 legacy_subject = ""
             else:
-                att_type, reason_code, desc, interaction_id = _classify_run_wait(r["pending_interaction"])
+                pending = r["pending_interaction"] if isinstance(r["pending_interaction"], dict) else {}
+                if is_managed and pending.get("kind") == "connector_auth" and pending.get("installation_id"):
+                    installation_id = str(pending["installation_id"])
+                    waiting_installations.add(installation_id)
+                    interaction_id = str(pending.get("interaction_id") or "")
+                    att_type, reason_code = "connector_auth", "connector_auth_expired"
+                    legacy_subject = r["connector_name"] or "连接器"
+                    desc = f"请重新授权「{legacy_subject}」后继续任务"
+                    severity = "critical"
+                else:
+                    prompt = pending.get("prompt")
+                    if is_managed and isinstance(prompt, dict):
+                        prompt = {"kind": prompt.get("kind"), "fields": prompt.get("fields")}
+                        pending = {**pending, "prompt": prompt}
+                    att_type, reason_code, desc, interaction_id = _classify_run_wait(pending)
+                    severity = "high" if att_type == "secure_input" else "normal"
+                    legacy_subject = _sanitize_reason(prompt.get("title"), fallback="") if isinstance(prompt, dict) else ""
                 suffix = f"wait:{interaction_id}" if interaction_id else f"wait:t{int(r['turn_revision'] or 0)}"
                 dedup_key = f"run:{r['run_id']}:{suffix}"
-                severity = "high" if att_type == "secure_input" else "normal"
-                pi_title = ""
-                if isinstance(r["pending_interaction"], dict):
-                    prompt = r["pending_interaction"].get("prompt")
-                    if isinstance(prompt, dict) and isinstance(prompt.get("title"), str):
-                        pi_title = prompt["title"].strip()
-                legacy_subject = pi_title
 
             if dedup_key in seen_keys:
                 continue
@@ -458,9 +489,9 @@ class PostgresAttentionInbox(PostgresRepository):
                     "workflow_run_id": None,
                     "node_id": None,
                     "interaction_id": interaction_id or None,
-                    "installation_id": None,
+                    "installation_id": installation_id,
                     "assignee_id": r["principal_id"],
-                    "visibility_scope": "group" if is_managed else "assignee",
+                    "visibility_scope": "assignee",
                     "eligible_principal_ids": [r["principal_id"]],
                     "type": att_type,
                     "reason_code": reason_code,
@@ -601,7 +632,7 @@ class PostgresAttentionInbox(PostgresRepository):
         ).mappings()
         for c in conn_rows:
             dedup_key = f"conn:{c['connection_id']}"
-            if dedup_key in seen_keys:
+            if dedup_key in seen_keys or c["installation_id"] in waiting_installations:
                 continue
             seen_keys.add(dedup_key)
             candidates.append(
@@ -650,8 +681,8 @@ class PostgresAttentionInbox(PostgresRepository):
             existing_rows = {
                 row["dedup_key"]: row
                 for row in conn.execute(
-                    text("SELECT * FROM runtime.attention_items WHERE tenant_id = :tid AND status = 'open'"),
-                    {"tid": ctx.tenant_id},
+                    text(f"SELECT * FROM runtime.attention_items ai WHERE {_VISIBLE_ITEM}"),
+                    {"tid": ctx.tenant_id, "pid": ctx.principal_id},
                 ).mappings()
             }
             live_keys: set[str] = set()
@@ -695,7 +726,8 @@ class PostgresAttentionInbox(PostgresRepository):
                                 node_id = EXCLUDED.node_id,
                                 interaction_id = EXCLUDED.interaction_id,
                                 installation_id = EXCLUDED.installation_id,
-                                assignee_id = COALESCE(runtime.attention_items.assignee_id, EXCLUDED.assignee_id),
+                                assignee_id = CASE WHEN EXCLUDED.group_id IS NOT NULL THEN EXCLUDED.assignee_id
+                                    ELSE COALESCE(runtime.attention_items.assignee_id, EXCLUDED.assignee_id) END,
                                 visibility_scope = EXCLUDED.visibility_scope,
                                 eligible_principal_ids = EXCLUDED.eligible_principal_ids,
                                 type = EXCLUDED.type,
@@ -824,11 +856,10 @@ class PostgresAttentionInbox(PostgresRepository):
 
             open_rows = conn.execute(
                 text(
-                    "SELECT * FROM runtime.attention_items "
-                    "WHERE tenant_id = :tid AND status = 'open' "
+                    f"SELECT * FROM runtime.attention_items ai WHERE {_VISIBLE_ITEM} "
                     "ORDER BY created_at ASC, id ASC"
                 ),
-                {"tid": ctx.tenant_id},
+                {"tid": ctx.tenant_id, "pid": ctx.principal_id},
             ).mappings()
             items = [_row_to_blocking_item(row) for row in open_rows]
             items.sort(key=lambda it: (_SEVERITY_ORDER.get(it.severity, 9), it.created_at, it.id))
@@ -846,15 +877,19 @@ class PostgresAttentionInbox(PostgresRepository):
         with self._db.tenant_transaction(ctx) as conn:
             changed = conn.execute(
                 text(
-                    """
+                    f"""
                     INSERT INTO runtime.attention_dismissals (tenant_id, principal_id, item_id, dismissed_at)
-                    SELECT tenant_id, principal_id, 'run:' || run_id, now() FROM runtime.runs
-                    WHERE tenant_id = :tid AND principal_id = :pid AND run_id = :rid AND status = 'FAILED'
+                    SELECT r.tenant_id, r.principal_id, 'run:' || r.run_id, now() FROM runtime.runs r
+                    JOIN conversation.conversations c USING (tenant_id, conversation_id)
+                    WHERE r.tenant_id = :tid AND r.principal_id = :pid AND r.run_id = :rid AND r.status = 'FAILED'
+                      AND (c.manager_kind = 'user' OR ({_LIVE_MANAGED_SESSION}))
                     ON CONFLICT (tenant_id, principal_id, item_id) DO UPDATE SET dismissed_at = now()
                     """
                 ),
                 {"tid": ctx.tenant_id, "pid": ctx.principal_id, "rid": run_id},
             ).rowcount
+            if not changed:
+                return False
             conn.execute(
                 text(
                     """
@@ -900,8 +935,8 @@ class PostgresAttentionInbox(PostgresRepository):
 
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
-                text("SELECT * FROM runtime.attention_items WHERE tenant_id = :tid AND id = :id"),
-                {"tid": ctx.tenant_id, "id": item_id_or_key},
+                text(f"SELECT * FROM runtime.attention_items ai WHERE {_VISIBLE_ITEM} AND ai.id = :id"),
+                {"tid": ctx.tenant_id, "pid": ctx.principal_id, "id": item_id_or_key},
             ).mappings().first()
             if row is None:
                 return False
@@ -947,12 +982,12 @@ class PostgresAttentionInbox(PostgresRepository):
     ) -> BlockingAttentionItem:
         with self._db.tenant_transaction(ctx) as conn:
             row = conn.execute(
-                text("SELECT * FROM runtime.attention_items WHERE tenant_id = :tid AND id = :id AND status = 'open'"),
-                {"tid": ctx.tenant_id, "id": item_id},
+                text(f"SELECT * FROM runtime.attention_items ai WHERE {_VISIBLE_ITEM} AND ai.id = :id"),
+                {"tid": ctx.tenant_id, "pid": ctx.principal_id, "id": item_id},
             ).mappings().first()
             if row is None:
                 raise ResourceNotFoundError(f"Attention item '{item_id}' not found")
-            if row["visibility_scope"] == "assignee" and not row["workflow_id"] and not row["group_id"]:
+            if row["visibility_scope"] == "assignee" and not row["workflow_id"]:
                 raise AuthorizationError("个人对话或连接器阻塞仅限本人处理，不支持转交他人")
             target_user = conn.execute(
                 text(
@@ -1062,6 +1097,8 @@ class PostgresAttentionInbox(PostgresRepository):
                             FROM collab.group_tasks gt
                             WHERE gt.tenant_id = g.tenant_id AND gt.group_id = g.group_id
                               AND gt.updated_at >= :since AND gt.owner_agent_id IS NOT NULL
+                              AND (gt.payload->>'kind' = 'coordinator'
+                                   OR (gt.payload->>'kind' = 'execution' AND gt.initiator_principal_id = :pid))
                             UNION ALL
                             SELECT mm.sender_id AS agent_key
                             FROM collab.message_meta mm
@@ -1095,6 +1132,10 @@ class PostgresAttentionInbox(PostgresRepository):
                         LIMIT 1
                     ) latest_msg ON true
                     WHERE g.tenant_id = :tid AND NOT g.archived
+                      AND (g.project_id IS NULL OR (NOT p.archived AND p.workspace_id = g.workspace_id AND EXISTS (
+                          SELECT 1 FROM identity.project_members pm
+                          WHERE pm.tenant_id = g.tenant_id AND pm.project_id = g.project_id AND pm.principal_id = :pid
+                      )))
                     ORDER BY last_activity_at DESC
                     LIMIT 12
                     """
@@ -1107,7 +1148,7 @@ class PostgresAttentionInbox(PostgresRepository):
             if group_ids:
                 deliv_rows = conn.execute(
                     text(
-                        """
+                        f"""
                         SELECT coalesce(nullif(c.manager_group_id, ''), g.group_id) AS group_id,
                                a.artifact_id, a.filename, a.content_type, a.created_at
                         FROM artifact.artifacts a
@@ -1115,12 +1156,13 @@ class PostgresAttentionInbox(PostgresRepository):
                         LEFT JOIN collab.groups g ON g.tenant_id = c.tenant_id AND g.conversation_id = c.conversation_id
                         WHERE a.tenant_id = :tid
                           AND a.created_at >= :since
+                          AND (c.manager_kind = 'user' OR ({_LIVE_MANAGED_SESSION}))
                           AND coalesce(nullif(c.manager_group_id, ''), g.group_id) = ANY(:gids)
                         ORDER BY a.created_at DESC
                         LIMIT 48
                         """
                     ),
-                    {"tid": ctx.tenant_id, "since": since, "gids": group_ids},
+                    {"tid": ctx.tenant_id, "pid": ctx.principal_id, "since": since, "gids": group_ids},
                 ).mappings()
                 for dr in deliv_rows:
                     gid = str(dr["group_id"])
@@ -1139,9 +1181,10 @@ class PostgresAttentionInbox(PostgresRepository):
                     text(
                         "SELECT count(*) FROM runtime.runs r "
                         "JOIN conversation.conversations c USING (tenant_id, conversation_id) "
-                        "WHERE r.tenant_id = :tid AND c.status <> 'deleted' AND r.created_at >= :since"
+                        "WHERE r.tenant_id = :tid AND c.status <> 'deleted' AND r.created_at >= :since "
+                        f"AND (c.manager_kind = 'user' OR ({_LIVE_MANAGED_SESSION}))"
                     ),
-                    {"tid": ctx.tenant_id, "since": since},
+                    {"tid": ctx.tenant_id, "pid": ctx.principal_id, "since": since},
                 ).scalar()
                 or 0
             )
@@ -1159,8 +1202,13 @@ class PostgresAttentionInbox(PostgresRepository):
             )
             total_deliverables = int(
                 conn.execute(
-                    text("SELECT count(*) FROM artifact.artifacts WHERE tenant_id = :tid AND created_at >= :since"),
-                    {"tid": ctx.tenant_id, "since": since},
+                    text(
+                        "SELECT count(*) FROM artifact.artifacts a "
+                        "JOIN conversation.conversations c USING (tenant_id, conversation_id) "
+                        "WHERE a.tenant_id = :tid AND a.created_at >= :since "
+                        f"AND (c.manager_kind = 'user' OR ({_LIVE_MANAGED_SESSION}))"
+                    ),
+                    {"tid": ctx.tenant_id, "pid": ctx.principal_id, "since": since},
                 ).scalar()
                 or 0
             )

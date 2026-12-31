@@ -17,13 +17,14 @@ from temporalio.worker import Worker
 
 from apps.api.composition import PlatformContainer, build_container
 from apps.api.settings import PlatformSettings
+from packages.platform_core.adapters.temporal_activity import worker_activity
 from packages.platform_core.adapters.temporal_dispatch import WorkflowExecution
 
 logger = structlog.get_logger(__name__)
 
 
 def build_workflow_activities(container: PlatformContainer) -> list[Any]:
-    @activity.defn(name="plan_workflow_wave")
+    @worker_activity("plan_workflow_wave")
     async def plan_workflow_wave(ref: dict[str, str]) -> dict[str, Any]:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         return await asyncio.to_thread(
@@ -34,7 +35,7 @@ def build_workflow_activities(container: PlatformContainer) -> list[Any]:
             advance_controls=True,
         )
 
-    @activity.defn(name="execute_workflow_node")
+    @worker_activity("execute_workflow_node")
     async def execute_workflow_node(ref: dict[str, str]) -> dict[str, Any]:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         task = asyncio.create_task(
@@ -51,7 +52,7 @@ def build_workflow_activities(container: PlatformContainer) -> list[Any]:
             await asyncio.wait([task], timeout=5)
         return await task
 
-    @activity.defn(name="fail_workflow_run")
+    @worker_activity("fail_workflow_run")
     async def fail_workflow_run(ref: dict[str, str]) -> None:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         await asyncio.to_thread(
@@ -84,7 +85,7 @@ async def run_workflow_maintenance_loop(
                     if woken:
                         logger.info("workflow_worker.timers_woken", count=woken)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.timer_tick_failed", error=str(exc))
+                    logger.warning("workflow_worker.timer_tick_failed", error_type=type(exc).__name__)
 
             lease_svc = getattr(container, "resource_lease_service", None)
             if lease_svc is not None:
@@ -98,7 +99,7 @@ async def run_workflow_maintenance_loop(
                             reconciled=rec_count,
                         )
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.resource_lease_tick_failed", error=str(exc))
+                    logger.warning("workflow_worker.resource_lease_tick_failed", error_type=type(exc).__name__)
 
             outbox_svc = getattr(container, "webhook_outbox_service", None)
             if outbox_svc is not None:
@@ -107,20 +108,20 @@ async def run_workflow_maintenance_loop(
                     if delivered:
                         logger.info("workflow_worker.webhook_outbox_swept", count=delivered)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.webhook_outbox_failed", error=str(exc))
+                    logger.warning("workflow_worker.webhook_outbox_failed", error_type=type(exc).__name__)
 
             # Every 15s: schedules & dispatch intents
             if ticks % 3 == 0:
                 try:
                     await asyncio.to_thread(container.workflow_service.tick_due_schedules)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.schedule_tick_failed", error=str(exc))
+                    logger.warning("workflow_worker.schedule_tick_failed", error_type=type(exc).__name__)
                 try:
                     wf_disp = await asyncio.to_thread(container.workflow_service.reconcile_dispatch_intents)
                     if wf_disp:
                         logger.info("workflow_worker.dispatch_intents_reconciled", dispatched=wf_disp)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.dispatch_reconcile_failed", error=str(exc))
+                    logger.warning("workflow_worker.dispatch_reconcile_failed", error_type=type(exc).__name__)
 
             # Every 60s: stuck RUNNING node watchdog
             if ticks % 12 == 0:
@@ -132,7 +133,7 @@ async def run_workflow_maintenance_loop(
                     if stuck:
                         logger.warning("workflow_worker.stuck_nodes_recovered", count=stuck)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.stuck_node_reconcile_failed", error=str(exc))
+                    logger.warning("workflow_worker.stuck_node_reconcile_failed", error_type=type(exc).__name__)
 
             # Every ~1 hour: domain event retention floor sweep
             if ticks % 720 == 0:
@@ -141,7 +142,7 @@ async def run_workflow_maintenance_loop(
                     if pruned:
                         logger.info("workflow_worker.event_retention_swept", streams=pruned)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("workflow_worker.event_retention_failed", error=str(exc))
+                    logger.warning("workflow_worker.event_retention_failed", error_type=type(exc).__name__)
 
 
 async def run_workflow_worker_on_client(
@@ -185,7 +186,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             except Exception as exc:
                 if attempt == 10:
                     raise
-                logger.warning("workflow_worker.temporal_connect_retry", attempt=attempt, backoff=backoff, error=str(exc))
+                logger.warning("workflow_worker.temporal_connect_retry", attempt=attempt, backoff=backoff, error_type=type(exc).__name__)
                 await asyncio.sleep(backoff)
                 backoff = min(10.0, backoff * 2.0)
         assert client is not None

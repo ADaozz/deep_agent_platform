@@ -66,9 +66,10 @@ def test_stop_updates_all_active_tasks_once_and_does_not_rewrite_finished_tasks(
         service = api.app.state.container.group_service
         repo = service._repo
         db.execute(ctx, """
-            INSERT INTO collab.group_tasks(task_id,tenant_id,group_id,initiator_principal_id,status)
+            INSERT INTO collab.group_tasks(task_id,tenant_id,group_id,initiator_principal_id,status,payload)
             SELECT :prefix || i,:tenant,:gid,:actor,
-              CASE WHEN i=0 THEN 'COMPLETED' WHEN i>=50 THEN 'WAITING_INPUT' ELSE 'RUNNING' END
+              CASE WHEN i=0 THEN 'COMPLETED' WHEN i>=50 THEN 'WAITING_INPUT' ELSE 'RUNNING' END,
+              jsonb_build_object('kind','coordinator')
             FROM generate_series(0,55) AS i
         """, prefix=uuid4().hex, tenant=ctx.tenant_id, gid=group, actor=ctx.principal_id)
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -90,13 +91,18 @@ def test_concurrent_reservations_obey_group_limit():
         service_agent = svc.add_agent(ctx, group, name="helper")
         svc.update_group(ctx, group, max_concurrency=1)
         repo = svc._repo
+        sources = [svc.post_message(ctx, group, content="请求", trigger_agents=False)["message"]["node_id"] for _ in range(6)]
         barrier = Barrier(6)
 
-        def reserve(_):
+        def reserve(i):
+            source = sources[i]
             now = datetime.now(UTC)
             task = GroupTaskRecord(
-                uuid4().hex, ctx.tenant_id, group, None, ctx.principal_id, service_agent.agent_id,
-                None, "RUNNING", 1, 0, 4, 2, None, None, now, now,
+                uuid4().hex, ctx.tenant_id, group, source, ctx.principal_id, service_agent.agent_id,
+                None, "QUEUED", 1, 0, 4, 2, None, None, now, now,
+                idempotency_key=f"msg:{source}:ag:{service_agent.agent_id}",
+                payload={"kind": "coordinator", "prompt": "请求", "quoted_node_id": None,
+                         "turn_agent_ids": [service_agent.agent_id]},
             )
             barrier.wait(timeout=10)
             try:
@@ -137,16 +143,21 @@ def test_stop_interrupts_bound_runner_and_suppresses_next_agent(monkeypatch):
 
         monkeypatch.setattr(type(container.runtime), "create_runner", runner)
         monkeypatch.setattr(container.model_catalog_service, "build_model", lambda *a, **kw: RuntimeModel(Mock()))
+        deliveries = []
+        monkeypatch.setattr(service, "_dispatch_group", deliveries.append)
+        posted = service.post_message(ctx, group, content="@all 一起检查")
+        assert [t["status"] for t in posted["tasks"]] == ["QUEUED"]
+        (ref,) = deliveries
         with ThreadPoolExecutor(max_workers=1) as pool:
-            posted = pool.submit(service.post_message, ctx, group, content="@all 一起检查")
+            working = pool.submit(
+                service.execute_queued_task, ctx, group, ref["task_id"], fencing_token=int(ref["fencing_token"]),
+            )
             assert started.wait(timeout=5)
             cancelled = service.stop_active_tasks(ctx, group)
             assert len(cancelled) == 1
             assert interrupted.wait(timeout=2)
-            result = posted.result(timeout=5)
-        assert len(calls) == 1
-        assert result["replies"] == []
-        assert [t["status"] for t in result["tasks"]] == ["CANCELLED"]
+            assert working.result(timeout=5).status == "CANCELLED"
+        assert len(calls) == len(deliveries) == 1
         assert len(service.list_messages(ctx, group)) == 1
         run = container.runs.get_run(ctx, calls[0])
         assert run.status is PlatformRunStatus.CANCELLED

@@ -9,14 +9,16 @@ from threading import Event, Thread
 from typing import Any
 
 import structlog
+from sqlalchemy import text
 from temporalio import activity
 from temporalio.client import Client
-from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
 from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
 from apps.workflow_worker.main import run_workflow_worker_on_client
+from packages.platform_core.adapters.postgres.db import PostgresDatabase
+from packages.platform_core.adapters.temporal_activity import worker_activity
 from packages.platform_core.adapters.temporal_dispatch import AgentTurn, GroupTurn
 from packages.platform_core.application.worker_reconciler import reconcile_all_active_tenants
 from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
@@ -24,16 +26,62 @@ from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
 logger = structlog.get_logger(__name__)
 
 
+class _MembershipPage:
+    """Advance through active users and their RLS-visible memberships without holding a transaction across dispatch."""
+
+    def __init__(self, db: PostgresDatabase, *, limit: int = 64) -> None:
+        self.db = db
+        self.limit = limit
+        self.principal = ""
+        self.tenant = ""
+
+    def __call__(self) -> dict[str, list[str]]:
+        with self.db.unscoped_transaction() as conn:
+            users = conn.execute(text("""
+                SELECT principal_id FROM identity.users
+                WHERE is_active AND (principal_id > :pid OR (principal_id = :pid AND :resume))
+                ORDER BY principal_id LIMIT :lim
+            """), {"pid": self.principal, "resume": bool(self.tenant), "lim": self.limit}).scalars().all()
+
+        page: dict[str, list[str]] = {}
+        remaining = self.limit
+        for pid in users:
+            if not remaining:
+                return page
+            try:
+                with self.db.principal_transaction(pid) as conn:
+                    tids = conn.execute(text("""
+                        SELECT tenant_id FROM identity.memberships
+                        WHERE principal_id=:pid AND tenant_id > :after
+                        ORDER BY tenant_id LIMIT :lim
+                    """), {
+                        "pid": pid, "after": self.tenant if pid == self.principal else "", "lim": remaining + 1,
+                    }).scalars().all()
+            except Exception as exc:  # noqa: BLE001 - retry this identity on the next pass
+                logger.warning("worker.membership_lookup_skipped", principal=pid, error=type(exc).__name__)
+                tids = []
+            self.principal, self.tenant = pid, ""
+            for tid in tids[:remaining]:
+                page.setdefault(tid, []).append(pid)
+            if len(tids) > remaining:
+                self.tenant = tids[remaining - 1]
+                return page
+            remaining -= len(tids)
+        if len(users) < self.limit:
+            self.principal = ""
+        return page
+
+
 async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
     container = build_container(settings, model_factory=model_factory, allow_stdio_mcp=True)
     service = container.agent_run_service
 
-    @activity.defn(name="quarantine_agent_turn")
+    @worker_activity("quarantine_agent_turn")
     async def quarantine(ref: dict[str, str]) -> None:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         await asyncio.to_thread(container.runs.quarantine, ctx, ref["run"], ref["revision"])
 
-    @activity.defn(name="execute_agent_turn")
+    @worker_activity("execute_agent_turn", non_retryable=True)
     async def execute(ref: dict[str, str]) -> None:
         stop = Event()
 
@@ -75,35 +123,28 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
                 activity.heartbeat()
                 await asyncio.wait([task], timeout=4)
             await task
-        except Exception as exc:
-            logger.exception("worker.execute_agent_turn_failed", run_id=ref.get("run"), error=type(exc).__name__)
-            raise ApplicationError("Agent turn unavailable", non_retryable=True) from None
         finally:
             stop.set()
 
-    @activity.defn(name="execute_group_task")
+    @worker_activity("execute_group_task", non_retryable=True)
     async def execute_group_task(ref: dict[str, str]) -> None:
-        try:
-            ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-            fencing = int(ref["fencing_token"]) if ref.get("fencing_token") else None
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    container.group_service.execute_queued_task,
-                    ctx,
-                    ref["group_id"],
-                    ref["task_id"],
-                    fencing_token=fencing,
-                )
+        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
+        fencing = int(ref["fencing_token"]) if ref.get("fencing_token") else None
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                container.group_service.execute_queued_task,
+                ctx,
+                ref["group_id"],
+                ref["task_id"],
+                fencing_token=fencing,
             )
-            while not task.done():
-                activity.heartbeat()
-                await asyncio.wait([task], timeout=5)
-            await task
-        except Exception as exc:
-            logger.exception("worker.execute_group_task_failed", task_id=ref.get("task_id"), error=type(exc).__name__)
-            raise ApplicationError("Group task unavailable", non_retryable=True) from None
+        )
+        while not task.done():
+            activity.heartbeat()
+            await asyncio.wait([task], timeout=5)
+        await task
 
-    @activity.defn(name="fail_group_task")
+    @worker_activity("fail_group_task")
     async def fail_group_task(ref: dict[str, str]) -> None:
         ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
         await asyncio.to_thread(
@@ -117,81 +158,34 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
     runtime_dir = Path(settings.runtime_data_dir).resolve()
     cleanup_stale_snapshots(runtime_dir, max_age_seconds=3600.0)
 
-    def _list_active_tenant_principals() -> dict[str, list[str]]:
-        from sqlalchemy import text
-
-        pids: list[str] = []
-        offset = 0
-        page_size = 500
-        while True:
-            with container.db.unscoped_transaction() as conn:
-                batch = list(
-                    conn.execute(
-                        text(
-                            "SELECT principal_id FROM identity.users WHERE is_active = true "
-                            "ORDER BY principal_id LIMIT :lim OFFSET :off"
-                        ),
-                        {"lim": page_size, "off": offset},
-                    )
-                    .scalars()
-                    .all()
-                )
-            if not batch:
-                break
-            pids.extend(str(p) for p in batch)
-            if len(batch) < page_size:
-                break
-            offset += page_size
-
-        mapping: dict[str, list[str]] = {}
-        for pid in pids:
-            try:
-                with container.db.principal_transaction(pid) as conn:
-                    tids = list(
-                        conn.execute(
-                            text("SELECT tenant_id FROM identity.memberships WHERE principal_id = :pid"),
-                            {"pid": pid},
-                        )
-                        .scalars()
-                        .all()
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("worker.membership_lookup_skipped", principal=pid, error=type(exc).__name__)
-                continue
-            for tid in tids:
-                bucket = mapping.setdefault(str(tid), [])
-                if pid not in bucket:
-                    bucket.append(pid)
-        return mapping
-
     async def _periodic_agent_cleanup(stop_event: asyncio.Event) -> None:
-        ticks = 0
+        memberships = _MembershipPage(container.db)
+        loop = asyncio.get_running_loop()
+        next_cleanup = loop.time() + 600
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=15.0)
+                report = await asyncio.to_thread(
+                    reconcile_all_active_tenants, container, list_tenant_principals=memberships,
+                )
+                if report.redispatched or report.quarantined or report.group_tasks_reconciled:
+                    logger.info(
+                        "worker.reconciled",
+                        redispatched=report.redispatched,
+                        quarantined=report.quarantined,
+                        group_tasks_reconciled=report.group_tasks_reconciled,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("worker.reconcile_failed", error=type(exc).__name__)
+            if loop.time() >= next_cleanup:
+                await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
+                next_cleanup = loop.time() + 600
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0 if memberships.principal else 60.0)
             except TimeoutError:
-                ticks += 1
-                if ticks % 4 == 0:
-                    try:
-                        report = await asyncio.to_thread(
-                            reconcile_all_active_tenants,
-                            container,
-                            list_tenant_principals=_list_active_tenant_principals,
-                        )
-                        if report.redispatched or report.quarantined or report.group_tasks_reconciled:
-                            logger.info(
-                                "worker.reconciled",
-                                redispatched=report.redispatched,
-                                quarantined=report.quarantined,
-                                group_tasks_reconciled=report.group_tasks_reconciled,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("worker.reconcile_failed", error=str(exc))
-                if ticks % 40 == 0:
-                    await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
+                pass
 
     stop_cleanup = asyncio.Event()
-    cleanup_task = asyncio.create_task(_periodic_agent_cleanup(stop_cleanup))
+    cleanup_task = None
     try:
         client: Client | None = None
         backoff = 1.0
@@ -202,7 +196,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             except Exception as exc:
                 if attempt == 10:
                     raise
-                logger.warning("worker.temporal_connect_retry", attempt=attempt, backoff=backoff, error=str(exc))
+                logger.warning("worker.temporal_connect_retry", attempt=attempt, backoff=backoff, error_type=type(exc).__name__)
                 await asyncio.sleep(backoff)
                 backoff = min(10.0, backoff * 2.0)
         assert client is not None
@@ -218,6 +212,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
             ],
             max_concurrent_activities=max(2, int(settings.agent_worker_concurrency or 12)),
         )
+        cleanup_task = asyncio.create_task(_periodic_agent_cleanup(stop_cleanup))
         runners = [agent_worker.run()]
         if settings.run_embedded_workflow_worker:
             runners.append(
@@ -226,8 +221,9 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
         await asyncio.gather(*runners)
     finally:
         stop_cleanup.set()
-        cleanup_task.cancel()
-        await asyncio.gather(cleanup_task, return_exceptions=True)
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
         cleanup_stale_snapshots(runtime_dir, max_age_seconds=300.0)
         container.close()
 

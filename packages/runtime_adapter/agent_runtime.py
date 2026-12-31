@@ -11,6 +11,7 @@ from packages.contracts.capabilities import DynamicToolCapabilityProvider
 from packages.contracts.runtime import (
     ContextArchiveRecord,
     ContextArchiveSink,
+    ExecutionCheck,
     ExecutionLeaseProvider,
     RunEventSink,
     RuntimeModel,
@@ -18,6 +19,7 @@ from packages.contracts.runtime import (
 )
 from packages.platform_core.domain.scope import ExecutionSource
 from packages.platform_core.domain.tenancy import TenantContext
+from packages.runtime_adapter.coordinator_runner import CoordinatorRunner
 from packages.runtime_adapter.dynamic_capabilities import DynamicCapabilityMiddleware
 from packages.runtime_adapter.runner_factory import PlatformRunnerFactory, ScopedAgentRunner
 from packages.runtime_adapter.session_summary import (
@@ -63,7 +65,8 @@ class CoreRuntime:
         instructions: str = "", on_archive: Callable[[ContextArchiveRecord], None] | None = None,
         on_summary: Callable[[Any], None] | None = None,
         extra_tools: Sequence[Any] | None = None,
-    ) -> ScopedAgentRunner:
+        require_active: ExecutionCheck | None = None,
+    ) -> ScopedAgentRunner | CoordinatorRunner:
         is_chat = scope.execution_source == ExecutionSource.CHAT
         is_group = scope.execution_source == ExecutionSource.GROUP
         persistent = is_chat or is_group
@@ -71,15 +74,15 @@ class CoreRuntime:
             runtime_data_dir=self.data_dir, lease_provider=self.leases(ctx) if persistent else None,
             owner_id=f"{'agent' if is_chat else 'grp'}-worker-{scope.run_id}",
         )
+        if scope.is_coordinator:
+            return factory.create_runner(
+                scope=scope, model=model.client, event_sink=event_sink,
+                instructions=instructions, extra_tools=list(extra_tools or ()),
+            )
         base = model.settings.agent_instructions if model.settings else None
         if instructions:
             base = f"{base}\n\n{instructions}".strip() if base else instructions
-        saver = None
-        if persistent:
-            try:
-                saver = self.checkpointer(ctx, visibility="group" if is_group else "private")
-            except TypeError:
-                saver = self.checkpointer(ctx)
+        saver = self.checkpointer(ctx, visibility="private") if is_group else self.checkpointer(ctx) if is_chat else None
         return factory.create_runner(
             scope=scope, model=model.client, settings=model.settings, event_sink=event_sink, instructions=base,
             checkpointer=saver,
@@ -87,5 +90,5 @@ class CoreRuntime:
             extra_tools=list(extra_tools) if extra_tools else None,
             extra_middleware=[DynamicCapabilityMiddleware(scope=scope, providers=providers)] if providers else None,
             extra_read_only_mounts=self.toolchain_mounts, sandbox_env_set=self.sandbox_env,
-            on_session_summary_requested=on_summary,
+            on_session_summary_requested=on_summary, require_active=require_active,
         )

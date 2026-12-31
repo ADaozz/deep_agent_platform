@@ -13,6 +13,16 @@ _VISIBLE = "status = 'ready' AND workspace_id IN (SELECT workspace_id FROM ident
 
 
 class PostgresFileRepository(PostgresRepository):
+    def artifact_conversation_id(self, ctx: TenantContext, file_id: str) -> str | None:
+        # Resolve the origin before checking conversation access. A hidden conversation
+        # must never be mistaken for a standalone workflow output.
+        row = self._db.row(ctx, """
+            SELECT a.conversation_id FROM artifact.artifact_versions v
+            JOIN artifact.artifacts a ON a.artifact_id = v.artifact_id AND a.tenant_id = v.tenant_id
+            WHERE v.file_id = :fid
+        """, fid=file_id)
+        return row.conversation_id if row else None
+
     def create_file(self, ctx: TenantContext, stored_file: StoredFile) -> StoredFile:
         row = self._db.required_row(ctx, """
             INSERT INTO artifact.files (

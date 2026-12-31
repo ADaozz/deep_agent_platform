@@ -15,6 +15,7 @@ router = APIRouter()
 
 
 class StartRunRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
     knowledge_space_id: str | None = Field(default=None, min_length=1, max_length=64)
     prompt: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
@@ -25,16 +26,19 @@ class StartRunRequest(BaseModel):
 
 
 class RetryRunRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class RunCommandRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
     command_type: RunCommandType
     idempotency_key: str = Field(min_length=1, max_length=128)
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class HumanInputSubmissionRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
     values: dict[str, Any] = Field(default_factory=dict)
     secrets: dict[str, str] | None = None
 
@@ -100,6 +104,7 @@ def retry_run_endpoint(
         ctx,
         run_id=run_id,
         idempotency_key=body.idempotency_key if body else None,
+        expected_version=body.expected_version if body else None,
     )
     return _serialize_run(run) | {"resume_after_sequence": resume_after_sequence}
 

@@ -1,15 +1,25 @@
-"""Temporal dispatch reconciliation, stale-lease quarantine, and Worker snapshot cleanup."""
+"""Recover pending dispatches, quarantine interrupted turns and finish durable group reports."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 
+from packages.platform_core.domain.groups import GroupTaskRecord
 from packages.platform_core.domain.ports import RunRepository
 from packages.platform_core.domain.tenancy import TenantContext
 
 logger = logging.getLogger(__name__)
+
+
+class GroupReconciliation(Protocol):
+    def list_orphaned_queued_tasks(
+        self, ctx: TenantContext, *, stale_after_seconds: int,
+    ) -> list[GroupTaskRecord]: ...
+
+    def reconcile_orphaned_tasks(self, ctx: TenantContext) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -27,7 +37,7 @@ def reconcile_tenant_runs(
     *,
     dispatch: Callable[[dict[str, str]], None],
     stale_after_seconds: int = 20,
-    group_repo: object | None = None,
+    group_repo: GroupReconciliation | None = None,
     dispatch_group: Callable[[dict[str, str]], None] | None = None,
 ) -> ReconciliationReport:
     """Reconcile orphaned QUEUED/RECOVERING runs, expired-lease active runs, and orphaned group tasks."""
@@ -39,6 +49,8 @@ def reconcile_tenant_runs(
     )
 
     for row in orphans:
+        if (row["tenant_id"], row["principal_id"]) != (ctx.tenant_id, ctx.principal_id):
+            continue
         ref = {
             "run": str(row["run_id"]),
             "tenant": str(row["tenant_id"]),
@@ -60,8 +72,10 @@ def reconcile_tenant_runs(
 
     group_reconciled = 0
     if group_repo is not None:
-        if dispatch_group is not None and hasattr(group_repo, "list_orphaned_queued_tasks"):
+        if dispatch_group is not None:
             for task in group_repo.list_orphaned_queued_tasks(ctx, stale_after_seconds=stale_after_seconds):
+                if (task.tenant_id, task.initiator_principal_id) != (ctx.tenant_id, ctx.principal_id):
+                    continue
                 ref = {
                     "tenant": str(task.tenant_id),
                     "principal": str(task.initiator_principal_id),
@@ -78,8 +92,7 @@ def reconcile_tenant_runs(
                         task.task_id,
                         type(exc).__name__,
                     )
-        if hasattr(group_repo, "reconcile_orphaned_tasks"):
-            group_reconciled += int(group_repo.reconcile_orphaned_tasks(ctx) or 0)
+        group_reconciled += group_repo.reconcile_orphaned_tasks(ctx)
 
     return ReconciliationReport(
         redispatched=redispatched,
@@ -89,46 +102,44 @@ def reconcile_tenant_runs(
 
 
 def reconcile_all_active_tenants(
-    container: object,
+    container,
     *,
     list_tenant_principals: Callable[[], dict[str, list[str]]],
     stale_after_seconds: int = 20,
 ) -> ReconciliationReport:
     """Reconcile orphaned runs & group tasks across active (tenant, principal) pairs supplied by composition root."""
-    identity = getattr(container, "identity_service", None)
-    runs = getattr(container, "runs", None)
-    dispatch = getattr(container, "dispatch", None)
-    groups = getattr(container, "groups", None)
-    dispatch_group = getattr(container, "dispatch_group", None)
-    if not all((identity, runs, dispatch)):
-        return ReconciliationReport()
-
-    seen_tenant_principals = list_tenant_principals()
     total_redisp = 0
     total_quar = 0
     total_gtasks = 0
-    for tid, pids in seen_tenant_principals.items():
-        for pid in pids:
+    for tid, pids in list_tenant_principals().items():
+        for pid in dict.fromkeys(pids):
             try:
-                ctx = identity.worker_context(pid, tid)
+                ctx = container.identity_service.worker_context(pid, tid)
+            except Exception as exc:  # noqa: BLE001 - a revoked identity must not stop the page
+                logger.debug("reconciler.tenant_principal_skipped tenant=%s error=%s", tid, type(exc).__name__)
+                continue
+            try:
                 rep = reconcile_tenant_runs(
-                    runs,
+                    container.runs,
                     ctx,
-                    dispatch=dispatch,
+                    dispatch=container.dispatch,
                     stale_after_seconds=stale_after_seconds,
-                    group_repo=groups,
-                    dispatch_group=dispatch_group,
+                    group_repo=container.groups,
+                    dispatch_group=container.dispatch_group,
                 )
                 total_redisp += rep.redispatched
                 total_quar += rep.quarantined
                 total_gtasks += rep.group_tasks_reconciled
             except Exception as exc:  # noqa: BLE001
-                logger.debug("reconciler.tenant_principal_skipped tenant=%s error=%s", tid, type(exc).__name__)
+                logger.warning("reconciler.run_scan_failed tenant=%s error=%s", tid, type(exc).__name__)
+            try:
+                total_gtasks += container.group_service.executions.reconcile(ctx)
+            except Exception as exc:  # noqa: BLE001 - retry durable reports on the next page visit
+                logger.warning("reconciler.group_report_failed tenant=%s error=%s", tid, type(exc).__name__)
     wf_dispatched = 0
-    wf_svc = getattr(container, "workflow_service", None)
-    if wf_svc is not None and hasattr(wf_svc, "reconcile_dispatch_intents"):
+    if container.workflow_service is not None:
         try:
-            wf_dispatched = int(wf_svc.reconcile_dispatch_intents() or 0)
+            wf_dispatched = container.workflow_service.reconcile_dispatch_intents()
         except Exception as exc:  # noqa: BLE001
             logger.debug("reconciler.workflow_intents_failed error=%s", type(exc).__name__)
     return ReconciliationReport(

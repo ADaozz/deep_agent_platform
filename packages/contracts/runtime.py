@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -23,7 +23,12 @@ class RuntimeModel:
     model_id: str | None = None
 
 
+# Check current authority and return the applicable cumulative model-token limit.
+ExecutionCheck = Callable[[str | None], int | None]
+
+
 RUN_FAILURE_MESSAGE = "任务未完成。请核对已执行的操作后再试。"
+SESSION_BUDGET_EXHAUSTED = "本轮执行预算已用尽，请缩小任务范围或调整预算后继续。"
 
 
 class PlatformRunStatus(StrEnum):
@@ -112,8 +117,20 @@ class RuntimeScope:
     parent_run_id: str | None = None
     blocked_tool_patterns: tuple[str, ...] = ()
     allowed_model_ids: tuple[str, ...] | None = None
+    execution_role: str = "interactive"
+    token_budget: int | None = None
+
+    @property
+    def is_coordinator(self) -> bool:
+        return self.execution_role == "group_coordinator"
 
     def __post_init__(self) -> None:
+        if self.execution_role not in {"interactive", "group_coordinator", "session_executor"}:
+            raise ValueError("Unknown runtime role")
+        if self.execution_source == "group" and self.execution_role == "interactive":
+            raise ValueError("Group scopes require an explicit coordinator or executor role")
+        if self.execution_role != "interactive" and self.execution_source != "group":
+            raise ValueError("Group execution roles require group scope")
         if not self.tenant_id or not self.principal_id:
             raise ValueError("RuntimeScope requires non-empty tenant_id and principal_id")
         if not self.runtime_thread_id or not self.branch_id:

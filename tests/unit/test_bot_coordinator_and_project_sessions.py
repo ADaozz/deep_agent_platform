@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 from packages.contracts.runtime import PlatformRunStatus, RuntimeScope
 from packages.platform_core.application.agent_workflows import WorkflowCapabilityProvider
 from packages.platform_core.application.group_service import GroupService
-from packages.platform_core.application.group_turn import BOT_COORDINATOR_BLOCKED_TOOLS, GroupTurnExecutor
+from packages.platform_core.application.group_turn import GroupTurnExecutor
 from packages.platform_core.domain.attention import BlockingAttentionItem
 from packages.platform_core.domain.conversations import Branch, Conversation
 from packages.platform_core.domain.groups import GROUP_SAFE_MEMORY_POLICY, GroupAgentRecord, GroupRecord
@@ -189,22 +189,21 @@ def test_group_turn_scopes_bot_to_coordinator_tools_and_blocks_heavy_execution(t
     ]
 
     connectors = MagicMock()
-    connectors.list_installations.return_value = [
-        SimpleNamespace(
-            installation_id="conn_1",
-            name="GitLab 内网",
-            scope="project",
-            status="needs_reauth",
-            project_id="prj_alpha",
-            last_error="token expired",
-        )
-    ]
+    connectors.list_installations.return_value = [{
+        "installation": SimpleNamespace(
+            installation_id="conn_1", scope="project", project_id="prj_alpha",
+            auth_mode="member_oauth", enabled=True, revoked_at=None,
+        ),
+        "definition": SimpleNamespace(display_name="GitLab 内网"),
+        "my_connection": SimpleNamespace(status="expired", last_error="token expired"),
+    }]
     knowledge = MagicMock()
     knowledge.list_spaces.return_value = [
-        SimpleNamespace(space_id="ksp_1", name="研发规范库", visibility="project", project_id="prj_alpha")
+        {"space_id": "ksp_1", "name": "研发规范库", "visibility": "project", "project_id": "prj_alpha"}
     ]
 
     group_service = MagicMock()
+    group_service.resolve_group_agent_resources.return_value = (["ksp_1"], ["conn_1"])
     group_service.get_group_detail.return_value = {"group": grp, "agents": [ag], "members": []}
 
     executor = GroupTurnExecutor(
@@ -249,10 +248,8 @@ def test_group_turn_scopes_bot_to_coordinator_tools_and_blocks_heavy_execution(t
         authorized_knowledge_space_ids=["ksp_1"],
         authorized_connector_ids=["conn_1"],
         parent_task_id="gt_1",
-        parent_run_id=None,
         initiator_principal_id="usr_alice",
         on_run_created=lambda _r: None,
-        on_activity_event=lambda _e: None,
         active=lambda: True,
     )
 
@@ -261,48 +258,63 @@ def test_group_turn_scopes_bot_to_coordinator_tools_and_blocks_heavy_execution(t
 
     scope = captured["scope"]
     assert isinstance(scope, RuntimeScope)
-    # 1. Heavy native execution tools + org/project policy blocks are BOTH blocked on the Bot turn
-    for blocked_name in BOT_COORDINATOR_BLOCKED_TOOLS:
-        assert blocked_name in scope.blocked_tool_patterns
+    assert captured["providers"] == []
+    assert scope.execution_source == "group"
+    assert scope.execution_role == "group_coordinator"
+    assert scope.skill_pins == ()
+    skills.group_pins.assert_not_called()
+    files.workspace.snapshot.assert_not_called()
     assert "custom_blocked" in scope.blocked_tool_patterns
 
-    # 2. Direct connector & web search providers are NOT attached to the Bot turn
-    provider_ids = [p.capability_id for p in captured["providers"]]  # type: ignore[index]
-    assert provider_ids == ["knowledge.rag"]
-
-    # 3. Eager Bot tools cover query/locate + async dispatch/control, WITHOUT workflow authoring tools
-    extra_tools = captured["extra_tools"]
-    tool_map = {t.name: t for t in extra_tools}  # type: ignore[union-attr]
-    for expected in (
+    tool_map = {t.name: t for t in captured["extra_tools"]}
+    assert set(tool_map) == {
         "create_managed_session",
         "list_managed_sessions",
         "inspect_managed_session",
         "instruct_managed_session",
         "control_managed_session",
         "list_group_agents",
-        "delegate_to_group_agent",
-        "react_to_group_message",
         "discover_workflows",
+        "list_workflow_runs",
         "get_workflow_run",
-        "run_workflow",
-        "resume_workflow_run",
         "query_attention_inbox",
         "query_group_resources",
-    ):
-        assert expected in tool_map
-    for disallowed in ("create_workflow_draft", "patch_workflow", "test_workflow", "publish_workflow"):
-        assert disallowed not in tool_map
+        "discover_platform_capabilities",
+    }
 
-    # 4. query_attention_inbox strictly filters out personal and other-project items
     inbox = tool_map["query_attention_inbox"].invoke({"item_type": "all"})
     assert inbox["total"] == 1
     assert inbox["items"][0]["id"] == "att_same_proj"
+    assert "description" not in inbox["items"][0]
 
-    # 5. query_group_resources exposes read-only resource & connector auth status
     resources = tool_map["query_group_resources"].invoke({})
     assert resources["project_id"] == "prj_alpha"
     assert resources["connectors"][0]["status"] == "needs_reauth"
     assert resources["knowledge_spaces"][0]["space_id"] == "ksp_1"
+    assert "last_error" not in resources["connectors"][0]
+
+    group_service.discover_platform_capabilities.return_value = [{"type": "file", "id": "file_1"}]
+    assert tool_map["discover_platform_capabilities"].invoke({"query": "预算"}) == [{"type": "file", "id": "file_1"}]
+
+    group_service.resolve_group_agent_resources.return_value = ([], [])
+    revoked = tool_map["query_group_resources"].invoke({})
+    assert revoked["knowledge_spaces"] == [] and revoked["connectors"] == []
+
+    group_service.get_group_detail.return_value = {"group": grp, "agents": [replace(ag, enabled=False)]}
+    assert "error" in tool_map["query_attention_inbox"].invoke({})
+    assert "error" in tool_map["list_group_agents"].invoke({})
+    assert "error" in tool_map["create_managed_session"].invoke({"title": "task", "initial_instruction": "go"})
+    group_service.dispatch_execution.assert_not_called()
+
+    group_service.get_group_detail.side_effect = PermissionError("secret")
+    for name in ("query_attention_inbox", "query_group_resources", "discover_platform_capabilities"):
+        denied = tool_map[name].invoke({})
+        assert "error" in denied and "secret" not in str(denied)
+    rejections = [args.args[1] for args in executor.audits.append.call_args_list
+                  if args.args[1].action == "coordinator.operation_rejected"]
+    assert {e.metadata["operation"] for e in rejections} >= {"query_attention_inbox", "create_managed_session"}
+    assert all(e.outcome.value == "deny" and e.resource_id == scope.run_id for e in rejections)
+    assert "secret" not in str(rejections)
 
 
 def test_workflow_provider_coordinator_only_mode(tmp_path: Path) -> None:
@@ -324,13 +336,16 @@ def test_workflow_provider_coordinator_only_mode(tmp_path: Path) -> None:
         runtime_thread_id="th_1",
         run_id="run_1",
         workspace_root=tmp_path,
+        execution_source="group",
+        execution_role="group_coordinator",
+        project_id="prj_1",
     )
     manifest = provider.describe(scope)
     assert manifest is not None
     summary_names = {name for name, _ in manifest.tool_summaries}
-    assert summary_names == set(WorkflowCapabilityProvider.coordinator_tool_names)
+    assert summary_names == {"discover_workflows", "list_workflow_runs", "get_workflow_run"}
     built_names = {t.name for t in provider.build_tools(scope, MagicMock())}
-    assert built_names == set(WorkflowCapabilityProvider.coordinator_tool_names)
+    assert built_names == summary_names
 
 
 def test_project_group_managed_session_inherits_project_id_in_dto_and_event() -> None:
@@ -370,15 +385,26 @@ def test_project_group_managed_session_inherits_project_id_in_dto_and_event() ->
     )
 
     agent_runs = MagicMock()
+    from packages.platform_core.domain.tenancy import ProjectMember, ProjectRole
+
+    agent_runs._policy_service = None
+    agent_runs.list_models.return_value = [SimpleNamespace(model_id="default")]
+    tenancy = MagicMock()
+    tenancy.get_project_member.return_value = ProjectMember(
+        grp.project_id, _ctx().tenant_id, _ctx().principal_id, ProjectRole.EDITOR,
+    )
     agent_runs.create_managed_conversation.return_value = (created_conv, created_branch)
     agent_runs.start_run.return_value = SimpleNamespace(run_id="run_m99")
     agent_runs._conversations.get_conversation.return_value = replace(created_conv, session_status="running")
     agent_runs._runs.list_runs_for_branch.return_value = []
 
     bus = MagicMock()
+    execution_store = MagicMock()
+    execution_store.session_heads.return_value = {"conv_m99": {"latest_run_id": "run_m99", "session_status": "running"}}
     svc = GroupService(
         repo=repo,
-        tenancy=MagicMock(),
+        execution_store=execution_store,
+        tenancy=tenancy,
         agent_runs=agent_runs,
         turn=MagicMock(),
         audits=MagicMock(),
@@ -397,6 +423,7 @@ def test_project_group_managed_session_inherits_project_id_in_dto_and_event() ->
     _, kwargs = agent_runs.create_managed_conversation.call_args
     assert kwargs["project_id"] == "prj_alpha"
     assert kwargs["workspace_id"] == "ws_proj"
+    assert kwargs["execution_policy"]["initiator_principal_id"] == _ctx().principal_id
     assert dto["project_id"] == "prj_alpha"
     assert dto["conversation_id"] == "conv_m99"
     assert bus.publish_event.called

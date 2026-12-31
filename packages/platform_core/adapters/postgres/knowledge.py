@@ -7,7 +7,7 @@ from itertools import batched
 
 from sqlalchemy import text
 
-from packages.platform_core.domain.identity import ResourceNotFoundError
+from packages.platform_core.domain.identity import ResourceConflictError, ResourceNotFoundError
 
 _VISIBLE = """
 WITH visible AS (
@@ -94,19 +94,25 @@ class KnowledgeIndex:
         """, pid=project_id, reuse_plan=True)
         return [dict(row) for row in rows]
 
-    def create(self, ctx, name, *, visibility: str = "personal", project_id: str | None = None):
+    def create(self, ctx, name, *, visibility: str = "personal", project_id: str | None = None, space_id: str | None = None):
         clean_pid = project_id.strip() if visibility == "project" else None
         row = {
-            "space_id": uuid.uuid4().hex,
+            "space_id": space_id or uuid.uuid4().hex,
             "name": name,
             "visibility": visibility,
             "project_id": clean_pid,
             "owner_principal_id": ctx.principal_id,
         }
-        self.db.execute(ctx, """
+        inserted = self.db.execute(ctx, """
             INSERT INTO knowledge.spaces(tenant_id, principal_id, space_id, name, visibility, project_id)
             VALUES (:tenant, :owner_principal_id, :space_id, :name, :visibility, :project_id)
+            ON CONFLICT (tenant_id, principal_id, space_id) DO NOTHING
         """, tenant=ctx.tenant_id, **row)
+        if inserted == 0:
+            current = self.require_space(ctx, row["space_id"])
+            if (current["principal_id"] != ctx.principal_id or current["visibility"] != visibility
+                    or current["project_id"] != clean_pid or current["name"] != name):
+                raise ResourceConflictError("知识库已变更，请重新查看。")
         return row
 
     def visible_spaces(self, ctx, ids):

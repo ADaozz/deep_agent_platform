@@ -95,6 +95,64 @@ WORKFLOW_TEMPLATES: list[dict[str, Any]] = [
         },
     },
     {
+        "template_id": "tpl_sequential_approval",
+        "name": "三级领导逐级审批",
+        "category": "审批编排",
+        "description": "从发起人的直属领导开始，沿汇报关系逐级审批。三级全部通过才批准，任一级驳回即结束。",
+        "tags": ["审批", "逐级审批", "直属领导"],
+        "dsl": {
+            "schema_version": "1.0",
+            "name": "三级领导逐级审批",
+            "inputs": {
+                "title": {"type": "string", "required": True, "description": "申请标题"},
+                "reason": {"type": "string", "required": True, "description": "申请事由"},
+            },
+            "nodes": [
+                {"id": "in_1", "type": "input", "title": "提交申请"},
+                *[
+                    {
+                        "id": f"rev_{level}",
+                        "type": "human_review",
+                        "title": f"{label}审批",
+                        "review_prompt": "请审批「{{inputs.title}}」\n申请事由：{{inputs.reason}}",
+                        "assignee_policy": {"type": "submitter_manager", "level": level, "label": label},
+                        "status_text": f"待{label}审批",
+                        "require_reason_on_reject": True,
+                    }
+                    for level, label in enumerate(("直属领导", "二级领导", "三级领导"), start=1)
+                ],
+                {
+                    "id": "out_ok",
+                    "type": "output",
+                    "title": "审批通过",
+                    "output_fields": {
+                        "approved": {"type": "boolean", "required": True, "value_template": "{{approval.approved}}"},
+                        "final_decision": {"type": "string", "required": True, "value_template": "{{approval.final_decision}}"},
+                    },
+                },
+                {
+                    "id": "out_rej",
+                    "type": "output",
+                    "title": "审批驳回",
+                    "output_fields": {
+                        "approved": {"type": "boolean", "required": True, "value_template": "{{approval.approved}}"},
+                        "final_decision": {"type": "string", "required": True, "value_template": "{{approval.final_decision}}"},
+                        "rejected_reason": {"type": "string", "required": True, "value_template": "{{approval.rejected_reason}}"},
+                    },
+                },
+            ],
+            "edges": [
+                {"source": "in_1", "target": "rev_1"},
+                {"source": "rev_1", "target": "rev_2", "condition_label": "approved"},
+                {"source": "rev_2", "target": "rev_3", "condition_label": "approved"},
+                {"source": "rev_3", "target": "out_ok", "condition_label": "approved"},
+                {"source": "rev_1", "target": "out_rej", "condition_label": "rejected"},
+                {"source": "rev_2", "target": "out_rej", "condition_label": "rejected"},
+                {"source": "rev_3", "target": "out_rej", "condition_label": "rejected"},
+            ],
+        },
+    },
+    {
         "template_id": "tpl_parallel_consensus",
         "name": "平行会签子流程（ALL）",
         "category": "可复用审批子流",

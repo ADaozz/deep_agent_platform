@@ -104,7 +104,7 @@ def test_dynamic_capability_middleware_blocks_policy_forbidden_tools_on_inject_a
         workspace_root=Path("/tmp/test_m3"),
         scope_type="project",
         project_id="prj_1",
-        execution_source="group",
+        execution_source="group", execution_role="session_executor",
         blocked_tool_patterns=("*merge_prod*",),
     )
     provider = _DummyProvider()

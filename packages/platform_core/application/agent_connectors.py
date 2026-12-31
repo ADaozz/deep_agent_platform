@@ -15,7 +15,9 @@ import logging
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
+from agent.mcp.contracts import external_tool_name
 from langchain_core.tools import BaseTool, StructuredTool
 
 from packages.contracts.capabilities import (
@@ -32,12 +34,67 @@ from packages.platform_core.application.connector_service import (
     AuthorizedConnectorContext,
     ConnectorService,
 )
-from packages.platform_core.domain.connectors import CONNECTOR_CAPABILITY_PREFIX
-from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError
+from packages.platform_core.application.http_connector_client import LOOPBACK_HOSTS, host_matches_domains
+from packages.platform_core.domain.audit import AuditOutcome
+from packages.platform_core.domain.connectors import CONNECTOR_CAPABILITY_PREFIX, ConnectorTransport
+from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, ResourceNotFoundError
 from packages.platform_core.domain.ports import AuditRepository, RunRepository
+from packages.platform_core.domain.scope import matches_policy_pattern
 from packages.platform_core.domain.tenancy import TenantContext
 
 logger = logging.getLogger(__name__)
+
+
+def _managed_read_tools(auth: AuthorizedConnectorContext, scope: RuntimeScope) -> list[dict[str, str]]:
+    transport = auth.definition.transport
+    if transport not in (ConnectorTransport.HTTP_API, ConnectorTransport.HTTP_SESSION):
+        return []
+    cached = {item["remote_name"] for item in ConnectorService.filter_tools_for_auth(auth)}
+    tools = []
+    for verb in ("get", "request"):
+        remote = f"{transport.value}_{verb}"
+        local = external_tool_name(auth.definition.slug, remote)
+        if auth.installation.cached_tools and remote not in cached:
+            continue
+        if auth.allowed_remote_tools is not None and not {remote, local}.intersection(auth.allowed_remote_tools):
+            continue
+        if any(
+            auth.tool_policies.get(name) == "deny" or matches_policy_pattern(name, scope.blocked_tool_patterns)
+            for name in (local, remote)
+        ):
+            continue
+        methods = "GET" if verb == "get" else "GET/HEAD"
+        tools.append({"name": local, "remote_name": remote, "description": f"仅可在授权域名内读取数据（{methods}）。"})
+    return tools
+
+
+def _is_read_request(
+    auth: AuthorizedConnectorContext, url: str, method: str, params: dict[str, Any] | None, json_body: Any
+) -> bool:
+    if method not in {"GET", "HEAD"} or json_body is not None:
+        return False
+    config = auth.definition.http_config
+    try:
+        target = urlsplit(url)
+        endpoint = urlsplit(auth.definition.endpoint_url or "")
+        if target.scheme not in {"http", "https"} or target.username is not None or target.fragment:
+            return False
+        if target.scheme == "http" and endpoint.scheme != "http":
+            return False
+        # Multiple independent local applications can share one allowlisted host.
+        local = endpoint.hostname in LOOPBACK_HOSTS or target.hostname in LOOPBACK_HOSTS
+        if local and (target.scheme, target.netloc, target.path) != (endpoint.scheme, endpoint.netloc, endpoint.path):
+            return False
+        if config["allowed_domains"]:
+            if not host_matches_domains(target.hostname or "", config["allowed_domains"]):
+                return False
+        elif not endpoint.hostname or (target.hostname, target.port) != (endpoint.hostname, endpoint.port):
+            return False
+    except ValueError:
+        return False
+    keys = [*(params or {}), *(name for name, _ in parse_qsl(target.query)), *config["default_headers"]]
+    overrides = {"_method", "x-http-method-override", "x-method-override", "x-http-method"}
+    return not any(key.strip().lower() in overrides for key in keys)
 
 
 class ConnectorCapabilityProvider:
@@ -52,7 +109,11 @@ class ConnectorCapabilityProvider:
         runs: RunRepository,
         project_id: str | None = None,
         audits: AuditRepository | None = None,
+        on_auth_required: Callable[[str], None] | None = None,
+        audit_context: TenantContext | None = None,
+        always_active: bool = False,
     ) -> None:
+        self.always_active = always_active
         self._service = service
         self._installation_id = initial_auth.installation.installation_id
         self._slug = initial_auth.definition.slug
@@ -60,6 +121,9 @@ class ConnectorCapabilityProvider:
         self._runs = runs
         self._project_id = project_id
         self._audits = audits
+        self._audit_context = audit_context
+        self._initial_auth = initial_auth
+        self._on_auth_required = on_auth_required
 
         self.capability_id = CONNECTOR_CAPABILITY_PREFIX + self._installation_id
         self.capability_version = f"{initial_auth.installation.updated_at.isoformat()}"
@@ -74,15 +138,40 @@ class ConnectorCapabilityProvider:
         return self._installation_id
 
     def _live_auth(self, scope: RuntimeScope) -> tuple[TenantContext | None, AuthorizedConnectorContext | None, str | None]:
+        if scope.is_coordinator:
+            return None, None, "协调会话无权调用外部连接器。"
+        if scope.execution_role == "session_executor" and scope.initiator_principal_id != scope.principal_id:
+            return None, None, "托管会话执行身份与发起人不一致。"
         try:
             ctx = self._resolve_context(scope.principal_id, scope.tenant_id)
-        except (AuthenticationError, AuthorizationError) as exc:
-            return None, None, str(exc)
-        eff_project_id = self._project_id or scope.project_id
-        auth_ctx = self._service.authorize_runtime(ctx, self._installation_id, project_id=eff_project_id)
+            if ctx.tenant_id != scope.tenant_id or ctx.principal_id != scope.principal_id:
+                return None, None, "连接器执行身份已变更。"
+            auth_ctx = self._service.authorize_runtime(
+                ctx, self._installation_id, project_id=self._project_id or scope.project_id
+            )
+        except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
+            return None, None, "连接器访问权限已失效。"
         if auth_ctx is None:
             return ctx, None, "连接器授权已撤销、停用、策略拦截或个人连接已失效。"
         return ctx, auth_ctx, None
+
+    def _available_tools(self, scope: RuntimeScope, auth: AuthorizedConnectorContext) -> list[dict[str, Any]]:
+        if scope.execution_role != "session_executor":
+            return ConnectorService.filter_tools_for_auth(auth)
+        initial = self._initial_auth
+        if (
+            auth.definition != initial.definition
+            or auth.installation.auth_mode != initial.installation.auth_mode
+            or auth.credential_id != initial.credential_id
+        ):
+            return []
+        ceiling = {tool["name"] for tool in _managed_read_tools(initial, scope)}
+        return [tool for tool in _managed_read_tools(auth, scope) if tool["name"] in ceiling]
+
+    def _call_limit(self, scope: RuntimeScope, auth: AuthorizedConnectorContext) -> int:
+        if scope.execution_role == "session_executor":
+            return min(auth.max_calls_per_run, self._initial_auth.max_calls_per_run)
+        return auth.max_calls_per_run
 
     def connector_ref(self, auth_ctx: AuthorizedConnectorContext) -> ConnectorCapabilityRef:
         filtered = ConnectorService.filter_tools_for_auth(auth_ctx)
@@ -106,12 +195,13 @@ class ConnectorCapabilityProvider:
         _ctx, auth_ctx, _err = self._live_auth(scope)
         if auth_ctx is None:
             return None
-        filtered = ConnectorService.filter_tools_for_auth(auth_ctx)
-        if auth_ctx.installation.cached_tools and not filtered:
+        filtered = self._available_tools(scope, auth_ctx)
+        if not filtered and (auth_ctx.installation.cached_tools or scope.execution_role == "session_executor"):
             # All cached tools were denied by grant policy -> hide from discovery.
             return None
         self.tool_names = tuple(item["name"] for item in filtered)
         defn = auth_ctx.definition
+        limit = self._call_limit(scope, auth_ctx)
         summaries = tuple((item["name"], item["description"] or item["remote_name"]) for item in filtered)
         keywords: list[str] = [
             defn.slug,
@@ -136,13 +226,13 @@ class ConnectorCapabilityProvider:
             description=defn.description or f"通过 MCP 连接器 {defn.display_name} 访问已授权的外部工具。",
             tool_summaries=summaries or ((f"mcp__{defn.slug}__*", f"连接 {defn.display_name} 后动态加载可用工具"),),
             discovery_keywords=tuple(keywords),
-            scope_summary=f"连接器={defn.display_name}（{auth_ctx.installation.auth_mode.value}，单次运行预算 {auth_ctx.max_calls_per_run} 次）",
+            scope_summary=f"连接器={defn.display_name}（{auth_ctx.installation.auth_mode.value}，单次运行预算 {limit} 次）",
             authorized_scope={
                 "installation_id": self._installation_id,
                 "slug": defn.slug,
                 "auth_mode": auth_ctx.installation.auth_mode.value,
                 "allowed_tools": list(self.tool_names),
-                "max_calls_per_run": auth_ctx.max_calls_per_run,
+                "max_calls_per_run": limit,
             },
             requires_approval=False,
             kind=CapabilityKind.CONNECTOR,
@@ -153,20 +243,24 @@ class ConnectorCapabilityProvider:
         scope: RuntimeScope,
         record: CapabilityStateRecord | None = None,
     ) -> tuple[bool, dict[str, Any] | None, str | None]:
-        _ctx, auth_ctx, err = self._live_auth(scope)
+        ctx, auth_ctx, err = self._live_auth(scope)
         if auth_ctx is None:
             self.close()
+            if scope.execution_role == "session_executor" and record is not None:
+                self._report_denial(scope, ctx, "authorization")
             return False, None, err or "连接器授权已失效。"
-        filtered = ConnectorService.filter_tools_for_auth(auth_ctx)
-        if auth_ctx.installation.cached_tools and not filtered:
+        filtered = self._available_tools(scope, auth_ctx)
+        if not filtered and (auth_ctx.installation.cached_tools or scope.execution_role == "session_executor"):
             self.close()
+            if scope.execution_role == "session_executor" and record is not None:
+                self._report_denial(scope, ctx, "policy")
             return False, None, "当前授权策略未允许任何该连接器工具。"
         refreshed = {
             "installation_id": self._installation_id,
             "slug": auth_ctx.definition.slug,
             "auth_mode": auth_ctx.installation.auth_mode.value,
             "allowed_tools": [item["name"] for item in filtered],
-            "max_calls_per_run": auth_ctx.max_calls_per_run,
+            "max_calls_per_run": self._call_limit(scope, auth_ctx),
         }
         return True, refreshed, None
 
@@ -176,7 +270,7 @@ class ConnectorCapabilityProvider:
             return 0
         counts = self._runs.get_connector_calls(ctx, scope.run_id)  # type: ignore[attr-defined]
         used = int(counts.get(self.capability_id, 0))
-        return max(0, auth_ctx.max_calls_per_run - used)
+        return max(0, self._call_limit(scope, auth_ctx) - used)
 
     def pre_discovery_hint(self, scope: RuntimeScope) -> str | None:
         # Never leak MCP schemas or long instructions into default prompts.
@@ -194,15 +288,13 @@ class ConnectorCapabilityProvider:
         if ctx is None or auth_ctx is None:
             self.close()
             return ()
+        if scope.execution_role == "session_executor":
+            return [self._managed_tool(scope, tool) for tool in self._available_tools(scope, auth_ctx)]
 
         with self._lock:
-            from packages.platform_core.domain.connectors import ConnectorTransport
-
             if auth_ctx.definition.transport is ConnectorTransport.HTTP_SESSION:
                 if self._wrapped_tools is not None:
                     return self._wrapped_tools
-                from agent.mcp.contracts import external_tool_name
-
                 slug = auth_ctx.definition.slug
                 get_name = external_tool_name(slug, "http_session_get")
                 req_name = external_tool_name(slug, "http_session_request")
@@ -251,8 +343,6 @@ class ConnectorCapabilityProvider:
             if auth_ctx.definition.transport is ConnectorTransport.HTTP_API:
                 if self._wrapped_tools is not None:
                     return self._wrapped_tools
-                from agent.mcp.contracts import external_tool_name
-
                 slug = auth_ctx.definition.slug
                 get_name = external_tool_name(slug, "http_api_get")
                 req_name = external_tool_name(slug, "http_api_request")
@@ -301,8 +391,6 @@ class ConnectorCapabilityProvider:
             if auth_ctx.definition.transport is ConnectorTransport.SMTP:
                 if self._wrapped_tools is not None:
                     return self._wrapped_tools
-                from agent.mcp.contracts import external_tool_name
-
                 slug = auth_ctx.definition.slug
                 send_name = external_tool_name(slug, "send_email")
 
@@ -334,7 +422,7 @@ class ConnectorCapabilityProvider:
                 try:
                     self._session = self._service.open_mcp_session(ctx, auth_ctx)
                 except Exception as exc:  # noqa: BLE001 - isolate remote MCP failure from crashing loop
-                    logger.warning("Failed to lazily open MCP session %s: %s", self._installation_id, exc)
+                    logger.warning("Failed to lazily open MCP session %s: %s", self._installation_id, type(exc).__name__)
                     return ()
                 self._wrapped_tools = None
 
@@ -342,8 +430,6 @@ class ConnectorCapabilityProvider:
                 return self._wrapped_tools
 
             allowed_set = set(auth_ctx.allowed_remote_tools) if auth_ctx.allowed_remote_tools is not None else None
-            from packages.platform_core.domain.scope import matches_policy_pattern
-
             wrapped: list[BaseTool] = []
             live_names: list[str] = []
             for raw_tool in self._session.loaded.tools:
@@ -365,6 +451,78 @@ class ConnectorCapabilityProvider:
             self._wrapped_tools = wrapped
             return wrapped
 
+    def _report_denial(self, scope: RuntimeScope, ctx: TenantContext | None, reason: str) -> None:
+        actor = ctx or self._audit_context
+        if actor is not None:
+            audit(
+                self._audits, actor, "connector.tool_call", "connector_installation", self._installation_id,
+                metadata={"run_id": scope.run_id, "reason": reason},
+                outcome=AuditOutcome.ERROR if reason == "request_failed" else AuditOutcome.DENY,
+            )
+        if ctx is None or self._on_auth_required is None:
+            return
+        if reason == "expired" or (
+            reason == "authorization"
+            and self._service.requires_reauthorization(ctx, self._installation_id, project_id=self._project_id or scope.project_id)
+        ):
+            self._on_auth_required(self._installation_id)
+
+    def _managed_tool(self, scope: RuntimeScope, tool: dict[str, str]) -> BaseTool:
+        remote_name = tool["remote_name"]
+
+        def _call(
+            url: str = "", method: str = "GET", params: dict[str, Any] | None = None, json_body: Any = None
+        ) -> Any:
+            ctx, auth, _ = self._live_auth(scope)
+            if ctx is None or auth is None:
+                self._report_denial(scope, ctx, "authorization")
+                raise AuthorizationError("连接器授权已失效。")
+            if tool not in self._available_tools(scope, auth):
+                self._report_denial(scope, ctx, "policy")
+                raise AuthorizationError("连接器操作超出当前任务授权。")
+            target = url or auth.definition.endpoint_url or ""
+            method = method.upper()
+            if (remote_name.endswith("_get") and method != "GET") or not _is_read_request(
+                auth, target, method, params, json_body
+            ):
+                self._report_denial(scope, ctx, "manual_action")
+                raise AuthorizationError("托管会话仅可读取授权域名，请本人核对目标和参数后手动操作。")
+            allowed, remaining = self._runs.increment_connector_call(  # type: ignore[attr-defined]
+                ctx, scope.run_id, self.capability_id,
+                limit=self._call_limit(scope, auth),
+            )
+            if not allowed:
+                self._report_denial(scope, ctx, "budget")
+                raise AuthorizationError("连接器本次运行调用预算已耗尽。")
+            try:
+                result = self._service.invoke_installation_tool(
+                    ctx, installation_id=self._installation_id, tool_name=remote_name,
+                    arguments={"url": target, "method": method, "params": params},
+                    project_id=self._project_id or scope.project_id, expected_binding=auth,
+                )
+            except (AuthenticationError, AuthorizationError, ResourceNotFoundError):
+                self._report_denial(scope, ctx, "authorization")
+                raise AuthorizationError("连接器请求未获授权。") from None
+            except Exception:  # noqa: BLE001 - adapter errors may contain credentials or request data
+                self._report_denial(scope, ctx, "request_failed")
+                raise RuntimeError("连接器请求失败。") from None
+            if result.get("auth_expired") is True or result.get("session_expired") is True:
+                self._report_denial(scope, ctx, "expired" if auth.connection else "authorization")
+                raise AuthorizationError("连接器授权已失效。")
+            if result.get("ok") is not True:
+                self._report_denial(scope, ctx, "request_failed")
+                raise RuntimeError("连接器请求失败。")
+            audit(
+                self._audits, ctx, "connector.tool_call", "connector_installation", self._installation_id,
+                metadata={"run_id": scope.run_id, "tool": tool["name"], "remaining_budget": remaining},
+            )
+            return {key: result[key] for key in ("ok", "status_code", "data", "text", "title") if key in result}
+
+        return StructuredTool.from_function(
+            func=_call, name=tool["name"], description=tool["description"],
+            handle_validation_error="连接器请求参数不合法。",
+        )
+
     def _wrap_mcp_tool(self, scope: RuntimeScope, raw_tool: BaseTool, *, remote_name: str) -> BaseTool:
         provider = self
 
@@ -383,8 +541,6 @@ class ConnectorCapabilityProvider:
             pol = live_auth.tool_policies.get(remote_name) or live_auth.tool_policies.get(raw_tool.name) or ""
             if pol == "deny":
                 raise AuthorizationError(f"工具 {remote_name} 已被权限策略禁止。")
-            from packages.platform_core.domain.scope import matches_policy_pattern
-
             if scope.blocked_tool_patterns and (
                 matches_policy_pattern(remote_name, scope.blocked_tool_patterns)
                 or matches_policy_pattern(raw_tool.name, scope.blocked_tool_patterns)
@@ -437,9 +593,17 @@ def build_connector_providers(
     runs: RunRepository,
     audits: AuditRepository | None = None,
     allowed_ids: set[str] | None = None,
+    on_auth_required: Callable[[str], None] | None = None,
+    required_connector_id: str | None = None,
 ) -> list[ConnectorCapabilityProvider]:
     """Build lazy ConnectorCapabilityProviders for all live-authorized installations (zero network I/O)."""
-    authorized = service.list_runtime_installations(ctx, project_id=project_id)
+    if allowed_ids is None:
+        authorized = service.list_runtime_installations(ctx, project_id=project_id)
+    else:
+        authorized = [
+            auth for installation_id in sorted(allowed_ids)
+            if (auth := service.authorize_runtime(ctx, installation_id, project_id=project_id)) is not None
+        ]
     return [
         ConnectorCapabilityProvider(
             service=service,
@@ -448,7 +612,9 @@ def build_connector_providers(
             runs=runs,
             project_id=project_id,
             audits=audits,
+            audit_context=ctx,
+            always_active=auth_ctx.installation.installation_id == required_connector_id,
+            on_auth_required=on_auth_required,
         )
         for auth_ctx in authorized
-        if allowed_ids is None or auth_ctx.installation.installation_id in allowed_ids
     ]

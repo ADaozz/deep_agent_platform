@@ -30,7 +30,7 @@ from packages.platform_core.domain.network_policy import validate_outbound_http_
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 BLOCKED_CALLER_HEADERS = frozenset({"cookie", "host", "authorization", "proxy-authorization"})
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _LOGIN_REDIRECT_RE = re.compile(
     r"(?i)(?:^|/)(?:login|signin|sign-in|sso|oauth|auth/login|accounts/login|passport|i/flow/login|user/login)(?:/|$|\?)"
@@ -63,7 +63,7 @@ def normalize_domains(domains: Sequence[str], *, allow_empty: bool = False) -> t
         else:
             host = text.split("/", 1)[0].split(":", 1)[0].strip().lower()
         host = host.lstrip(".").rstrip(".")
-        if not host or (host not in _LOOPBACK_HOSTS and not _DOMAIN_RE.fullmatch(host)):
+        if not host or (host not in LOOPBACK_HOSTS and not _DOMAIN_RE.fullmatch(host)):
             raise ValueError(f"Invalid domain in allowed_domains: {raw!r}")
         if host not in seen:
             seen.add(host)
@@ -84,7 +84,7 @@ def host_matches_domains(host: str, allowed_domains: Sequence[str]) -> bool:
             continue
         if clean == d:
             return True
-        if d not in _LOOPBACK_HOSTS and clean.endswith(f".{d}"):
+        if d not in LOOPBACK_HOSTS and clean.endswith(f".{d}"):
             return True
     return False
 

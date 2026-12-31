@@ -116,8 +116,10 @@ def human_env() -> Iterator[tuple[PlatformContainer, TestClient]]:
         container.close()
 
 
-def _wait_for_status(client: TestClient, headers: dict[str, str], run_id: str, targets: set[str]) -> dict[str, Any]:
-    deadline = time.monotonic() + 30
+def _wait_for_status(
+    client: TestClient, headers: dict[str, str], run_id: str, targets: set[str], *, timeout: float = 30,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
     while time.monotonic() < deadline:
         last = client.get(f"/api/v1/runs/{run_id}", headers=headers).json()

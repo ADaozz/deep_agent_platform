@@ -11,6 +11,7 @@ from agent.runtime.contracts import RunResult
 from packages.contracts.capabilities import DynamicToolCapabilityProvider
 from packages.contracts.runtime import (
     ContextArchiveRecord,
+    ExecutionCheck,
     ExecutionLease,
     PlatformRunStatus,
     RunEventSink,
@@ -53,6 +54,7 @@ class AgentRuntime(Protocol):
         instructions: str = "", on_archive: Callable[[ContextArchiveRecord], None] | None = None,
         on_summary: Callable[[Any], None] | None = None,
         extra_tools: Sequence[Any] | None = None,
+        require_active: ExecutionCheck | None = None,
     ) -> AgentHandle: ...
 
     def fallback_title(self, user_request: str) -> str | None: ...

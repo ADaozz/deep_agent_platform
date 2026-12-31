@@ -126,18 +126,18 @@ class PostgresArtifactRepository(PostgresRepository):
         conversation_id: str | None = None,
         branch_id: str | None = None,
     ) -> list[Artifact]:
-        clauses: list[str] = []
-        params: dict[str, Any] = {}
+        clauses = ["owner_principal_id = :principal"]
+        params: dict[str, Any] = {"principal": ctx.principal_id}
         if conversation_id is not None:
             clauses.append("conversation_id = :cid")
             params["cid"] = conversation_id
         if branch_id is not None:
             clauses.append("branch_id = :bid")
             params["bid"] = branch_id
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_sql = " AND ".join(clauses)
         rows = self._db.rows(ctx, f"""
             SELECT artifact_id, tenant_id, workspace_id, conversation_id, branch_id, run_id, owner_principal_id, filename, relative_path, content_type, latest_version, created_at, updated_at
-            FROM artifact.artifacts {where_sql}
+            FROM artifact.artifacts WHERE {where_sql}
             ORDER BY updated_at DESC
         """,
             **params,

@@ -22,6 +22,7 @@ from packages.contracts.runtime import (
     RunEventSink,
     RuntimeScope,
 )
+from packages.platform_core.application.run_events import private_execution_activity, private_execution_text
 from packages.platform_core.domain.run_trace import extract_run_telemetry, merge_search_sources, project_run_trace
 from packages.platform_core.domain.search_sources import file_source_refs
 
@@ -106,9 +107,6 @@ _SKILL_BUILDER_TOOLS = frozenset(
 _GROUP_COLLAB_TOOLS = frozenset(
     {
         "list_group_agents",
-        "delegate_to_group_agent",
-        "post_proactive_group_update",
-        "react_to_group_message",
         "create_managed_session",
         "list_managed_sessions",
         "inspect_managed_session",
@@ -531,9 +529,6 @@ def approval_summary(call: Mapping[str, Any]) -> str:
     if name in _GROUP_COLLAB_TOOLS:
         grp_labels = {
             "list_group_agents": "查看群组协作 Agent",
-            "delegate_to_group_agent": "委派任务给群组协作 Agent",
-            "post_proactive_group_update": "发送群组进展汇报",
-            "react_to_group_message": "回应群组消息表情",
             "create_managed_session": "创建角色托管会话",
             "list_managed_sessions": "查看角色托管会话",
             "inspect_managed_session": "查看托管会话进展",
@@ -651,6 +646,14 @@ def approval_risk_level(call: Mapping[str, Any]) -> str:
     return "high"
 
 
+def _tool_failed(event: RunEvent) -> bool:
+    result = getattr(event, "result", None)
+    return bool(getattr(event, "is_error", False)) or (
+        isinstance(result, dict)
+        and (result.get("status") == "error" or (isinstance(result.get("exit_code"), int) and result["exit_code"] != 0))
+    )
+
+
 def map_run_result_status(status: str) -> PlatformRunStatus:
     """Map Core RunResult.status to PlatformRunStatus."""
     mapping = {
@@ -729,7 +732,7 @@ class PresentationProjector:
 
     def emit_state(self, status: PlatformRunStatus, *, reason: str | None = None) -> PresentationEvent:
         payload: dict[str, Any] = {"status": status.value}
-        if reason:
+        if reason and self._scope.execution_role == "interactive":
             payload["reason"] = reason
         return self._emit(PresentationEventType.RUN_STATE_CHANGED, payload)
 
@@ -755,6 +758,8 @@ class PresentationProjector:
         self._emit(PresentationEventType.THINKING_DELTA, payload)
 
     def on_delta(self, kind: str, text: str) -> PresentationEvent | None:
+        if self._scope.execution_role != "interactive":
+            return None
         if kind == "text":
             if not text:
                 return None
@@ -999,6 +1004,15 @@ class PresentationProjector:
 
     def on_event(self, event: RunEvent) -> PresentationEvent | None:
         kind = getattr(event, "type", "") or ""
+        if self._scope.execution_role != "interactive":
+            if self._scope.is_coordinator or kind not in {"tool_started", "tool_completed"}:
+                return None
+            if event.name in _SUPPRESSED_TOOL_NAMES:
+                return None
+            return self._emit(
+                PresentationEventType.ACTIVITY_SUMMARY_UPDATED,
+                private_execution_activity(active=kind == "tool_started", failed=_tool_failed(event)),
+            )
         if kind == "model_metrics":
             self._record_usage(getattr(event, "result", None), from_metrics=True)
             return None
@@ -1147,14 +1161,7 @@ class PresentationProjector:
                 return None
 
             result = getattr(event, "result", None)
-            is_error = bool(getattr(event, "is_error", False))
-            failed = is_error or (
-                isinstance(result, dict)
-                and (
-                    result.get("status") == "error"
-                    or (isinstance(result.get("exit_code"), int) and result["exit_code"] != 0)
-                )
-            )
+            failed = _tool_failed(event)
             if tool_name in _KNOWLEDGE_SEARCH_TOOLS or tool_name in _WEB_SEARCH_TOOLS:
                 search_kind = "file" if tool_name in _KNOWLEDGE_SEARCH_TOOLS else "web"
                 search_id = self._active_search_id.get(search_kind) or f"srch_{search_kind}_{uuid.uuid4().hex[:10]}"
@@ -1397,9 +1404,14 @@ class PresentationProjector:
             }
             if self._usage_reasoning > 0:
                 usage_payload["reasoning_tokens"] = self._usage_reasoning
+        output = result.output or ""
+        if self._scope.execution_role != "interactive":
+            # GroupService alone publishes the coordinator's reply.
+            show_output = self._scope.execution_role == "session_executor" and platform_status is PlatformRunStatus.COMPLETED
+            output = private_execution_text(output) if show_output else ""
         completed_payload: dict[str, Any] = {
             "status": platform_status.value,
-            "output": result.output or "",
+            "output": output,
             "error": RUN_FAILURE_MESSAGE if platform_status is PlatformRunStatus.FAILED else None,
             "duration_ms": max(0, int((time.monotonic() - self._started_mono) * 1000)),
         }
