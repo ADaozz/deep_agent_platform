@@ -6,6 +6,7 @@ Wants=deep-agent-platform-postgres.service deep-agent-platform-redis.service dee
 [Service]
 Type=simple
 WorkingDirectory=/home/neo/project/deep_agent_platform
+Environment=UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=8
 ExecStart=/home/neo/project/deep_agent_platform/.venv/bin/uvicorn apps.api.main:app --host 127.0.0.1 --port 28000
 Restart=on-failure
 RestartSec=3
