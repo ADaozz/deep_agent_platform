@@ -49,11 +49,11 @@ export function CollectionScrollArea({
         aria-label={ariaLabel}
         onScroll={onScroll}
         className={cn(
-          "dap-subtle-scroll size-full overflow-x-hidden overflow-y-auto overscroll-contain pt-[42px] pb-4",
+          "dap-subtle-scroll size-full overflow-x-hidden overflow-y-auto overscroll-contain pt-[42px] pb-4 has-data-[slot=collection-empty]:pb-[42px]",
           viewportClassName,
         )}
       >
-        <div className={cn("mx-auto w-full max-w-[900px]", contentClassName)}>
+        <div className={cn("mx-auto flex min-h-full w-full max-w-[900px] flex-col", contentClassName)}>
           {children}
         </div>
       </div>

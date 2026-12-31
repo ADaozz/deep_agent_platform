@@ -266,7 +266,10 @@ export function CollectionEmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border/75 px-6 py-16 text-center">
+    <div
+      data-slot="collection-empty"
+      className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+    >
       <span className="text-muted-foreground/45">{icon}</span>
       <div className="space-y-1">
         <p className="text-sm font-medium text-foreground">{title}</p>
