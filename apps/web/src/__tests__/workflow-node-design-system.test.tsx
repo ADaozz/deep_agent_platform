@@ -70,7 +70,7 @@ function renderCard(
 }
 
 describe("Unified Workflow Node Design System", () => {
-  it("resolves all 7 orthogonal visual states cleanly without top colored stripes or glow rings", () => {
+  it("keeps the seven runtime borders independent of the node type accent", () => {
     const cases: Array<[Parameters<typeof resolveNodeRuntimeChrome>[0], string]> = [
       [{}, "default"],
       [{ selected: true }, "selected"],
@@ -86,6 +86,27 @@ describe("Unified Workflow Node Design System", () => {
       expect(chrome.containerClass).not.toMatch(/border-t-/);
       expect(chrome.containerClass).not.toMatch(/ring-/);
     }
+  });
+
+  it.each([
+    ["input", "default"],
+    ["condition", "selected"],
+    ["human_review", "running"],
+  ] as const)("keeps one 3px icon-colored accent on %s nodes in the %s state", (type, state) => {
+    const spec: WorkflowNodeSpec = { id: "step", type };
+    renderCard({ name: "采购审批", nodes: [spec], edges: [] }, spec, {
+      selected: state === "selected",
+      onQuickAdd: () => {},
+      nodeRun: state === "running" ? makeNodeRun(spec.id, type, "RUNNING") : undefined,
+    });
+
+    const card = screen.getByTestId("wf-node-step");
+    expect(card).toHaveAttribute("data-visual-state", state);
+    const accents = card.querySelectorAll("[data-node-accent]");
+    expect(accents).toHaveLength(1);
+    expect(accents[0]).toHaveAttribute("aria-hidden", "true");
+    expect(accents[0]).toHaveClass("absolute", "pointer-events-none", "before:h-[3px]", "before:bg-current");
+    expect(accents[0].parentElement).toBe(card.querySelector("svg:not(button svg)")?.parentElement);
   });
 
   it("hides truncated approval prompt templates on human_review canvas cards and shows only approver, rules, ports & status", () => {

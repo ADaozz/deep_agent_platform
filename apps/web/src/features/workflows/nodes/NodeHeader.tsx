@@ -63,6 +63,18 @@ export function NodeHeader({
   maskingRuleCount = 0,
 }: NodeHeaderProps) {
   const isWaiting = isWaitingWorkflowRunStatus(status);
+  const iconBox = isOverview ? WORKFLOW_NODE_TOKENS.overviewIconBoxClass : WORKFLOW_NODE_TOKENS.iconBoxClass;
+  const typeIcon = (
+    <div className={`flex shrink-0 items-center justify-center ${iconBox} ${iconTokenClass}`}>
+      {/* Inherit the icon color. Only the accent clips to the inside of the card's 1px border. */}
+      <span
+        data-node-accent=""
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 overflow-clip rounded-t-[calc(--theme(--radius-xl)-1px)] before:block before:h-[3px] before:bg-current"
+      />
+      <Icon className={isOverview ? WORKFLOW_NODE_TOKENS.overviewIconSizeClass : WORKFLOW_NODE_TOKENS.iconSizeClass} />
+    </div>
+  );
 
   const renderIndicators = () => (
     <div className="flex shrink-0 items-center gap-1">
@@ -171,11 +183,7 @@ export function NodeHeader({
     return (
       <div className={WORKFLOW_NODE_TOKENS.overviewHeaderPaddingClass}>
         <div className="flex items-start gap-2.5">
-          <div
-            className={`flex shrink-0 items-center justify-center ${WORKFLOW_NODE_TOKENS.overviewIconBoxClass} ${iconTokenClass}`}
-          >
-            <Icon className={WORKFLOW_NODE_TOKENS.overviewIconSizeClass} />
-          </div>
+          {typeIcon}
           <div className="min-w-0 flex-1">
             <div className={`line-clamp-2 ${WORKFLOW_NODE_TOKENS.overviewTitleClass}`}>{title}</div>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -190,11 +198,7 @@ export function NodeHeader({
 
   return (
     <div className={`flex items-center gap-2 ${WORKFLOW_NODE_TOKENS.headerPaddingClass}`}>
-      <div
-        className={`flex shrink-0 items-center justify-center ${WORKFLOW_NODE_TOKENS.iconBoxClass} ${iconTokenClass}`}
-      >
-        <Icon className={WORKFLOW_NODE_TOKENS.iconSizeClass} />
-      </div>
+      {typeIcon}
       <div className="min-w-0 flex-1">
         <div className={`truncate ${WORKFLOW_NODE_TOKENS.titleClass}`} title={title}>
           {title}

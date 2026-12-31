@@ -37,8 +37,7 @@ export interface BaseWorkflowNodeProps {
 
 /**
  * Unified 4-zone workflow node container (Header / Configuration / Outputs / Runtime Status).
- * - Zero top color bars, zero double borders, zero glows, zero forced empty zones.
- * - Neutral base chrome with strictly orthogonal runtime state borders.
+ * - The header owns the type accent. The card border reflects runtime and interaction state.
  * - Consistent container width, radius, hairline dividers, and port geometry across all node types.
  */
 export function BaseWorkflowNode({

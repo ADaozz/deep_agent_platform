@@ -30,10 +30,7 @@ export const WORKFLOW_NODE_TOKENS = {
   portSizeOverviewClass: "!size-2.5",
 } as const;
 
-/**
- * Low-saturation icon tokens — type color is strictly confined to the icon glyph
- * and its subtle tinted box, never bleeding onto card borders, top strips, or backgrounds.
- */
+/** The icon and top accent share the type color in both themes. */
 export const NODE_TYPE_ICON_TOKENS: Record<WorkflowNodeType, string> = {
   input: "bg-sky-500/10 text-sky-600 dark:bg-sky-400/12 dark:text-sky-400",
   file_parse: "bg-orange-500/10 text-orange-600 dark:bg-orange-400/12 dark:text-orange-400",
@@ -91,7 +88,7 @@ export type NodeVisualState =
 
 export interface NodeRuntimeChrome {
   state: NodeVisualState;
-  /** Crisp single-layer border + focus outline (zero outer glow, zero gradients, zero top accent stripe). */
+  /** Single-layer state border and focus outline. */
   containerClass: string;
   /** Static status dot color for NodeStatusFooter (zero pulse/breathing). */
   statusDotClass: string;
