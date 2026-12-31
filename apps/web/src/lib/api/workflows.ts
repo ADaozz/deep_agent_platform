@@ -9,10 +9,12 @@ export type WorkflowNodeType =
   | "knowledge"
   | "code"
   | "condition"
-  | "parallel"
   | "merge"
   | "human_review"
   | "subworkflow"
+  | "timer"
+  | "for_each"
+  | "resource_lease"
   | "output";
 
 export type HttpEntryKind = "web_collect" | "api_request";
@@ -103,10 +105,31 @@ export type WorkflowRunStatus =
   | "CANCELLING"
   | "CANCELLED";
 
+export type WorkflowExecutionChannel = "internal" | "external_api";
+
+export interface WorkflowExternalRoleSpec {
+  code: string;
+  name: string;
+  description?: string;
+}
+
+export interface WorkflowAssigneePolicy {
+  type: "submitter_manager" | "submitter_dept_head" | "biz_dept_owner" | "role" | "input_var";
+  code?: string;
+  level?: number;
+  label?: string;
+}
+
+export interface WorkflowCommandSpec {
+  code: string;
+  params?: Record<string, unknown>;
+}
+
 export interface WorkflowNodeSpec {
   id: string;
   type: WorkflowNodeType;
   title?: string;
+  description?: string;
   system_prompt?: string;
   instruction?: string;
   query?: string;
@@ -124,6 +147,7 @@ export interface WorkflowNodeSpec {
   output_schema?: Record<string, WorkflowOutputFieldSpec>;
   skill_refs?: Record<string,string>[];
   failure_policy?: { on_error: "fail" | "skip" | "fallback"; fallback_value?: unknown };
+  retry_policy?: { max_attempts?: number; backoff_seconds?: number; retry_on_side_effect?: boolean };
   knowledge_space_ids?: string[];
   connector_id?: string | null;
   tool_name?: string | null;
@@ -145,6 +169,10 @@ export interface WorkflowNodeSpec {
   review_fields?: Array<Record<string, unknown>>;
   reviewer_principal_ids?: string[];
   reviewer_roles?: string[];
+  assignee_policy?: WorkflowAssigneePolicy | null;
+  approval_mode?: "any_one" | "all";
+  status_text?: string;
+  emit_commands?: WorkflowCommandSpec[];
   allow_agent_review?: boolean;
   allow_skip?: boolean;
   notify_platform?: boolean;
@@ -156,6 +184,29 @@ export interface WorkflowNodeSpec {
   subworkflow_id?: string | null;
   subworkflow_version_id?: string | null;
   subworkflow_name?: string;
+  merge_join_mode?: "all" | "any" | "quorum";
+  merge_quorum?: number;
+  merge_cancel_remaining?: boolean;
+  timer_mode?: "duration" | "until";
+  timer_delay_seconds?: number;
+  timer_until?: string;
+  items_source?: string;
+  item_var?: string;
+  for_each_mode?: "code" | "tool" | "subworkflow";
+  for_each_on_error?: "continue" | "fail_fast";
+  for_each_concurrency?: number;
+  lease_action?: "claim" | "release" | "query";
+  lease_resource_type?: string;
+  lease_keys_source?: string;
+  lease_desired_state?: string;
+  lease_ttl_seconds?: number | null;
+  lease_ttl_template?: string;
+  lease_merge_policy?: "presence_union" | "highest_priority" | "numeric_sum";
+  lease_priority?: number;
+  lease_reconcile_mode?: "connector" | "pull_ack" | "hybrid";
+  lease_wait_convergence?: boolean;
+  lease_reconcile_tool_activate?: string | null;
+  lease_reconcile_tool_deactivate?: string | null;
   artifact_type?: string | null;
   artifact_filename?: string | null;
   output_fields?: Record<string, WorkflowResponseFieldSpec>;
@@ -197,6 +248,14 @@ export interface WorkflowEdgeSpec {
   loop_condition?: string | null;
 }
 
+export interface WorkflowEnvVarSpec {
+  id: string;
+  name: string;
+  value_type: "string" | "number" | "secret" | "llm";
+  value: string | number;
+  description?: string;
+}
+
 export interface WorkflowDSL {
   schema_version?: string;
   name: string;
@@ -204,6 +263,8 @@ export interface WorkflowDSL {
   inputs?: Record<string, WorkflowInputSpec>;
   input_contract?: WorkflowIOContract;
   state_schema?: Record<string, WorkflowStateFieldSpec>;
+  env_vars?: WorkflowEnvVarSpec[];
+  external_roles?: WorkflowExternalRoleSpec[];
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
   budget?: {
@@ -244,12 +305,14 @@ export interface WorkflowItem {
   source_conversation_id: string | null;
   source_branch_id: string | null;
   archived: boolean;
+  can_edit?: boolean;
   created_at: string;
   updated_at: string;
   validation?: WorkflowValidationReport;
   changes?: string[];
   versions?: WorkflowVersionItem[];
   schedules?: WorkflowScheduleItem[];
+  environment_configs?: Record<string, Record<string, unknown>>;
   // Summary fields returned by GET /workflows (strictly separating definition, schedule, and run states)
   definition_status?: "draft" | "published" | "archived";
   node_count?: number;
@@ -286,6 +349,12 @@ export interface WorkflowApiKeyItem {
   api_key_id: string;
   workflow_id: string;
   pinned_version_id: string | null;
+  deployment_id?: string | null;
+  application_id?: string | null;
+  environment?: "test" | "prod" | null;
+  key_kind?: "legacy" | "deployment";
+  rotated_from_key_id?: string | null;
+  allowed_delegated_approvers?: string[] | null;
   name: string;
   key_prefix: string;
   scopes: string[];
@@ -386,11 +455,21 @@ export interface WorkflowRunItem {
   workspace_id: string;
   principal_id: string;
   trigger_type: "manual" | "test" | "schedule" | "api";
+  execution_channel?: WorkflowExecutionChannel;
+  environment?: WorkflowEnvironment;
+  deployment_id?: string | null;
+  application_id?: string | null;
+  api_key_id?: string | null;
+  business_key?: string | null;
+  revision?: number;
+  current_steps?: WorkflowCurrentStepItem[];
+  next_poll_after?: number | null;
+  snapshot_available?: boolean;
   schedule_id: string | null;
   status: WorkflowRunStatus;
   inputs: Record<string, unknown>;
   outputs: Record<string, unknown>;
-  dsl_snapshot?: WorkflowDSL;
+  dsl_snapshot?: WorkflowDSL | null;
   error_message: string | null;
   started_at: string | null;
   completed_at: string | null;
@@ -403,6 +482,8 @@ export interface WorkflowScheduleItem {
   schedule_id: string;
   workflow_id: string;
   version_id: string;
+  environment?: "test" | "prod";
+  deployment_id?: string | null;
   name: string;
   schedule_type: "once" | "cron" | "interval";
   cron_expr: string | null;
@@ -416,20 +497,106 @@ export interface WorkflowScheduleItem {
   updated_at: string;
 }
 
+export type WorkflowEnvironment = "debug" | "test" | "prod" | "legacy";
+
+export interface WorkflowApplicationItem {
+  application_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  project_id?: string | null;
+  workflow_id: string;
+  name: string;
+  description: string;
+  status: "active" | "disabled";
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowDeploymentItem {
+  deployment_id: string;
+  tenant_id: string;
+  workspace_id: string;
+  project_id?: string | null;
+  workflow_id: string;
+  version_id: string;
+  version_num?: number | null;
+  version_ref?: string | null;
+  environment: "test" | "prod";
+  status: "active" | "paused" | "retired";
+  connector_config_version: number;
+  connector_bindings: Record<string, string>;
+  execution_policy: Record<string, unknown>;
+  applications?: Array<{ application_id: string; name: string; status: string; allowed_scopes: string[] }>;
+  stats?: { total_runs: number; active_runs: number; waiting_runs: number; completed_runs: number; failed_runs: number };
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowApprovalTaskItem {
+  task_id: string;
+  tenant_id: string;
+  workflow_id: string;
+  workflow_run_id: string;
+  environment: WorkflowEnvironment;
+  deployment_id?: string | null;
+  application_id?: string | null;
+  node_id: string;
+  activation_seq: number;
+  revision: number;
+  status: "pending" | "approved" | "rejected" | "skipped" | "cancelled" | "expired";
+  title?: string;
+  prompt?: string;
+  review_fields?: Array<Record<string, unknown>>;
+  allowed_actions?: string[];
+  decision?: string | null;
+  decided_by_label?: string | null;
+  decided_by_actor_type?: string | null;
+  comment?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface WorkflowCurrentStepItem {
+  node_id: string;
+  node_type: string;
+  status: string;
+  task_id?: string | null;
+  activation_seq?: number | null;
+  allowed_actions?: string[];
+  prompt?: string | null;
+}
+
+export interface WorkflowRunListFilters {
+  limit?: number;
+  channel?: WorkflowExecutionChannel | null;
+  environment?: string | null;
+  version_id?: string | null;
+  application_id?: string | null;
+  deployment_id?: string | null;
+  business_key?: string | null;
+  status?: string | null;
+  since?: string | null;
+  until?: string | null;
+}
+
 export function workflowsApi(session: AuthSession) {
   const http = apiClient(session);
   return {
     list: (
       includeArchived = false,
       opts?: { project_id?: string | null; visibility?: "personal" | "project" | "tenant" | null },
+      signal?: AbortSignal,
     ) => {
       return http.get<WorkflowItem[]>("/workflows", {
         include_archived: includeArchived || undefined,
         project_id: opts?.project_id,
         visibility: opts?.visibility,
-      });
+      }, signal);
     },
-    get: (workflowId: string) => http.get<WorkflowItem>(`/workflows/${segment(workflowId)}`),
+    get: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowItem>(`/workflows/${segment(workflowId)}`, undefined, signal),
     create: (body: {
       workspace_id?: string;
       project_id?: string | null;
@@ -437,54 +604,138 @@ export function workflowsApi(session: AuthSession) {
       dsl: WorkflowDSL;
     }) =>
       http.post<WorkflowItem>("/workflows", { workspace_id: session.workspaceId, ...body }),
-    tools: (workflowId: string) => http.get<WorkflowTool[]>(`/workflows/${segment(workflowId)}/tools`),
+    tools: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowTool[]>(`/workflows/${segment(workflowId)}/tools`, undefined, signal),
     validate: (workflowId: string) =>
       http.post<WorkflowValidationReport>(`/workflows/${segment(workflowId)}/validate`, {}),
     updateDraft: (workflowId: string, dsl: WorkflowDSL) => http.put<WorkflowItem>(`/workflows/${segment(workflowId)}/draft`, { dsl }),
     patchDraft: (workflowId: string, operations: Array<Record<string, unknown>>) =>
       http.patch<WorkflowItem>(`/workflows/${segment(workflowId)}/draft`, { operations }),
+    updateEnvironmentConfigs: (workflowId: string, environmentConfigs: Record<string, Record<string, unknown>>) =>
+      http.put<WorkflowItem>(`/workflows/${segment(workflowId)}/environments`, { environment_configs: environmentConfigs }),
     publish: (workflowId: string, body?: { name?: string }) =>
       http.post<WorkflowVersionItem>(`/workflows/${segment(workflowId)}/publish`, body ?? {}),
-    listVersions: (workflowId: string) => http.get<WorkflowVersionItem[]>(`/workflows/${segment(workflowId)}/versions`),
+    listVersions: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowVersionItem[]>(`/workflows/${segment(workflowId)}/versions`, undefined, signal),
     renameVersion: (workflowId: string, versionId: string, name: string) =>
       http.patch<WorkflowVersionItem>(
         `/workflows/${segment(workflowId)}/versions/${segment(versionId)}`,
         { name },
       ),
-    getVersionSchema: (workflowId: string, versionRef: string) =>
+    getVersionSchema: (workflowId: string, versionRef: string, signal?: AbortSignal) =>
       http.get<WorkflowVersionContractSchema>(
         `/workflows/${segment(workflowId)}/versions/${segment(versionRef)}/schema`,
+        undefined,
+        signal,
       ),
-    listApiKeys: (workflowId: string) =>
-      http.get<WorkflowApiKeyItem[]>(`/workflows/${segment(workflowId)}/api-keys`),
+    listApplications: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowApplicationItem[]>(`/workflows/${segment(workflowId)}/applications`, undefined, signal),
+    createApplication: (workflowId: string, body: { name: string; description?: string }) =>
+      http.post<WorkflowApplicationItem>(`/workflows/${segment(workflowId)}/applications`, body),
+    listDeployments: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowDeploymentItem[]>(`/workflows/${segment(workflowId)}/deployments`, undefined, signal),
+    createDeployment: (
+      workflowId: string,
+      body: {
+        version_id: string;
+        environment: "test" | "prod";
+        connector_bindings?: Record<string, string>;
+        application_ids?: string[];
+      },
+    ) => http.post<WorkflowDeploymentItem>(`/workflows/${segment(workflowId)}/deployments`, body),
+    updateDeployment: (
+      workflowId: string,
+      deploymentId: string,
+      body: { status?: "active" | "paused" | "retired"; connector_bindings?: Record<string, string>; application_ids?: string[] },
+    ) => http.patch<WorkflowDeploymentItem>(`/workflows/${segment(workflowId)}/deployments/${segment(deploymentId)}`, body),
+    listApiKeys: (workflowId: string, signal?: AbortSignal) =>
+      http.get<WorkflowApiKeyItem[]>(`/workflows/${segment(workflowId)}/api-keys`, undefined, signal),
     createApiKey: (
       workflowId: string,
-      body: { name: string; pinned_version_id?: string | null; scopes?: string[]; expires_in_days?: number | null },
+      body: {
+        name: string;
+        pinned_version_id?: string | null;
+        deployment_id?: string | null;
+        application_id?: string | null;
+        environment?: "test" | "prod" | null;
+        scopes?: string[];
+        expires_in_days?: number | null;
+        allowed_delegated_approvers?: string[] | null;
+      },
     ) => http.post<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys`, body),
+    rotateApiKey: (workflowId: string, apiKeyId: string, body?: { name?: string; expires_in_days?: number | null }) =>
+      http.post<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys/${segment(apiKeyId)}/rotate`, body ?? {}),
     revokeApiKey: (workflowId: string, apiKeyId: string) =>
       http.delete<WorkflowApiKeyItem>(`/workflows/${segment(workflowId)}/api-keys/${segment(apiKeyId)}`),
     archive: (workflowId: string, archived = true) =>
       http.post<WorkflowItem>(`/workflows/${segment(workflowId)}/archive?archived=${archived ? "true" : "false"}`, { archived }),
-    ensureConversation: (workflowId: string) =>
-      http.post<{ workflow_id: string; conversation_id: string; branch_id: string }>(`/workflows/${segment(workflowId)}/conversation`),
+    ensureConversation: (workflowId: string, signal?: AbortSignal) =>
+      http.post<{ workflow_id: string; conversation_id: string; branch_id: string }>(
+        `/workflows/${segment(workflowId)}/conversation`,
+        undefined,
+        signal,
+      ),
     startRun: (
       workflowId: string,
-      body: { trigger_type?: "manual" | "test"; version_id?: string | null; inputs?: Record<string, unknown>; execute_inline?: boolean } = {},
+      body: {
+        trigger_type?: "manual" | "test";
+        environment?: "debug" | "test" | "prod";
+        version_id?: string | null;
+        deployment_id?: string | null;
+        inputs?: Record<string, unknown>;
+        business_key?: string | null;
+        execute_inline?: boolean;
+        debug_review_mode?: "pause" | "auto_approve" | "auto_reject";
+        dsl_override?: WorkflowDSL | null;
+      } = {},
     ) => http.post<WorkflowRunItem>(`/workflows/${segment(workflowId)}/runs`, body),
     runNode: (
       workflowId: string,
       nodeId: string,
-      body: { inputs?: Record<string, unknown>; dsl?: WorkflowDSL | null; source_run_id?: string | null } = {},
-    ) => http.post<WorkflowNodeRunItem>(`/workflows/${segment(workflowId)}/nodes/${segment(nodeId)}/run`, body),
-    listRuns: (workflowId: string, limit = 20) =>
-      http.get<WorkflowRunItem[]>(`/workflows/${segment(workflowId)}/runs`, { limit }),
-    getRun: (workflowRunId: string) => http.get<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}`),
+      body: { inputs?: Record<string, unknown>; dsl?: WorkflowDSL | null; source_run_id?: string | null; mock_review_decision?: "approve" | "reject" | "skip" } = {},
+      signal?: AbortSignal,
+    ) => http.post<WorkflowNodeRunItem>(`/workflows/${segment(workflowId)}/nodes/${segment(nodeId)}/run`, body, signal),
+    listRuns: (workflowId: string, limitOrFilters: number | WorkflowRunListFilters = 20, signal?: AbortSignal) => {
+      const params =
+        typeof limitOrFilters === "number"
+          ? { limit: limitOrFilters }
+          : {
+              limit: limitOrFilters.limit ?? 20,
+              channel: limitOrFilters.channel,
+              environment: limitOrFilters.environment,
+              version_id: limitOrFilters.version_id,
+              application_id: limitOrFilters.application_id,
+              deployment_id: limitOrFilters.deployment_id,
+              business_key: limitOrFilters.business_key,
+              status: limitOrFilters.status,
+              since: limitOrFilters.since,
+              until: limitOrFilters.until,
+            };
+      return http.get<WorkflowRunItem[]>(`/workflows/${segment(workflowId)}/runs`, params, signal);
+    },
+    getRun: (workflowRunId: string, signal?: AbortSignal) =>
+      http.get<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}`, undefined, signal),
+    listRunApprovals: (workflowRunId: string, signal?: AbortSignal) =>
+      http.get<WorkflowApprovalTaskItem[]>(`/workflow-runs/${segment(workflowRunId)}/approvals`, undefined, signal),
+    completeTask: (
+      taskId: string,
+      body: {
+        action: "approve" | "reject" | "skip" | "submit";
+        expected_revision?: number;
+        comment?: string;
+        values?: Record<string, unknown>;
+        attachment_file_ids?: string[];
+        idempotency_key?: string;
+      },
+    ) => http.post<WorkflowRunItem>(`/workflow-tasks/${segment(taskId)}/complete`, body),
     respondReview: (
       workflowRunId: string,
       nodeId: string,
       body: {
         approved: boolean;
         action?: "submit" | "approve" | "reject" | "skip";
+        task_id?: string;
+        expected_revision?: number;
         comment?: string;
         reason?: string;
         attachment_file_ids?: string[];
@@ -509,8 +760,8 @@ export function workflowsApi(session: AuthSession) {
     resumeRun: (workflowRunId: string, body: { retry_node_id?: string | null; replay_downstream?: boolean; execute_inline?: boolean } = {}) =>
       http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/resume`, body),
     cancelRun: (workflowRunId: string) => http.post<WorkflowRunItem>(`/workflow-runs/${segment(workflowRunId)}/cancel`),
-    listSchedules: (workflowId?: string) =>
-      http.get<WorkflowScheduleItem[]>("/workflow-schedules", { workflow_id: workflowId }),
+    listSchedules: (workflowId?: string, signal?: AbortSignal) =>
+      http.get<WorkflowScheduleItem[]>("/workflow-schedules", { workflow_id: workflowId }, signal),
     createSchedule: (
       workflowId: string,
       body: {
@@ -519,19 +770,65 @@ export function workflowsApi(session: AuthSession) {
         cron_expr?: string | null;
         run_at?: string | null;
         timezone?: string;
+        environment?: "test" | "prod";
+        deployment_id?: string | null;
         inputs?: Record<string, unknown>;
       },
     ) =>
       http.post<WorkflowScheduleItem>(`/workflows/${segment(workflowId)}/schedules`, body),
-    previewSchedule: (body: { cron_expr: string; timezone?: string }) =>
+    previewSchedule: (body: { cron_expr: string; timezone?: string }, signal?: AbortSignal) =>
       http.post<{ valid: boolean; next_run_at: string | null; error?: string }>(
         "/workflow-schedules/preview",
         body,
+        signal,
       ),
     updateSchedule: (
       scheduleId: string,
       body: { status?: "active" | "paused" | "cancelled"; cron_expr?: string; timezone?: string; name?: string },
     ) => http.patch<WorkflowScheduleItem>(`/workflow-schedules/${segment(scheduleId)}`, body),
     deleteSchedule: (scheduleId: string) => http.delete<void>(`/workflow-schedules/${segment(scheduleId)}`),
+    listTemplates: (signal?: AbortSignal) =>
+      http.get<
+        Array<{
+          template_id: string;
+          name: string;
+          category: string;
+          description: string;
+          tags: string[];
+          node_count: number;
+          dsl: WorkflowDSL;
+        }>
+      >("/workflow-templates", undefined, signal),
+    createFromTemplate: (body: {
+      template_id: string;
+      workspace_id: string;
+      name?: string;
+      project_id?: string | null;
+      visibility?: "personal" | "project" | "tenant";
+    }) => http.post<WorkflowItem>("/workflows/from-template", body),
+    listResourceStates: (
+      workflowId: string,
+      params?: { environment?: string; resource_type?: string },
+      signal?: AbortSignal,
+    ) =>
+      http.get<{ count: number; items: Array<Record<string, unknown>> }>(
+        `/workflows/${segment(workflowId)}/resource-states`,
+        params,
+        signal,
+      ),
+    listWebhookOutbox: (
+      workflowId: string,
+      params?: { status?: string; limit?: number },
+      signal?: AbortSignal,
+    ) =>
+      http.get<Array<Record<string, unknown>>>(
+        `/workflows/${segment(workflowId)}/webhook-outbox`,
+        params,
+        signal,
+      ),
+    replayWebhookOutbox: (workflowId: string, outboxId: string) =>
+      http.post<Record<string, unknown>>(
+        `/workflows/${segment(workflowId)}/webhook-outbox/${segment(outboxId)}/replay`,
+      ),
   };
 }

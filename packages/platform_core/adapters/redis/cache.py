@@ -39,6 +39,24 @@ class RedisCacheAdapter:
             self._client.expire(key, ttl_seconds)
         return int(count)
 
+    def publish(self, channel: str, message: str) -> int:
+        return int(self._client.publish(channel, message))
+
+    def wait_for_channel_message(self, channel: str, *, timeout_seconds: float) -> str | None:
+        ps = self._client.pubsub(ignore_subscribe_messages=True)
+        try:
+            ps.subscribe(channel)
+            msg = ps.get_message(timeout=max(0.05, float(timeout_seconds)))
+            if msg and msg.get("type") == "message":
+                return str(msg.get("data") or "")
+            return None
+        finally:
+            try:
+                ps.unsubscribe(channel)
+            except Exception:  # noqa: BLE001
+                pass
+            ps.close()
+
     def ping(self) -> bool:
         return bool(self._client.ping())
 

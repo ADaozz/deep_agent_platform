@@ -1,5 +1,8 @@
 "use client";
 
+export type WorkflowWorkspaceTab = "design" | "runs";
+export type WorkflowLegacyOverlay = "debug" | "api" | "settings";
+
 export type WorkspaceRoute =
   | { kind: "chat-new" }
   | { kind: "chat"; conversationId: string; branchId: string | null }
@@ -9,7 +12,30 @@ export type WorkspaceRoute =
   | { kind: "group"; groupId: string }
   | { kind: "group-join"; token: string }
   | { kind: "workflows" }
-  | { kind: "workflow"; workflowId: string; runId: string | null; nodeId?: string | null };
+  | {
+      kind: "workflow";
+      workflowId: string;
+      tab?: WorkflowWorkspaceTab;
+      overlay?: WorkflowLegacyOverlay | null;
+      runId: string | null;
+      nodeId?: string | null;
+    };
+
+const VALID_WORKFLOW_TABS = new Set<WorkflowWorkspaceTab>(["design", "runs"]);
+const LEGACY_WORKFLOW_OVERLAYS = new Set<WorkflowLegacyOverlay>(["debug", "api", "settings"]);
+
+export function resolveWorkflowWorkspaceTab(
+  route: Extract<WorkspaceRoute, { kind: "workflow" }>,
+): WorkflowWorkspaceTab {
+  if (route.tab && VALID_WORKFLOW_TABS.has(route.tab)) return route.tab;
+  return route.runId ? "runs" : "design";
+}
+
+export function resolveWorkflowInitialOverlay(
+  route: Extract<WorkspaceRoute, { kind: "workflow" }>,
+): WorkflowLegacyOverlay | null {
+  return route.overlay && LEGACY_WORKFLOW_OVERLAYS.has(route.overlay) ? route.overlay : null;
+}
 
 export type PrimaryNavSection = "chat" | "library" | "projects" | "groups" | "workflows";
 
@@ -70,10 +96,25 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
   if (cleanPath.startsWith("/workflows/")) {
     const workflowId = decodeURIComponent(cleanPath.slice("/workflows/".length));
     if (workflowId) {
+      const rawTab = params.get("tab");
+      const tab: WorkflowWorkspaceTab | undefined =
+        rawTab && VALID_WORKFLOW_TABS.has(rawTab as WorkflowWorkspaceTab)
+          ? (rawTab as WorkflowWorkspaceTab)
+          : undefined;
+      const overlay: WorkflowLegacyOverlay | undefined =
+        rawTab && LEGACY_WORKFLOW_OVERLAYS.has(rawTab as WorkflowLegacyOverlay)
+          ? (rawTab as WorkflowLegacyOverlay)
+          : undefined;
+      const runId = params.get("run") ?? params.get("run_id");
       const nodeId = params.get("node");
-      return nodeId
-        ? { kind: "workflow", workflowId, runId: params.get("run"), nodeId }
-        : { kind: "workflow", workflowId, runId: params.get("run") };
+      return {
+        kind: "workflow",
+        workflowId,
+        ...(tab ? { tab } : {}),
+        ...(overlay ? { overlay } : {}),
+        runId,
+        ...(nodeId ? { nodeId } : {}),
+      };
     }
     return { kind: "workflows" };
   }
@@ -105,6 +146,7 @@ export function workspaceRouteToUrl(route: WorkspaceRoute): string {
       return "/workflows";
     case "workflow": {
       const sp = new URLSearchParams();
+      if (route.tab && route.tab !== "design") sp.set("tab", route.tab);
       if (route.runId) sp.set("run", route.runId);
       if (route.nodeId) sp.set("node", route.nodeId);
       const qs = sp.toString();

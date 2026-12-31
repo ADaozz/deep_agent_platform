@@ -8,6 +8,20 @@ export interface WorkflowVariable {
   kind: string;
 }
 
+export const SYSTEM_WORKFLOW_VARIABLES: Array<{
+  path: string;
+  key: string;
+  typeLabel: string;
+  kind: string;
+  description: string;
+}> = [
+  { path: "sys.user_id", key: "user_id", typeLabel: "String", kind: "string", description: "用户 ID" },
+  { path: "sys.app_id", key: "app_id", typeLabel: "String", kind: "string", description: "应用 ID" },
+  { path: "sys.workflow_id", key: "workflow_id", typeLabel: "String", kind: "string", description: "工作流 ID" },
+  { path: "sys.workflow_run_id", key: "workflow_run_id", typeLabel: "String", kind: "string", description: "工作流运行 ID" },
+  { path: "sys.timestamp", key: "timestamp", typeLabel: "Number", kind: "number", description: "应用开始运行的时间戳" },
+];
+
 export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTopology(dsl)): WorkflowVariable[] {
   const upstream = upstreamIds(dsl, current, graph);
   const inputNodeIds = graph.inputs.map((n) => n.id);
@@ -25,6 +39,23 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
   for (const [name, spec] of Object.entries(dsl.state_schema ?? {})) {
     if (!/^[a-zA-Z0-9-][a-zA-Z0-9_-]*$/.test(name)) continue;
     options.push({ path: "state." + name, label: name, group: "共享状态", kind: spec.type ?? "string" });
+  }
+  for (const envVar of dsl.env_vars ?? []) {
+    if (!envVar.name?.trim()) continue;
+    options.push({
+      path: `env.${envVar.name.trim()}`,
+      label: envVar.name.trim(),
+      group: "环境变量",
+      kind: envVar.value_type === "number" ? "number" : envVar.value_type,
+    });
+  }
+  for (const sysVar of SYSTEM_WORKFLOW_VARIABLES) {
+    options.push({
+      path: sysVar.path,
+      label: sysVar.key,
+      group: "系统变量",
+      kind: sysVar.kind,
+    });
   }
   if (dsl.edges.some((e) => e.edge_kind === "loop_back")) {
     options.push({ path: "loop.iteration", label: "当前循环轮次", group: "循环上下文", kind: "number" });
@@ -47,7 +78,10 @@ export function variablesFor(dsl: WorkflowDSL, current: string, graph = buildTop
     const add = (name: string, label: string, kind = "string") =>
       options.push({ path: `nodes.${node.id}.${name}`, label, kind, group: node.title || node.id });
     add("output", "输出文本");
-    if (node.type === "llm" && node.response_format === "json_schema" && node.output_schema) {
+    if (
+      (node.type === "code" || (node.type === "llm" && node.response_format === "json_schema")) &&
+      node.output_schema
+    ) {
       for (const [fieldName, fspec] of Object.entries(node.output_schema)) {
         add(fieldName, fspec.description || fieldName, fspec.type === "array" || fspec.type === "object" ? "json" : (fspec.type ?? "string"));
       }
@@ -317,6 +351,14 @@ export function nodeOutputFields(dsl: WorkflowDSL, spec: WorkflowNodeSpec): Node
     return [{ name: "output", type: "String", desc: "模型生成文本" }];
   }
   if (spec.type === "code") {
+    if (spec.output_schema && Object.keys(spec.output_schema).length > 0) {
+      return Object.entries(spec.output_schema).map(([fname, fspec]) => ({
+        name: fname,
+        type: shortTypeLabel(fspec.type),
+        desc: fspec.description || "代码返回字段",
+        required: fspec.required !== false,
+      }));
+    }
     const keys = extractCodeReturnKeys(spec.code);
     if (keys.length > 0) {
       return keys.map((k) => ({ name: k, type: "Any", desc: "代码返回字段" }));

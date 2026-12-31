@@ -18,7 +18,7 @@ class QuotaPolicy:
     principal_id: str | None = None
     max_active_runs: int = 8
     max_subagent_concurrency: int = 4
-    max_workflow_concurrency: int = 6
+    max_workflow_concurrency: int = 32
     max_group_concurrency: int = 4
     daily_token_budget: int = 2_000_000
     max_storage_bytes: int = 2 * 1024 * 1024 * 1024
@@ -176,7 +176,7 @@ class PostgresQuotaRepository(PostgresRepository):
             conn.execute(
                 text(
                     "SELECT COUNT(*) FROM workflow.runs "
-                    "WHERE status IN ('PENDING', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'PAUSED')"
+                    "WHERE status IN ('PENDING', 'READY', 'RUNNING')"
                 )
             ).scalar_one()
             or 0

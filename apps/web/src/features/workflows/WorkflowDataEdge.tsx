@@ -1,18 +1,11 @@
 "use client";
 
-import { BaseEdge, EdgeLabelRenderer, useStore, type Edge, type EdgeProps } from "@xyflow/react";
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, useStore, type Edge, type EdgeProps } from "@xyflow/react";
 import { Plus, Repeat, X } from "lucide-react";
 import { memo, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { WORKFLOW_OVERVIEW_ZOOM_THRESHOLD, WorkflowHighlightContext } from "./WorkflowNodeCard";
 import { branchLabels, type Branch, type WorkflowEdgePathRole } from "./workflowGraph";
 import { type WorkflowEdgeKind } from "@/lib/api";
-import {
-  buildRoundedOrthogonalPath,
-  EDGE_ROUTING_CONFIG,
-  simplifyOrthogonalPoints,
-  type RoutePoint,
-} from "./routing/workflowEdgeRouter";
-import { useEdgeRouteState } from "./routing/WorkflowEdgeRouteContext";
 
 export interface FlowEdgeData extends Record<string, unknown> {
   edgeIndex: number;
@@ -33,84 +26,22 @@ export interface FlowEdgeData extends Record<string, unknown> {
   onEditLoop?: (edgeIndex: number) => void;
 }
 
-/** Clean orthogonal rounded fallback used only on initial pre-measurement frame or isolated unit tests. */
-function buildImmediateOrthogonalFallback(
+/** Smooth cubic Bezier loop-back arch curving gracefully below source and target nodes. */
+function buildLoopBezierPath(
   sourceX: number,
   sourceY: number,
   targetX: number,
   targetY: number,
-  isLoopBack: boolean,
   loopLane: number,
-): { svgPath: string; labelPoint: RoutePoint } {
-  const stub = EDGE_ROUTING_CONFIG.portStub;
-  let pts: RoutePoint[];
-  if (isLoopBack) {
-    const dropY = Math.max(sourceY, targetY) + 96 + loopLane * 24;
-    pts = simplifyOrthogonalPoints([
-      { x: sourceX, y: sourceY },
-      { x: sourceX + stub, y: sourceY },
-      { x: sourceX + stub, y: dropY },
-      { x: targetX - stub, y: dropY },
-      { x: targetX - stub, y: targetY },
-      { x: targetX, y: targetY },
-    ]);
-  } else if (targetX - sourceX > stub * 2) {
-    const midX = Math.round((sourceX + targetX) / 2);
-    pts = simplifyOrthogonalPoints([
-      { x: sourceX, y: sourceY },
-      { x: midX, y: sourceY },
-      { x: midX, y: targetY },
-      { x: targetX, y: targetY },
-    ]);
-  } else {
-    const dropY = Math.max(sourceY, targetY) + 64;
-    pts = simplifyOrthogonalPoints([
-      { x: sourceX, y: sourceY },
-      { x: sourceX + stub, y: sourceY },
-      { x: sourceX + stub, y: dropY },
-      { x: targetX - stub, y: dropY },
-      { x: targetX - stub, y: targetY },
-      { x: targetX, y: targetY },
-    ]);
-  }
-  const midIdx = Math.floor((pts.length - 1) / 2);
-  const a = pts[midIdx];
-  const b = pts[midIdx + 1] ?? a;
-  return {
-    svgPath: buildRoundedOrthogonalPath(pts, EDGE_ROUTING_CONFIG.cornerRadius),
-    labelPoint: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-  };
-}
-
-/**
- * Snap first/last endpoints to live React Flow sourceX/sourceY/targetX/targetY if handleBounds
- * lags by > 1.5px during a rapid resize or zoom LOD flip.
- */
-function snapPointsIfNeeded(
-  points: readonly RoutePoint[],
-  sourceX: number,
-  sourceY: number,
-  targetX: number,
-  targetY: number,
-): RoutePoint[] | null {
-  if (points.length < 2) return null;
-  const first = points[0];
-  const last = points[points.length - 1];
-  const srcDrift = Math.hypot(first.x - sourceX, first.y - sourceY);
-  const tgtDrift = Math.hypot(last.x - targetX, last.y - targetY);
-  if (srcDrift <= 2 && tgtDrift <= 2) return null;
-
-  const next = points.map((p) => ({ ...p }));
-  next[0] = { x: sourceX, y: sourceY };
-  if (next.length >= 2 && Math.abs(points[0].y - points[1].y) <= 1) {
-    next[1].y = sourceY;
-  }
-  const n = next.length;
-  next[n - 1] = { x: targetX, y: targetY };
-  if (n >= 2 && Math.abs(points[n - 1].y - points[n - 2].y) <= 1) {
-    next[n - 2].y = targetY;
-  }
-  return simplifyOrthogonalPoints(next);
+): { edgePath: string; labelX: number; labelY: number } {
+  const dropY = Math.max(sourceY, targetY) + 104 + loopLane * 28;
+  const spanX = Math.max(72, Math.abs(sourceX - targetX) * 0.25);
+  const midX = (sourceX + targetX) / 2;
+  const edgePath =
+    `M ${sourceX} ${sourceY} ` +
+    `C ${sourceX + spanX} ${sourceY}, ${sourceX + spanX} ${dropY}, ${midX} ${dropY} ` +
+    `C ${targetX - spanX} ${dropY}, ${targetX - spanX} ${targetY}, ${targetX} ${targetY}`;
+  return { edgePath, labelX: midX, labelY: dropY };
 }
 
 export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<Edge<FlowEdgeData>>) {
@@ -119,11 +50,6 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
   const isOverview = useStore((s) => (s.transform[2] || 1) < WORKFLOW_OVERVIEW_ZOOM_THRESHOLD);
   const rawUid = useId();
   const markerId = `wf-arrow-${rawUid.replace(/[^a-zA-Z0-9_-]/g, "")}`;
-
-  const { route, setHovered: setStoreHovered, siblingInHoveredBundle } = useEdgeRouteState(
-    props.id,
-    edgeData?.edgeIndex,
-  );
 
   const [hovered, setHovered] = useState(false);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -134,120 +60,86 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
       leaveTimerRef.current = null;
     }
     setHovered(true);
-    setStoreHovered(true);
-  }, [setStoreHovered]);
+  }, []);
 
   const handleHoverLeave = useCallback(() => {
     if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
     leaveTimerRef.current = setTimeout(() => {
       leaveTimerRef.current = null;
       setHovered(false);
-      setStoreHovered(false);
     }, 90);
-  }, [setStoreHovered]);
+  }, []);
 
   useEffect(
     () => () => {
       if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
-      setStoreHovered(false);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
   const isLoopBack = edgeData?.edgeKind === "loop_back";
   const pathRole: WorkflowEdgePathRole = edgeData?.pathRole ?? (isLoopBack ? "loop_back" : "trunk");
-  const isTrunk = pathRole === "trunk";
-  const isFallback = pathRole === "fallback";
   const loopLane = edgeData?.loopLane ?? 0;
 
   const edgeHighlighted = Boolean(
     highlightSet && edgeData && highlightSet.edgeIndices.has(edgeData.edgeIndex),
   );
-  const edgeDimmedByFocus = Boolean(
+  const edgeDimmed = Boolean(
     highlightSet && edgeData && !highlightSet.edgeIndices.has(edgeData.edgeIndex),
   );
   const isHighlighted = Boolean(edgeHighlighted || props.selected || hovered);
   const flowState = edgeData?.flowState ?? (isLoopBack ? "loop_back" : "idle");
-  const isActiveRuntimePath =
-    flowState === "running" || flowState === "waiting" || flowState === "completed" || flowState === "failed";
 
-  // Peel out the individual source->target path when hovered, selected, or actively traced
-  const useExpandedPath = Boolean(route?.bundle && (isHighlighted || isActiveRuntimePath));
-  const edgeDimmed = edgeDimmedByFocus || (!isHighlighted && !isActiveRuntimePath && siblingInHoveredBundle);
-
+  // Smooth Dify-style Bezier curves for all forward & branch edges; smooth underside arch for loop-back.
   let edgePath: string;
   let labelX: number;
   let labelY: number;
 
-  if (route) {
-    const activePts = useExpandedPath ? route.expandedPoints : route.points;
-    const snapped = snapPointsIfNeeded(activePts, props.sourceX, props.sourceY, props.targetX, props.targetY);
-    edgePath = snapped
-      ? buildRoundedOrthogonalPath(snapped, EDGE_ROUTING_CONFIG.cornerRadius)
-      : useExpandedPath
-        ? route.expandedSvgPath
-        : route.svgPath;
-    const lp = useExpandedPath ? route.expandedLabelPoint : route.labelPoint;
-    labelX = lp.x;
-    labelY = lp.y;
+  if (isLoopBack) {
+    const loop = buildLoopBezierPath(props.sourceX, props.sourceY, props.targetX, props.targetY, loopLane);
+    edgePath = loop.edgePath;
+    labelX = loop.labelX;
+    labelY = loop.labelY;
   } else {
-    const fallback = buildImmediateOrthogonalFallback(
-      props.sourceX,
-      props.sourceY,
-      props.targetX,
-      props.targetY,
-      isLoopBack,
-      loopLane,
-    );
-    edgePath = fallback.svgPath;
-    labelX = fallback.labelPoint.x;
-    labelY = fallback.labelPoint.y;
+    const [bezierPath, bezierLabelX, bezierLabelY] = getBezierPath({
+      sourceX: props.sourceX,
+      sourceY: props.sourceY,
+      sourcePosition: props.sourcePosition,
+      targetX: props.targetX,
+      targetY: props.targetY,
+      targetPosition: props.targetPosition,
+      curvature: 0.28,
+    });
+    edgePath = bezierPath;
+    labelX = bezierLabelX;
+    labelY = bezierLabelY;
   }
 
-  // Neutral gray edges at rest; semantic colors strictly for selection, hover, or runtime path tracing.
-  const baseStroke =
-    isHighlighted
-      ? "var(--foreground)"
-      : flowState === "running"
-        ? "#0ea5e9"
-        : flowState === "waiting"
-          ? "#d97706"
-          : flowState === "failed"
-            ? "#ef4444"
-            : flowState === "completed"
-              ? "#10b981"
-              : flowState === "skipped"
-                ? "var(--wf-edge-fallback)"
-                : isLoopBack
-                  ? "var(--wf-edge-branch)"
-                  : isTrunk
-                    ? "var(--wf-edge-trunk)"
-                    : isFallback
-                      ? "var(--wf-edge-fallback)"
-                      : "var(--wf-edge-branch)";
+  // Neutral gray edges at rest; semantic colors for hover, selection, or active runtime tracing.
+  const baseStroke = isHighlighted
+    ? "#155EEF"
+    : flowState === "running"
+      ? "#0ea5e9"
+      : flowState === "waiting"
+        ? "#d97706"
+        : flowState === "failed"
+          ? "#ef4444"
+          : flowState === "completed"
+            ? "#10b981"
+            : flowState === "skipped"
+              ? "var(--wf-edge-fallback)"
+              : "var(--wf-edge-trunk)";
 
   const baseWidth = isOverview
     ? isHighlighted || flowState === "running"
       ? 2.6
-      : isTrunk
-        ? 2.1
-        : 1.5
+      : 2.0
     : isHighlighted || flowState === "running"
-      ? 2.1
-      : isTrunk
-        ? 1.65
-        : isLoopBack
-          ? 1.4
-          : 1.35;
+      ? 2.2
+      : 1.75;
 
-  const dashArray = isLoopBack
-    ? "5 4"
-    : flowState === "skipped"
-      ? "3 4"
-      : isFallback
-        ? "4 4"
-        : undefined;
+  // Solid lines for ALL normal and branch edges (no dashed lines on branches/else/reject).
+  const dashArray = isLoopBack ? "5 4" : undefined;
 
   const edgeStyle = {
     ...props.style,
@@ -261,14 +153,6 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
 
   // Strictly animate ONLY edges actively transferring data during RUNNING execution.
   const showFlowOverlay = !edgeDimmed && flowState === "running";
-
-  // Subtle visual junction dot where a bundled tributary joins its shared collector rail (purely visual).
-  const showJunctionDot = Boolean(
-    route?.bundle?.junctionPoint &&
-      !useExpandedPath &&
-      !edgeDimmed &&
-      !isOverview,
-  );
 
   const maxIterations = edgeData?.maxIterations ?? 3;
   const loopCount = edgeData?.loopCount;
@@ -292,11 +176,11 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
   return (
     <>
       <g
-        data-routing-mode="orthogonal"
-        data-bundled={route?.bundle ? "true" : "false"}
-        data-bundle-id={route?.bundle?.bundleId ?? undefined}
-        data-corridor={route?.corridorSide ?? "direct"}
+        data-testid={`wf-edge-${edgeData?.edgeIndex ?? props.id}`}
+        data-routing-mode="bezier"
         data-path-role={pathRole}
+        data-highlighted={isHighlighted ? "true" : "false"}
+        data-dimmed={edgeDimmed ? "true" : "false"}
         data-zoom-lod={isOverview ? "overview" : "detail"}
         onMouseEnter={handleHoverEnter}
         onMouseLeave={handleHoverLeave}
@@ -307,8 +191,8 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
             viewBox="0 0 10 8"
             refX={9.2}
             refY={4}
-            markerWidth={isOverview ? 10 : 8.5}
-            markerHeight={isOverview ? 8 : 7}
+            markerWidth={isOverview ? 9.5 : 8}
+            markerHeight={isOverview ? 7.5 : 6.5}
             orient="auto"
             markerUnits="userSpaceOnUse"
           >
@@ -326,7 +210,6 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
           markerEnd={props.markerEnd ?? `url(#${markerId})`}
           interactionWidth={18}
         />
-        {/* Transparent wide hit target for smooth hover selection and individual bundle trace */}
         <path
           d={edgePath}
           fill="none"
@@ -335,16 +218,6 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
           className="cursor-pointer"
           style={{ pointerEvents: "stroke" }}
         />
-        {showJunctionDot && route?.bundle?.junctionPoint && (
-          <circle
-            data-testid={`wf-edge-junction-${edgeData?.edgeIndex ?? props.id}`}
-            cx={route.bundle.junctionPoint.x}
-            cy={route.bundle.junctionPoint.y}
-            r={2.4}
-            fill={baseStroke}
-            pointerEvents="none"
-          />
-        )}
         {showFlowOverlay && (
           <path
             d={edgePath}
@@ -372,8 +245,8 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
             edgeDimmed ? "opacity-20" : "opacity-100"
           }`}
         >
-          {displayLabel && (isLoopBack || isHighlighted) && (
-            isLoopBack ? (
+          {displayLabel && (isLoopBack || isHighlighted) &&
+            (isLoopBack ? (
               <button
                 type="button"
                 data-testid={`wf-loop-edge-pill-${edgeData?.edgeIndex ?? props.id}`}
@@ -400,18 +273,14 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
                 }`}
               >
                 {displayLabel}
-                {route?.bundle && isHighlighted && (
-                  <span className="font-mono text-[9px] text-muted-foreground">
-                    · {route.bundle.memberIndex + 1}/{route.bundle.memberCount}
-                  </span>
-                )}
               </span>
-            )
-          )}
+            ))}
           {!edgeData?.readOnly && edgeData && (
             <div
               className={`flex items-center gap-0.5 transition-opacity duration-150 ease-out focus-within:opacity-100 motion-reduce:transition-none ${
-                showControls ? "opacity-100" : "pointer-events-none opacity-0 group-hover/edge:pointer-events-auto group-hover/edge:opacity-100"
+                showControls
+                  ? "opacity-100"
+                  : "pointer-events-none opacity-0 group-hover/edge:pointer-events-auto group-hover/edge:opacity-100"
               }`}
             >
               {!isLoopBack && (
@@ -423,7 +292,7 @@ export const WorkflowDataEdge = memo(function WorkflowDataEdge(props: EdgeProps<
                     e.stopPropagation();
                     edgeData.onInsert?.(edgeData.edgeIndex);
                   }}
-                  className="flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs transition-colors duration-150 ease-out hover:border-foreground hover:bg-foreground hover:text-background motion-reduce:transition-none"
+                  className="flex size-5 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs transition-colors duration-150 ease-out hover:border-[#155EEF] hover:bg-[#155EEF] hover:text-white motion-reduce:transition-none"
                 >
                   <Plus className="size-3" />
                 </button>

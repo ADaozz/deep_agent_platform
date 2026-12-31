@@ -39,6 +39,12 @@ const issues: Record<string, [message: string, fieldLabel?: string, field?: stri
   missing_http_connector: ["当前节点尚未绑定可用凭证连接器，请先检测/添加凭证，或切换为免认证", "连接凭证", "connector_id"],
   connector_auth_warning: ["所选连接器尚未连接凭证或登录态已失效，运行前建议先刷新并测试", "连接凭证", "connector_id"],
   missing_subworkflow: ["请选择要引用的已有工作流", "目标工作流", "subworkflow_id"],
+  missing_timer_until: ["请填写目标触发时刻（ISO 时间或模板变量）", "目标时刻", "timer_until"],
+  invalid_timer_delay: ["延时等待秒数必须大于 0", "等待时长", "timer_delay_seconds"],
+  missing_for_each_items: ["请绑定需要拆分的列表变量（如 {{inputs.items}}）", "待拆分列表", "items_source"],
+  missing_lease_resource_type: ["请填写共享资源类型标识（如 firewall_ip）", "资源类型", "lease_resource_type"],
+  missing_lease_keys: ["请绑定目标资源 Key 列表变量（如 {{inputs.ip_list}}）", "资源键来源", "lease_keys_source"],
+  invalid_merge_quorum: ["多数决（QUORUM）所需通过分支数必须不少于 1", "最少完成分支数", "merge_quorum"],
   unavailable_subworkflow: ["引用的子工作流不存在或已归档，请重新选择", "目标工作流", "subworkflow_id"],
   unauthorized_subworkflow: ["当前空间或账号无权调用所选子工作流", "目标工作流", "subworkflow_id"],
   subworkflow_cycle: ["检测到子工作流循环引用，请移除闭环引用", "目标工作流", "subworkflow_id"],
@@ -99,6 +105,27 @@ function checkRequired(node: WorkflowNodeSpec, push: (item: LocalizedNodeIssue) 
     }
     case "subworkflow":
       if (!node.subworkflow_id?.trim()) missing("missing_subworkflow");
+      break;
+    case "timer":
+      if (node.timer_mode === "until") {
+        if (!node.timer_until?.trim()) missing("missing_timer_until");
+      } else if (node.timer_delay_seconds !== undefined && node.timer_delay_seconds <= 0) {
+        missing("invalid_timer_delay");
+      }
+      break;
+    case "for_each":
+      if (!node.items_source?.trim()) missing("missing_for_each_items");
+      break;
+    case "resource_lease":
+      if (!node.lease_resource_type?.trim()) missing("missing_lease_resource_type");
+      if ((node.lease_action ?? "claim") !== "release" && !node.lease_keys_source?.trim()) {
+        missing("missing_lease_keys");
+      }
+      break;
+    case "merge":
+      if (node.merge_join_mode === "quorum" && (node.merge_quorum ?? 0) < 1) {
+        missing("invalid_merge_quorum");
+      }
       break;
     case "human_review":
       for (const ch of node.notify_channels ?? []) {
@@ -174,6 +201,12 @@ function checkGraph(dsl: WorkflowDSL, graph: WorkflowTopology, push: (item: Loca
       ...Object.values(node.http_headers ?? {}),
       ...Object.values(node.http_query_params ?? {}),
       node.http_body,
+      node.timer_until,
+      node.items_source,
+      node.lease_keys_source,
+      node.lease_ttl_template,
+      node.lease_desired_state,
+      ...(node.emit_commands ?? []).map((c) => c.params),
     ]) scan(value);
     for (const value of Object.values(node.state_updates ?? {})) scan(value, true);
   }

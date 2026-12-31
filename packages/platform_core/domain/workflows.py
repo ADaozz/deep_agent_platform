@@ -12,7 +12,7 @@ import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol
@@ -32,15 +32,24 @@ WorkflowNodeType = Literal[
     "knowledge",
     "code",
     "condition",
-    "parallel",
     "merge",
     "human_review",
     "subworkflow",
+    "timer",
+    "for_each",
+    "resource_lease",
     "output",
 ]
 
 WorkflowVisibility = Literal["personal", "project", "tenant"]
 WorkflowTriggerType = Literal["manual", "schedule", "test", "api"]
+WorkflowExecutionChannel = Literal["internal", "external_api"]
+WorkflowEnvironment = Literal["debug", "test", "prod", "legacy"]
+
+
+def execution_channel_of(trigger_type: str | None) -> WorkflowExecutionChannel:
+    """Strictly separate in-platform runs from external versioned API runs."""
+    return "external_api" if str(trigger_type or "").strip().lower() == "api" else "internal"
 WorkflowScheduleType = Literal["once", "cron", "interval"]
 WorkflowEdgeKind = Literal["normal", "loop_back"]
 WorkflowWireFormat = Literal["json", "xml"]
@@ -200,12 +209,43 @@ class WorkflowHumanNotifyChannel(BaseModel):
     message_template: str = Field(default="", max_length=2000)
 
 
+class WorkflowExternalRoleSpec(BaseModel):
+    """Non-PII external role / approval group dictionary entry (resolved locally inside OA)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=200)
+
+
+class WorkflowAssigneePolicy(BaseModel):
+    """Zero-PII external approver policy evaluated inside the caller's own OA directory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["submitter_manager", "submitter_dept_head", "biz_dept_owner", "role", "input_var"]
+    code: str = Field(default="", max_length=120)
+    level: int = Field(default=1, ge=1, le=5)
+    label: str = Field(default="", max_length=120)
+
+
+class WorkflowCommandSpec(BaseModel):
+    """Declarative business command returned in external API responses (Return-Intent pattern)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=80)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class WorkflowNodeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=64)
     type: WorkflowNodeType
     title: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=500)
     system_prompt: str = Field(default="", max_length=6000)
     instruction: str = Field(default="", max_length=6000)
     model_id: str | None = Field(default=None, max_length=128)
@@ -249,6 +289,10 @@ class WorkflowNodeSpec(BaseModel):
     allow_skip: bool = False
     reviewer_principal_ids: list[str] = Field(default_factory=list, max_length=32)
     reviewer_roles: list[str] = Field(default_factory=list, max_length=16)
+    assignee_policy: WorkflowAssigneePolicy | None = None
+    approval_mode: Literal["any_one", "all"] = "any_one"
+    status_text: str = Field(default="", max_length=160)
+    emit_commands: list[WorkflowCommandSpec] = Field(default_factory=list, max_length=10)
     allow_agent_review: bool = False
     notify_platform: bool = True
     notify_channels: list[WorkflowHumanNotifyChannel] = Field(default_factory=list, max_length=8)
@@ -259,6 +303,33 @@ class WorkflowNodeSpec(BaseModel):
     subworkflow_id: str | None = Field(default=None, max_length=64)
     subworkflow_version_id: str | None = Field(default=None, max_length=64)
     subworkflow_name: str = Field(default="", max_length=140)
+    # Composable merge semantics (enables 会签 / 或签 / N-of-K quorum via parallel + merge topology)
+    merge_join_mode: Literal["all", "any", "quorum"] = "all"
+    merge_quorum: int = Field(default=1, ge=1, le=32)
+    merge_cancel_remaining: bool = True
+    # Durable timer wait primitive
+    timer_mode: Literal["duration", "until"] = "duration"
+    timer_delay_seconds: int = Field(default=60, ge=1, le=31_536_000)
+    timer_until: str = Field(default="", max_length=120)
+    # Batch item decomposition & partial-failure tolerant fan-out primitive
+    items_source: str = Field(default="", max_length=500)
+    item_var: str = Field(default="item", max_length=64)
+    for_each_mode: Literal["code", "tool", "subworkflow"] = "code"
+    for_each_on_error: Literal["continue", "fail_fast"] = "continue"
+    for_each_concurrency: int = Field(default=4, ge=1, le=16)
+    # Declarative resource lease & desired-state reconciliation primitive
+    lease_action: Literal["claim", "release", "query"] = "claim"
+    lease_resource_type: str = Field(default="firewall_ip", max_length=80)
+    lease_keys_source: str = Field(default="", max_length=500)
+    lease_desired_state: str = Field(default="blocked", max_length=80)
+    lease_ttl_seconds: int | None = Field(default=86400, ge=1, le=31_536_000)
+    lease_ttl_template: str = Field(default="", max_length=200)
+    lease_merge_policy: Literal["presence_union", "highest_priority", "numeric_sum"] = "presence_union"
+    lease_priority: int = Field(default=100, ge=0, le=10000)
+    lease_reconcile_mode: Literal["connector", "pull_ack", "hybrid"] = "hybrid"
+    lease_wait_convergence: bool = False
+    lease_reconcile_tool_activate: str | None = Field(default=None, max_length=128)
+    lease_reconcile_tool_deactivate: str | None = Field(default=None, max_length=128)
     input_mapping: dict[str, str] = Field(default_factory=dict)
     state_updates: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=300, ge=5, le=7200)
@@ -289,6 +360,16 @@ class WorkflowEdgeSpec(BaseModel):
     loop_condition: str | None = Field(default=None, max_length=500)
 
 
+class WorkflowEnvVarSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    value_type: Literal["string", "number", "secret", "llm"] = "string"
+    value: Any = ""
+    description: str = Field(default="", max_length=300)
+
+
 class WorkflowDSL(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -300,6 +381,8 @@ class WorkflowDSL(BaseModel):
         default_factory=lambda: WorkflowIOContract(format="json", xml_root="request", file_transfer_mode="multipart")
     )
     state_schema: dict[str, WorkflowStateFieldSpec] = Field(default_factory=dict)
+    env_vars: list[WorkflowEnvVarSpec] = Field(default_factory=list, max_length=100)
+    external_roles: list[WorkflowExternalRoleSpec] = Field(default_factory=list, max_length=100)
     nodes: list[WorkflowNodeSpec] = Field(min_length=1, max_length=100)
     edges: list[WorkflowEdgeSpec] = Field(default_factory=list, max_length=300)
     budget: WorkflowResourceBudget = Field(default_factory=WorkflowResourceBudget)
@@ -875,6 +958,67 @@ def validate_workflow_dsl(
                     node.id,
                 )
             )
+        if node.type == "timer" and node.timer_mode == "until" and not (node.timer_until or "").strip():
+            issues.append(
+                WorkflowValidationIssue(
+                    "missing_timer_until",
+                    "error",
+                    "定时等待节点在指定时刻模式下必须填写目标时间（ISO-8601 或模板变量）",
+                    node.id,
+                )
+            )
+        if node.type == "for_each":
+            if not (node.items_source or "").strip():
+                issues.append(
+                    WorkflowValidationIssue(
+                        "missing_items_source",
+                        "error",
+                        "批量拆项节点需要配置列表来源（如 {{inputs.ips}}）",
+                        node.id,
+                    )
+                )
+            if node.for_each_mode == "code" and not (node.code or "").strip():
+                issues.append(
+                    WorkflowValidationIssue(
+                        "missing_code",
+                        "error",
+                        "批量拆项节点（代码模式）需要提供 Python main() 处理逻辑",
+                        node.id,
+                    )
+                )
+            elif node.for_each_mode == "code" and (node.code or "").strip():
+                try:
+                    validate_safe_python_code(node.code)
+                except UnsafeCodeError as exc:
+                    issues.append(WorkflowValidationIssue("unsafe_code", "error", str(exc), node.id))
+            elif node.for_each_mode == "subworkflow" and not (node.subworkflow_id or "").strip():
+                issues.append(
+                    WorkflowValidationIssue(
+                        "missing_subworkflow",
+                        "error",
+                        "批量拆项节点（子流程模式）需要选择目标子工作流",
+                        node.id,
+                    )
+                )
+        if node.type == "resource_lease":
+            if not (node.lease_resource_type or "").strip():
+                issues.append(
+                    WorkflowValidationIssue(
+                        "missing_lease_resource_type",
+                        "error",
+                        "资源租约节点需要指定资源类型（如 firewall_ip / iam_grant）",
+                        node.id,
+                    )
+                )
+            if node.lease_action in {"claim", "query"} and not (node.lease_keys_source or "").strip():
+                issues.append(
+                    WorkflowValidationIssue(
+                        "missing_lease_keys",
+                        "error",
+                        "资源租约节点需要配置资源键列表来源（如 {{inputs.ips}}）",
+                        node.id,
+                    )
+                )
         if node.type == "human_review":
             for ch in node.notify_channels:
                 if ch.channel_type == "connector":
@@ -954,6 +1098,10 @@ def validate_workflow_dsl(
             *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.tool_args.values()),
             node.http_url,
             *node.http_headers.values(),
+            node.timer_until,
+            node.items_source,
+            node.lease_keys_source,
+            node.lease_ttl_template,
             *(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in node.http_query_params.values()),
             *(
                 [node.http_body if isinstance(node.http_body, str) else json.dumps(node.http_body, ensure_ascii=False)]
@@ -1166,6 +1314,7 @@ class WorkflowRecord:
     archived: bool
     created_at: datetime
     updated_at: datetime
+    environment_configs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1202,6 +1351,13 @@ class WorkflowRunRecord:
     completed_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    environment: WorkflowEnvironment = "legacy"
+    deployment_id: str | None = None
+    application_id: str | None = None
+    api_key_id: str | None = None
+    business_key: str | None = None
+    revision: int = 1
+    caller_principal_type: Literal["user", "application", "schedule", "system"] = "user"
 
 
 @dataclass(frozen=True)
@@ -1228,14 +1384,55 @@ class NodeRunRecord:
     updated_at: datetime
 
 
+@dataclass(frozen=True)
+class WorkflowApprovalTaskRecord:
+    task_id: str
+    tenant_id: str
+    workflow_id: str
+    workflow_run_id: str
+    environment: WorkflowEnvironment
+    deployment_id: str | None
+    application_id: str | None
+    node_id: str
+    activation_seq: int
+    run_revision: int
+    revision: int
+    status: Literal["pending", "approved", "rejected", "skipped", "cancelled", "expired"]
+    title: str
+    prompt: str
+    allowed_actions: list[str]
+    candidate_principal_ids: list[str]
+    candidate_roles: list[str]
+    review_fields: list[dict[str, Any]]
+    decision: str | None = None
+    decided_by_actor_type: str | None = None
+    decided_by_principal_id: str | None = None
+    decided_by_label: str | None = None
+    decided_by_api_key_id: str | None = None
+    comment: str | None = None
+    values: dict[str, Any] = field(default_factory=dict)
+    attachment_file_ids: list[str] = field(default_factory=list)
+    idempotency_key: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    decided_at: datetime | None = None
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
 @dataclass
 class WorkflowProgress:
     """One consistent view of an execution. Replace immutable records instead of mutating their payloads."""
 
     run: WorkflowRunRecord
     nodes: dict[str, NodeRunRecord]
+    pending_events: list[dict[str, Any]] = field(default_factory=list)
+    pending_dispatch: dict[str, Any] | None = None
+    pending_approval_tasks: list[WorkflowApprovalTaskRecord] = field(default_factory=list)
+    approval_task_updates: list[dict[str, Any]] = field(default_factory=list)
+    cancel_pending_tasks: bool = False
 
     def update(self, **fields: Any) -> None:
+        if "revision" not in fields:
+            fields["revision"] = int(self.run.revision or 1) + 1
         self.run = replace(self.run, updated_at=datetime.now(UTC), **fields)
 
     def change_node(self, node_id: str, **fields: Any) -> NodeRunRecord:
@@ -1243,11 +1440,38 @@ class WorkflowProgress:
         self.nodes[node_id] = node
         return node
 
+    def emit_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        dedup_key: str | None = None,
+    ) -> None:
+        self.pending_events.append(
+            {
+                "event_type": event_type,
+                "payload": dict(payload or {}),
+                "dedup_key": dedup_key,
+            }
+        )
+
+    def queue_dispatch(self, *, reason: str = "resume", principal_id: str | None = None) -> None:
+        self.pending_dispatch = {
+            "reason": reason,
+            "principal_id": principal_id or self.run.principal_id,
+        }
+
     def cancel(self, now: datetime, reason: str | None = None) -> None:
         for key, node in self.nodes.items():
             if node.status not in TERMINAL_WORKFLOW_STATUSES:
                 self.change_node(key, status=WorkflowRunStatus.CANCELLED, pending_interaction=None, completed_at=now)
+        self.cancel_pending_tasks = True
         self.update(status=WorkflowRunStatus.CANCELLED, completed_at=now, error_message=reason)
+        self.emit_event(
+            "run.cancelled",
+            {"status": WorkflowRunStatus.CANCELLED.value, "reason": (reason or "")[:300]},
+            dedup_key=f"run.cancelled:{self.run.workflow_run_id}",
+        )
 
     def expired(self, token: int | None) -> bool:
         return token is not None and self.run.fencing_token != token
@@ -1276,6 +1500,8 @@ class WorkflowScheduleRecord:
     temporal_schedule_id: str | None
     created_at: datetime
     updated_at: datetime
+    environment: Literal["test", "prod"] = "prod"
+    deployment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1307,6 +1533,110 @@ class WorkflowActivity:
 
 
 @dataclass(frozen=True)
+class WorkflowApplicationRecord:
+    application_id: str
+    tenant_id: str
+    workspace_id: str
+    project_id: str | None
+    workflow_id: str
+    name: str
+    description: str
+    status: Literal["active", "disabled"]
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowDeploymentRecord:
+    deployment_id: str
+    tenant_id: str
+    workspace_id: str
+    project_id: str | None
+    workflow_id: str
+    version_id: str
+    environment: Literal["test", "prod"]
+    status: Literal["active", "paused", "retired"]
+    connector_config_version: int
+    connector_bindings: dict[str, str]
+    execution_policy: dict[str, Any]
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowIdempotencyRecord:
+    idempotency_id: str
+    tenant_id: str
+    workflow_id: str
+    deployment_id: str
+    application_id: str
+    environment: WorkflowEnvironment
+    operation: str
+    idempotency_key: str
+    request_fingerprint: str
+    resource_id: str
+    response_status: int
+    response_payload: dict[str, Any]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowDispatchIntentRecord:
+    intent_id: str
+    tenant_id: str
+    workflow_id: str
+    workflow_run_id: str
+    principal_id: str
+    fencing_token: int
+    run_revision: int
+    reason: str
+    status: Literal["pending", "dispatched", "completed", "cancelled", "failed"]
+    attempts: int
+    next_attempt_at: datetime
+    dispatched_at: datetime | None
+    last_error: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowDomainEventRecord:
+    event_id: str
+    stream_key: str
+    stream_seq: int
+    tenant_id: str
+    workflow_id: str
+    deployment_id: str
+    application_id: str
+    environment: WorkflowEnvironment
+    version_id: str | None
+    workflow_run_id: str
+    business_key: str | None
+    run_revision: int
+    event_type: str
+    contract_version: str
+    payload: dict[str, Any]
+    dedup_key: str | None
+    occurred_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkflowEventStreamRecord:
+    stream_key: str
+    tenant_id: str
+    workflow_id: str
+    deployment_id: str
+    application_id: str
+    environment: WorkflowEnvironment
+    last_seq: int
+    min_available_seq: int
+    retention_days: int
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
 class WorkflowApiKeyRecord:
     api_key_id: str
     tenant_id: str
@@ -1321,6 +1651,12 @@ class WorkflowApiKeyRecord:
     last_used_at: datetime | None
     revoked_at: datetime | None
     created_at: datetime
+    deployment_id: str | None = None
+    application_id: str | None = None
+    environment: Literal["test", "prod"] | None = None
+    key_kind: Literal["legacy", "deployment"] = "legacy"
+    rotated_from_key_id: str | None = None
+    allowed_delegated_approvers: list[str] | None = None
 
 
 class WorkflowRepositoryPort(Protocol):

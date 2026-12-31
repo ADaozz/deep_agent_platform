@@ -12,7 +12,7 @@ from tests.integration.test_workspace_lists import workspace
 
 def measure(client, db, ctx, ws, size, repeats):
     nodes = [{"id": "entry", "type": "input"}]
-    nodes.extend({"id": f"step{i}", "type": "parallel"} for i in range(1, size))
+    nodes.extend({"id": f"step{i}", "type": "merge"} for i in range(1, size))
     edges = [{"source": a["id"], "target": b["id"]} for a, b in itertools.pairwise(nodes)]
     dsl = {"name": "状态写入", "nodes": nodes, "edges": edges, "budget": {"max_steps": size}}
     service = client.app.state.container.workflow_service

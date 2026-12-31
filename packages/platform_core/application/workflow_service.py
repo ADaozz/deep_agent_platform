@@ -9,8 +9,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import io
 import json
+import os
 import re
 import secrets
 import time
@@ -30,6 +32,7 @@ from packages.platform_core.application.workflow_code_runner import execute_safe
 from packages.platform_core.application.workflow_file_parser import parse_workflow_files
 from packages.platform_core.application.workflow_model import WorkflowModelPort
 from packages.platform_core.application.workflow_notify import dispatch_webhook_notification
+from packages.platform_core.application.workflow_rate_limit import WorkflowRunWakeBus
 from packages.platform_core.domain.audit import AuditOutcome
 from packages.platform_core.domain.conversations import RunConflictError
 from packages.platform_core.domain.identity import (
@@ -42,6 +45,14 @@ from packages.platform_core.domain.ports import AuditRepository
 from packages.platform_core.domain.rbac import authorize_workspace_access
 from packages.platform_core.domain.scope import ResourceType
 from packages.platform_core.domain.tenancy import ProjectRole, TenantContext
+from packages.platform_core.domain.workflow_events import (
+    IdempotencyConflictError,
+    compute_request_fingerprint,
+    decode_event_cursor,
+    encode_event_cursor,
+    sanitize_dsl_snapshot,
+    side_effect_id_for,
+)
 from packages.platform_core.domain.workflow_execution import WavePlanner, upstream_content
 from packages.platform_core.domain.workflow_execution import node_log as _node_log
 from packages.platform_core.domain.workflow_masking import mask_text, mask_value
@@ -64,7 +75,13 @@ from packages.platform_core.domain.workflows import (
     ScheduleOccurrence,
     StaleScheduleError,
     WorkflowApiKeyRecord,
+    WorkflowApplicationRecord,
+    WorkflowApprovalTaskRecord,
+    WorkflowDeploymentRecord,
     WorkflowDSL,
+    WorkflowEnvironment,
+    WorkflowExecutionChannel,
+    WorkflowIdempotencyRecord,
     WorkflowIOContract,
     WorkflowNodeSpec,
     WorkflowProgress,
@@ -80,6 +97,7 @@ from packages.platform_core.domain.workflows import (
     WorkflowVersionRecord,
     WorkflowVisibility,
     apply_workflow_patch,
+    execution_channel_of,
     resolve_templates,
     validate_workflow_dsl,
 )
@@ -215,6 +233,8 @@ class WorkflowService:
         quota_service: Any = None,
         policy_service: Any = None,
         resource_links: Any = None,
+        event_cursor_secret: str | None = None,
+        wake_bus: WorkflowRunWakeBus | None = None,
     ) -> None:
         self._repo = repo
         self._tenancy = tenancy
@@ -230,7 +250,25 @@ class WorkflowService:
         self._quotas = quota_service
         self._policy_service = policy_service
         self._resource_links = resource_links
+        self._wake_bus = wake_bus or WorkflowRunWakeBus(None)
+        self._event_cursor_secret = (
+            event_cursor_secret
+            or os.environ.get("DAP_WORKFLOW_CURSOR_SECRET")
+            or os.environ.get("DAP_JWT_SECRET")
+            or "dap-dev-workflow-cursor-secret-v1"
+        )
         self._attention_notifier: Any = None
+        self._resource_lease_service: Any = None
+        self._webhook_outbox_service: Any = None
+
+    def set_resource_lease_service(self, service: Any) -> None:
+        self._resource_lease_service = service
+
+    def set_webhook_outbox_service(self, service: Any) -> None:
+        self._webhook_outbox_service = service
+
+    def _publish_run_settled(self, workflow_run_id: str, status: str) -> None:
+        self._wake_bus.publish_settled(workflow_run_id, status)
 
     def set_attention_notifier(self, notifier: Any) -> None:
         self._attention_notifier = notifier
@@ -243,6 +281,13 @@ class WorkflowService:
         if activity:
             notifier.notify_activity_changed(ctx)
 
+
+    def can_edit_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> bool:
+        try:
+            self._authorize_workflow_write(ctx, wf)
+            return True
+        except AuthorizationError:
+            return False
 
     def _authorize_workflow_write(self, ctx: TenantContext, wf: WorkflowRecord) -> None:
         if wf.visibility == "personal":
@@ -651,16 +696,23 @@ class WorkflowService:
                         )
                     continue
                 if node.type == "tool" or node.connector_id:
-                    available = [tool for tool in tools if tool["connector_id"] == node.connector_id]
-                    if not available:
-                        issues.append(WorkflowValidationIssue("unauthorized_connector", "error", "请选择可用的连接器", node.id))
-                    elif node.type == "tool" and node.tool_name:
-                        match = next((t for t in available if node.tool_name in {t["name"], t["remote_name"]}), None)
-                        if match is None:
-                            issues.append(WorkflowValidationIssue("unavailable_tool", "error", "该工具未授权或已被安全策略禁止", node.id))
+                    cid = (node.connector_id or "").strip()
+                    if cid.startswith(("slot:", "env:")):
+                        if len(cid.split(":", 1)[1].strip()) == 0:
+                            issues.append(WorkflowValidationIssue("unauthorized_connector", "error", "逻辑连接器槽位名称不能为空", node.id))
+                    else:
+                        available = [tool for tool in tools if tool["connector_id"] == cid]
+                        if not available:
+                            issues.append(WorkflowValidationIssue("unauthorized_connector", "error", "请选择可用的连接器", node.id))
+                        elif node.type == "tool" and node.tool_name:
+                            match = next((t for t in available if node.tool_name in {t["name"], t["remote_name"]}), None)
+                            if match is None:
+                                issues.append(WorkflowValidationIssue("unavailable_tool", "error", "该工具未授权或已被安全策略禁止", node.id))
                 if node.type == "human_review":
                     for ch in node.notify_channels:
                         if ch.channel_type != "connector" or not ch.connector_id:
+                            continue
+                        if ch.connector_id.strip().startswith(("slot:", "env:")):
                             continue
                         available = [tool for tool in tools if tool["connector_id"] == ch.connector_id]
                         if not available:
@@ -870,6 +922,8 @@ class WorkflowService:
     ) -> tuple[WorkflowRecord, WorkflowValidationReport]:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived and read-only")
         parsed, report = self.validate_dsl(
             ctx, dsl, visibility=wf.visibility, project_id=wf.project_id, current_workflow_id=workflow_id
         )
@@ -901,6 +955,8 @@ class WorkflowService:
     ) -> tuple[WorkflowRecord, WorkflowValidationReport, list[str]]:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived and read-only")
         current_dsl = WorkflowDSL.model_validate(wf.draft_dsl)
         patched_dsl, changes = apply_workflow_patch(current_dsl, operations)
         _, report = self.validate_dsl(
@@ -927,6 +983,8 @@ class WorkflowService:
     def publish_workflow(self, ctx: TenantContext, workflow_id: str, *, name: str = "") -> WorkflowVersionRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived and read-only")
         parsed, report = self.validate_dsl(
             ctx, wf.draft_dsl, visibility=wf.visibility, project_id=wf.project_id, current_workflow_id=workflow_id
         )
@@ -1003,11 +1061,261 @@ class WorkflowService:
         return updated
 
     # ------------------------------------------------------------------
-    # Fixed-Version Business API Invocation & Workflow-Scoped API Keys
+    # Environment Configs, Applications, Deployments, Fixed-Version API & Keys
     # ------------------------------------------------------------------
 
     _VERSION_REF_RE = re.compile(r"^v(\d+)-([a-fA-F0-9]{8,64})$")
-    _VALID_API_KEY_SCOPES = frozenset({"invoke", "read_run", "respond_review"})
+    _VALID_API_KEY_SCOPES = frozenset({"invoke", "read_run", "read_events", "respond_review"})
+    _DEFAULT_API_KEY_SCOPES = ("invoke", "read_run")
+    _VALID_ENVIRONMENTS = frozenset({"debug", "test", "prod", "legacy"})
+    _DEPLOYABLE_ENVIRONMENTS = frozenset({"test", "prod"})
+
+    def update_environment_configs(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        environment_configs: Mapping[str, Any],
+    ) -> WorkflowRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        normalized: dict[str, Any] = {}
+        for env_key in ("debug", "test", "prod"):
+            raw_cfg = environment_configs.get(env_key)
+            if not isinstance(raw_cfg, Mapping):
+                continue
+            raw_bindings = raw_cfg.get("connector_bindings")
+            bindings = (
+                {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_bindings.items()
+                    if str(k).strip() and str(v).strip()
+                }
+                if isinstance(raw_bindings, Mapping)
+                else {}
+            )
+            raw_policy = raw_cfg.get("policy")
+            policy = dict(raw_policy) if isinstance(raw_policy, Mapping) else {}
+            normalized[env_key] = {"connector_bindings": bindings, "policy": policy}
+        updated = self._repo.update_workflow_environments(ctx, workflow_id, environment_configs=normalized)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.environments.update",
+            "workflow",
+            workflow_id,
+            metadata={"environments": sorted(normalized.keys())},
+        )
+        return updated
+
+    def create_application(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        name: str,
+        description: str = "",
+    ) -> WorkflowApplicationRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
+        clean_name = (name or "").strip()[:100]
+        if not clean_name:
+            raise ValueError("应用名称不能为空")
+        now = datetime.now(UTC)
+        rec = WorkflowApplicationRecord(
+            application_id=f"wfa_{uuid.uuid4().hex[:20]}",
+            tenant_id=ctx.tenant_id,
+            workspace_id=wf.workspace_id,
+            project_id=wf.project_id,
+            workflow_id=workflow_id,
+            name=clean_name,
+            description=(description or "").strip()[:400],
+            status="active",
+            created_by=ctx.principal_id,
+            created_at=now,
+            updated_at=now,
+        )
+        created = self._repo.create_application(ctx, rec)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.application.create",
+            "workflow_application",
+            created.application_id,
+            metadata={"workflow_id": workflow_id, "name": clean_name},
+        )
+        return created
+
+    def list_applications(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowApplicationRecord]:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        if not hasattr(self._repo, "list_applications"):
+            return []
+        return self._repo.list_applications(ctx, workflow_id)
+
+    def create_deployment(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        version_id: str,
+        environment: str,
+        application_ids: Sequence[str] = (),
+        connector_bindings: Mapping[str, str] | None = None,
+        execution_policy: Mapping[str, Any] | None = None,
+    ) -> WorkflowDeploymentRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        if wf.archived:
+            raise AuthorizationError("Workflow is archived")
+        clean_env = (environment or "").strip().lower()
+        if clean_env not in self._DEPLOYABLE_ENVIRONMENTS:
+            raise ValueError("部署环境仅支持 'test' 或 'prod'")
+        ver = self._repo.get_version(ctx, (version_id or "").strip())
+        if ver is None or ver.workflow_id != workflow_id:
+            raise ResourceNotFoundError(f"Workflow version '{version_id}' not found")
+        clean_app_ids: list[str] = []
+        for aid in dict.fromkeys(str(a).strip() for a in (application_ids or ()) if str(a).strip()):
+            app = self._repo.get_application(ctx, aid)
+            if app is None or app.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Workflow application '{aid}' not found")
+            clean_app_ids.append(aid)
+        default_env_cfg = (wf.environment_configs or {}).get(clean_env)
+        default_bindings = (
+            dict(default_env_cfg.get("connector_bindings") or {})
+            if isinstance(default_env_cfg, Mapping)
+            else {}
+        )
+        merged_bindings = {
+            **default_bindings,
+            **(
+                {str(k).strip(): str(v).strip() for k, v in connector_bindings.items() if str(k).strip() and str(v).strip()}
+                if isinstance(connector_bindings, Mapping)
+                else {}
+            ),
+        }
+        now = datetime.now(UTC)
+        dep = WorkflowDeploymentRecord(
+            deployment_id=f"wfd_{uuid.uuid4().hex[:20]}",
+            tenant_id=ctx.tenant_id,
+            workspace_id=wf.workspace_id,
+            project_id=wf.project_id,
+            workflow_id=workflow_id,
+            version_id=ver.version_id,
+            environment=clean_env,  # type: ignore[arg-type]
+            status="active",
+            connector_config_version=1,
+            connector_bindings=merged_bindings,
+            execution_policy=dict(execution_policy or {}),
+            created_by=ctx.principal_id,
+            created_at=now,
+            updated_at=now,
+        )
+        created = self._repo.create_deployment(ctx, dep, application_ids=clean_app_ids)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.deployment.create",
+            "workflow_deployment",
+            created.deployment_id,
+            metadata={
+                "workflow_id": workflow_id,
+                "version_id": ver.version_id,
+                "version_num": ver.version_num,
+                "environment": clean_env,
+                "application_ids": clean_app_ids,
+            },
+        )
+        return created
+
+    def list_deployment_views(self, ctx: TenantContext, workflow_id: str) -> list[dict[str, Any]]:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        if not hasattr(self._repo, "list_deployments"):
+            return []
+        deps = self._repo.list_deployments(ctx, workflow_id)
+        versions = {v.version_id: v for v in self._repo.list_versions(ctx, workflow_id)}
+        out: list[dict[str, Any]] = []
+        for d in deps:
+            ver = versions.get(d.version_id)
+            apps = self._repo.list_deployment_applications(ctx, d.deployment_id)
+            stats = self._repo.get_deployment_stats(ctx, d.deployment_id)
+            out.append(
+                {
+                    "deployment_id": d.deployment_id,
+                    "tenant_id": d.tenant_id,
+                    "workspace_id": d.workspace_id,
+                    "project_id": d.project_id,
+                    "workflow_id": d.workflow_id,
+                    "version_id": d.version_id,
+                    "version_num": ver.version_num if ver else None,
+                    "version_name": ver.name if ver else "",
+                    "short_hash": short_version_hash(ver.dsl_hash) if ver else "",
+                    "version_ref": version_ref_slug(ver.version_num, ver.dsl_hash) if ver else "",
+                    "environment": d.environment,
+                    "status": d.status,
+                    "connector_config_version": d.connector_config_version,
+                    "connector_bindings": dict(d.connector_bindings or {}),
+                    "execution_policy": dict(d.execution_policy or {}),
+                    "applications": apps,
+                    "stats": stats,
+                    "created_by": d.created_by,
+                    "created_at": d.created_at,
+                    "updated_at": d.updated_at,
+                }
+            )
+        return out
+
+    def update_deployment(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        deployment_id: str,
+        *,
+        status: str | None = None,
+        connector_bindings: Mapping[str, str] | None = None,
+        application_ids: Sequence[str] | None = None,
+    ) -> WorkflowDeploymentRecord:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        dep = self._repo.get_deployment(ctx, deployment_id)
+        if dep is None or dep.workflow_id != workflow_id:
+            raise ResourceNotFoundError(f"Workflow deployment '{deployment_id}' not found")
+        clean_status = None
+        if status is not None:
+            clean_status = status.strip().lower()
+            if clean_status not in {"active", "paused", "retired"}:
+                raise ValueError("部署状态仅支持 active / paused / retired")
+        clean_app_ids = None
+        if application_ids is not None:
+            clean_app_ids = []
+            for aid in dict.fromkeys(str(a).strip() for a in application_ids if str(a).strip()):
+                app = self._repo.get_application(ctx, aid)
+                if app is None or app.workflow_id != workflow_id:
+                    raise ResourceNotFoundError(f"Workflow application '{aid}' not found")
+                clean_app_ids.append(aid)
+        clean_bindings = (
+            {str(k).strip(): str(v).strip() for k, v in connector_bindings.items() if str(k).strip() and str(v).strip()}
+            if connector_bindings is not None
+            else None
+        )
+        updated = self._repo.update_deployment(
+            ctx,
+            deployment_id,
+            status=clean_status,
+            connector_bindings=clean_bindings,
+            application_ids=clean_app_ids,
+        )
+        audit(
+            self._audits,
+            ctx,
+            "workflow.deployment.update",
+            "workflow_deployment",
+            deployment_id,
+            metadata={"workflow_id": workflow_id, "status": updated.status, "connector_config_version": updated.connector_config_version},
+        )
+        return updated
 
     def resolve_version_by_ref(
         self,
@@ -1034,6 +1342,25 @@ class WorkflowService:
             )
         return wf, ver
 
+    def _validate_api_key_scopes(self, scopes: Sequence[str] | None) -> list[str]:
+        if scopes is None:
+            return list(self._DEFAULT_API_KEY_SCOPES)
+        resolved: list[str] = []
+        invalid: list[str] = []
+        for raw in scopes:
+            clean = str(raw).strip()
+            if not clean:
+                continue
+            if clean not in self._VALID_API_KEY_SCOPES:
+                invalid.append(clean)
+            elif clean not in resolved:
+                resolved.append(clean)
+        if invalid:
+            raise ValueError(f"包含无效的接口权限作用域：{', '.join(invalid)}")
+        if not resolved:
+            raise ValueError("至少需要选择一个有效的接口权限作用域")
+        return resolved
+
     def create_api_key(
         self,
         ctx: TenantContext,
@@ -1041,8 +1368,11 @@ class WorkflowService:
         *,
         name: str,
         pinned_version_id: str | None = None,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
         scopes: Sequence[str] | None = None,
         expires_in_days: int | None = None,
+        allowed_delegated_approvers: Sequence[str] | None = None,
     ) -> tuple[WorkflowApiKeyRecord, str]:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
@@ -1051,18 +1381,50 @@ class WorkflowService:
         clean_name = (name or "").strip()[:80]
         if not clean_name:
             raise ValueError("API Key 名称不能为空")
+        resolved_scopes = self._validate_api_key_scopes(scopes)
+
+        clean_dep_id = (deployment_id or "").strip() or None
+        clean_app_id = (application_id or "").strip() or None
         clean_pvid = (pinned_version_id or "").strip() or None
-        if clean_pvid is not None:
+        resolved_env: WorkflowEnvironment | None = None
+        key_kind = "legacy"
+
+        if clean_dep_id is not None:
+            if not hasattr(self._repo, "get_deployment"):
+                raise RuntimeError("Deployment repository is unavailable")
+            dep = self._repo.get_deployment(ctx, clean_dep_id)
+            if dep is None or dep.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Workflow deployment '{clean_dep_id}' not found")
+            if dep.environment not in self._DEPLOYABLE_ENVIRONMENTS:
+                raise ValueError("部署级 API Key 仅支持绑定 test 或 prod 环境部署")
+            if not clean_app_id:
+                raise ValueError("绑定部署的 API Key 必须同时指定应用（application_id）")
+            app = self._repo.get_application(ctx, clean_app_id)
+            if app is None or app.workflow_id != workflow_id or app.status != "active":
+                raise ResourceNotFoundError(f"Active workflow application '{clean_app_id}' not found")
+            if clean_pvid and clean_pvid != dep.version_id:
+                raise ValueError("指定的 pinned_version_id 与部署所绑定的不可变版本不一致")
+            clean_pvid = dep.version_id
+            resolved_env = dep.environment
+            key_kind = "deployment"
+            self._repo.bind_application_to_deployment(
+                ctx, deployment_id=clean_dep_id, application_id=clean_app_id, allowed_scopes=resolved_scopes
+            )
+        else:
+            if clean_pvid is None:
+                raise ValueError("必须绑定固定版本（pinned_version_id）或部署（deployment_id），禁止创建未锁版全版本通行 Key")
             ver = self._repo.get_version(ctx, clean_pvid)
             if ver is None or ver.workflow_id != workflow_id:
                 raise ResourceNotFoundError(f"Workflow version '{clean_pvid}' not found")
-        resolved_scopes = (
-            [str(s).strip() for s in scopes if str(s).strip() in self._VALID_API_KEY_SCOPES]
-            if scopes is not None
-            else ["invoke", "read_run", "respond_review"]
-        )
-        if not resolved_scopes:
-            raise ValueError("至少需要选择一个有效的接口权限作用域")
+
+        clean_delegated: list[str] | None = None
+        if allowed_delegated_approvers is not None:
+            clean_delegated = list(
+                dict.fromkeys(str(p).strip() for p in allowed_delegated_approvers if str(p).strip())
+            )
+        if "respond_review" in resolved_scopes and clean_delegated is not None and not clean_delegated:
+            raise ValueError("授予 respond_review 权限时，若指定委托审批人白名单则不可为空")
+
         now = datetime.now(UTC)
         expires_at = None
         if expires_in_days is not None:
@@ -1080,12 +1442,18 @@ class WorkflowService:
             name=clean_name,
             key_prefix=raw_key[:16],
             key_hash=key_hash,
-            scopes=list(dict.fromkeys(resolved_scopes)),
+            scopes=resolved_scopes,
             created_by=ctx.principal_id,
             expires_at=expires_at,
             last_used_at=None,
             revoked_at=None,
             created_at=now,
+            deployment_id=clean_dep_id,
+            application_id=clean_app_id,
+            environment=resolved_env,
+            key_kind=key_kind,
+            rotated_from_key_id=None,
+            allowed_delegated_approvers=clean_delegated,
         )
         created = self._repo.create_api_key(ctx, rec)
         audit(
@@ -1098,14 +1466,139 @@ class WorkflowService:
                 "workflow_id": workflow_id,
                 "name": clean_name,
                 "pinned_version_id": clean_pvid,
+                "deployment_id": clean_dep_id,
+                "application_id": clean_app_id,
+                "environment": resolved_env,
                 "scopes": created.scopes,
                 "expires_at": expires_at.isoformat() if expires_at else None,
             },
         )
         return created, raw_key
 
+    def rotate_api_key(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        api_key_id: str,
+        *,
+        name: str | None = None,
+        expires_in_days: int | None = None,
+        revoke_old: bool = False,
+    ) -> tuple[WorkflowApiKeyRecord, str]:
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        old = (
+            self._repo.get_api_key(ctx, workflow_id, api_key_id)
+            if hasattr(self._repo, "get_api_key")
+            else next((k for k in self._repo.list_api_keys(ctx, workflow_id) if k.api_key_id == api_key_id), None)
+        )
+        if old is None:
+            raise ResourceNotFoundError(f"Workflow API key '{api_key_id}' not found")
+        if old.revoked_at is not None:
+            raise ResourceConflictError("已吊销的 API Key 不可轮换，请创建新密钥")
+        if old.pinned_version_id is None:
+            raise ValueError("存量未锁版 API Key 不可直接轮换，请先绑定固定部署与版本")
+
+        now = datetime.now(UTC)
+        expires_at = old.expires_at
+        if expires_in_days is not None:
+            if expires_in_days < 1 or expires_in_days > 3650:
+                raise ValueError("过期天数必须在 1 到 3650 之间")
+            expires_at = now + timedelta(days=int(expires_in_days))
+
+        raw_key = f"dap_wf_{secrets.token_urlsafe(32)}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        new_name = (name or "").strip()[:80] or f"{old.name} (rotated)"[:80]
+        rec = WorkflowApiKeyRecord(
+            api_key_id=f"wfk_{uuid.uuid4().hex[:20]}",
+            tenant_id=ctx.tenant_id,
+            workflow_id=workflow_id,
+            pinned_version_id=old.pinned_version_id,
+            name=new_name,
+            key_prefix=raw_key[:16],
+            key_hash=key_hash,
+            scopes=list(old.scopes),
+            created_by=ctx.principal_id,
+            expires_at=expires_at,
+            last_used_at=None,
+            revoked_at=None,
+            created_at=now,
+            deployment_id=old.deployment_id,
+            application_id=old.application_id,
+            environment=old.environment,
+            key_kind=old.key_kind,
+            rotated_from_key_id=old.api_key_id,
+            allowed_delegated_approvers=(
+                list(old.allowed_delegated_approvers) if old.allowed_delegated_approvers is not None else None
+            ),
+        )
+        created = self._repo.create_api_key(ctx, rec)
+        if revoke_old:
+            self._repo.revoke_api_key(ctx, workflow_id, old.api_key_id)
+        audit(
+            self._audits,
+            ctx,
+            "workflow.api_key.rotate",
+            "workflow_api_key",
+            created.api_key_id,
+            metadata={
+                "workflow_id": workflow_id,
+                "rotated_from_key_id": old.api_key_id,
+                "deployment_id": created.deployment_id,
+                "application_id": created.application_id,
+                "revoked_old": revoke_old,
+            },
+        )
+        return created, raw_key
+
+    def bind_legacy_api_key(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        api_key_id: str,
+        *,
+        deployment_id: str,
+        application_id: str,
+    ) -> WorkflowApiKeyRecord:
+        """Explicitly migrate a legacy unpinned or unbound API key to a concrete deployment + application."""
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
+        dep = self._repo.get_deployment(ctx, deployment_id)
+        if dep is None or dep.workflow_id != workflow_id:
+            raise ResourceNotFoundError(f"Workflow deployment '{deployment_id}' not found")
+        app = self._repo.get_application(ctx, application_id)
+        if app is None or app.workflow_id != workflow_id or app.status != "active":
+            raise ResourceNotFoundError(f"Active workflow application '{application_id}' not found")
+        self._repo.bind_application_to_deployment(ctx, deployment_id=deployment_id, application_id=application_id)
+        bound = self._repo.bind_api_key(
+            ctx,
+            workflow_id,
+            api_key_id,
+            pinned_version_id=dep.version_id,
+            deployment_id=dep.deployment_id,
+            application_id=app.application_id,
+            environment=dep.environment,
+            key_kind="deployment",
+        )
+        audit(
+            self._audits,
+            ctx,
+            "workflow.api_key.bind_deployment",
+            "workflow_api_key",
+            api_key_id,
+            metadata={
+                "workflow_id": workflow_id,
+                "deployment_id": dep.deployment_id,
+                "application_id": app.application_id,
+                "version_id": dep.version_id,
+                "environment": dep.environment,
+            },
+        )
+        return bound
+
     def list_api_keys(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowApiKeyRecord]:
-        self.get_workflow(ctx, workflow_id)
+        wf = self.get_workflow(ctx, workflow_id)
+        self._authorize_workflow_write(ctx, wf)
         return self._repo.list_api_keys(ctx, workflow_id)
 
     def revoke_api_key(self, ctx: TenantContext, workflow_id: str, api_key_id: str) -> WorkflowApiKeyRecord:
@@ -1122,12 +1615,24 @@ class WorkflowService:
         )
         return revoked
 
+    def _touch_api_key_used_safe(self, ctx: TenantContext, api_key_id: str, now: datetime) -> None:
+        try:
+            fn = self._repo.touch_api_key_used
+            params = list(inspect.signature(fn).parameters.values())
+            if len(params) >= 3:
+                fn(ctx, api_key_id, now)
+            else:
+                fn(api_key_id, now)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("workflow.api_key_touch_failed", api_key_id=api_key_id, error=str(exc))
+
     def authenticate_api_key(
         self,
         raw_key: str,
         *,
         workflow_id: str,
         required_scope: str = "invoke",
+        version_id: str | None = None,
     ) -> tuple[TenantContext, WorkflowApiKeyRecord]:
         clean = (raw_key or "").strip()
         if not clean.startswith("dap_wf_"):
@@ -1143,6 +1648,10 @@ class WorkflowService:
             raise AuthenticationError("工作流 API Key 已过期")
         if rec.workflow_id != workflow_id:
             raise AuthorizationError("该 API Key 无权调用此工作流")
+        if rec.pinned_version_id is None:
+            raise AuthorizationError("存量未锁版 API Key 已被停用，请先显式绑定部署与固定版本或轮换为新密钥")
+        if version_id is not None and rec.pinned_version_id != version_id:
+            raise AuthorizationError("该 API Key 已锁定至其他固定版本，无权访问当前版本")
         if required_scope and required_scope not in rec.scopes:
             raise AuthorizationError(f"该 API Key 缺少所需权限作用域 '{required_scope}'")
         if not self._resolve_context:
@@ -1152,11 +1661,72 @@ class WorkflowService:
         self._authorize_workflow_execute(ctx, wf)
         if wf.archived:
             raise AuthorizationError("Workflow is archived")
-        try:
-            self._repo.touch_api_key_used(rec.api_key_id, now)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("workflow.api_key_touch_failed", api_key_id=rec.api_key_id, error=str(exc))
+        if rec.deployment_id and hasattr(self._repo, "get_deployment"):
+            dep = self._repo.get_deployment(ctx, rec.deployment_id)
+            if dep is None or dep.workflow_id != workflow_id:
+                raise AuthorizationError("该 API Key 关联的部署不存在或归属不匹配")
+            if dep.version_id != rec.pinned_version_id or dep.environment != rec.environment:
+                raise AuthorizationError("该 API Key 与部署的版本/环境绑定不一致")
+            if required_scope == "invoke" and dep.status != "active":
+                raise AuthorizationError(f"部署当前状态为 {dep.status}，已暂停受理新调用（既有实例查询与事件同步不受影响）")
+            if (
+                rec.application_id
+                and hasattr(self._repo, "is_application_bound_to_deployment")
+                and not self._repo.is_application_bound_to_deployment(
+                    ctx, deployment_id=rec.deployment_id, application_id=rec.application_id
+                )
+            ):
+                raise AuthorizationError("该 API Key 所属应用已被停用或解除部署绑定")
+        self._touch_api_key_used_safe(ctx, rec.api_key_id, now)
         return ctx, rec
+
+    def assert_api_run_access(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str,
+        ver: WorkflowVersionRecord,
+        run: WorkflowRunRecord,
+        api_key: WorkflowApiKeyRecord | None,
+    ) -> None:
+        """Enforce strict 8-tuple ownership check (channel, tenant, workflow, non-null version, deployment, application, env, run)."""
+        if run.tenant_id != ctx.tenant_id or run.workflow_id != workflow_id:
+            raise AuthorizationError("运行实例不属于当前工作流或租户")
+        if execution_channel_of(run.trigger_type) != "external_api":
+            raise AuthorizationError("该运行实例属于平台内运行，禁止通过外部版本 API 访问或操作")
+        if not run.version_id or run.version_id != ver.version_id:
+            raise AuthorizationError("运行实例版本为空或与当前工作流固定版本不匹配")
+        if api_key is not None:
+            if api_key.pinned_version_id != ver.version_id:
+                raise AuthorizationError("该 API Key 已锁定至其他固定版本")
+            if api_key.deployment_id:
+                if run.deployment_id != api_key.deployment_id:
+                    raise AuthorizationError("无权访问其他部署的运行实例")
+                if api_key.application_id and run.application_id != api_key.application_id:
+                    raise AuthorizationError("无权访问其他应用的运行实例")
+                if run.environment != api_key.environment:
+                    raise AuthorizationError("无权跨环境访问运行实例")
+            else:
+                # Legacy pinned key without deployment cannot see isolated deployment/app runs
+                if run.deployment_id is not None or run.application_id is not None:
+                    raise AuthorizationError("传统密钥无权访问已绑定部署/应用的隔离运行实例")
+                if api_key.environment in {"test", "prod"} and run.environment != api_key.environment:
+                    raise AuthorizationError("无权跨环境访问运行实例")
+
+    def assert_api_task_access(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str,
+        ver: WorkflowVersionRecord,
+        task: WorkflowApprovalTaskRecord,
+        api_key: WorkflowApiKeyRecord | None,
+    ) -> WorkflowRunRecord:
+        run = self.get_run(ctx, task.workflow_run_id)
+        self.assert_api_run_access(ctx, workflow_id=workflow_id, ver=ver, run=run, api_key=api_key)
+        if task.workflow_id != workflow_id or task.tenant_id != ctx.tenant_id:
+            raise AuthorizationError("审批任务归属不匹配")
+        return run
 
     def upload_api_input_file(
         self,
@@ -1171,8 +1741,6 @@ class WorkflowService:
             raise RuntimeError("File service is unavailable")
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_execute(ctx, wf)
-        import inspect
-
         shared_workflow = wf.visibility in {"project", "tenant"}
         upload_kwargs: dict[str, Any] = {
             "workspace_id": wf.workspace_id,
@@ -1189,15 +1757,53 @@ class WorkflowService:
             "filename": stored.filename,
             "content_type": stored.content_type,
             "size_bytes": stored.size_bytes,
+            "sha256": hashlib.sha256(data).hexdigest(),
         }
+
+    def download_api_run_file(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str,
+        ver: WorkflowVersionRecord,
+        workflow_run_id: str,
+        file_id: str,
+        api_key: WorkflowApiKeyRecord | None = None,
+    ) -> tuple[Any, bytes]:
+        if self._files is None:
+            raise RuntimeError("File service is unavailable")
+        run, nodes = self.get_run_detail(ctx, workflow_run_id)
+        self.assert_api_run_access(ctx, workflow_id=workflow_id, ver=ver, run=run, api_key=api_key)
+        allowed_fids: set[str] = set()
+        if isinstance(run.inputs, Mapping):
+            for item in run.inputs.get("_files") or ():
+                if isinstance(item, Mapping) and item.get("file_id"):
+                    allowed_fids.add(str(item["file_id"]))
+            for val in run.inputs.values():
+                if isinstance(val, str) and val.startswith("fil_"):
+                    allowed_fids.add(val)
+        if isinstance(run.outputs, Mapping):
+            for item in run.outputs.get("response_files") or ():
+                if isinstance(item, Mapping) and item.get("file_id"):
+                    allowed_fids.add(str(item["file_id"]))
+            for fid in run.outputs.get("artifact_ids") or ():
+                allowed_fids.add(str(fid))
+        for nr in nodes:
+            for fid in nr.artifact_ids or ():
+                allowed_fids.add(str(fid))
+        if file_id not in allowed_fids:
+            raise AuthorizationError("该文件未关联至当前授权的运行实例")
+        return self._files.download_file(ctx, file_id)
 
     def build_version_contract_schema(
         self,
         ctx: TenantContext,
         workflow_id: str,
         version_ref: str,
+        *,
+        resolved: tuple[WorkflowRecord, WorkflowVersionRecord] | None = None,
     ) -> dict[str, Any]:
-        wf, ver = self.resolve_version_by_ref(ctx, workflow_id, version_ref)
+        wf, ver = resolved if resolved is not None else self.resolve_version_by_ref(ctx, workflow_id, version_ref)
         dsl = WorkflowDSL.model_validate(ver.dsl)
         output_nodes = [n for n in dsl.nodes if n.type == "output"]
         primary_out = output_nodes[-1] if output_nodes else None
@@ -1208,6 +1814,7 @@ class WorkflowService:
         )
         output_fields = primary_out.output_fields if primary_out is not None else {}
         ref_slug = version_ref_slug(ver.version_num, ver.dsl_hash)
+        base_path = f"/api/v1/workflows/{workflow_id}/versions/{ref_slug}"
         endpoint_path = version_invoke_path(workflow_id, ver.version_num, ver.dsl_hash)
 
         sample_data = (
@@ -1223,7 +1830,17 @@ class WorkflowService:
             "workflow_id": workflow_id,
             "version": f"v{ver.version_num}",
             "dsl_hash": short_version_hash(ver.dsl_hash),
+            "execution_channel": "external_api",
             "status": "COMPLETED",
+            "status_text": "审批已通过",
+            "revision": 4,
+            "business_key": "OA-PO-2026-0001",
+            "environment": "prod",
+            "current_steps": [],
+            "next_tasks": [],
+            "closed_task_ids": [],
+            "commands": [],
+            "next_poll_after": None,
             "data": sample_data,
         }
         if out_contract.carry_files:
@@ -1233,7 +1850,7 @@ class WorkflowService:
                     "filename": "result.pdf",
                     "content_type": "application/pdf",
                     "size_bytes": 10240,
-                    "download_url": "/api/v1/files/fil_example001/download",
+                    "download_url": f"{base_path}/runs/wfr_example000000000001/files/fil_example001",
                 }
             ]
         sample_response = (
@@ -1255,6 +1872,7 @@ class WorkflowService:
             if n.masking_policy is not None and n.masking_policy.enabled
         ]
         return {
+            "contract_version": "1.2",
             "workflow_id": workflow_id,
             "workflow_name": wf.name,
             "version_id": ver.version_id,
@@ -1264,26 +1882,129 @@ class WorkflowService:
             "short_hash": short_version_hash(ver.dsl_hash),
             "version_ref": ref_slug,
             "endpoint_path": endpoint_path,
-            "run_status_path": f"/api/v1/workflows/{workflow_id}/versions/{ref_slug}/runs/{{run_id}}",
-            "review_respond_path": f"/api/v1/workflows/{workflow_id}/versions/{ref_slug}/runs/{{run_id}}/nodes/{{node_id}}/respond",
+            "run_status_path": f"{base_path}/runs/{{run_id}}",
+            "run_approvals_path": f"{base_path}/runs/{{run_id}}/approvals",
+            "run_files_path": f"{base_path}/runs/{{run_id}}/files/{{file_id}}",
+            "tasks_path": f"{base_path}/tasks",
+            "task_complete_path": f"{base_path}/tasks/{{task_id}}/complete",
+            "events_path": f"{base_path}/events",
+            "reconcile_path": f"{base_path}/reconcile",
+            "review_respond_path": f"{base_path}/runs/{{run_id}}/nodes/{{node_id}}/respond",
             "input_contract": dsl.input_contract.model_dump(mode="json"),
             "inputs": {k: v.model_dump(mode="json") for k, v in dsl.inputs.items()},
             "output_contract": out_contract.model_dump(mode="json"),
             "output_fields": {k: v.model_dump(mode="json") for k, v in output_fields.items()},
             "masking_nodes": masking_nodes,
+            "permissions": {
+                "default_scopes": list(self._DEFAULT_API_KEY_SCOPES),
+                "available_scopes": sorted(self._VALID_API_KEY_SCOPES),
+                "respond_review_requires_actor_identity": True,
+                "headers": {
+                    "api_key": "X-Workflow-Api-Key",
+                    "idempotency_key": "Idempotency-Key",
+                    "business_key": "X-Business-Key",
+                    "external_actor_id": "X-External-Actor-Id",
+                    "external_actor_label": "X-External-Actor-Label",
+                    "delegated_approver": "X-Delegated-Approver-Id",
+                },
+            },
+            "statuses": [s.value for s in WorkflowRunStatus],
+            "errors": {
+                "400": "无效游标或请求参数错误",
+                "401": "缺少或无效的认证凭证 / Key 已吊销或过期",
+                "403": "越权访问（跨租户、跨应用、跨环境、错版本或缺少作用域）",
+                "404": "工作流、版本、运行实例或待办任务不存在",
+                "409": "幂等键负载冲突、版本哈希不匹配、revision 冲突或审批任务已处理",
+                "410": "增量事件游标已过保留期，需调用 /reconcile 获取一致性快照与 resume_cursor",
+                "422": "报文格式（JSON/Safe-XML）或入参契约校验失败",
+                "429": "触发配额或频率限制，遵循 Retry-After 重试",
+            },
+            "idempotency": {
+                "header": "Idempotency-Key",
+                "business_key_header": "X-Business-Key",
+                "scope": "(tenant_id, workflow_id, deployment_id, application_id, environment, operation, idempotency_key)",
+                "conflict_status": 409,
+                "legacy_without_key": "未携带 Idempotency-Key 时仍兼容受理，但不提供重试去重保证",
+            },
+            "cursor_contract": {
+                "endpoint": f"{base_path}/events?cursor=<opaque>&limit=100",
+                "reconcile_endpoint": f"{base_path}/reconcile?limit=100&offset=0",
+                "delivery": "at_least_once",
+                "dedup_field": "event_id",
+                "poll_guidance": {
+                    "has_more_true": "立即翻页拉取下一页",
+                    "idle_events_seconds": [10, 30],
+                    "single_run_running_seconds": [3, 5],
+                    "single_run_waiting_seconds": [30, 120],
+                    "single_run_terminal": "停止轮询",
+                },
+            },
             "sample_request": build_sample_request(
                 dsl.inputs, fmt=dsl.input_contract.format, xml_root=dsl.input_contract.xml_root or "request"
             ),
             "sample_response": sample_response,
         }
 
+    @staticmethod
+    def _resolve_assignee_policy(
+        spec: WorkflowNodeSpec,
+        context: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        policy = spec.assignee_policy
+        if policy is None:
+            return None
+        payload = policy.model_dump(mode="json")
+        if policy.type == "input_var" and policy.code.strip():
+            expr = policy.code.strip()
+            if not (expr.startswith("{{") and expr.endswith("}}")):
+                expr = "{{" + expr + "}}"
+            resolved = resolve_templates(expr, context)
+            if isinstance(resolved, (list, tuple)):
+                payload["resolved_refs"] = [str(x).strip() for x in resolved if str(x).strip()]
+            elif resolved is not None and str(resolved).strip():
+                payload["resolved_refs"] = [
+                    part.strip() for part in str(resolved).split(",") if part.strip()
+                ]
+            else:
+                payload["resolved_refs"] = []
+        return payload
+
+    @staticmethod
+    def _render_node_commands(
+        run: WorkflowRunRecord,
+        spec: WorkflowNodeSpec,
+        attempt: int,
+        context: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        if not spec.emit_commands:
+            return []
+        is_external = execution_channel_of(run.trigger_type) == "external_api"
+        commands: list[dict[str, Any]] = []
+        for idx, cmd in enumerate(spec.emit_commands):
+            resolved_params = resolve_templates(cmd.params, context)
+            params_dict = dict(resolved_params) if isinstance(resolved_params, Mapping) else {}
+            item: dict[str, Any] = {
+                "command_id": f"cmd_{run.workflow_run_id}_{spec.id}_{max(1, attempt)}_{idx + 1}",
+                "node_id": spec.id,
+                "code": cmd.code.strip(),
+                "params": params_dict,
+            }
+            if not is_external:
+                item["channel_skipped"] = True
+            commands.append(item)
+        return commands
+
     def build_api_run_envelope(
         self,
         ver: WorkflowVersionRecord,
         run: WorkflowRunRecord,
         node_runs: Sequence[NodeRunRecord],
+        *,
+        view: str = "full",
+        closed_task_ids: Sequence[str] = (),
     ) -> tuple[dict[str, Any], str, str]:
         dsl = WorkflowDSL.model_validate(ver.dsl)
+        spec_by_id = {n.id: n for n in dsl.nodes}
         output_nodes = [n for n in dsl.nodes if n.type == "output"]
         primary_out = output_nodes[-1] if output_nodes else None
         fallback_contract = (
@@ -1295,34 +2016,186 @@ class WorkflowService:
         resp_fmt = str(outs.get("response_format") or fallback_contract.format or "json")
         resp_xml_root = str(outs.get("response_xml_root") or fallback_contract.xml_root or "response")
 
+        waiting_nodes = [
+            n for n in node_runs if n.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}
+        ]
+        running_nodes = [
+            n for n in node_runs if n.status in {WorkflowRunStatus.READY, WorkflowRunStatus.RUNNING}
+        ]
+        current_steps: list[dict[str, Any]] = []
+        next_tasks: list[dict[str, Any]] = []
+        for n in [*waiting_nodes, *running_nodes]:
+            spec_n = spec_by_id.get(n.node_id)
+            pi = dict(n.pending_interaction or {})
+            node_title = pi.get("title") or (spec_n.title if spec_n else n.node_id) or n.node_id
+            step_item: dict[str, Any] = {
+                "node_id": n.node_id,
+                "node_type": n.node_type,
+                "title": node_title,
+                "status": n.status.value,
+                "attempt": int(n.attempt or 1),
+            }
+            if n.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
+                allowed_actions = (
+                    list(pi["allowed_actions"])
+                    if isinstance(pi.get("allowed_actions"), list) and pi.get("allowed_actions")
+                    else (["approve", "reject", "skip"] if pi.get("allow_skip") else ["approve", "reject"])
+                )
+                step_status_text = (
+                    str(pi.get("status_text") or "").strip()
+                    or (spec_n.status_text.strip() if spec_n and spec_n.status_text else "")
+                    or f"待{node_title}"
+                )
+                approval_mode = str(
+                    pi.get("approval_mode") or (spec_n.approval_mode if spec_n else "any_one") or "any_one"
+                )
+                assignee_policy = (
+                    pi.get("assignee_policy")
+                    if isinstance(pi.get("assignee_policy"), Mapping)
+                    else (
+                        spec_n.assignee_policy.model_dump(mode="json")
+                        if (spec_n is not None and spec_n.assignee_policy is not None)
+                        else None
+                    )
+                )
+                step_item["task_id"] = pi.get("task_id")
+                step_item["activation_seq"] = int(pi.get("activation_seq") or n.attempt or 1)
+                step_item["kind"] = pi.get("kind") or "approval"
+                step_item["allowed_actions"] = allowed_actions
+                step_item["status_text"] = step_status_text
+                step_item["approval_mode"] = approval_mode
+                step_item["assignee_policy"] = assignee_policy
+                next_tasks.append(
+                    {
+                        "task_id": pi.get("task_id"),
+                        "node_id": n.node_id,
+                        "activation_seq": int(pi.get("activation_seq") or n.attempt or 1),
+                        "title": node_title,
+                        "status_text": step_status_text,
+                        "approval_mode": approval_mode,
+                        "assignee_policy": assignee_policy,
+                        "allowed_actions": allowed_actions,
+                        "prompt": pi.get("prompt") or "",
+                    }
+                )
+            current_steps.append(step_item)
+
+        # Collect emitted Return-Intent business commands deterministically from active/completed nodes.
+        emitted_commands: list[dict[str, Any]] = []
+        seen_cmd_ids: set[str] = set()
+        ordered_nodes = sorted(
+            node_runs,
+            key=lambda nr: (
+                nr.updated_at.timestamp() if nr.updated_at else 0.0,
+                nr.node_id,
+            ),
+        )
+        for nr in ordered_nodes:
+            if nr.status not in {
+                WorkflowRunStatus.COMPLETED,
+                WorkflowRunStatus.WAITING_APPROVAL,
+                WorkflowRunStatus.WAITING_INPUT,
+            }:
+                continue
+            raw_cmds = nr.output_data.get("_commands") if isinstance(nr.output_data, Mapping) else None
+            if not isinstance(raw_cmds, list):
+                continue
+            for cmd in raw_cmds:
+                if not isinstance(cmd, Mapping) or cmd.get("channel_skipped"):
+                    continue
+                cid = str(cmd.get("command_id") or "").strip()
+                if not cid or cid in seen_cmd_ids:
+                    continue
+                seen_cmd_ids.add(cid)
+                emitted_commands.append(
+                    {
+                        "command_id": cid,
+                        "node_id": str(cmd.get("node_id") or nr.node_id),
+                        "code": str(cmd.get("code") or ""),
+                        "params": dict(cmd.get("params") or {}) if isinstance(cmd.get("params"), Mapping) else {},
+                    }
+                )
+
+        if run.status in TERMINAL_WORKFLOW_STATUSES:
+            next_poll_after: int | None = None
+        elif run.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
+            next_poll_after = 30
+        else:
+            next_poll_after = 3
+
+        status_text = ""
+        if next_tasks:
+            status_text = "、".join(dict.fromkeys(str(t["status_text"]) for t in next_tasks if t.get("status_text")))
+        elif run.status == WorkflowRunStatus.COMPLETED:
+            completed_outs = [
+                n for n in node_runs if n.node_type == "output" and n.status == WorkflowRunStatus.COMPLETED
+            ]
+            last_out_status = (
+                str((completed_outs[-1].output_data or {}).get("status_text") or "").strip()
+                if completed_outs
+                else ""
+            )
+            if last_out_status:
+                status_text = last_out_status
+            elif outs.get("business_outcome") == "rejected":
+                status_text = "审批已驳回"
+            elif outs.get("business_outcome") == "approved":
+                status_text = "审批已通过"
+            else:
+                status_text = "流程已完成"
+        elif run.status == WorkflowRunStatus.CANCELLED:
+            status_text = "审批已驳回" if outs.get("business_outcome") == "rejected" else "流程已取消"
+        elif run.status == WorkflowRunStatus.FAILED:
+            status_text = "流程执行失败"
+        else:
+            status_text = "流程处理中"
+
         envelope: dict[str, Any] = {
             "run_id": run.workflow_run_id,
             "workflow_id": run.workflow_id,
             "version": f"v{ver.version_num}",
             "dsl_hash": short_version_hash(ver.dsl_hash),
+            "execution_channel": execution_channel_of(run.trigger_type),
             "status": run.status.value,
+            "status_text": status_text,
+            "revision": int(run.revision or 1),
+            "business_key": run.business_key,
+            "environment": run.environment,
+            "deployment_id": run.deployment_id,
+            "application_id": run.application_id,
+            "current_steps": current_steps,
+            "next_tasks": next_tasks,
+            "closed_task_ids": [str(tid) for tid in closed_task_ids if str(tid).strip()],
+            "commands": emitted_commands,
+            "next_poll_after": next_poll_after,
         }
+        if outs.get("business_outcome"):
+            envelope["business_outcome"] = str(outs["business_outcome"])
+
         if run.status == WorkflowRunStatus.COMPLETED:
             if isinstance(outs.get("response"), Mapping):
                 envelope["data"] = dict(outs["response"])
             else:
                 completed_outs = [n for n in node_runs if n.node_type == "output" and n.status == WorkflowRunStatus.COMPLETED]
                 envelope["data"] = {"output": completed_outs[-1].output_text if completed_outs else ""}
-            files = outs.get("response_files")
-            if isinstance(files, list) and files:
-                envelope["files"] = files
+            if view != "summary":
+                files = outs.get("response_files")
+                if isinstance(files, list) and files:
+                    envelope["files"] = files
         elif run.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
-            waiting = next(
-                (n for n in node_runs if n.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}),
-                None,
-            )
+            waiting = waiting_nodes[0] if waiting_nodes else None
             if waiting is not None:
-                waiting_spec = next((n for n in dsl.nodes if n.id == waiting.node_id), None)
+                waiting_spec = spec_by_id.get(waiting.node_id)
                 pi = dict(waiting.pending_interaction or {})
                 envelope["pending_interaction"] = {
+                    "task_id": pi.get("task_id"),
+                    "activation_seq": int(pi.get("activation_seq") or waiting.attempt or 1),
                     "node_id": waiting.node_id,
                     "kind": pi.get("kind") or "approval",
                     "title": pi.get("title") or waiting.node_id,
+                    "status_text": next_tasks[0]["status_text"] if next_tasks else status_text,
+                    "approval_mode": next_tasks[0]["approval_mode"] if next_tasks else "any_one",
+                    "assignee_policy": next_tasks[0]["assignee_policy"] if next_tasks else None,
                     "prompt": pi.get("prompt") or "",
                     "fields": pi.get("fields") or [],
                     "allow_skip": bool(pi.get("allow_skip", False)),
@@ -1344,8 +2217,15 @@ class WorkflowService:
         mode: str = "sync",
         wait_seconds: int = 30,
         api_key: WorkflowApiKeyRecord | None = None,
+        idempotency_key: str | None = None,
+        business_key: str | None = None,
+        file_digests: Sequence[str] = (),
+        resolved: tuple[WorkflowRecord, WorkflowVersionRecord] | None = None,
+        environment: WorkflowEnvironment | None = None,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
     ) -> tuple[WorkflowVersionRecord, WorkflowRunRecord, list[NodeRunRecord]]:
-        _wf, ver = self.resolve_version_by_ref(ctx, workflow_id, version_ref)
+        _wf, ver = resolved if resolved is not None else self.resolve_version_by_ref(ctx, workflow_id, version_ref)
         if api_key is not None and api_key.pinned_version_id and api_key.pinned_version_id != ver.version_id:
             raise AuthorizationError("该 API Key 已锁定至其他固定版本，无权调用当前版本")
         dsl = WorkflowDSL.model_validate(ver.dsl)
@@ -1354,7 +2234,32 @@ class WorkflowService:
         clean_mode = (mode or "sync").strip().lower()
         if clean_mode not in {"sync", "async"}:
             raise ValueError("mode 参数仅支持 'sync' 或 'async'")
+
+        eff_dep_id = api_key.deployment_id if api_key is not None else deployment_id
+        eff_app_id = api_key.application_id if api_key is not None else application_id
+        eff_env: WorkflowEnvironment = (
+            (api_key.environment or "legacy")
+            if api_key is not None
+            else (environment or "prod")
+        )
+        if eff_env == "debug":
+            raise AuthorizationError("外部 API 入口禁止调用 DEBUG 环境")
+
+        clean_idem = (idempotency_key or "").strip()[:160] or None
+        clean_bkey = (business_key or "").strip()[:160] or None
+        fp = (
+            compute_request_fingerprint(
+                inputs=coerced_inputs,
+                business_key=clean_bkey,
+                file_digests=file_digests,
+            )
+            if clean_idem
+            else None
+        )
+
+        # Async path MUST NEVER execute business nodes inline on the HTTP request thread.
         run_inline = clean_mode == "sync" and self._dispatch_workflow is None
+        allow_inline_fallback = clean_mode == "sync"
         run = self.start_run(
             ctx,
             workflow_id,
@@ -1362,16 +2267,28 @@ class WorkflowService:
             version_id=ver.version_id,
             trigger_type="api",
             execute_inline=run_inline,
+            allow_inline_fallback=allow_inline_fallback,
+            environment=eff_env,
+            deployment_id=eff_dep_id,
+            application_id=eff_app_id,
+            api_key_id=api_key.api_key_id if api_key is not None else None,
+            business_key=clean_bkey,
+            caller_principal_type="application" if api_key is not None else "user",
+            idempotency_key=clean_idem,
+            request_fingerprint=fp,
         )
         if clean_mode == "sync" and not run_inline:
-            deadline = time.monotonic() + min(max(int(wait_seconds or 30), 1), 60)
+            wait_cap = min(max(int(wait_seconds or 8), 1), 60)
             settle_states = set(TERMINAL_WORKFLOW_STATUSES) | {
                 WorkflowRunStatus.WAITING_APPROVAL,
                 WorkflowRunStatus.WAITING_INPUT,
             }
-            while run.status not in settle_states and time.monotonic() < deadline:
-                time.sleep(0.15)
-                run = self.get_run(ctx, run.workflow_run_id)
+            run = self._wake_bus.wait_for_settle(
+                run.workflow_run_id,
+                fetch_run=lambda: self.get_run(ctx, run.workflow_run_id),
+                settle_states=settle_states,
+                timeout_seconds=wait_cap,
+            )
 
         run, nodes = self.get_run_detail(ctx, run.workflow_run_id)
         audit(
@@ -1386,10 +2303,177 @@ class WorkflowService:
                 "short_hash": short_version_hash(ver.dsl_hash),
                 "mode": clean_mode,
                 "status": run.status.value,
+                "environment": run.environment,
+                "deployment_id": run.deployment_id,
+                "application_id": run.application_id,
+                "business_key": run.business_key,
                 "api_key_id": api_key.api_key_id if api_key is not None else None,
             },
         )
         return ver, run, nodes
+
+    def poll_domain_events(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str,
+        ver: WorkflowVersionRecord,
+        api_key: WorkflowApiKeyRecord | None,
+        cursor: str | None = None,
+        limit: int = 100,
+        event_types: Sequence[str] | None = None,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
+        environment: WorkflowEnvironment | None = None,
+    ) -> dict[str, Any]:
+        eff_dep = (api_key.deployment_id if api_key is not None else deployment_id) or ""
+        eff_app = (api_key.application_id if api_key is not None else application_id) or ""
+        eff_env = ((api_key.environment or "legacy") if api_key is not None else (environment or "prod"))
+        clean_types = sorted({str(t).strip() for t in (event_types or ()) if str(t).strip()})
+        filter_hash = hashlib.sha256(",".join(clean_types).encode("utf-8")).hexdigest()[:16] if clean_types else ""
+
+        after_seq: int | None = None
+        if cursor and cursor.strip():
+            after_seq = decode_event_cursor(
+                cursor.strip(),
+                secret=self._event_cursor_secret,
+                tenant_id=ctx.tenant_id,
+                workflow_id=workflow_id,
+                deployment_id=eff_dep,
+                application_id=eff_app,
+                environment=eff_env,
+                filter_hash=filter_hash,
+            )
+
+        page, next_seq, has_more, stream = self._repo.read_domain_events(
+            ctx,
+            workflow_id=workflow_id,
+            deployment_id=eff_dep,
+            application_id=eff_app,
+            environment=eff_env,
+            after_seq=after_seq,
+            limit=limit,
+        )
+        if clean_types:
+            allowed_types = set(clean_types)
+            page_filtered = [e for e in page if e.event_type in allowed_types]
+        else:
+            page_filtered = page
+
+        next_cursor = encode_event_cursor(
+            secret=self._event_cursor_secret,
+            tenant_id=ctx.tenant_id,
+            workflow_id=workflow_id,
+            deployment_id=eff_dep,
+            application_id=eff_app,
+            environment=eff_env,
+            seq=next_seq,
+            filter_hash=filter_hash,
+        )
+        items = [
+            {
+                "event_id": ev.event_id,
+                "stream_seq": ev.stream_seq,
+                "type": ev.event_type,
+                "contract_version": ev.contract_version,
+                "occurred_at": ev.occurred_at.isoformat(),
+                "workflow_id": ev.workflow_id,
+                "version_id": ev.version_id,
+                "workflow_run_id": ev.workflow_run_id,
+                "business_key": ev.business_key,
+                "revision": ev.run_revision,
+                "environment": ev.environment,
+                **(dict(ev.payload) if isinstance(ev.payload, Mapping) else {}),
+            }
+            for ev in page_filtered
+        ]
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "next_poll_after": 0 if has_more else 15,
+            "retention_floor_seq": stream.min_available_seq,
+            "stream_last_seq": stream.last_seq,
+            "version_ref": version_ref_slug(ver.version_num, ver.dsl_hash),
+        }
+
+    def reconcile_deployment_state(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str,
+        ver: WorkflowVersionRecord,
+        api_key: WorkflowApiKeyRecord | None,
+        limit: int = 100,
+        offset: int = 0,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
+        environment: WorkflowEnvironment | None = None,
+    ) -> dict[str, Any]:
+        eff_dep = (api_key.deployment_id if api_key is not None else deployment_id) or ""
+        eff_app = (api_key.application_id if api_key is not None else application_id) or ""
+        eff_env = ((api_key.environment or "legacy") if api_key is not None else (environment or "prod"))
+        hwm, runs, approvals_by_run, has_more = self._repo.read_reconcile_snapshot(
+            ctx,
+            workflow_id=workflow_id,
+            version_id=ver.version_id,
+            deployment_id=eff_dep,
+            application_id=eff_app,
+            environment=eff_env,
+            limit=limit,
+            offset=offset,
+        )
+        resume_cursor = encode_event_cursor(
+            secret=self._event_cursor_secret,
+            tenant_id=ctx.tenant_id,
+            workflow_id=workflow_id,
+            deployment_id=eff_dep,
+            application_id=eff_app,
+            environment=eff_env,
+            seq=hwm,
+            filter_hash="",
+        )
+        items = []
+        for r in runs:
+            outs = r.outputs if isinstance(r.outputs, Mapping) else {}
+            tasks = approvals_by_run.get(r.workflow_run_id, [])
+            items.append(
+                {
+                    "workflow_run_id": r.workflow_run_id,
+                    "business_key": r.business_key,
+                    "status": r.status.value,
+                    "revision": int(r.revision or 1),
+                    "environment": r.environment,
+                    "business_outcome": outs.get("business_outcome"),
+                    "data": dict(outs["response"]) if isinstance(outs.get("response"), Mapping) else None,
+                    "error": r.error_message,
+                    "created_at": r.created_at.isoformat(),
+                    "updated_at": r.updated_at.isoformat(),
+                    "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+                    "approvals": [
+                        {
+                            "task_id": t.task_id,
+                            "node_id": t.node_id,
+                            "activation_seq": t.activation_seq,
+                            "title": t.title,
+                            "status": t.status,
+                            "decision": t.decision,
+                            "decided_by_label": t.decided_by_label,
+                            "decided_at": t.decided_at.isoformat() if t.decided_at else None,
+                        }
+                        for t in tasks
+                    ],
+                }
+            )
+        return {
+            "high_water_seq": hwm,
+            "resume_cursor": resume_cursor,
+            "has_more": has_more,
+            "limit": max(1, min(200, int(limit))),
+            "offset": max(0, int(offset)),
+            "items": items,
+            "note": "已过保留期且未归档的历史中间事件无法还原；请先分页应用本一致性快照，再使用 resume_cursor 从高水位续拉增量事件并按 event_id 去重。",
+        }
 
     def list_versions(self, ctx: TenantContext, workflow_id: str) -> list[WorkflowVersionRecord]:
         self.get_workflow(ctx, workflow_id)
@@ -1407,17 +2491,23 @@ class WorkflowService:
         trigger_type: WorkflowTriggerType,
         parent_scope: Any | None = None,
         execution_auth: Mapping[str, Any] | None = None,
+        environment: WorkflowEnvironment = "prod",
+        deployment_id: str | None = None,
+        application_id: str | None = None,
+        api_key_id: str | None = None,
+        debug_review_mode: str | None = None,
+        connector_bindings: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Construct immutable attenuated execution auth metadata persisted into dsl_snapshot.metadata.
 
-        Guarantees Temporal Worker waves inherit the exact parent attenuation (Group, Chat, Schedule)
-        and can NEVER widen upstream authorization or leak personal resources.
+        Guarantees Temporal Worker waves inherit the exact parent attenuation (Group, Chat, Schedule, API)
+        and can NEVER widen upstream authorization or leak personal/production resources.
         """
         raw_extra = dict(execution_auth or {})
         exec_source = str(
             raw_extra.get("execution_source")
             or (getattr(parent_scope, "execution_source", None) if parent_scope is not None else None)
-            or ("schedule" if trigger_type == "schedule" else "workflow")
+            or ("api" if (trigger_type == "api" or api_key_id) else ("schedule" if trigger_type == "schedule" else "workflow"))
         ).strip().lower()
         initiator = str(
             raw_extra.get("initiator_principal_id")
@@ -1427,6 +2517,7 @@ class WorkflowService:
         parent_run_id = raw_extra.get("parent_run_id") or (
             getattr(parent_scope, "run_id", None) if parent_scope is not None else None
         )
+        parent_node_id = raw_extra.get("parent_node_id")
         parent_agent_id = raw_extra.get("parent_agent_id") or (
             getattr(parent_scope, "agent_id", None) if parent_scope is not None else None
         )
@@ -1441,7 +2532,7 @@ class WorkflowService:
 
         # Privacy boundary: personal resources ('base' KB, personal spaces, personal connectors/browser sessions)
         # are strictly FORBIDDEN in non-personal workflows (org/project), group-invoked workflows,
-        # cross-principal runs (principal != owner), or any parent whose memory policy disables base_library_search.
+        # cross-principal runs, machine API/schedule runs, or any parent whose memory policy disables base_library_search.
         parent_forbids_base = False
         if parent_scope is not None:
             mp = getattr(parent_scope, "memory_policy", None)
@@ -1451,7 +2542,8 @@ class WorkflowService:
             raw_extra.get("forbid_personal_resources", False)
             or wf.visibility != "personal"
             or ctx.principal_id != wf.owner_principal_id
-            or exec_source == "group"
+            or exec_source in {"group", "api", "schedule"}
+            or trigger_type in {"api", "schedule"}
             or parent_forbids_base
         )
 
@@ -1491,11 +2583,18 @@ class WorkflowService:
             "initiator_principal_id": initiator,
             "execution_principal_id": ctx.principal_id,
             "parent_run_id": str(parent_run_id) if parent_run_id else None,
+            "parent_node_id": str(parent_node_id) if parent_node_id else None,
             "parent_agent_id": str(parent_agent_id) if parent_agent_id else None,
             "caller_scope_type": caller_scope_type,
             "caller_project_id": str(caller_project_id) if caller_project_id else None,
             "workflow_visibility": wf.visibility,
             "workflow_project_id": wf.project_id,
+            "environment": environment,
+            "deployment_id": deployment_id,
+            "application_id": application_id,
+            "api_key_id": api_key_id,
+            "debug_review_mode": debug_review_mode,
+            "connector_bindings": dict(connector_bindings or {}),
             "forbid_personal_resources": forbid_personal,
             "allowed_knowledge_space_ids": [str(s) for s in allowed_spaces] if allowed_spaces is not None else None,
             "allowed_connector_ids": [str(c) for c in allowed_conns] if allowed_conns is not None else None,
@@ -1514,12 +2613,14 @@ class WorkflowService:
             return dict(raw)
         trigger = str(getattr(run, "trigger_type", "manual") or "manual")
         return {
-            "execution_source": "schedule" if trigger == "schedule" else "workflow",
-            "forbid_personal_resources": trigger == "schedule",
+            "execution_source": "api" if trigger == "api" else ("schedule" if trigger == "schedule" else "workflow"),
+            "environment": getattr(run, "environment", "legacy") or "legacy",
+            "forbid_personal_resources": trigger in {"schedule", "api"},
             "blocked_tool_patterns": [],
             "allowed_model_ids": None,
             "allowed_knowledge_space_ids": None,
             "allowed_connector_ids": None,
+            "connector_bindings": {},
         }
 
     def start_run(
@@ -1532,8 +2633,19 @@ class WorkflowService:
         trigger_type: WorkflowTriggerType = "manual",
         occurrence: ScheduleOccurrence | None = None,
         execute_inline: bool = False,
+        allow_inline_fallback: bool = True,
         parent_scope: Any | None = None,
         execution_auth: Mapping[str, Any] | None = None,
+        environment: WorkflowEnvironment | None = None,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
+        api_key_id: str | None = None,
+        business_key: str | None = None,
+        caller_principal_type: str | None = None,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+        debug_review_mode: str | None = None,
+        dsl_override: Mapping[str, Any] | None = None,
     ) -> WorkflowRunRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_execute(ctx, wf)
@@ -1542,30 +2654,78 @@ class WorkflowService:
         if self._quotas is not None:
             self._quotas.enforce(ctx, "workflow_concurrency")
 
+        dep_rec: WorkflowDeploymentRecord | None = None
+        if deployment_id and hasattr(self._repo, "get_deployment"):
+            dep_rec = self._repo.get_deployment(ctx, deployment_id)
+            if dep_rec is None or dep_rec.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Workflow deployment '{deployment_id}' not found")
+
+        if environment is not None:
+            resolved_env: WorkflowEnvironment = environment
+        elif dep_rec is not None:
+            resolved_env = dep_rec.environment
+        elif trigger_type == "test":
+            resolved_env = "debug"
+        else:
+            resolved_env = "prod"
+        if resolved_env not in self._VALID_ENVIRONMENTS:
+            raise ValueError(f"Unsupported workflow environment: {resolved_env!r}")
+
+        # External triggers (API / Schedule) MUST NEVER execute draft/debug or auto-publish drafts
+        if trigger_type in {"api", "schedule"} and resolved_env == "debug":
+            raise AuthorizationError("外部 API 或定时任务禁止在 DEBUG 草稿环境运行")
+
+        env_cfg = (wf.environment_configs or {}).get(resolved_env)
+        env_bindings = (
+            dict(env_cfg.get("connector_bindings") or {})
+            if isinstance(env_cfg, Mapping)
+            else {}
+        )
+        if dep_rec is not None and dep_rec.connector_bindings:
+            env_bindings.update(dep_rec.connector_bindings)
+
+        eff_debug_review_mode = debug_review_mode
+        if resolved_env == "debug" and eff_debug_review_mode is None:
+            eff_debug_review_mode = "auto_approve" if trigger_type == "test" else "pause"
+
         exec_auth_meta = self._build_execution_auth_metadata(
             ctx,
             wf,
             trigger_type=trigger_type,
             parent_scope=parent_scope,
             execution_auth=execution_auth,
+            environment=resolved_env,
+            deployment_id=deployment_id,
+            application_id=application_id,
+            api_key_id=api_key_id,
+            debug_review_mode=eff_debug_review_mode,
+            connector_bindings=env_bindings,
         )
         # Group-originated runs MUST NEVER execute a personal workflow!
         if exec_auth_meta.get("execution_source") == "group" and wf.visibility == "personal":
             raise AuthorizationError("群聊 Agent 禁止调用成员的个人私有工作流")
 
-        if trigger_type == "test":
-            dsl_dict = dict(wf.draft_dsl)
+        if resolved_env == "debug" or trigger_type == "test":
+            if dsl_override is not None:
+                self._authorize_workflow_write(ctx, wf)
+                dsl_dict = dict(dsl_override)
+            else:
+                dsl_dict = dict(wf.draft_dsl)
             resolved_vid = None
         else:
-            target_vid = version_id or wf.published_version_id
+            target_vid = version_id or (dep_rec.version_id if dep_rec is not None else None) or wf.published_version_id
             if target_vid:
                 ver = self._repo.get_version(ctx, target_vid)
                 if ver is None or ver.workflow_id != workflow_id:
                     raise ResourceNotFoundError(f"Workflow version '{target_vid}' not found")
+                if dep_rec is not None and ver.version_id != dep_rec.version_id:
+                    raise AuthorizationError("指定版本与部署绑定的不可变版本不一致")
                 dsl_dict = dict(ver.dsl)
                 resolved_vid = ver.version_id
             else:
-                # Auto-publish if user explicitly runs an unpublished valid draft.
+                if trigger_type in {"api", "schedule"} or resolved_env == "test":
+                    raise ValueError("外部 API、TEST 环境或定时任务禁止自动发布草稿，请先显式发布固定版本")
+                # Auto-publish if user explicitly runs an unpublished valid draft manually.
                 ver = self.publish_workflow(ctx, workflow_id)
                 dsl_dict = dict(ver.dsl)
                 resolved_vid = ver.version_id
@@ -1588,7 +2748,7 @@ class WorkflowService:
                 merged_inputs[name] = raw_inputs[name]
             elif spec.default is not None:
                 merged_inputs[name] = spec.default
-            elif spec.required and trigger_type != "test":
+            elif spec.required and resolved_env != "debug" and trigger_type != "test":
                 raise ValueError(f"Missing required workflow input '{name}'")
         for k, v in raw_inputs.items():
             if k not in merged_inputs:
@@ -1600,6 +2760,9 @@ class WorkflowService:
         snap_meta = dict(snapshot_dict.get("metadata") or {})
         snap_meta["execution_auth"] = exec_auth_meta
         snapshot_dict["metadata"] = snap_meta
+
+        clean_bkey = (business_key or "").strip()[:160] or None
+        eff_caller_type = caller_principal_type or ("application" if api_key_id else ("schedule" if trigger_type == "schedule" else "user"))
 
         run = WorkflowRunRecord(
             workflow_run_id=run_id,
@@ -1621,46 +2784,335 @@ class WorkflowService:
             completed_at=None,
             created_at=now,
             updated_at=now,
+            environment=resolved_env,
+            deployment_id=deployment_id,
+            application_id=application_id,
+            api_key_id=api_key_id,
+            business_key=clean_bkey,
+            revision=1,
+            caller_principal_type=eff_caller_type,
         )
-        created = self._repo.create_run(ctx, run, occurrence=occurrence)
+
+        idem_rec: WorkflowIdempotencyRecord | None = None
+        if idempotency_key:
+            fp = request_fingerprint or compute_request_fingerprint(inputs=merged_inputs, business_key=clean_bkey)
+            idem_rec = WorkflowIdempotencyRecord(
+                idempotency_id=f"wfi_{uuid.uuid4().hex[:20]}",
+                tenant_id=ctx.tenant_id,
+                workflow_id=workflow_id,
+                deployment_id=deployment_id or "",
+                application_id=application_id or "",
+                environment=resolved_env,
+                operation="invoke",
+                idempotency_key=idempotency_key,
+                request_fingerprint=fp,
+                resource_id=run_id,
+                response_status=202,
+                response_payload={},
+                created_at=now,
+            )
+
+        initial_events = [
+            {
+                "event_type": "run.created",
+                "dedup_key": f"run.created:{run_id}",
+                "payload": {
+                    "status": WorkflowRunStatus.PENDING.value,
+                    "business_key": clean_bkey,
+                    "environment": resolved_env,
+                    "version_id": resolved_vid,
+                },
+            }
+        ]
+        create_params = inspect.signature(self._repo.create_run).parameters
+        create_kwargs: dict[str, Any] = {"occurrence": occurrence}
+        if "idempotency" in create_params:
+            create_kwargs["idempotency"] = idem_rec
+        if "queue_dispatch_intent" in create_params:
+            create_kwargs["queue_dispatch_intent"] = not execute_inline
+        if "initial_events" in create_params:
+            create_kwargs["initial_events"] = initial_events
+
+        created = self._repo.create_run(ctx, run, **create_kwargs)
+        # Idempotent replay returned an existing run: do NOT emit duplicate dispatch/audit!
+        if created.workflow_run_id != run_id:
+            return created
+
         audit(
             self._audits, ctx, "workflow.run.start", "workflow_run", run_id,
             metadata={
                 "workflow_id": workflow_id,
                 "trigger_type": trigger_type,
+                "environment": resolved_env,
+                "deployment_id": deployment_id,
+                "application_id": application_id,
+                "business_key": clean_bkey,
                 "execution_source": exec_auth_meta.get("execution_source"),
                 "parent_run_id": exec_auth_meta.get("parent_run_id"),
                 "forbid_personal_resources": exec_auth_meta.get("forbid_personal_resources"),
             },
         )
 
-        return self._dispatch_run(ctx, created, execute_inline)
+        return self._dispatch_run(ctx, created, execute_inline, allow_inline_fallback=allow_inline_fallback)
 
-    def _dispatch_run(self, ctx: TenantContext, run: WorkflowRunRecord, inline: bool) -> WorkflowRunRecord:
+    def _mark_dispatch_intent_safe(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_run_id: str,
+        fencing_token: int,
+        status: str,
+        last_error: str | None = None,
+        retry_delay_seconds: int = 5,
+    ) -> None:
+        if hasattr(self._repo, "mark_dispatch_intent"):
+            try:
+                self._repo.mark_dispatch_intent(
+                    ctx,
+                    workflow_run_id=workflow_run_id,
+                    fencing_token=fencing_token,
+                    status=status,
+                    last_error=last_error,
+                    retry_delay_seconds=retry_delay_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("workflow.mark_dispatch_intent_failed", run_id=workflow_run_id, error=str(exc))
+
+    def _dispatch_run(
+        self,
+        ctx: TenantContext,
+        run: WorkflowRunRecord,
+        inline: bool,
+        *,
+        allow_inline_fallback: bool = True,
+    ) -> WorkflowRunRecord:
         rid = run.workflow_run_id
         active_token = run.fencing_token
-        if not inline and self._dispatch_workflow is not None:
-            ref = {
-                "tenant": run.tenant_id, "principal": run.principal_id, "workflow_run_id": rid,
-                "revision": run.updated_at.isoformat(), "fencing_token": str(run.fencing_token),
-            }
-            try:
-                self._dispatch_workflow(ref)
-            except Exception as exc:  # noqa: BLE001 - fence out any stale worker before local fallback
-                if type(exc).__name__ == "WorkflowAlreadyStartedError":
+        if not inline:
+            if self._dispatch_workflow is not None:
+                ref = {
+                    "tenant": run.tenant_id,
+                    "principal": run.principal_id,
+                    "workflow_run_id": rid,
+                    "revision": run.updated_at.isoformat(),
+                    "fencing_token": str(run.fencing_token),
+                }
+                try:
+                    self._dispatch_workflow(ref)
+                except Exception as exc:  # noqa: BLE001
+                    if type(exc).__name__ == "WorkflowAlreadyStartedError":
+                        self._mark_dispatch_intent_safe(ctx, workflow_run_id=rid, fencing_token=active_token, status="dispatched")
+                        return self.get_run(ctx, rid)
+                    logger.warning("workflow.temporal_dispatch_failed", run_id=rid, error=type(exc).__name__)
+                    if not allow_inline_fallback:
+                        # Reliable async path: leave durable dispatch_intent pending for Worker reconciliation;
+                        # NEVER execute slow business nodes inside the HTTP request thread!
+                        self._mark_dispatch_intent_safe(
+                            ctx,
+                            workflow_run_id=rid,
+                            fencing_token=active_token,
+                            status="pending",
+                            last_error=f"{type(exc).__name__}: {exc}",
+                            retry_delay_seconds=3,
+                        )
+                        return self.get_run(ctx, rid)
+                    # Sync/legacy inline fallback: bump fencing_token so a late worker cannot split-brain
+                    with self._repo.edit_run(ctx, rid) as progress:
+                        if progress.run.status in TERMINAL_WORKFLOW_STATUSES:
+                            return progress.run
+                        if progress.expired(run.fencing_token):
+                            return progress.run
+                        active_token = progress.run.fencing_token + 1
+                        progress.update(fencing_token=active_token)
+                else:
+                    self._mark_dispatch_intent_safe(ctx, workflow_run_id=rid, fencing_token=active_token, status="dispatched")
                     return self.get_run(ctx, rid)
-                logger.warning("workflow.temporal_dispatch_failed", run_id=rid, error=type(exc).__name__)
-                # Bump fencing_token before falling back inline so a late Temporal worker cannot split-brain!
-                with self._repo.edit_run(ctx, rid) as progress:
-                    if progress.run.status in TERMINAL_WORKFLOW_STATUSES:
-                        return progress.run
-                    if progress.expired(run.fencing_token):
-                        return progress.run
-                    active_token = progress.run.fencing_token + 1
-                    progress.update(fencing_token=active_token)
-            else:
-                return self.get_run(ctx, rid)
+            elif not allow_inline_fallback:
+                # No external dispatcher configured for an async request: durable dispatch_intent stays pending
+                # until a worker or reconciler executes it. Never block HTTP thread!
+                return run
         return self.execute_workflow_run(ctx, rid, fencing_token=active_token)
+
+    def reconcile_dispatch_intents(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 25,
+        execute_inline_if_no_dispatcher: bool = False,
+    ) -> int:
+        """Sweep pending workflow.dispatch_intents after crash/dispatch failure and resume reliably."""
+        if not self._resolve_context or not hasattr(self._repo, "list_due_dispatch_intents"):
+            return 0
+        current = now or datetime.now(UTC)
+        dispatched_count = 0
+        for intent in self._repo.list_due_dispatch_intents(current, limit=limit):
+            try:
+                ctx = self._resolve_context(intent.principal_id, intent.tenant_id)
+                run = self._repo.get_run(ctx, intent.workflow_run_id)
+                if run is None or run.status in TERMINAL_WORKFLOW_STATUSES or run.fencing_token != intent.fencing_token:
+                    self._mark_dispatch_intent_safe(
+                        ctx,
+                        workflow_run_id=intent.workflow_run_id,
+                        fencing_token=intent.fencing_token,
+                        status="cancelled",
+                    )
+                    continue
+                if run.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
+                    self._mark_dispatch_intent_safe(
+                        ctx,
+                        workflow_run_id=intent.workflow_run_id,
+                        fencing_token=intent.fencing_token,
+                        status="cancelled",
+                    )
+                    continue
+                if self._dispatch_workflow is not None:
+                    ref = {
+                        "tenant": run.tenant_id,
+                        "principal": run.principal_id,
+                        "workflow_run_id": run.workflow_run_id,
+                        "revision": run.updated_at.isoformat(),
+                        "fencing_token": str(run.fencing_token),
+                    }
+                    try:
+                        self._dispatch_workflow(ref)
+                    except Exception as exc:  # noqa: BLE001
+                        if type(exc).__name__ != "WorkflowAlreadyStartedError":
+                            self._mark_dispatch_intent_safe(
+                                ctx,
+                                workflow_run_id=run.workflow_run_id,
+                                fencing_token=run.fencing_token,
+                                status="pending",
+                                last_error=f"{type(exc).__name__}: {exc}",
+                                retry_delay_seconds=min(60, 5 * max(1, intent.attempts + 1)),
+                            )
+                            continue
+                    self._mark_dispatch_intent_safe(
+                        ctx,
+                        workflow_run_id=run.workflow_run_id,
+                        fencing_token=run.fencing_token,
+                        status="dispatched",
+                    )
+                    dispatched_count += 1
+                elif execute_inline_if_no_dispatcher:
+                    self._mark_dispatch_intent_safe(
+                        ctx,
+                        workflow_run_id=run.workflow_run_id,
+                        fencing_token=run.fencing_token,
+                        status="dispatched",
+                    )
+                    self.execute_workflow_run(ctx, run.workflow_run_id, fencing_token=run.fencing_token)
+                    dispatched_count += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "workflow.dispatch_intent_reconcile_failed",
+                    intent_id=intent.intent_id,
+                    run_id=intent.workflow_run_id,
+                    error=str(exc),
+                )
+        return dispatched_count
+
+    def reconcile_stuck_running_nodes(
+        self,
+        *,
+        now: datetime | None = None,
+        stale_after_seconds: int = 600,
+        limit: int = 25,
+    ) -> int:
+        """Detect workflow node_runs stuck in RUNNING after worker crash/Temporal disruption and fail them safely."""
+        if not self._resolve_context or not hasattr(self._repo, "list_stuck_running_nodes"):
+            return 0
+        current = now or datetime.now(UTC)
+        recovered = 0
+        candidates = self._repo.list_stuck_running_nodes(
+            current, stale_after_seconds=stale_after_seconds, limit=limit
+        )
+        for item in candidates:
+            try:
+                ctx = self._resolve_context(str(item["principal_id"]), str(item["tenant_id"]))
+                rid = str(item["workflow_run_id"])
+                nid = str(item["node_id"])
+                ftok = int(item["fencing_token"])
+                node_updated_at = item.get("node_updated_at")
+                should_dispatch = False
+                settled_status: str | None = None
+                with self._repo.edit_run(ctx, rid) as progress:
+                    run = progress.run
+                    if run.status != WorkflowRunStatus.RUNNING or run.fencing_token != ftok:
+                        continue
+                    nr = progress.nodes.get(nid)
+                    if nr is None or nr.status != WorkflowRunStatus.RUNNING:
+                        continue
+                    dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
+                    spec = next((n for n in dsl.nodes if n.id == nid), None)
+                    effective_timeout = max(
+                        int(stale_after_seconds),
+                        int(spec.timeout_seconds if spec else stale_after_seconds) + 60,
+                    )
+                    ref_ts = nr.updated_at or node_updated_at
+                    if ref_ts is not None and (current - ref_ts).total_seconds() < effective_timeout:
+                        continue
+                    msg = f"节点「{spec.title if spec else nid}」运行超时卡死（超过 {effective_timeout}s 未响应），已由后台巡检终止"
+                    logs = list(nr.output_data.get("_logs") or [])
+                    logs.append(_node_log("error", msg, ts=current))
+                    policy = spec.failure_policy.on_error if spec else "fail"
+                    if policy == "skip":
+                        progress.change_node(
+                            nid,
+                            status=WorkflowRunStatus.SKIPPED,
+                            error_message=msg,
+                            completed_at=current,
+                            output_data={**nr.output_data, "_logs": logs[-40:]},
+                        )
+                        progress.update(fencing_token=run.fencing_token + 1)
+                        progress.queue_dispatch(reason="stuck_node_skipped")
+                        should_dispatch = True
+                    elif policy == "fallback":
+                        fallback = spec.failure_policy.fallback_value if spec else None
+                        progress.change_node(
+                            nid,
+                            status=WorkflowRunStatus.COMPLETED,
+                            output_text=str(fallback if fallback is not None else ""),
+                            error_message=msg,
+                            completed_at=current,
+                            output_data={**nr.output_data, "fallback": True, "value": fallback, "_logs": logs[-40:]},
+                        )
+                        progress.update(fencing_token=run.fencing_token + 1)
+                        progress.queue_dispatch(reason="stuck_node_fallback")
+                        should_dispatch = True
+                    else:
+                        progress.change_node(
+                            nid,
+                            status=WorkflowRunStatus.FAILED,
+                            error_message=msg,
+                            completed_at=current,
+                            output_data={**nr.output_data, "_logs": logs[-40:]},
+                        )
+                        progress.update(status=WorkflowRunStatus.FAILED, error_message=msg, completed_at=current)
+                        progress.emit_event(
+                            "run.failed",
+                            {"status": WorkflowRunStatus.FAILED.value, "node_id": nid, "error_message": msg[:240]},
+                            dedup_key=f"run.failed:{rid}:stuck:{nid}:{nr.attempt}",
+                        )
+                        settled_status = WorkflowRunStatus.FAILED.value
+                    recovered += 1
+                if settled_status:
+                    self._publish_run_settled(rid, settled_status)
+                elif should_dispatch:
+                    self._dispatch_run(ctx, self.get_run(ctx, rid), False, allow_inline_fallback=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "workflow.stuck_node_reconcile_failed",
+                    run_id=item.get("workflow_run_id"),
+                    node_id=item.get("node_id"),
+                    error=str(exc),
+                )
+        return recovered
+
+    def sweep_event_retention(self, *, now: datetime | None = None, limit: int = 20) -> int:
+        """Periodically prune expired domain events beyond each stream's retention_days."""
+        if not hasattr(self._repo, "sweep_expired_event_retention"):
+            return 0
+        return int(self._repo.sweep_expired_event_retention(now or datetime.now(UTC), limit=limit) or 0)
 
     def get_run(self, ctx: TenantContext, workflow_run_id: str) -> WorkflowRunRecord:
         rec = self._repo.get_run(ctx, workflow_run_id)
@@ -1668,13 +3120,56 @@ class WorkflowService:
             raise ResourceNotFoundError(f"Workflow run '{workflow_run_id}' not found")
         return rec
 
-    def list_runs(self, ctx: TenantContext, workflow_id: str, *, limit: int = 30) -> list[WorkflowRunRecord]:
+    def list_runs(
+        self,
+        ctx: TenantContext,
+        workflow_id: str,
+        *,
+        limit: int = 30,
+        channel: WorkflowExecutionChannel | None = None,
+        environment: str | None = None,
+        version_id: str | None = None,
+        deployment_id: str | None = None,
+        application_id: str | None = None,
+        business_key: str | None = None,
+        status: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[WorkflowRunRecord]:
         self.get_workflow(ctx, workflow_id)
-        return self._repo.list_runs(ctx, workflow_id, limit=limit)
+        params = inspect.signature(self._repo.list_runs).parameters
+        kwargs: dict[str, Any] = {"limit": limit}
+        for key, val in (
+            ("channel", channel),
+            ("environment", environment),
+            ("version_id", version_id),
+            ("deployment_id", deployment_id),
+            ("application_id", application_id),
+            ("business_key", business_key),
+            ("status", status),
+            ("since", since),
+            ("until", until),
+        ):
+            if val is not None and key in params:
+                kwargs[key] = val
+        runs = self._repo.list_runs(ctx, workflow_id, **kwargs)
+        if channel is not None and "channel" not in params:
+            runs = [r for r in runs if execution_channel_of(r.trigger_type) == channel]
+        return runs
 
     def get_run_detail(self, ctx: TenantContext, workflow_run_id: str) -> tuple[WorkflowRunRecord, list[NodeRunRecord]]:
         progress = self._repo.progress(ctx, workflow_run_id)
         return progress.run, list(progress.nodes.values())
+
+    def get_safe_run_detail(
+        self, ctx: TenantContext, workflow_run_id: str
+    ) -> tuple[WorkflowRunRecord, list[NodeRunRecord], dict[str, Any] | None, bool]:
+        """Return run + node runs + sanitized read-only DSL snapshot stripped of internal execution_auth/secrets."""
+        run, nodes = self.get_run_detail(ctx, workflow_run_id)
+        raw_snap = run.dsl_snapshot
+        snapshot_available = isinstance(raw_snap, Mapping) and bool(raw_snap.get("nodes"))
+        safe_snap = sanitize_dsl_snapshot(raw_snap) if snapshot_available else None
+        return run, nodes, safe_snap, snapshot_available
 
     def _authorize_run_control(self, ctx: TenantContext, run: WorkflowRunRecord) -> None:
         wf = self.get_workflow(ctx, run.workflow_id)
@@ -1700,7 +3195,14 @@ class WorkflowService:
                 return progress.run
             progress.cancel(datetime.now(UTC))
         audit(self._audits, ctx, "workflow.run.cancel", "workflow_run", workflow_run_id)
-        self._notify_attention(ctx)
+        self._publish_run_settled(workflow_run_id, progress.run.status.value)
+        self._notify_parent_subworkflow_settled(ctx, progress.run)
+        if (
+            progress.run.environment != "debug"
+            and progress.run.trigger_type != "test"
+            and execution_channel_of(progress.run.trigger_type) == "internal"
+        ):
+            self._notify_attention(ctx)
         return progress.run
 
     def fail_run(
@@ -1722,7 +3224,10 @@ class WorkflowService:
                     )
             progress.update(status=WorkflowRunStatus.FAILED, error_message=msg, completed_at=now)
         audit(self._audits, ctx, "workflow.run.fail", "workflow_run", workflow_run_id, metadata={"error": msg[:300]})
-        self._notify_attention(ctx)
+        self._publish_run_settled(workflow_run_id, progress.run.status.value)
+        self._notify_parent_subworkflow_settled(ctx, progress.run)
+        if execution_channel_of(progress.run.trigger_type) == "internal":
+            self._notify_attention(ctx)
         return progress.run
 
     def _authorize_human_review_decision_maker(
@@ -1761,29 +3266,278 @@ class WorkflowService:
             f"当前主体不满足人工确认节点「{spec.title or spec.id}」配置的决策者约束"
         )
 
+    def _lookup_reviewer_label(self, ctx: TenantContext, principal_id: str) -> str | None:
+        if self._tenancy is None or not hasattr(self._tenancy, "list_members"):
+            return None
+        try:
+            member = next(
+                (m for m in self._tenancy.list_members(ctx) if getattr(m, "principal_id", None) == principal_id),
+                None,
+            )
+            if member is not None:
+                dname = str(getattr(member, "display_name", "") or "").strip()
+                email = str(getattr(member, "email", "") or "").strip()
+                if dname and email:
+                    return f"{dname} ({email})"
+                if dname or email:
+                    return dname or email
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("workflow.reviewer_label_lookup_failed", principal_id=principal_id, error=str(exc))
+        return None
+
+    def list_approval_tasks(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        ver: WorkflowVersionRecord | None = None,
+        api_key: WorkflowApiKeyRecord | None = None,
+        status: str | None = "pending",
+        limit: int = 100,
+    ) -> list[WorkflowApprovalTaskRecord]:
+        if not hasattr(self._repo, "list_approval_tasks"):
+            return []
+        eff_dep = api_key.deployment_id if api_key is not None else None
+        eff_app = api_key.application_id if api_key is not None else None
+        eff_env = api_key.environment if (api_key is not None and api_key.environment in {"test", "prod"}) else None
+        tasks = self._repo.list_approval_tasks(
+            ctx,
+            workflow_id=workflow_id,
+            workflow_run_id=workflow_run_id,
+            environment=eff_env,
+            deployment_id=eff_dep,
+            application_id=eff_app,
+            status=status,
+            limit=limit,
+        )
+        if ver is not None:
+            filtered: list[WorkflowApprovalTaskRecord] = []
+            run_cache: dict[str, WorkflowRunRecord] = {}
+            for t in tasks:
+                run = run_cache.get(t.workflow_run_id)
+                if run is None:
+                    run = self._repo.get_run(ctx, t.workflow_run_id)
+                    if run is not None:
+                        run_cache[t.workflow_run_id] = run
+                if run is None:
+                    continue
+                try:
+                    self.assert_api_run_access(ctx, workflow_id=workflow_id or run.workflow_id, ver=ver, run=run, api_key=api_key)
+                except AuthorizationError:
+                    continue
+                filtered.append(t)
+            return filtered
+        return tasks
+
+    def list_run_approvals(
+        self,
+        ctx: TenantContext,
+        workflow_run_id: str,
+        *,
+        workflow_id: str | None = None,
+        ver: WorkflowVersionRecord | None = None,
+        api_key: WorkflowApiKeyRecord | None = None,
+    ) -> list[dict[str, Any]]:
+        run, nodes = self.get_run_detail(ctx, workflow_run_id)
+        if ver is not None:
+            self.assert_api_run_access(
+                ctx, workflow_id=workflow_id or run.workflow_id, ver=ver, run=run, api_key=api_key
+            )
+        else:
+            self.get_workflow(ctx, run.workflow_id)
+        if hasattr(self._repo, "list_approval_tasks"):
+            tasks = self._repo.list_approval_tasks(ctx, workflow_run_id=workflow_run_id, status=None, limit=200)
+            if tasks:
+                return [
+                    {
+                        "task_id": t.task_id,
+                        "workflow_run_id": t.workflow_run_id,
+                        "node_id": t.node_id,
+                        "activation_seq": t.activation_seq,
+                        "run_revision": t.run_revision,
+                        "revision": t.revision,
+                        "title": t.title,
+                        "status": t.status,
+                        "decision": t.decision,
+                        "decided_by_actor_type": t.decided_by_actor_type,
+                        "decided_by_label": t.decided_by_label,
+                        "comment": (t.comment or "")[:500],
+                        "attachment_file_ids": list(t.attachment_file_ids or ()),
+                        "created_at": t.created_at.isoformat(),
+                        "decided_at": t.decided_at.isoformat() if t.decided_at else None,
+                    }
+                    for t in tasks
+                ]
+        # Fallback for historical runs before 0041 approval_tasks table
+        out: list[dict[str, Any]] = []
+        for nr in nodes:
+            if nr.node_type != "human_review" or nr.attempt == 0:
+                continue
+            od = nr.output_data if isinstance(nr.output_data, Mapping) else {}
+            out.append(
+                {
+                    "task_id": od.get("task_id"),
+                    "workflow_run_id": run.workflow_run_id,
+                    "node_id": nr.node_id,
+                    "activation_seq": int(od.get("activation_seq") or nr.attempt or 1),
+                    "run_revision": int(run.revision or 1),
+                    "revision": 1,
+                    "title": (nr.pending_interaction or {}).get("title") or nr.node_id,
+                    "status": "pending" if nr.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT} else str(od.get("decision") or nr.status.value.lower()),
+                    "decision": od.get("decision"),
+                    "decided_by_actor_type": od.get("reviewed_by_actor_type") or "user",
+                    "decided_by_label": od.get("reviewed_by_label"),
+                    "comment": str(od.get("comment") or od.get("reason") or "")[:500],
+                    "attachment_file_ids": list(od.get("attachment_ids") or ()),
+                    "created_at": (nr.started_at or nr.created_at).isoformat(),
+                    "decided_at": od.get("reviewed_at"),
+                }
+            )
+        return out
+
+    def complete_approval_task(
+        self,
+        ctx: TenantContext,
+        task_id: str,
+        *,
+        action: str | None = None,
+        approved: bool | None = None,
+        expected_revision: int | None = None,
+        values: Mapping[str, Any] | None = None,
+        comment: str = "",
+        reason: str | None = None,
+        attachment_file_ids: Sequence[str] = (),
+        idempotency_key: str | None = None,
+        api_key: WorkflowApiKeyRecord | None = None,
+        delegated_approver_id: str | None = None,
+        external_actor_ref: str | None = None,
+        external_actor_label: str | None = None,
+        ver: WorkflowVersionRecord | None = None,
+        workflow_id: str | None = None,
+        execute_inline: bool = False,
+        allow_inline_fallback: bool = True,
+        channel: WorkflowExecutionChannel = "internal",
+    ) -> WorkflowRunRecord:
+        if not hasattr(self._repo, "get_approval_task"):
+            raise ResourceNotFoundError(f"Approval task '{task_id}' not found")
+        task = self._repo.get_approval_task(ctx, task_id)
+        if task is None:
+            raise ResourceNotFoundError(f"Approval task '{task_id}' not found")
+        if ver is not None:
+            self.assert_api_task_access(
+                ctx, workflow_id=workflow_id or task.workflow_id, ver=ver, task=task, api_key=api_key
+            )
+        return self.respond_human_review(
+            ctx,
+            task.workflow_run_id,
+            task.node_id,
+            approved=approved,
+            action=action,
+            values=values,
+            comment=comment,
+            reason=reason,
+            attachment_file_ids=attachment_file_ids,
+            execute_inline=execute_inline,
+            allow_inline_fallback=allow_inline_fallback,
+            task_id=task.task_id,
+            expected_revision=expected_revision,
+            idempotency_key=idempotency_key,
+            api_key=api_key,
+            delegated_approver_id=delegated_approver_id,
+            external_actor_ref=external_actor_ref,
+            external_actor_label=external_actor_label,
+            channel=channel,
+        )
+
     def respond_human_review(
         self,
         ctx: TenantContext,
         workflow_run_id: str,
         node_id: str,
         *,
-        approved: bool = True,
+        approved: bool | None = None,
         action: str | None = None,
         values: Mapping[str, Any] | None = None,
         comment: str = "",
         reason: str | None = None,
         attachment_file_ids: Sequence[str] = (),
         execute_inline: bool = False,
+        allow_inline_fallback: bool = True,
         invoked_by_agent: bool = False,
+        task_id: str | None = None,
+        expected_revision: int | None = None,
+        idempotency_key: str | None = None,
+        api_key: WorkflowApiKeyRecord | None = None,
+        delegated_approver_id: str | None = None,
+        external_actor_ref: str | None = None,
+        external_actor_label: str | None = None,
+        channel: WorkflowExecutionChannel = "internal",
     ) -> WorkflowRunRecord:
         run = self.get_run(ctx, workflow_run_id)
+        run_channel = execution_channel_of(run.trigger_type)
+        effective_channel: WorkflowExecutionChannel = "external_api" if (channel == "external_api" or api_key is not None) else "internal"
+        if effective_channel == "internal" and run_channel == "external_api":
+            raise AuthorizationError("该运行实例由外部 API 发起，请在外部业务系统侧通过版本审批接口处理，禁止平台内跨渠道代审")
+        if effective_channel == "external_api" and run_channel != "external_api":
+            raise AuthorizationError("外部审批接口禁止操作平台内运行实例")
+
         dsl = WorkflowDSL.model_validate(run.dsl_snapshot)
         spec = next((n for n in dsl.nodes if n.id == node_id), None)
         if spec is None:
             raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow run '{workflow_run_id}'")
         wf = self.get_workflow(ctx, run.workflow_id)
-        self._authorize_human_review_decision_maker(ctx, wf, spec, invoked_by_agent=invoked_by_agent)
-        decision = review_action(spec, approved, action)
+
+        # Resolve and strictly authorize the ACTUAL approver identity.
+        # Machine API keys NEVER silently inherit their creator's personal approver role!
+        clean_ext_actor = (external_actor_ref or "").strip()[:120] or None
+        clean_ext_label = (external_actor_label or "").strip()[:120] or None
+        if api_key is not None:
+            if "respond_review" not in api_key.scopes:
+                raise AuthorizationError("该 API Key 未被授予 respond_review 审批权限")
+            clean_delegated = (delegated_approver_id or "").strip()
+            if clean_ext_actor:
+                # Zero-PII external directory mode: OA locally resolves assignee_policy and authorizes its own user.
+                if api_key.allowed_delegated_approvers and spec.assignee_policy is None:
+                    raise AuthorizationError("该 API Key 已限定仅允许白名单内的平台委托审批人，请提供 X-Delegated-Approver-Id")
+                reviewer_principal_id = None
+                reviewer_actor_type = "external_actor"
+                reviewer_label = (
+                    f"{clean_ext_label} ({clean_ext_actor})"
+                    if (clean_ext_label and clean_ext_label != clean_ext_actor)
+                    else clean_ext_actor
+                )
+            elif clean_delegated:
+                if not api_key.allowed_delegated_approvers or clean_delegated not in api_key.allowed_delegated_approvers:
+                    raise AuthorizationError("该委托审批人不在 API Key 的可信审批白名单范围内")
+                if not self._resolve_context:
+                    raise AuthenticationError("No execution context resolver configured")
+                approver_ctx = self._resolve_context(clean_delegated, ctx.tenant_id)
+                self._authorize_human_review_decision_maker(approver_ctx, wf, spec, invoked_by_agent=False)
+                reviewer_principal_id = approver_ctx.principal_id
+                reviewer_actor_type = "delegated_api"
+                reviewer_label = self._lookup_reviewer_label(approver_ctx, approver_ctx.principal_id) or approver_ctx.principal_id
+            else:
+                raise AuthorizationError(
+                    "通过外部 API Key 提交审批必须提供 X-External-Actor-Id（外部审批人标识）或 X-Delegated-Approver-Id，禁止隐式使用密钥创建者身份"
+                )
+        else:
+            if effective_channel == "external_api" and clean_ext_actor:
+                self._authorize_workflow_execute(ctx, wf)
+                reviewer_principal_id = None
+                reviewer_actor_type = "external_actor"
+                reviewer_label = (
+                    f"{clean_ext_label} ({clean_ext_actor})"
+                    if (clean_ext_label and clean_ext_label != clean_ext_actor)
+                    else clean_ext_actor
+                )
+            else:
+                self._authorize_human_review_decision_maker(ctx, wf, spec, invoked_by_agent=invoked_by_agent)
+                reviewer_principal_id = ctx.principal_id
+                reviewer_actor_type = "agent" if invoked_by_agent else "user"
+                reviewer_label = self._lookup_reviewer_label(ctx, ctx.principal_id)
+
+        decision = review_action(spec, approved, action, require_explicit=True)
         clean_att_ids = [str(fid).strip() for fid in (attachment_file_ids or ()) if str(fid).strip()]
         if clean_att_ids and not spec.allow_response_attachments:
             raise ValueError("该人工确认节点未开启回传附件功能")
@@ -1801,57 +3555,134 @@ class WorkflowService:
                 )
             else:
                 resolved_attachments.append({"file_id": fid, "filename": fid})
+
+        clean_idem = (idempotency_key or "").strip()[:160] or None
+        decision_fp = compute_request_fingerprint(
+            inputs={
+                "node_id": node_id,
+                "task_id": task_id,
+                "decision": decision,
+                "values": dict(values or {}),
+                "comment": (reason if reason is not None and reason.strip() else comment).strip(),
+                "attachments": [a["file_id"] for a in resolved_attachments],
+                "reviewer": reviewer_principal_id or clean_ext_actor or reviewer_label or "",
+            }
+        )
+        idem_op = f"review:{task_id or f'{workflow_run_id}:{node_id}'}"
+        if clean_idem and hasattr(self._repo, "lookup_idempotency"):
+            existing_idem = self._repo.lookup_idempotency(
+                ctx,
+                workflow_id=run.workflow_id,
+                deployment_id=run.deployment_id or "",
+                application_id=run.application_id or "",
+                environment=run.environment,
+                operation=idem_op,
+                idempotency_key=clean_idem,
+            )
+            if existing_idem is not None:
+                if existing_idem.request_fingerprint != decision_fp:
+                    raise IdempotencyConflictError("相同的审批 Idempotency-Key 携带了不一致的审批决策或表单内容")
+                return self.get_run(ctx, workflow_run_id)
+
         needs_continuation = decision != "reject" or spec.on_reject == "continue" or has_reject_branch(dsl, spec.id)
         actor = self._execution_context(ctx, run, wf) if needs_continuation else ctx
-        reviewer_label: str | None = None
-        if self._tenancy is not None and hasattr(self._tenancy, "list_members"):
-            try:
-                member = next(
-                    (
-                        m
-                        for m in self._tenancy.list_members(ctx)
-                        if getattr(m, "principal_id", None) == ctx.principal_id
-                    ),
-                    None,
-                )
-                if member is not None:
-                    dname = str(getattr(member, "display_name", "") or "").strip()
-                    email = str(getattr(member, "email", "") or "").strip()
-                    if dname and email:
-                        reviewer_label = f"{dname} ({email})"
-                    elif dname or email:
-                        reviewer_label = dname or email
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("workflow.reviewer_label_lookup_failed", principal_id=ctx.principal_id, error=str(exc))
+
+        idempotent_replay = False
         with self._repo.edit_run(ctx, workflow_run_id) as progress:
-            if progress.expired(run.fencing_token):
-                raise RunConflictError("Review is no longer active")
-            decide(
-                progress,
-                dsl,
-                spec,
-                decision,
-                values or {},
-                comment,
-                reviewer_principal_id=ctx.principal_id,
-                reviewer_label=reviewer_label,
-                reason=reason,
-                attachments=resolved_attachments,
+            cur_node = progress.nodes.get(node_id)
+            if cur_node is None:
+                raise ResourceNotFoundError(f"Node '{node_id}' not found")
+            # Check idempotent task replay inside the row lock to handle races cleanly
+            if cur_node.status not in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
+                if clean_idem and task_id and hasattr(self._repo, "get_approval_task"):
+                    prev_task = self._repo.get_approval_task(ctx, task_id)
+                    if prev_task is not None and prev_task.idempotency_key == clean_idem:
+                        prev_dec = "approve" if prev_task.decision == "approved" else ("reject" if prev_task.decision == "rejected" else (prev_task.decision or ""))
+                        same_actor = (
+                            prev_task.decided_by_principal_id == reviewer_principal_id
+                            if reviewer_principal_id is not None
+                            else (prev_task.decided_by_label or "") == (reviewer_label or "")
+                        )
+                        if prev_dec == decision and same_actor:
+                            idempotent_replay = True
+                        else:
+                            raise IdempotencyConflictError("该审批任务已被其他决策处理")
+                if not idempotent_replay:
+                    raise RunConflictError(f"审批任务或节点 '{node_id}' 已处理、已取消或不在等待状态")
+            if not idempotent_replay:
+                # Loop re-entry safety: legacy nodes/{node_id}/respond without task_id must reject ambiguous round > 1
+                if not task_id and int(cur_node.attempt or 1) > 1:
+                    raise ResourceConflictError(
+                        f"节点 '{node_id}' 已进入第 {cur_node.attempt} 轮循环重入，必须提供明确的 task_id 以避免误操作错误轮次"
+                    )
+                if expected_revision is None and progress.expired(run.fencing_token):
+                    raise RunConflictError("Review is no longer active")
+                decide(
+                    progress,
+                    dsl,
+                    spec,
+                    decision,
+                    values or {},
+                    comment,
+                    reviewer_principal_id=reviewer_principal_id,
+                    reviewer_label=reviewer_label,
+                    reviewer_actor_type=reviewer_actor_type,
+                    api_key_id=api_key.api_key_id if api_key is not None else None,
+                    task_id=task_id,
+                    expected_revision=expected_revision,
+                    idempotency_key=clean_idem,
+                    reason=reason,
+                    attachments=resolved_attachments,
+                )
+
+        if idempotent_replay:
+            return self.get_run(ctx, workflow_run_id)
+
+        if clean_idem and hasattr(self._repo, "save_idempotency"):
+            self._repo.save_idempotency(
+                ctx,
+                WorkflowIdempotencyRecord(
+                    idempotency_id=f"wfi_{uuid.uuid4().hex[:20]}",
+                    tenant_id=ctx.tenant_id,
+                    workflow_id=run.workflow_id,
+                    deployment_id=run.deployment_id or "",
+                    application_id=run.application_id or "",
+                    environment=run.environment,
+                    operation=idem_op,
+                    idempotency_key=clean_idem,
+                    request_fingerprint=decision_fp,
+                    resource_id=task_id or workflow_run_id,
+                    response_status=200,
+                    response_payload={"workflow_run_id": workflow_run_id, "decision": decision},
+                    created_at=datetime.now(UTC),
+                ),
             )
+
         audit(
             self._audits, ctx, f"workflow.human_review.{decision}", "workflow_run", workflow_run_id,
             metadata={
                 "node_id": node_id,
+                "task_id": task_id,
+                "execution_channel": run_channel,
+                "reviewer_principal_id": reviewer_principal_id,
+                "external_actor_ref": clean_ext_actor,
+                "reviewer_actor_type": reviewer_actor_type,
+                "api_key_id": api_key.api_key_id if api_key is not None else None,
                 "invoked_by_agent": invoked_by_agent,
                 "attachment_count": len(resolved_attachments),
                 "on_reject": spec.on_reject,
             },
         )
         if progress.run.status != WorkflowRunStatus.RUNNING:
-            self._notify_attention(ctx)
+            self._publish_run_settled(workflow_run_id, progress.run.status.value)
+            if progress.run.status in TERMINAL_WORKFLOW_STATUSES:
+                self._notify_parent_subworkflow_settled(ctx, progress.run)
+            if run_channel == "internal":
+                self._notify_attention(ctx)
             return progress.run
-        resumed = self._dispatch_run(actor, progress.run, execute_inline)
-        self._notify_attention(ctx)
+        resumed = self._dispatch_run(actor, progress.run, execute_inline, allow_inline_fallback=allow_inline_fallback)
+        if run_channel == "internal":
+            self._notify_attention(ctx)
         return resumed
 
     def recover_node_credential(
@@ -2080,7 +3911,18 @@ class WorkflowService:
                 attempts = [NodeAttempt(progress, dsl, spec) for spec in specs]
                 for attempt in attempts:
                     attempt.commit(progress, attempt.perform(ctx))
-            result_wave = {"action": action, "status": progress.run.status.value, "ready_nodes": ready}
+            node_timeouts = {
+                key: int(planner.graph.nodes[key].timeout_seconds or 300)
+                for key in ready
+                if key in planner.graph.nodes
+            }
+            result_wave = {
+                "action": action,
+                "status": progress.run.status.value,
+                "ready_nodes": ready,
+                "node_timeouts": node_timeouts,
+            }
+            wave_channel = execution_channel_of(progress.run.trigger_type)
         if result_wave["status"] in {
             WorkflowRunStatus.WAITING_APPROVAL.value,
             WorkflowRunStatus.WAITING_INPUT.value,
@@ -2088,7 +3930,15 @@ class WorkflowService:
             WorkflowRunStatus.FAILED.value,
             WorkflowRunStatus.CANCELLED.value,
         }:
-            self._notify_attention(ctx)
+            self._publish_run_settled(workflow_run_id, result_wave["status"])
+            if result_wave["status"] in {
+                WorkflowRunStatus.COMPLETED.value,
+                WorkflowRunStatus.FAILED.value,
+                WorkflowRunStatus.CANCELLED.value,
+            }:
+                self._notify_parent_subworkflow_settled(ctx, progress.run)
+            if wave_channel == "internal":
+                self._notify_attention(ctx)
         return result_wave
 
     def execute_single_node(
@@ -2112,8 +3962,29 @@ class WorkflowService:
         result = attempt.perform(ctx, self._run_node_body)
         with self._repo.edit_run(ctx, workflow_run_id, node_id=node_id) as progress:
             committed = attempt.commit(progress, result)
-        if committed.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT, WorkflowRunStatus.FAILED}:
-            self._notify_attention(ctx)
+            node_channel = execution_channel_of(progress.run.trigger_type)
+        if committed.status in {
+            WorkflowRunStatus.WAITING_APPROVAL,
+            WorkflowRunStatus.WAITING_INPUT,
+            WorkflowRunStatus.FAILED,
+        }:
+            self._publish_run_settled(workflow_run_id, committed.status.value)
+            if node_channel == "internal":
+                self._notify_attention(ctx)
+            # Race-free post-commit check for async subworkflow that may have finished before parent committed WAITING
+            pi = committed.pending_interaction if isinstance(committed.pending_interaction, Mapping) else None
+            if (
+                committed.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}
+                and pi
+                and pi.get("kind") == "subworkflow_wait"
+                and pi.get("sub_run_id")
+            ):
+                try:
+                    sub_run = self._repo.get_run(ctx, str(pi["sub_run_id"]))
+                    if sub_run is not None and sub_run.status in TERMINAL_WORKFLOW_STATUSES:
+                        self._notify_parent_subworkflow_settled(ctx, sub_run)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("workflow.subworkflow_post_commit_recheck_ignored", error=str(exc))
         response = {"node_id": node_id, "status": committed.status.value}
         if committed.status == WorkflowRunStatus.FAILED:
             response["error"] = committed.error_message
@@ -2128,14 +3999,28 @@ class WorkflowService:
         inputs: Mapping[str, Any] | None = None,
         dsl_override: Mapping[str, Any] | None = None,
         source_run_id: str | None = None,
+        mock_review_decision: str | None = None,
     ) -> NodeRunRecord:
-        """Execute a single workflow node standalone in an ephemeral test context without creating a persistent run."""
+        """Execute a single workflow node standalone in an ephemeral DEBUG context without creating a persistent run."""
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_execute(ctx, wf)
         if wf.archived:
             raise AuthorizationError("Workflow has been archived")
-        raw_dsl = dsl_override if dsl_override is not None else wf.draft_dsl
-        dsl = WorkflowDSL.model_validate(raw_dsl)
+        if dsl_override is not None:
+            self._authorize_workflow_write(ctx, wf)
+            parsed_dsl, report = self.validate_dsl(
+                ctx,
+                dsl_override,
+                visibility=wf.visibility,
+                project_id=wf.project_id,
+                current_workflow_id=workflow_id,
+            )
+            if parsed_dsl is None:
+                errs = "; ".join(i.message for i in report.issues if i.severity == "error")
+                raise ValueError(f"无效的草稿 DSL：{errs or '格式错误'}")
+            dsl = parsed_dsl
+        else:
+            dsl = WorkflowDSL.model_validate(wf.draft_dsl)
         spec = next((n for n in dsl.nodes if n.id == node_id), None)
         if spec is None:
             raise ResourceNotFoundError(f"Node '{node_id}' not found in workflow")
@@ -2152,30 +4037,52 @@ class WorkflowService:
         }
         prior_nodes: dict[str, NodeRunRecord] = {}
 
-        ref_run: WorkflowRunRecord | None = None
+        # Strict isolation: NEVER implicitly load latest run (which could be PROD/TEST)!
+        # Only explicit DEBUG runs owned by the current principal may seed single-node context.
         if source_run_id:
             candidate = self._repo.get_run(ctx, source_run_id)
-            if candidate and candidate.workflow_id == workflow_id:
-                ref_run = candidate
-        if ref_run is None:
-            recent = self._repo.list_runs(ctx, workflow_id, limit=1)
-            if recent:
-                ref_run = recent[0]
-        if ref_run is not None:
-            try:
-                prev_progress = self._repo.progress(ctx, ref_run.workflow_run_id)
-                seeded_inputs.update(dict(prev_progress.run.inputs or {}))
-                prev_state = (prev_progress.run.outputs or {}).get("_state")
-                if isinstance(prev_state, Mapping):
-                    seeded_state.update(dict(prev_state))
-                for nid, nr in prev_progress.nodes.items():
-                    if nid != node_id:
-                        prior_nodes[nid] = nr
-            except ResourceNotFoundError:
-                pass
+            if candidate is None or candidate.workflow_id != workflow_id:
+                raise ResourceNotFoundError(f"Source debug run '{source_run_id}' not found")
+            if candidate.environment != "debug" and candidate.trigger_type != "test":
+                raise AuthorizationError("单节点调试禁止引用 TEST / PROD / 历史正式运行实例数据，仅可引用本人 DEBUG 实例")
+            if candidate.principal_id != ctx.principal_id:
+                raise AuthorizationError("单节点调试仅允许引用本人发起的 DEBUG 实例")
+            prev_progress = self._repo.progress(ctx, candidate.workflow_run_id)
+            seeded_inputs.update(dict(prev_progress.run.inputs or {}))
+            prev_state = (prev_progress.run.outputs or {}).get("_state")
+            if isinstance(prev_state, Mapping):
+                seeded_state.update(dict(prev_state))
+            for nid, nr in prev_progress.nodes.items():
+                if nid != node_id:
+                    prior_nodes[nid] = nr
 
         if inputs:
             seeded_inputs.update(dict(inputs))
+
+        clean_mock = (mock_review_decision or "").strip().lower() or None
+        debug_review_mode = (
+            "auto_reject"
+            if clean_mock in {"reject", "rejected", "auto_reject"}
+            else ("pause" if clean_mock == "pause" else "auto_approve")
+        )
+        env_cfg = (wf.environment_configs or {}).get("debug")
+        debug_bindings = (
+            dict(env_cfg.get("connector_bindings") or {})
+            if isinstance(env_cfg, Mapping)
+            else {}
+        )
+        exec_auth_meta = self._build_execution_auth_metadata(
+            ctx,
+            wf,
+            trigger_type="test",
+            environment="debug",
+            debug_review_mode=debug_review_mode,
+            connector_bindings=debug_bindings,
+        )
+        snap_dict = dsl.model_dump(mode="json")
+        snap_meta = dict(snap_dict.get("metadata") or {})
+        snap_meta["execution_auth"] = exec_auth_meta
+        snap_dict["metadata"] = snap_meta
 
         synthetic_run_id = f"wfr_single_{uuid.uuid4().hex[:12]}"
         synthetic_run = WorkflowRunRecord(
@@ -2190,7 +4097,7 @@ class WorkflowService:
             status=WorkflowRunStatus.RUNNING,
             inputs=seeded_inputs,
             outputs={"_state": seeded_state} if seeded_state else {},
-            dsl_snapshot=dsl.model_dump(mode="json"),
+            dsl_snapshot=snap_dict,
             error_message=None,
             fencing_token=1,
             temporal_workflow_id=None,
@@ -2198,6 +4105,8 @@ class WorkflowService:
             completed_at=None,
             created_at=now,
             updated_at=now,
+            environment="debug",
+            caller_principal_type="user",
         )
         nodes_map: dict[str, NodeRunRecord] = {}
         for n in dsl.nodes:
@@ -2230,6 +4139,68 @@ class WorkflowService:
         progress = WorkflowProgress(run=synthetic_run, nodes=nodes_map)
         attempt = NodeAttempt(progress, dsl, spec)
         return attempt.perform(ctx, self._run_node_body)
+
+    def _resolve_connector_for_node(
+        self,
+        ctx: TenantContext,
+        *,
+        run: WorkflowRunRecord,
+        logical_connector_id: str,
+    ) -> str:
+        """Resolve a logical connector slot strictly within the run's environment.
+
+        Missing mappings in TEST/PROD/DEBUG are rejected immediately and NEVER fall back to PROD.
+        """
+        raw_id = (logical_connector_id or "").strip()
+        if not raw_id:
+            raise ValueError("节点未配置连接器或逻辑槽位")
+        wf_record = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
+        exec_auth = self._get_execution_auth(run)
+        run_env = str(getattr(run, "environment", None) or exec_auth.get("environment") or "legacy").strip().lower()
+
+        env_configs = wf_record.environment_configs if (wf_record is not None and isinstance(wf_record.environment_configs, Mapping)) else {}
+        current_bindings: dict[str, str] = {}
+        env_entry = env_configs.get(run_env)
+        if isinstance(env_entry, Mapping) and isinstance(env_entry.get("connector_bindings"), Mapping):
+            current_bindings.update(
+                {str(k).strip(): str(v).strip() for k, v in env_entry["connector_bindings"].items() if str(k).strip() and str(v).strip()}
+            )
+        if isinstance(exec_auth.get("connector_bindings"), Mapping):
+            current_bindings.update(
+                {str(k).strip(): str(v).strip() for k, v in exec_auth["connector_bindings"].items() if str(k).strip() and str(v).strip()}
+            )
+
+        all_slot_keys: set[str] = set()
+        prod_physical_ids: set[str] = set()
+        for ename, ecfg in env_configs.items():
+            if isinstance(ecfg, Mapping) and isinstance(ecfg.get("connector_bindings"), Mapping):
+                for sk, pv in ecfg["connector_bindings"].items():
+                    if str(sk).strip():
+                        all_slot_keys.add(str(sk).strip())
+                    if str(ename).strip().lower() == "prod" and str(pv).strip():
+                        prod_physical_ids.add(str(pv).strip())
+
+        is_logical_slot = raw_id.startswith(("slot:", "env:")) or raw_id in all_slot_keys
+        if is_logical_slot:
+            resolved = current_bindings.get(raw_id)
+            if not resolved:
+                raise AuthorizationError(
+                    f"环境 '{run_env}' 缺少逻辑连接器 '{raw_id}' 的映射配置，已拒绝执行（严禁回退至生产连接器）"
+                )
+            if run_env in {"debug", "test"} and resolved in prod_physical_ids and resolved not in set(
+                (env_configs.get(run_env) or {}).get("connector_bindings", {}).values()
+                if isinstance(env_configs.get(run_env), Mapping)
+                else ()
+            ):
+                raise AuthorizationError(f"环境 '{run_env}' 禁止引用生产连接器 '{resolved}'")
+            return resolved
+
+        # Guard against hardcoded production physical connector IDs leaking into TEST or DEBUG
+        if run_env in {"debug", "test"} and raw_id in prod_physical_ids and raw_id not in set(current_bindings.values()):
+            raise AuthorizationError(
+                f"环境 '{run_env}' 禁止直接调用已归属生产环境的连接器 '{raw_id}'，请改为逻辑槽位并配置独立测试连接器"
+            )
+        return raw_id
 
     def _run_node_body(
         self,
@@ -2288,17 +4259,28 @@ class WorkflowService:
                 fallback_file_ids=upstream_arts,
                 context=context,
             )
-            if run.trigger_type == "test":
-                node_logs.append(_node_log("info", "试运行模式自动通过人工确认节点", detail=prompt_text[:200]))
+            exec_auth = self._get_execution_auth(run)
+            run_env = str(getattr(run, "environment", None) or ("debug" if run.trigger_type == "test" else "legacy"))
+            is_debug_env = run_env == "debug" or run.trigger_type == "test"
+            debug_mode = str(exec_auth.get("debug_review_mode") or ("auto_approve" if run.trigger_type == "test" else "pause"))
+            if is_debug_env and debug_mode in {"auto_approve", "auto_reject"}:
+                is_rej = debug_mode == "auto_reject"
+                node_logs.append(
+                    _node_log(
+                        "warn" if is_rej else "info",
+                        "调试模式模拟驳回人工确认节点" if is_rej else "试运行模式自动通过人工确认节点",
+                        detail=prompt_text[:200],
+                    )
+                )
                 return (
-                    upstream_text or f"[测试模式自动通过人工审核] {prompt_text}",
+                    (f"[调试模式模拟驳回] {prompt_text}" if is_rej else (upstream_text or f"[测试模式自动通过人工审核] {prompt_text}")),
                     {
-                        "approved": True,
-                        "decision": "approved",
-                        "branch": "approved",
-                        "reason": "试运行自动通过",
-                        "comment": "试运行自动通过",
-                        "reviewed_by_label": "试运行自动通过",
+                        "approved": not is_rej,
+                        "decision": "rejected" if is_rej else "approved",
+                        "branch": "rejected" if is_rej else "approved",
+                        "reason": "调试模式模拟驳回" if is_rej else "试运行自动通过",
+                        "comment": "调试模式模拟驳回" if is_rej else "试运行自动通过",
+                        "reviewed_by_label": "调试模拟" if is_rej else "试运行自动通过",
                         "attachments": review_attachments,
                         "attachment_ids": [a["file_id"] for a in review_attachments],
                         "test_mode": True,
@@ -2317,8 +4299,17 @@ class WorkflowService:
                 upstream_preview["content"] = upstream_text[:1200]
 
             review_title = spec.title or "人工审核确认"
+            is_external_api = execution_channel_of(run.trigger_type) == "external_api"
+            resolved_policy = self._resolve_assignee_policy(spec, context)
+            resolved_status_text = (
+                str(resolve_templates(spec.status_text, context)).strip()
+                if spec.status_text.strip()
+                else f"待{review_title}"
+            )
+            node_attempt = max(1, int(existing_node_run.attempt or 1)) if existing_node_run else 1
+            rendered_commands = self._render_node_commands(run, spec, node_attempt, context)
             notifications: list[dict[str, Any]] = []
-            if spec.notify_platform:
+            if spec.notify_platform and not is_debug_env and not is_external_api:
                 notifications.append(
                     {
                         "id": "platform",
@@ -2340,6 +4331,17 @@ class WorkflowService:
             }
             for idx, ch in enumerate(spec.notify_channels):
                 ch_label = ch.label or ch.tool_name or (ch.webhook_url or f"通知渠道 {idx + 1}")
+                if is_debug_env:
+                    notifications.append(
+                        {
+                            "id": ch.id or f"ch_{idx + 1}",
+                            "channel_type": ch.channel_type,
+                            "label": ch_label,
+                            "status": "simulated_dry_run",
+                        }
+                    )
+                    node_logs.append(_node_log("info", f"DEBUG 模式已跳过外部通知发送：{ch_label}（dry-run）"))
+                    continue
                 rendered_title = str(resolve_templates(ch.title_template or f"【人工确认】{review_title}", notify_ctx)).strip()
                 rendered_msg = str(resolve_templates(ch.message_template or prompt_text, notify_ctx)).strip()
                 rendered_recipients = [
@@ -2349,6 +4351,9 @@ class WorkflowService:
                     if ch.channel_type == "connector":
                         if not ch.connector_id or not ch.tool_name:
                             raise ValueError("外部通知连接器缺少 connector_id 或 tool_name")
+                        resolved_notify_conn = self._resolve_connector_for_node(
+                            ctx, run=run, logical_connector_id=ch.connector_id
+                        )
                         raw_args = resolve_templates(ch.tool_args, notify_ctx)
                         call_args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
                         call_args.setdefault("title", rendered_title)
@@ -2366,7 +4371,7 @@ class WorkflowService:
                         self._authorize_and_invoke_connector_tool(
                             ctx,
                             run=run,
-                            connector_id=ch.connector_id,
+                            connector_id=resolved_notify_conn,
                             tool_name=ch.tool_name,
                             arguments=call_args,
                             node_logs=node_logs,
@@ -2377,7 +4382,7 @@ class WorkflowService:
                                 "id": ch.id or f"ch_{idx + 1}",
                                 "channel_type": "connector",
                                 "label": ch_label,
-                                "connector_id": ch.connector_id,
+                                "connector_id": resolved_notify_conn,
                                 "tool_name": ch.tool_name,
                                 "status": "sent",
                             }
@@ -2419,17 +4424,27 @@ class WorkflowService:
                 "workflow_run_id": run.workflow_run_id,
                 "node_id": spec.id,
                 "title": review_title,
+                "status_text": resolved_status_text,
+                "approval_mode": spec.approval_mode,
+                "assignee_policy": resolved_policy,
                 "prompt": prompt_text,
                 "fields": list(spec.review_fields or []),
                 "allow_skip": bool(spec.allow_skip),
                 "allow_response_attachments": bool(spec.allow_response_attachments),
                 "require_reason_on_reject": bool(spec.require_reason_on_reject),
                 "on_reject": spec.on_reject,
-                "notify_platform": bool(spec.notify_platform),
+                "notify_platform": bool(spec.notify_platform and not is_external_api),
                 "notifications": notifications,
                 "attachments": review_attachments,
                 "upstream_preview": upstream_preview,
             }
+            if rendered_commands:
+                node_logs.append(
+                    _node_log(
+                        "info",
+                        f"{'已生成外部业务指令' if is_external_api else '外部指令预览（平台内运行跳过下发）'}：{', '.join(c['code'] for c in rendered_commands)}",
+                    )
+                )
             node_logs.append(
                 _node_log(
                     "info",
@@ -2443,6 +4458,10 @@ class WorkflowService:
                     "upstream_preview": upstream_preview,
                     "review_attachments": review_attachments,
                     "notifications": notifications,
+                    "status_text": resolved_status_text,
+                    "approval_mode": spec.approval_mode,
+                    "assignee_policy": resolved_policy,
+                    **({"_commands": rendered_commands} if rendered_commands else {}),
                 },
                 [a["file_id"] for a in review_attachments],
                 None,
@@ -2597,34 +4616,94 @@ class WorkflowService:
 
         if spec.type == "tool":
             resolved_args = resolve_templates(spec.tool_args, context)
-            if run.trigger_type == "test" and spec.has_side_effect:
+            run_env = str(getattr(run, "environment", None) or ("debug" if run.trigger_type == "test" else "legacy"))
+            is_debug_env = run_env == "debug" or run.trigger_type == "test"
+            if is_debug_env and spec.has_side_effect:
                 node_logs.append(
                     _node_log(
                         "warn",
-                        f"试运行安全拦截副作用工具：{spec.tool_name}（dry-run）",
+                        f"DEBUG 环境安全拦截副作用工具：{spec.tool_name}（dry-run，生产调用次数=0）",
                         detail=json.dumps(resolved_args, ensure_ascii=False)[:240],
                     )
                 )
                 return (
-                    f"[安全测试模式] 已拦截外部副作用工具 {spec.tool_name} 的真实写入调用（dry-run）",
-                    {"dry_run": True, "tool_name": spec.tool_name, "args": resolved_args},
+                    f"[DEBUG 模拟外写] 已拦截外部副作用工具 {spec.tool_name} 的真实写入调用（dry-run）",
+                    {"dry_run": True, "environment": "debug", "tool_name": spec.tool_name, "args": resolved_args},
                     [],
                     None,
                     None,
                     False,
                 )
             if spec.connector_id and self._connectors is not None:
+                resolved_conn_id = self._resolve_connector_for_node(
+                    ctx, run=run, logical_connector_id=spec.connector_id
+                )
+                attempt_num = max(1, (existing_node_run.attempt if existing_node_run else 1))
+                seid = side_effect_id_for(
+                    tenant_id=ctx.tenant_id,
+                    workflow_run_id=run.workflow_run_id,
+                    node_id=spec.id,
+                    attempt=attempt_num,
+                    environment=run_env,
+                    operation_key=f"tool:{resolved_conn_id}:{spec.tool_name}",
+                )
+                if spec.has_side_effect and hasattr(self._repo, "prepare_side_effect"):
+                    should_exec, prev_summary = self._repo.prepare_side_effect(
+                        ctx,
+                        side_effect_id=seid,
+                        workflow_run_id=run.workflow_run_id,
+                        node_id=spec.id,
+                        attempt=attempt_num,
+                        environment=run_env,
+                        operation_key=f"tool:{resolved_conn_id}:{spec.tool_name}",
+                    )
+                    if not should_exec and prev_summary is not None:
+                        node_logs.append(
+                            _node_log(
+                                "info",
+                                f"命中外部回写幂等账本（{seid}），跳过重复执行",
+                            )
+                        )
+                        cached_res = prev_summary.get("result")
+                        return (
+                            json.dumps(cached_res, ensure_ascii=False) if not isinstance(cached_res, str) else cached_res,
+                            {
+                                "result": cached_res,
+                                "tool_name": spec.tool_name,
+                                "side_effect_id": seid,
+                                "deduplicated": True,
+                            },
+                            [],
+                            None,
+                            None,
+                            True,
+                        )
+                call_args = dict(resolved_args) if isinstance(resolved_args, Mapping) else {}
+                if spec.has_side_effect:
+                    call_args.setdefault("side_effect_id", seid)
                 res = self._authorize_and_invoke_connector_tool(
                     ctx,
                     run=run,
-                    connector_id=spec.connector_id,
+                    connector_id=resolved_conn_id,
                     tool_name=spec.tool_name or "",
-                    arguments=resolved_args if isinstance(resolved_args, dict) else {},
+                    arguments=call_args,
                     node_logs=node_logs,
                 )
+                if spec.has_side_effect and hasattr(self._repo, "commit_side_effect"):
+                    self._repo.commit_side_effect(
+                        ctx,
+                        side_effect_id=seid,
+                        status="committed",
+                        result_summary={"result": res, "tool_name": spec.tool_name, "connector_id": resolved_conn_id},
+                    )
                 return (
                     json.dumps(res, ensure_ascii=False) if not isinstance(res, str) else res,
-                    {"result": res, "tool_name": spec.tool_name},
+                    {
+                        "result": res,
+                        "tool_name": spec.tool_name,
+                        "connector_id": resolved_conn_id,
+                        **({"side_effect_id": seid} if spec.has_side_effect else {}),
+                    },
                     [],
                     None,
                     None,
@@ -2637,6 +4716,37 @@ class WorkflowService:
                 ctx,
                 run=run,
                 spec=spec,
+                resolved_inputs=resolved_inputs,
+                node_logs=node_logs,
+                existing_node_run=existing_node_run,
+            )
+
+        if spec.type == "timer":
+            return self._execute_timer_node(
+                ctx,
+                run=run,
+                spec=spec,
+                context=context,
+                node_logs=node_logs,
+            )
+
+        if spec.type == "for_each":
+            return self._execute_for_each_node(
+                ctx,
+                run=run,
+                dsl=dsl,
+                spec=spec,
+                context=context,
+                resolved_inputs=resolved_inputs,
+                node_logs=node_logs,
+            )
+
+        if spec.type == "resource_lease":
+            return self._execute_resource_lease_node(
+                ctx,
+                run=run,
+                spec=spec,
+                context=context,
                 resolved_inputs=resolved_inputs,
                 node_logs=node_logs,
             )
@@ -2711,13 +4821,30 @@ class WorkflowService:
                         _node_log("info", f"已对输出响应执行数据脱敏（命中 {total_resp_hits} 处）")
                     )
 
+            node_attempt = max(1, int(existing_node_run.attempt or 1)) if existing_node_run else 1
+            rendered_commands = self._render_node_commands(run, spec, node_attempt, context)
+            resolved_out_status = (
+                str(resolve_templates(spec.status_text, context)).strip()
+                if spec.status_text.strip()
+                else ""
+            )
             art_ids = list(dict.fromkeys(inherited_arts))
             out_data: dict[str, Any] = {
                 "artifact_type": spec.artifact_type or "text",
                 "response_format": out_contract.format,
                 "response_xml_root": out_contract.xml_root or "response",
                 "upstream": upstream_data,
+                **({"status_text": resolved_out_status} if resolved_out_status else {}),
+                **({"_commands": rendered_commands} if rendered_commands else {}),
             }
+            if rendered_commands:
+                is_external_api = execution_channel_of(run.trigger_type) == "external_api"
+                node_logs.append(
+                    _node_log(
+                        "info",
+                        f"{'已生成外部业务指令' if is_external_api else '外部指令预览（平台内运行跳过下发）'}：{', '.join(c['code'] for c in rendered_commands)}",
+                    )
+                )
             if structured_output is not None:
                 out_data["structured_output"] = structured_output
                 for k, v in structured_output.items():
@@ -2740,44 +4867,49 @@ class WorkflowService:
                     body_text,
                     structured_output if structured_output is not None else upstream_data,
                 )
-                import inspect
-
                 wf_out = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
-                target_workspace_id = run.workspace_id
+                run_env = str(getattr(run, "environment", None) or ("debug" if run.trigger_type == "test" else "legacy"))
                 shared_workflow = wf_out is not None and wf_out.visibility in {"project", "tenant"}
-                if self._tenancy is not None:
-                    try:
-                        ws_check = self._tenancy.get_workspace(ctx, target_workspace_id)
-                        authorize_workspace_access(ctx, ws_check, write=not shared_workflow)
-                        if ws_check.kind.value == "personal" and ws_check.owner_principal_id != ctx.principal_id:
-                            raise AuthorizationError("Cannot write into another user's personal workspace")
-                    except (ResourceNotFoundError, AuthorizationError):
-                        workspaces = self._tenancy.list_workspaces(ctx)
-                        writable = next(
-                            (w for w in workspaces if w.owner_principal_id == ctx.principal_id),
-                            workspaces[0] if workspaces else None,
-                        )
-                        if writable is not None:
-                            target_workspace_id = writable.workspace_id
-                upload_kwargs: dict[str, Any] = {
-                    "workspace_id": target_workspace_id,
-                    "filename": fname,
-                    "content_type": ctype,
-                    "data": raw_bytes,
-                    "source": "artifact",
-                }
-                if (
-                    shared_workflow
-                    and wf_out is not None
-                    and wf_out.workspace_id == target_workspace_id
-                    and "authorized_project_write" in inspect.signature(self._files.upload_file).parameters
-                ):
-                    upload_kwargs["authorized_project_write"] = True
-                stored = self._files.upload_file(ctx, **upload_kwargs)
-                art_ids.append(stored.file_id)
-                out_data["file_id"] = stored.file_id
-                out_data["filename"] = stored.filename
-                node_logs.append(_node_log("info", f"已生成成果文件：{stored.filename}（{len(raw_bytes)} bytes）"))
+                if run_env == "debug" and shared_workflow:
+                    out_data["filename"] = fname
+                    out_data["simulated_artifact"] = True
+                    out_data["size_bytes"] = len(raw_bytes)
+                    node_logs.append(_node_log("info", f"DEBUG 模式模拟生成成果文件（未写入共享/生产存储）：{fname}（{len(raw_bytes)} bytes）"))
+                else:
+                    target_workspace_id = run.workspace_id
+                    if self._tenancy is not None:
+                        try:
+                            ws_check = self._tenancy.get_workspace(ctx, target_workspace_id)
+                            authorize_workspace_access(ctx, ws_check, write=not shared_workflow)
+                            if ws_check.kind.value == "personal" and ws_check.owner_principal_id != ctx.principal_id:
+                                raise AuthorizationError("Cannot write into another user's personal workspace")
+                        except (ResourceNotFoundError, AuthorizationError):
+                            workspaces = self._tenancy.list_workspaces(ctx)
+                            writable = next(
+                                (w for w in workspaces if w.owner_principal_id == ctx.principal_id),
+                                workspaces[0] if workspaces else None,
+                            )
+                            if writable is not None:
+                                target_workspace_id = writable.workspace_id
+                    upload_kwargs: dict[str, Any] = {
+                        "workspace_id": target_workspace_id,
+                        "filename": fname,
+                        "content_type": ctype,
+                        "data": raw_bytes,
+                        "source": "artifact",
+                    }
+                    if (
+                        shared_workflow
+                        and wf_out is not None
+                        and wf_out.workspace_id == target_workspace_id
+                        and "authorized_project_write" in inspect.signature(self._files.upload_file).parameters
+                    ):
+                        upload_kwargs["authorized_project_write"] = True
+                    stored = self._files.upload_file(ctx, **upload_kwargs)
+                    art_ids.append(stored.file_id)
+                    out_data["file_id"] = stored.file_id
+                    out_data["filename"] = stored.filename
+                    node_logs.append(_node_log("info", f"已生成成果文件：{stored.filename}（{len(raw_bytes)} bytes）"))
 
             response_files: list[dict[str, Any]] = []
             if out_contract.carry_files:
@@ -2788,17 +4920,28 @@ class WorkflowService:
                     fallback_file_ids=art_ids,
                     context=context,
                 )
+                ver_for_url = (
+                    self._repo.get_version(ctx, run.version_id)
+                    if (run.version_id and run.trigger_type == "api" and self._repo is not None)
+                    else None
+                )
+                api_ref_slug = version_ref_slug(ver_for_url.version_num, ver_for_url.dsl_hash) if ver_for_url else None
                 inline_bytes_budget = MAX_INLINE_FILE_BASE64_BYTES
                 for item in resolved_out_files[: out_contract.max_files]:
                     fid = str(item.get("file_id") or "")
                     if not fid:
                         continue
+                    dl_url = (
+                        f"/api/v1/workflows/{run.workflow_id}/versions/{api_ref_slug}/runs/{run.workflow_run_id}/files/{fid}"
+                        if api_ref_slug
+                        else f"/api/v1/files/{fid}/content"
+                    )
                     entry: dict[str, Any] = {
                         "file_id": fid,
                         "filename": item.get("filename") or fid,
                         "content_type": item.get("content_type") or "application/octet-stream",
                         "size_bytes": item.get("size_bytes") or 0,
-                        "download_url": f"/api/v1/files/{fid}/download",
+                        "download_url": dl_url,
                     }
                     if out_contract.file_transfer_mode == "base64" and self._files is not None:
                         try:
@@ -2985,6 +5128,185 @@ class WorkflowService:
         node_logs.append(_node_log("info", f"工具 {tool_name} 返回结果"))
         return res
 
+    @staticmethod
+    def _collect_subworkflow_result(
+        target_wf_name: str,
+        sub_id: str,
+        child_run: WorkflowRunRecord,
+        child_nodes: Sequence[NodeRunRecord],
+    ) -> tuple[str, dict[str, Any], list[str]]:
+        completed_nodes = [n for n in child_nodes if n.status == WorkflowRunStatus.COMPLETED]
+        output_nodes = [n for n in completed_nodes if n.node_type == "output"]
+        primary_node = output_nodes[-1] if output_nodes else (completed_nodes[-1] if completed_nodes else None)
+        primary_text = primary_node.output_text if primary_node is not None else ""
+        child_outputs = child_run.outputs.get("nodes") if isinstance(child_run.outputs, Mapping) else {}
+        child_state = child_run.outputs.get("state") if isinstance(child_run.outputs, Mapping) else {}
+        child_artifacts = list(
+            dict.fromkeys(
+                [
+                    *(child_run.outputs.get("artifact_ids") or () if isinstance(child_run.outputs, Mapping) else ()),
+                    *(fid for n in completed_nodes for fid in (n.artifact_ids or ())),
+                ]
+            )
+        )
+        out_data: dict[str, Any] = {
+            "sub_run_id": child_run.workflow_run_id,
+            "sub_workflow_id": sub_id,
+            "sub_workflow_name": target_wf_name,
+            "status": child_run.status.value,
+            "outputs": child_outputs if isinstance(child_outputs, Mapping) else {},
+            "state": child_state if isinstance(child_state, Mapping) else {},
+            "artifact_ids": child_artifacts,
+            "_metrics": {"result_count": len(completed_nodes)},
+        }
+        if isinstance(child_run.outputs, Mapping) and child_run.outputs.get("business_outcome"):
+            out_data["business_outcome"] = child_run.outputs["business_outcome"]
+        if primary_node is not None and isinstance(primary_node.output_data, Mapping):
+            for k, v in primary_node.output_data.items():
+                if not str(k).startswith("_") and k not in out_data:
+                    out_data[k] = v
+        return primary_text, out_data, child_artifacts
+
+    def _notify_parent_subworkflow_settled(
+        self,
+        ctx: TenantContext,
+        child_run: WorkflowRunRecord,
+        *,
+        execute_inline: bool | None = None,
+    ) -> None:
+        """Automatically wake and resume a paused parent workflow when its child subworkflow settles."""
+        exec_auth = self._get_execution_auth(child_run)
+        parent_run_id = str(exec_auth.get("parent_run_id") or "").strip()
+        parent_node_id = str(exec_auth.get("parent_node_id") or "").strip()
+        if not parent_run_id or not parent_node_id:
+            return
+        try:
+            child_detail, child_nodes = self.get_run_detail(ctx, child_run.workflow_run_id)
+            child_wf = self._repo.get_workflow(ctx, child_detail.workflow_id)
+            child_wf_name = child_wf.name if child_wf is not None else child_detail.workflow_id
+            now = datetime.now(UTC)
+            should_dispatch = False
+            settled_parent_run: WorkflowRunRecord | None = None
+            with self._repo.edit_run(ctx, parent_run_id) as progress:
+                p_run = progress.run
+                if p_run.status in TERMINAL_WORKFLOW_STATUSES:
+                    return
+                p_node = progress.nodes.get(parent_node_id)
+                if p_node is None or p_node.status not in {WorkflowRunStatus.WAITING_INPUT, WorkflowRunStatus.WAITING_APPROVAL}:
+                    return
+                pi = p_node.pending_interaction if isinstance(p_node.pending_interaction, Mapping) else {}
+                if str(pi.get("sub_run_id") or "") != child_detail.workflow_run_id:
+                    return
+                p_dsl = WorkflowDSL.model_validate(p_run.dsl_snapshot)
+                p_spec = next((n for n in p_dsl.nodes if n.id == parent_node_id), None)
+                logs = list(p_node.output_data.get("_logs") or [])
+                if child_detail.status == WorkflowRunStatus.COMPLETED:
+                    primary_text, out_data, child_artifacts = self._collect_subworkflow_result(
+                        child_wf_name, child_detail.workflow_id, child_detail, child_nodes
+                    )
+                    logs.append(
+                        _node_log(
+                            "success",
+                            f"子工作流「{child_wf_name}」已完成，自动恢复父工作流",
+                            detail=f"sub_run_id={child_detail.workflow_run_id}",
+                            ts=now,
+                        )
+                    )
+                    out_data["_logs"] = logs[-40:]
+                    completed_node = progress.change_node(
+                        parent_node_id,
+                        status=WorkflowRunStatus.COMPLETED,
+                        output_text=primary_text,
+                        output_data=out_data,
+                        artifact_ids=child_artifacts,
+                        pending_interaction=None,
+                        completed_at=now,
+                    )
+                    if p_spec is not None and p_spec.state_updates:
+                        from packages.platform_core.domain.workflow_execution import apply_updates, node_context
+
+                        apply_updates(
+                            progress,
+                            p_dsl,
+                            p_spec,
+                            node_context(p_run, list(progress.nodes.values()), p_dsl, p_node.attempt),
+                            completed_node,
+                        )
+                    progress.update(status=WorkflowRunStatus.RUNNING, fencing_token=p_run.fencing_token + 1)
+                    progress.queue_dispatch(reason="subworkflow_completed")
+                    progress.emit_event(
+                        "subworkflow.completed",
+                        {
+                            "node_id": parent_node_id,
+                            "sub_run_id": child_detail.workflow_run_id,
+                            "sub_workflow_id": child_detail.workflow_id,
+                            "sub_status": child_detail.status.value,
+                        },
+                        dedup_key=f"subworkflow.completed:{parent_run_id}:{parent_node_id}:{child_detail.workflow_run_id}",
+                    )
+                    should_dispatch = True
+                else:
+                    err_msg = f"子工作流「{child_wf_name}」{child_detail.status.value}：{child_detail.error_message or '已终止'}"
+                    policy = p_spec.failure_policy.on_error if p_spec is not None else "fail"
+                    logs.append(_node_log("error" if policy == "fail" else "warn", err_msg, ts=now))
+                    if policy == "skip":
+                        progress.change_node(
+                            parent_node_id,
+                            status=WorkflowRunStatus.SKIPPED,
+                            error_message=err_msg,
+                            pending_interaction=None,
+                            completed_at=now,
+                            output_data={**p_node.output_data, "_logs": logs[-40:]},
+                        )
+                        progress.update(status=WorkflowRunStatus.RUNNING, fencing_token=p_run.fencing_token + 1)
+                        progress.queue_dispatch(reason="subworkflow_skipped")
+                        should_dispatch = True
+                    elif policy == "fallback":
+                        fb = p_spec.failure_policy.fallback_value if p_spec is not None else None
+                        progress.change_node(
+                            parent_node_id,
+                            status=WorkflowRunStatus.COMPLETED,
+                            output_text=str(fb if fb is not None else ""),
+                            error_message=err_msg,
+                            pending_interaction=None,
+                            completed_at=now,
+                            output_data={**p_node.output_data, "fallback": True, "value": fb, "_logs": logs[-40:]},
+                        )
+                        progress.update(status=WorkflowRunStatus.RUNNING, fencing_token=p_run.fencing_token + 1)
+                        progress.queue_dispatch(reason="subworkflow_fallback")
+                        should_dispatch = True
+                    else:
+                        progress.change_node(
+                            parent_node_id,
+                            status=WorkflowRunStatus.FAILED,
+                            error_message=err_msg,
+                            pending_interaction=None,
+                            completed_at=now,
+                            output_data={**p_node.output_data, "_logs": logs[-40:]},
+                        )
+                        progress.update(status=WorkflowRunStatus.FAILED, error_message=err_msg, completed_at=now)
+                        progress.emit_event(
+                            "run.failed",
+                            {"status": WorkflowRunStatus.FAILED.value, "node_id": parent_node_id, "error": err_msg[:240]},
+                            dedup_key=f"run.failed:{parent_run_id}:sub:{child_detail.workflow_run_id}",
+                        )
+                settled_parent_run = progress.run
+            if settled_parent_run is None:
+                return
+            if should_dispatch:
+                run_inline = (self._dispatch_workflow is None) if execute_inline is None else execute_inline
+                self._dispatch_run(ctx, settled_parent_run, run_inline, allow_inline_fallback=run_inline)
+            elif settled_parent_run.status in TERMINAL_WORKFLOW_STATUSES:
+                self._publish_run_settled(parent_run_id, settled_parent_run.status.value)
+                self._notify_parent_subworkflow_settled(ctx, settled_parent_run, execute_inline=execute_inline)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "workflow.notify_parent_subworkflow_failed",
+                parent_run_id=parent_run_id,
+                child_run_id=child_run.workflow_run_id,
+                error=str(exc),
+            )
+
     def _execute_subworkflow_node(
         self,
         ctx: TenantContext,
@@ -2993,6 +5315,7 @@ class WorkflowService:
         spec: WorkflowNodeSpec,
         resolved_inputs: dict[str, Any],
         node_logs: list[dict[str, Any]],
+        existing_node_run: NodeRunRecord | None = None,
     ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
         sub_id = (spec.subworkflow_id or "").strip()
         if not sub_id:
@@ -3013,50 +5336,86 @@ class WorkflowService:
         if target_wf.archived:
             raise AuthorizationError(f"子工作流「{target_wf.name}」已归档，无法执行")
 
-        parent_wf = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
-        parent_vis = parent_wf.visibility if parent_wf is not None else str(exec_auth.get("workflow_visibility") or "personal")
-        forbid_personal = bool(
-            exec_auth.get("forbid_personal_resources", False)
-            or parent_vis != "personal"
-            or (parent_wf is not None and ctx.principal_id != parent_wf.owner_principal_id)
-            or exec_auth.get("execution_source") == "group"
-        )
-        if forbid_personal and target_wf.visibility == "personal":
-            raise AuthorizationError(f"当前共享或受限作用域禁止调用个人私有工作流「{target_wf.name}」")
+        # Crash/retry reuse: if an existing child run is already attached to this node, inspect it instead of duplicating
+        prev_sub_run_id = None
+        if existing_node_run is not None:
+            if isinstance(existing_node_run.pending_interaction, Mapping) and existing_node_run.pending_interaction.get("sub_run_id"):
+                prev_sub_run_id = str(existing_node_run.pending_interaction["sub_run_id"])
+            elif isinstance(existing_node_run.output_data, Mapping) and existing_node_run.output_data.get("sub_run_id"):
+                prev_sub_run_id = str(existing_node_run.output_data["sub_run_id"])
 
-        child_exec_auth: dict[str, Any] = {
-            "execution_source": exec_auth.get("execution_source") or "workflow",
-            "initiator_principal_id": exec_auth.get("initiator_principal_id") or ctx.principal_id,
-            "parent_run_id": run.workflow_run_id,
-            "parent_agent_id": exec_auth.get("parent_agent_id"),
-            "caller_scope_type": exec_auth.get("caller_scope_type") or parent_vis,
-            "caller_project_id": exec_auth.get("caller_project_id"),
-            "forbid_personal_resources": forbid_personal,
-            "allowed_knowledge_space_ids": exec_auth.get("allowed_knowledge_space_ids"),
-            "allowed_connector_ids": exec_auth.get("allowed_connector_ids"),
-            "blocked_tool_patterns": list(exec_auth.get("blocked_tool_patterns") or ()),
-            "allowed_model_ids": exec_auth.get("allowed_model_ids"),
-            "subworkflow_depth": depth + 1,
-            "subworkflow_ancestry": [*ancestry, sub_id],
-        }
-        node_logs.append(
-            _node_log(
-                "info",
-                f"启动子工作流「{target_wf.name}」（第 {depth + 1} 层嵌套）",
-                detail=f"workflow_id={sub_id}" + (f" · 入参: {', '.join(resolved_inputs)}" if resolved_inputs else ""),
+        child_run: WorkflowRunRecord | None = None
+        child_nodes: list[NodeRunRecord] = []
+        if prev_sub_run_id:
+            try:
+                existing_child, existing_child_nodes = self.get_run_detail(ctx, prev_sub_run_id)
+                if existing_child.status not in {WorkflowRunStatus.FAILED, WorkflowRunStatus.CANCELLED}:
+                    child_run, child_nodes = existing_child, existing_child_nodes
+                    node_logs.append(
+                        _node_log("info", f"复用已有子工作流实例 #{prev_sub_run_id[-6:]}（状态：{child_run.status.value}）")
+                    )
+            except ResourceNotFoundError:
+                child_run = None
+
+        if child_run is None:
+            parent_wf = self._repo.get_workflow(ctx, run.workflow_id) if self._repo is not None else None
+            parent_vis = parent_wf.visibility if parent_wf is not None else str(exec_auth.get("workflow_visibility") or "personal")
+            forbid_personal = bool(
+                exec_auth.get("forbid_personal_resources", False)
+                or parent_vis != "personal"
+                or (parent_wf is not None and ctx.principal_id != parent_wf.owner_principal_id)
+                or exec_auth.get("execution_source") == "group"
             )
-        )
-        child_trigger: WorkflowTriggerType = "test" if run.trigger_type == "test" else "manual"
-        child_run = self.start_run(
-            ctx,
-            sub_id,
-            inputs=resolved_inputs,
-            version_id=spec.subworkflow_version_id if child_trigger != "test" else None,
-            trigger_type=child_trigger,
-            execute_inline=True,
-            execution_auth=child_exec_auth,
-        )
-        child_run, child_nodes = self.get_run_detail(ctx, child_run.workflow_run_id)
+            if forbid_personal and target_wf.visibility == "personal":
+                raise AuthorizationError(f"当前共享或受限作用域禁止调用个人私有工作流「{target_wf.name}」")
+
+            child_exec_auth: dict[str, Any] = {
+                "execution_source": exec_auth.get("execution_source") or "workflow",
+                "initiator_principal_id": exec_auth.get("initiator_principal_id") or ctx.principal_id,
+                "parent_run_id": run.workflow_run_id,
+                "parent_node_id": spec.id,
+                "parent_agent_id": exec_auth.get("parent_agent_id"),
+                "caller_scope_type": exec_auth.get("caller_scope_type") or parent_vis,
+                "caller_project_id": exec_auth.get("caller_project_id"),
+                "forbid_personal_resources": forbid_personal,
+                "allowed_knowledge_space_ids": exec_auth.get("allowed_knowledge_space_ids"),
+                "allowed_connector_ids": exec_auth.get("allowed_connector_ids"),
+                "blocked_tool_patterns": list(exec_auth.get("blocked_tool_patterns") or ()),
+                "allowed_model_ids": exec_auth.get("allowed_model_ids"),
+                "subworkflow_depth": depth + 1,
+                "subworkflow_ancestry": [*ancestry, sub_id],
+            }
+            node_logs.append(
+                _node_log(
+                    "info",
+                    f"启动子工作流「{target_wf.name}」（第 {depth + 1} 层嵌套）",
+                    detail=f"workflow_id={sub_id}" + (f" · 入参: {', '.join(resolved_inputs)}" if resolved_inputs else ""),
+                )
+            )
+            child_env: WorkflowEnvironment = getattr(run, "environment", None) or ("debug" if run.trigger_type == "test" else "prod")
+            child_trigger: WorkflowTriggerType = "test" if child_env == "debug" or run.trigger_type == "test" else run.trigger_type
+            if child_env in {"test", "prod"} and not (spec.subworkflow_version_id or target_wf.published_version_id):
+                raise AuthorizationError(f"在 {child_env.upper()} 环境下调用子工作流「{target_wf.name}」必须绑定已发布版本，禁止执行草稿")
+
+            # Use non-blocking async dispatch when Temporal workflow_queue is available; inline in unit tests / no-dispatcher mode
+            use_inline = self._dispatch_workflow is None
+            started_child = self.start_run(
+                ctx,
+                sub_id,
+                inputs=resolved_inputs,
+                version_id=spec.subworkflow_version_id if child_env != "debug" else None,
+                trigger_type=child_trigger,
+                execute_inline=use_inline,
+                allow_inline_fallback=use_inline,
+                execution_auth=child_exec_auth,
+                environment=child_env,
+                deployment_id=run.deployment_id,
+                application_id=run.application_id,
+                business_key=run.business_key,
+                debug_review_mode=exec_auth.get("debug_review_mode"),
+            )
+            child_run, child_nodes = self.get_run_detail(ctx, started_child.workflow_run_id)
+
         node_logs.append(
             _node_log(
                 "info" if child_run.status == WorkflowRunStatus.COMPLETED else "warn",
@@ -3067,40 +5426,302 @@ class WorkflowService:
             raise RuntimeError(f"子工作流「{target_wf.name}」执行失败：{child_run.error_message or '未知错误'}")
         if child_run.status == WorkflowRunStatus.CANCELLED:
             raise RuntimeError(f"子工作流「{target_wf.name}」已取消：{child_run.error_message or '已取消'}")
-        if child_run.status in {WorkflowRunStatus.WAITING_APPROVAL, WorkflowRunStatus.WAITING_INPUT}:
-            raise RuntimeError(
-                f"子工作流「{target_wf.name}」(Run #{child_run.workflow_run_id[-6:]}) 暂停等待人工确认，请在子工作流中处理后重试"
+        if child_run.status != WorkflowRunStatus.COMPLETED:
+            # Async pausable subworkflow: release Worker cleanly and let child settlement auto-resume parent!
+            wait_payload = {
+                "kind": "subworkflow_wait",
+                "sub_run_id": child_run.workflow_run_id,
+                "sub_workflow_id": sub_id,
+                "sub_workflow_name": target_wf.name,
+                "sub_status": child_run.status.value,
+                "title": f"等待子工作流「{target_wf.name}」完成",
+            }
+            return (
+                f"等待子工作流「{target_wf.name}」执行完成",
+                {
+                    "sub_run_id": child_run.workflow_run_id,
+                    "sub_workflow_id": sub_id,
+                    "sub_workflow_name": target_wf.name,
+                    "status": child_run.status.value,
+                },
+                [],
+                None,
+                wait_payload,
+                False,
             )
 
-        completed_nodes = [n for n in child_nodes if n.status == WorkflowRunStatus.COMPLETED]
-        output_nodes = [n for n in completed_nodes if n.node_type == "output"]
-        primary_node = output_nodes[-1] if output_nodes else (completed_nodes[-1] if completed_nodes else None)
-        primary_text = primary_node.output_text if primary_node is not None else ""
-        child_outputs = child_run.outputs.get("nodes") if isinstance(child_run.outputs, Mapping) else {}
-        child_state = child_run.outputs.get("state") if isinstance(child_run.outputs, Mapping) else {}
-        child_artifacts = list(
-            dict.fromkeys(
-                [
-                    *(child_run.outputs.get("artifact_ids") or () if isinstance(child_run.outputs, Mapping) else ()),
-                    *(fid for n in completed_nodes for fid in (n.artifact_ids or ())),
-                ]
+        primary_text, out_data, child_artifacts = self._collect_subworkflow_result(
+            target_wf.name, sub_id, child_run, child_nodes
+        )
+        return (primary_text, out_data, child_artifacts, None, None, False)
+
+    def _execute_timer_node(
+        self,
+        ctx: TenantContext,
+        *,
+        run: WorkflowRunRecord,
+        spec: WorkflowNodeSpec,
+        context: dict[str, Any],
+        node_logs: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
+        now = datetime.now(UTC)
+        if spec.timer_mode == "until":
+            raw_until = str(resolve_templates(spec.timer_until, context)).strip()
+            if not raw_until:
+                raise ValueError("定时等待节点目标时间为空")
+            fire_at = datetime.fromisoformat(raw_until.replace("Z", "+00:00"))
+            if fire_at.tzinfo is None:
+                fire_at = fire_at.replace(tzinfo=UTC)
+            delay_seconds = max(0, int((fire_at - now).total_seconds()))
+        else:
+            delay_seconds = max(1, int(spec.timer_delay_seconds or 60))
+            fire_at = now + timedelta(seconds=delay_seconds)
+
+        exec_auth = self._get_execution_auth(run)
+        is_debug_fast = getattr(run, "environment", None) == "debug" and exec_auth.get("debug_review_mode") == "auto_approve"
+        if fire_at <= now or is_debug_fast:
+            node_logs.append(
+                _node_log(
+                    "info",
+                    "定时等待已到期（或 DEBUG 自动快进），直接继续下游",
+                    detail=f"fire_at={fire_at.isoformat()}",
+                )
+            )
+            return (
+                f"定时已触发（{fire_at.isoformat()}）",
+                {"fire_at": fire_at.isoformat(), "delay_seconds": delay_seconds, "fast_forwarded": is_debug_fast},
+                [],
+                None,
+                None,
+                False,
+            )
+        wait_payload = {
+            "kind": "timer_wait",
+            "fire_at": fire_at.isoformat(),
+            "delay_seconds": delay_seconds,
+            "title": f"定时等待至 {fire_at.isoformat()}",
+        }
+        node_logs.append(_node_log("info", f"已登记耐久定时等待，将于 {fire_at.isoformat()} 自动唤醒"))
+        return (
+            f"等待至 {fire_at.isoformat()}",
+            {"fire_at": fire_at.isoformat(), "delay_seconds": delay_seconds},
+            [],
+            None,
+            wait_payload,
+            False,
+        )
+
+    def tick_due_timers(self, *, now: datetime | None = None, execute_inline: bool = False, limit: int = 25) -> int:
+        """Wake durable `timer` wait nodes whose fire_at <= now and resume their workflow runs."""
+        if not self._resolve_context or not hasattr(self._repo, "list_due_timer_nodes"):
+            return 0
+        current = now or datetime.now(UTC)
+        woken = 0
+        for item in self._repo.list_due_timer_nodes(current, limit=limit):
+            try:
+                ctx = self._resolve_context(str(item["principal_id"]), str(item["tenant_id"]))
+                rid = str(item["workflow_run_id"])
+                nid = str(item["node_id"])
+                should_dispatch = False
+                resumed_run: WorkflowRunRecord | None = None
+                with self._repo.edit_run(ctx, rid) as progress:
+                    run = progress.run
+                    if run.status in TERMINAL_WORKFLOW_STATUSES:
+                        continue
+                    nr = progress.nodes.get(nid)
+                    if nr is None or nr.status != WorkflowRunStatus.WAITING_INPUT or nr.node_type != "timer":
+                        continue
+                    pi = nr.pending_interaction if isinstance(nr.pending_interaction, Mapping) else {}
+                    fire_raw = str(pi.get("fire_at") or "").strip()
+                    if fire_raw:
+                        fire_dt = datetime.fromisoformat(fire_raw.replace("Z", "+00:00"))
+                        if fire_dt.tzinfo is None:
+                            fire_dt = fire_dt.replace(tzinfo=UTC)
+                        if fire_dt > current:
+                            continue
+                    logs = list(nr.output_data.get("_logs") or [])
+                    logs.append(_node_log("success", f"定时等待已到期（{current.isoformat()}），自动唤醒流程", ts=current))
+                    progress.change_node(
+                        nid,
+                        status=WorkflowRunStatus.COMPLETED,
+                        output_text=f"定时已触发（{current.isoformat()}）",
+                        output_data={**nr.output_data, "fired_at": current.isoformat(), "_logs": logs[-40:]},
+                        pending_interaction=None,
+                        completed_at=current,
+                    )
+                    progress.update(status=WorkflowRunStatus.RUNNING, fencing_token=run.fencing_token + 1)
+                    progress.queue_dispatch(reason="timer_fired")
+                    progress.emit_event(
+                        "timer.fired",
+                        {"node_id": nid, "fire_at": fire_raw, "fired_at": current.isoformat()},
+                        dedup_key=f"timer.fired:{rid}:{nid}:{nr.attempt}",
+                    )
+                    resumed_run = progress.run
+                    should_dispatch = True
+                    woken += 1
+                if should_dispatch and resumed_run is not None:
+                    self._dispatch_run(ctx, resumed_run, execute_inline, allow_inline_fallback=execute_inline)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("workflow.timer_wake_failed", run_id=item.get("workflow_run_id"), error=str(exc))
+        return woken
+
+    @staticmethod
+    def _parse_batch_items(raw_val: Any) -> list[Any]:
+        if raw_val is None:
+            return []
+        if isinstance(raw_val, list):
+            return raw_val[:200]
+        if isinstance(raw_val, tuple):
+            return list(raw_val)[:200]
+        text_val = str(raw_val).strip()
+        if not text_val:
+            return []
+        if text_val.startswith("["):
+            try:
+                parsed = json.loads(text_val)
+                if isinstance(parsed, list):
+                    return parsed[:200]
+            except json.JSONDecodeError:
+                pass
+        return [part.strip() for part in re.split(r"[\r\n,;]+", text_val) if part.strip()][:200]
+
+    def _execute_for_each_node(
+        self,
+        ctx: TenantContext,
+        *,
+        run: WorkflowRunRecord,
+        dsl: WorkflowDSL,
+        spec: WorkflowNodeSpec,
+        context: dict[str, Any],
+        resolved_inputs: dict[str, Any],
+        node_logs: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
+        raw_items = resolve_templates(spec.items_source, context)
+        items = self._parse_batch_items(raw_items)
+        node_logs.append(_node_log("info", f"批量拆项开始：共 {len(items)} 项（模式 {spec.for_each_mode} · 容错 {spec.for_each_on_error}）"))
+        if not items:
+            empty = {
+                "total": 0,
+                "succeeded_count": 0,
+                "failed_count": 0,
+                "partial_failure": False,
+                "items": [],
+                "succeeded": [],
+                "failed": [],
+            }
+            return (json.dumps(empty, ensure_ascii=False), empty, [], None, None, False)
+
+        item_var = (spec.item_var or "item").strip() or "item"
+        run_env = getattr(run, "environment", None) or ("debug" if run.trigger_type == "test" else "prod")
+        max_workers = max(1, min(8, int(spec.for_each_concurrency or 4), len(items)))
+
+        def _run_one(idx: int, item_val: Any) -> dict[str, Any]:
+            item_ctx = {**context, item_var: item_val, "item": item_val, "index": idx}
+            try:
+                if spec.for_each_mode == "code":
+                    code_inputs = {**dict(run.inputs or {}), **resolved_inputs, item_var: item_val, "item": item_val, "index": idx}
+                    out_text, out_data = execute_safe_python_code(
+                        spec.code,
+                        inputs=code_inputs,
+                        nodes=context.get("nodes") or {},
+                        state=context.get("state") or {},
+                        timeout_seconds=min(spec.timeout_seconds, 15),
+                    )
+                    return {"index": idx, "item": item_val, "status": "succeeded", "output": out_data or out_text}
+                if spec.for_each_mode == "tool":
+                    if not spec.connector_id or not spec.tool_name:
+                        raise ValueError("批量拆项（工具模式）需要配置 connector_id 与 tool_name")
+                    if run_env == "debug" and spec.has_side_effect:
+                        return {
+                            "index": idx,
+                            "item": item_val,
+                            "status": "succeeded",
+                            "output": {"dry_run": True, "item": item_val},
+                        }
+                    resolved_conn = self._resolve_connector_for_node(ctx, run=run, logical_connector_id=spec.connector_id)
+                    raw_args = resolve_templates(spec.tool_args, item_ctx)
+                    call_args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+                    call_args.setdefault(item_var, item_val)
+                    res = self._authorize_and_invoke_connector_tool(
+                        ctx,
+                        run=run,
+                        connector_id=resolved_conn,
+                        tool_name=spec.tool_name,
+                        arguments=call_args,
+                        node_logs=[],
+                        log_prefix=f"批量拆项[{idx}]",
+                    )
+                    return {"index": idx, "item": item_val, "status": "succeeded", "output": res}
+                if spec.for_each_mode == "subworkflow":
+                    sub_in = {**resolved_inputs, item_var: item_val, "item": item_val, "index": idx}
+                    sub_text, sub_data, _arts, _aid, wait, _comm = self._execute_subworkflow_node(
+                        ctx,
+                        run=run,
+                        spec=spec,
+                        resolved_inputs=sub_in,
+                        node_logs=[],
+                    )
+                    return {
+                        "index": idx,
+                        "item": item_val,
+                        "status": "waiting" if wait else "succeeded",
+                        "output": sub_data if sub_data else sub_text,
+                    }
+                raise ValueError(f"Unsupported for_each_mode: {spec.for_each_mode!r}")
+            except Exception as exc:  # noqa: BLE001
+                return {"index": idx, "item": item_val, "status": "failed", "error": str(exc)[:300]}
+
+        results: list[dict[str, Any]] = []
+        if spec.for_each_on_error == "fail_fast" or max_workers == 1:
+            for i, it in enumerate(items):
+                rec = _run_one(i, it)
+                results.append(rec)
+                if rec["status"] == "failed" and spec.for_each_on_error == "fail_fast":
+                    raise RuntimeError(f"批量拆项第 {i + 1} 项 ({it}) 执行失败：{rec.get('error')}")
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_run_one, i, it) for i, it in enumerate(items)]
+                results = [f.result() for f in futs]
+
+        succeeded = [r for r in results if r["status"] != "failed"]
+        failed = [r for r in results if r["status"] == "failed"]
+        node_logs.append(
+            _node_log(
+                "warn" if failed else "success",
+                f"批量拆项完成：成功 {len(succeeded)}/{len(items)}，失败 {len(failed)}",
             )
         )
-        out_data: dict[str, Any] = {
-            "sub_run_id": child_run.workflow_run_id,
-            "sub_workflow_id": sub_id,
-            "sub_workflow_name": target_wf.name,
-            "status": child_run.status.value,
-            "outputs": child_outputs if isinstance(child_outputs, Mapping) else {},
-            "state": child_state if isinstance(child_state, Mapping) else {},
-            "artifact_ids": child_artifacts,
-            "_metrics": {"result_count": len(completed_nodes)},
+        summary = {
+            "total": len(items),
+            "succeeded_count": len(succeeded),
+            "failed_count": len(failed),
+            "partial_failure": len(failed) > 0,
+            "items": results,
+            "succeeded": succeeded,
+            "failed": failed,
         }
-        if primary_node is not None and isinstance(primary_node.output_data, Mapping):
-            for k, v in primary_node.output_data.items():
-                if not str(k).startswith("_") and k not in out_data:
-                    out_data[k] = v
-        return (primary_text, out_data, child_artifacts, None, None, False)
+        return (json.dumps(summary, ensure_ascii=False), summary, [], None, None, False)
+
+    def _execute_resource_lease_node(
+        self,
+        ctx: TenantContext,
+        *,
+        run: WorkflowRunRecord,
+        spec: WorkflowNodeSpec,
+        context: dict[str, Any],
+        resolved_inputs: dict[str, Any],
+        node_logs: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any], list[str], str | None, dict[str, Any] | None, bool]:
+        if self._resource_lease_service is None:
+            raise RuntimeError("ResourceLeaseService is not configured")
+        return self._resource_lease_service.execute_workflow_node(
+            ctx,
+            run=run,
+            spec=spec,
+            context=context,
+            resolved_inputs=resolved_inputs,
+            node_logs=node_logs,
+        )
 
     def _execute_llm_node(
         self,
@@ -3243,9 +5864,13 @@ class WorkflowService:
         timezone: str = "Asia/Shanghai",
         inputs: Mapping[str, Any] | None = None,
         version_id: str | None = None,
+        environment: WorkflowEnvironment = "prod",
+        deployment_id: str | None = None,
     ) -> WorkflowScheduleRecord:
         wf = self.get_workflow(ctx, workflow_id)
         self._authorize_workflow_write(ctx, wf)
+        if environment not in self._DEPLOYABLE_ENVIRONMENTS:
+            raise ValueError("定时任务仅支持绑定 test 或 prod 环境")
         now = datetime.now(UTC)
         next_run = next_schedule_time(schedule_type, cron_expr, timezone, run_at, after=now)
         if wf.archived:
@@ -3290,6 +5915,8 @@ class WorkflowService:
             temporal_schedule_id=None,
             created_at=now,
             updated_at=now,
+            environment=environment,
+            deployment_id=deployment_id,
         )
         created = self._repo.create_schedule(ctx, sched)
         audit(
@@ -3337,6 +5964,8 @@ class WorkflowService:
                 raise AuthorizationError("Cannot modify another user's workflow schedule")
             self._tenancy.require_project_access(ctx, wf.project_id, minimum_role=ProjectRole.PROJECT_ADMIN)
         if sched.status in {"revoked", "cancelled"}:
+            if status == "cancelled" and sched.status == "cancelled" and cron_expr is None and timezone is None and name is None:
+                return sched
             raise RunConflictError("A cancelled or revoked schedule cannot be reactivated")
 
         next_status = status if status is not None else sched.status
@@ -3430,6 +6059,8 @@ class WorkflowService:
             run = self.start_run(
                 ctx, plan.workflow_id, inputs=plan.inputs, version_id=plan.version_id, trigger_type="schedule",
                 occurrence=ScheduleOccurrence(plan, now, following), execute_inline=inline,
+                environment=plan.environment or "prod",
+                deployment_id=plan.deployment_id,
             )
             return run.workflow_run_id
         except StaleScheduleError:

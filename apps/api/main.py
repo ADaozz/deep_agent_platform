@@ -37,11 +37,17 @@ from apps.api.routers import (
 )
 from packages.platform_core.application.quota_service import QuotaExceededError
 from packages.platform_core.application.resource_link_service import UnsupportedLinkType
+from packages.platform_core.application.workflow_rate_limit import RateLimitExceededError
 from packages.platform_core.domain.identity import (
     AuthenticationError,
     AuthorizationError,
     ResourceConflictError,
     ResourceNotFoundError,
+)
+from packages.platform_core.domain.workflow_events import (
+    EventCursorExpiredError,
+    IdempotencyConflictError,
+    InvalidEventCursorError,
 )
 from packages.platform_core.domain.workflow_wire import WireFormatError
 
@@ -77,6 +83,9 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
                 "Content-Type",
                 "X-Tenant-Id",
                 "X-Workflow-Api-Key",
+                "Idempotency-Key",
+                "X-Business-Key",
+                "X-Delegated-Approver-Id",
                 "Last-Event-ID",
                 "X-Requested-With",
             ],
@@ -94,9 +103,43 @@ def create_app(container: PlatformContainer | None = None) -> FastAPI:
             content["field_errors"] = exc.field_errors
         return JSONResponse(status_code=422, content=content)
 
+    @app.exception_handler(RateLimitExceededError)
+    async def _rate_limit_exceeded(_req: Request, exc: RateLimitExceededError) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": str(exc), "code": "rate_limited", "retry_after": exc.retry_after_seconds},
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
+    @app.exception_handler(EventCursorExpiredError)
+    async def _cursor_expired_error(_req: Request, exc: EventCursorExpiredError) -> JSONResponse:
+        return JSONResponse(
+            status_code=410,
+            content={
+                "detail": str(exc),
+                "code": "cursor_expired",
+                "requested_seq": exc.requested_seq,
+                "min_available_seq": exc.min_available_seq,
+                "retention_days": exc.retention_days,
+                "recovery": {
+                    "step_1": "调用同版本路径下的 GET .../reconcile?limit=100&offset=0 分页获取一致性高水位快照与 resume_cursor",
+                    "step_2": "按业务单号/实例 ID 与审批记录对账更新本地状态",
+                    "step_3": "使用快照返回的 resume_cursor 恢复 GET .../events?cursor=... 轮询，并按 event_id 幂等去重",
+                    "note": "已超出保留期且未归档的历史中间事件无法还原，系统不会静默跳过到最新位置。",
+                },
+            },
+        )
+
     for error, code in (
-        (UnsupportedLinkType, 400), (AuthenticationError, 401), (AuthorizationError, 403),
-        (ResourceNotFoundError, 404), (ResourceConflictError, 409), (ValueError, 422), (QuotaExceededError, 429),
+        (UnsupportedLinkType, 400),
+        (InvalidEventCursorError, 400),
+        (AuthenticationError, 401),
+        (AuthorizationError, 403),
+        (ResourceNotFoundError, 404),
+        (ResourceConflictError, 409),
+        (IdempotencyConflictError, 409),
+        (ValueError, 422),
+        (QuotaExceededError, 429),
     ):
         app.add_exception_handler(error, error_response(code))
 

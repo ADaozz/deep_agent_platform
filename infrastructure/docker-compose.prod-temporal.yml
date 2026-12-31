@@ -1,0 +1,33 @@
+# Production HA Temporal Server backed by PostgreSQL (replaces local `temporal server start-dev` SQLite)
+# Usage: docker compose -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.prod-temporal.yml up -d
+services:
+  temporal-prod:
+    image: temporalio/auto-setup:1.25.2
+    container_name: dap-temporal-prod
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: ${DAP_PG_SUPERUSER:-dap_admin}
+      POSTGRES_PWD: ${DAP_PG_SUPERPASS:-dap_admin_dev_pass}
+      POSTGRES_SEEDS: postgres
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      BIND_ON_IP: 0.0.0.0
+      TEMPORAL_BROADCAST_ADDRESS: ${DAP_TEMPORAL_BROADCAST_IP:-127.0.0.1}
+    ports:
+      - "127.0.0.1:${DAP_TEMPORAL_PORT:-27233}:7233"
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: dap-temporal-ui
+    restart: unless-stopped
+    depends_on:
+      - temporal-prod
+    environment:
+      TEMPORAL_ADDRESS: temporal-prod:7233
+      TEMPORAL_CORS_ORIGINS: http://127.0.0.1:23000
+    ports:
+      - "127.0.0.1:${DAP_TEMPORAL_UI_PORT:-28233}:8080"

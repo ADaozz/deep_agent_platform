@@ -21,6 +21,7 @@ from packages.platform_core.domain.workflows import UnsafeCodeError, validate_sa
 
 _CHILD_HARNESS = r"""
 import builtins as _bi
+import inspect as _inspect
 import json
 import sys
 
@@ -105,8 +106,43 @@ ns = {"__builtins__": _SAFE_BUILTINS}
 exec(compile(code_src, "<workflow_code>", "exec"), ns, ns)
 main_fn = ns.get("main")
 if not callable(main_fn):
-    raise RuntimeError("Code node must define callable main(inputs, nodes, state)")
-result = main_fn(inputs, nodes, state)
+    raise RuntimeError("Code node must define callable main(...)")
+_sig = _inspect.signature(main_fn)
+_params = list(_sig.parameters.values())
+_has_varargs = any(p.kind == _inspect.Parameter.VAR_POSITIONAL for p in _params)
+_has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params)
+_param_names = [p.name for p in _params if p.kind in (_inspect.Parameter.POSITIONAL_ONLY, _inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+if not _params:
+    result = main_fn()
+elif _has_varargs or _param_names == ["inputs", "nodes", "state"] or (
+    len(_param_names) == 3 and not any(name in inputs for name in _param_names)
+):
+    result = main_fn(inputs, nodes, state)
+elif _param_names == ["inputs", "nodes"] or (
+    len(_param_names) == 2 and not any(name in inputs for name in _param_names) and _param_names[0] in {"i", "inp", "inputs"}
+):
+    result = main_fn(inputs, nodes)
+elif _param_names == ["inputs"] and "inputs" not in inputs:
+    result = main_fn(inputs)
+else:
+    _call_kwargs = {}
+    for _p in _params:
+        if _p.kind in (_inspect.Parameter.VAR_POSITIONAL, _inspect.Parameter.VAR_KEYWORD):
+            continue
+        if _p.name in inputs:
+            _call_kwargs[_p.name] = inputs[_p.name]
+        elif _p.name == "inputs":
+            _call_kwargs[_p.name] = inputs
+        elif _p.name == "nodes":
+            _call_kwargs[_p.name] = nodes
+        elif _p.name == "state":
+            _call_kwargs[_p.name] = state
+        elif _p.default is _inspect.Parameter.empty:
+            _call_kwargs[_p.name] = None
+    if _has_varkw:
+        for _k, _v in inputs.items():
+            _call_kwargs.setdefault(_k, _v)
+    result = main_fn(**_call_kwargs)
 sys.stdout.write(json.dumps({"ok": True, "result": result, "logs": _CODE_LOGS}, ensure_ascii=False, default=str))
 """
 

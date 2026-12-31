@@ -46,6 +46,7 @@ from packages.platform_core.adapters.postgres.runs import PostgresRunRepository
 from packages.platform_core.adapters.postgres.skills import PostgresSkillRepository
 from packages.platform_core.adapters.postgres.tenants import PostgresTenantRepository
 from packages.platform_core.adapters.postgres.threads import PostgresRuntimeThreadRegistry
+from packages.platform_core.adapters.postgres.workflow_leases import PostgresWorkflowLeaseRepository
 from packages.platform_core.adapters.postgres.workflows import PostgresWorkflowRepository
 from packages.platform_core.adapters.redis.cache import RedisCacheAdapter
 from packages.platform_core.adapters.redis.event_bus import RedisRunEventBus
@@ -79,7 +80,10 @@ from packages.platform_core.application.storage_service import TenantStorageServ
 from packages.platform_core.application.tenancy_service import TenancyService
 from packages.platform_core.application.vault_service import CredentialVaultService
 from packages.platform_core.application.workflow_model import WorkflowModel
+from packages.platform_core.application.workflow_rate_limit import WorkflowApiRateLimiter, WorkflowRunWakeBus
+from packages.platform_core.application.workflow_resource_lease import ResourceLeaseService
 from packages.platform_core.application.workflow_service import WorkflowService
+from packages.platform_core.application.workflow_webhook_outbox import WebhookOutboxService
 from packages.platform_core.domain.attention import AttentionInbox
 from packages.platform_core.domain.ports import ArtifactPreviewPort, ModelFactoryPort, RunRepository
 from packages.platform_core.domain.tenancy import TenantContext
@@ -138,6 +142,9 @@ class PlatformContainer:
     groups: PostgresGroupRepository
     dispatch_group: Callable[[dict[str, str]], None] | None = None
     retrieval_client: QwenRetrieval | None = None
+    workflow_rate_limiter: WorkflowApiRateLimiter | None = None
+    resource_lease_service: ResourceLeaseService | None = None
+    webhook_outbox_service: WebhookOutboxService | None = None
 
     def close(self) -> None:
         closers: list[Callable[[], Any]] = [
@@ -363,6 +370,10 @@ def build_container(
         quota_check=quota_service.enforce,
     )
 
+    workflow_rate_limiter = WorkflowApiRateLimiter(
+        redis_adapter, requests_per_minute=cfg.workflow_api_rate_limit_rpm
+    )
+    workflow_wake_bus = WorkflowRunWakeBus(redis_adapter)
     workflow_service = WorkflowService(
         workflow_model=WorkflowModel(factory, complete),
         repo=PostgresWorkflowRepository(db),
@@ -374,11 +385,20 @@ def build_container(
         skill_service=skill_service,
         connector_service=connector_service,
         resolve_context=identity.worker_context,
-        dispatch_workflow=TemporalWorkflowDispatch(cfg.temporal_target, cfg.agent_queue),
+        dispatch_workflow=TemporalWorkflowDispatch(cfg.temporal_target, cfg.workflow_queue),
         quota_service=quota_service,
         policy_service=policy_service,
         resource_links=resource_link_service,
+        wake_bus=workflow_wake_bus,
     )
+    resource_lease_service = ResourceLeaseService(
+        repo=PostgresWorkflowLeaseRepository(db),
+        connector_service=connector_service,
+        resolve_context=identity.worker_context,
+    )
+    webhook_outbox_service = WebhookOutboxService(db)
+    workflow_service.set_resource_lease_service(resource_lease_service)
+    workflow_service.set_webhook_outbox_service(webhook_outbox_service)
     agent_run_service.set_workflow_service(workflow_service)
 
     attention_repo = PostgresAttentionInbox(db)
@@ -461,4 +481,7 @@ def build_container(
         dispatch_group=group_dispatch,
         groups=groups_repo,
         retrieval_client=retrieval_client,
+        workflow_rate_limiter=workflow_rate_limiter,
+        resource_lease_service=resource_lease_service,
+        webhook_outbox_service=webhook_outbox_service,
     )

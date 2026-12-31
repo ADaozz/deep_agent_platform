@@ -59,8 +59,8 @@
   --wf-edge-trunk: #94A3B8;
   --wf-edge-branch: #CBD5E1;
   --wf-edge-fallback: #CBD5E1;
-  --wf-floating-panel-bg: #F8F9FB;
-  --wf-floating-panel-border: rgba(15, 23, 42, 0.09);
+  --wf-floating-panel-bg: rgba(244, 245, 248, 0.72);
+  --wf-floating-panel-border: rgba(0, 0, 0, 0.09);
   --wf-edge-flow-idle: rgba(100, 116, 139, 0.45);
   --scrollbar-thumb-idle: 0;
   --scrollbar-thumb-active: 0.18;
@@ -120,8 +120,8 @@
   --wf-edge-trunk: #585F6D;
   --wf-edge-branch: #3E434E;
   --wf-edge-fallback: #424752;
-  --wf-floating-panel-bg: #18191D;
-  --wf-floating-panel-border: rgba(255, 255, 255, 0.10);
+  --wf-floating-panel-bg: rgba(24, 25, 28, 0.68);
+  --wf-floating-panel-border: rgba(255, 255, 255, 0.11);
   --wf-edge-flow-idle: rgba(148, 163, 184, 0.42);
   --scrollbar-thumb-idle: 0;
   --scrollbar-thumb-active: 0.22;

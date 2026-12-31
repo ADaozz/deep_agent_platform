@@ -78,6 +78,8 @@ _HUMAN_INPUT_TOOLS = frozenset({"request_human_input"})
 _WORKFLOW_TOOLS = frozenset(
     {
         "discover_workflows",
+        "list_workflow_templates",
+        "create_workflow_from_template",
         "create_workflow_draft",
         "inspect_workflow",
         "patch_workflow",
@@ -85,8 +87,11 @@ _WORKFLOW_TOOLS = frozenset(
         "test_workflow",
         "publish_workflow",
         "run_workflow",
+        "list_workflow_runs",
         "get_workflow_run",
         "cancel_workflow_run",
+        "resume_workflow_run",
+        "respond_workflow_human_review",
         "manage_workflow_schedule",
         "extract_workflow_from_conversation",
     }
@@ -498,6 +503,8 @@ def approval_summary(call: Mapping[str, Any]) -> str:
     if name in _WORKFLOW_TOOLS:
         wf_labels = {
             "discover_workflows": "查看已有工作流",
+            "list_workflow_templates": "查看内置工作流模板",
+            "create_workflow_from_template": "从模板创建工作流草稿",
             "create_workflow_draft": "创建工作流草稿",
             "inspect_workflow": "查看工作流结构",
             "patch_workflow": "更新工作流草稿",
@@ -505,8 +512,11 @@ def approval_summary(call: Mapping[str, Any]) -> str:
             "test_workflow": "试运行工作流",
             "publish_workflow": "发布工作流版本",
             "run_workflow": "运行工作流",
+            "list_workflow_runs": "查看工作流运行列表",
             "get_workflow_run": "查看工作流执行进度",
             "cancel_workflow_run": "取消工作流运行",
+            "resume_workflow_run": "恢复工作流运行",
+            "respond_workflow_human_review": "处理工作流人工审批",
             "manage_workflow_schedule": "配置定时自动化",
             "extract_workflow_from_conversation": "从对话提炼工作流",
         }

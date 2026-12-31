@@ -155,6 +155,7 @@ export function WorkflowsHomeView({
       : "updated_desc",
   );
   const [creating, setCreating] = useState(false);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
@@ -332,6 +333,47 @@ export function WorkflowsHomeView({
     }
   };
 
+  const { data: templates = [], isLoading: templatesLoading } = useQuery({
+    queryKey: ["workflow-templates", session.tenantId],
+    queryFn: ({ signal }) => workflowsApi(session).listTemplates(signal),
+    enabled: templateModalOpen,
+    staleTime: 60_000,
+  });
+
+  const handleCreateFromTemplate = async (templateId: string, templateName: string) => {
+    if (creating) return;
+    setCreating(true);
+    setActionError(null);
+    try {
+      const inheritedProjectId = selectedProjectFilterId ?? activeProjectId ?? null;
+      const inheritedVisibility: "personal" | "project" | "tenant" =
+        selectedVisibilityFilter ?? (inheritedProjectId ? "project" : "personal");
+      const created = await workflowsApi(session).createFromTemplate({
+        template_id: templateId,
+        workspace_id: session.workspaceId,
+        name: templateName,
+        visibility: inheritedVisibility,
+        project_id: inheritedVisibility === "project" ? inheritedProjectId : null,
+      });
+      setTemplateModalOpen(false);
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] }),
+      ]);
+      onSelectWorkflow(created.workflow_id);
+    } catch (err) {
+      setActionError(
+        isForbiddenError(err)
+          ? "当前空间无权从模板创建工作流。"
+          : err instanceof Error
+            ? err.message
+            : "从模板创建工作流失败，请稍后重试",
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
+
   useEffect(() => {
     setPage(1);
   }, [query, filter, scopeFilter, sortBy, pageSize]);
@@ -411,16 +453,28 @@ export function WorkflowsHomeView({
             title="工作流"
             description="用自然语言描述目标与节点，沉淀为可运行、可定时调度的自动化流程"
             action={
-              <button
-                type="button"
-                data-testid="workflows-home-create-btn"
-                disabled={creating}
-                onClick={() => void handleCreateWorkflow()}
-                className={COLLECTION_PRIMARY_CTA_CLASS}
-              >
-                {creating ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
-                <span>新建工作流</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="workflows-home-templates-btn"
+                  disabled={creating}
+                  onClick={() => setTemplateModalOpen(true)}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 bg-background px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-muted/70 disabled:opacity-50"
+                >
+                  <Workflow className="size-3.5 text-muted-foreground" />
+                  <span>从模板创建</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="workflows-home-create-btn"
+                  disabled={creating}
+                  onClick={() => void handleCreateWorkflow()}
+                  className={COLLECTION_PRIMARY_CTA_CLASS}
+                >
+                  {creating ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+                  <span>新建工作流</span>
+                </button>
+              </div>
             }
           />
 
@@ -830,6 +884,72 @@ export function WorkflowsHomeView({
         workflow={scheduleTarget}
         onClose={() => setScheduleTarget(null)}
       />
+      {templateModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          data-testid="workflow-templates-modal"
+          onClick={() => setTemplateModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl border border-border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-border/70 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">从初始模板创建工作流</h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  所有业务形态均由正交原语组合而成，创建后可自由编辑或作为子流程被其他工作流复用
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭模板弹窗"
+                onClick={() => setTemplateModalOpen(false)}
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <div className="max-h-[65vh] space-y-2.5 overflow-y-auto p-5">
+              {templatesLoading ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>正在加载初始模板…</span>
+                </div>
+              ) : (
+                templates.map((tpl) => (
+                  <div
+                    key={tpl.template_id}
+                    data-testid={`workflow-template-card-${tpl.template_id}`}
+                    className="flex items-start justify-between gap-4 rounded-xl border border-border/75 bg-background/70 p-3.5 transition-colors hover:border-foreground/25"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[13px] font-medium text-foreground">{tpl.name}</span>
+                        <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-px text-[10px] text-muted-foreground">
+                          {tpl.category}
+                        </span>
+                        <span className="font-mono text-[10px] text-muted-foreground/80">
+                          {tpl.node_count} 节点
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">{tpl.description}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => void handleCreateFromTemplate(tpl.template_id, tpl.name)}
+                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      使用模板
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

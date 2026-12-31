@@ -1,22 +1,23 @@
 "use client";
 
 import React, { useRef, useState } from "react";
-import { File, Paperclip, Pencil, Plus, SlidersHorizontal, Upload, X } from "lucide-react";
+import { File, Pencil, Plus, Upload, X } from "lucide-react";
 import { useModalHost, type ModalComponentProps } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { uploadLibraryFile, type AuthSession, type WorkflowDSL, type WorkflowInputSpec, type WorkflowIOContract } from "@/lib/api";
-import { fieldClass, FormActions, iconButton, Section, smallButton } from "./WorkflowFields";
+import { fieldClass, FormActions, iconButton, Section, smallButton, useWorkflowReadOnly } from "./WorkflowFields";
 import { WorkflowFieldBatchModal, type BatchInputResult } from "./WorkflowFieldBatchModal";
 
 type FieldType = NonNullable<WorkflowInputSpec["type"]>;
 export type Inputs = NonNullable<WorkflowDSL["inputs"]>;
 const types:Record<FieldType,string>={string:"文本",number:"数字",boolean:"布尔值",date_range:"日期范围",file:"文件",json:"对象",array:"列表"};
 
-function serialize(value:unknown){
-  if (value==null) return "";
-  return typeof value==="object" ? JSON.stringify(value,null,2) : String(value);
+export function serializeFieldValue(value: unknown) {
+  if (value == null) return "";
+  return typeof value === "object" ? JSON.stringify(value, null, 2) : String(value);
 }
+const serialize = serializeFieldValue;
 
 export function parseFieldValue(raw:string,spec:WorkflowInputSpec):unknown{
   if (!raw.trim()) return undefined;
@@ -44,7 +45,7 @@ export function parseFieldValue(raw:string,spec:WorkflowInputSpec):unknown{
   }
 }
 
-function ValueField({session,spec,value,label,onChange,multiline=false}:{
+export function ValueField({session,spec,value,label,onChange,multiline=false}:{
   session:AuthSession;spec:WorkflowInputSpec;value:string;label:string;onChange:(value:string)=>void;multiline?:boolean;
 }){
   const modal=useModalHost();
@@ -149,12 +150,15 @@ export function InputDefinitions({
   onBatchChange?: (nextInputs: Inputs, nextContract: WorkflowIOContract) => void;
   review?: boolean;
 }) {
+  const readOnly = useWorkflowReadOnly();
   const modal = useModalHost();
   const editSingle = async (initial?: FieldEntry) => {
+    if (readOnly) return;
     const next = await modal.open(InputDefinition, { session, names: Object.keys(fields), initial, review });
     if (next) onChange({ ...fields, [next[0]]: next[1] });
   };
   const openBatch = async () => {
+    if (readOnly) return;
     const res = (await modal.open(
       WorkflowFieldBatchModal,
       {
@@ -174,104 +178,146 @@ export function InputDefinitions({
 
   if (!review) {
     const contractFmt = (inputContract?.format ?? "json").toUpperCase();
-    const contractRoot = inputContract?.xml_root || "request";
     const entries = Object.entries(fields);
-    const fileFieldCount = entries.filter(([, spec]) => spec.type === "file").length;
-    const carryFiles = fileFieldCount > 0 || Boolean(inputContract?.carry_files);
+    const typeTag = (t?: FieldType) => {
+      switch (t) {
+        case "number":
+          return "Number";
+        case "boolean":
+          return "Boolean";
+        case "file":
+          return "File";
+        case "array":
+          return "Array";
+        case "json":
+          return "Object";
+        case "date_range":
+          return "DateRange";
+        default:
+          return "String";
+      }
+    };
     return (
-      <div className="space-y-2.5" data-testid="input-business-contract-section">
-        <Section
-          title="请求体协议与输入字段"
-          actions={
+      <div className="space-y-2" data-testid="input-business-contract-section">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-foreground">输入字段</span>
+            {contractFmt === "XML" && (
+              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                XML
+              </span>
+            )}
+          </div>
+          {!readOnly && (
             <button
               type="button"
               data-testid="input-batch-config-btn"
-              className={`${smallButton} border border-border bg-background text-foreground`}
+              aria-label="配置输入字段"
+              title="添加或批量配置输入字段与请求协议"
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               onClick={() => void openBatch()}
             >
-              <SlidersHorizontal className="size-3" />
-              批量配置
+              <Plus className="size-4" />
             </button>
-          }
-        >
-          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]">
-            <span className="rounded border border-border/80 bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
-              {contractFmt}
-              {contractFmt === "XML" ? ` <${contractRoot}>` : ""}
-            </span>
-            {carryFiles && (
-              <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <Paperclip className="size-3" />
-                {fileFieldCount > 0
-                  ? `${fileFieldCount} 个文件入参 (${inputContract?.file_transfer_mode ?? "multipart"})`
-                  : `文件传输 (${inputContract?.file_transfer_mode ?? "multipart"})`}
-              </span>
-            )}
-            <span className="ml-auto font-mono text-[10px] tabular-nums text-muted-foreground">
-              {entries.length} 个字段
-            </span>
-          </div>
+          )}
+        </div>
 
-          {entries.length === 0 ? (
+        {entries.length === 0 ? (
+          readOnly ? (
+            <div className="rounded-lg border border-dashed border-border/75 px-3 py-2.5 text-center text-[11.5px] text-muted-foreground">
+              未配置输入字段
+            </div>
+          ) : (
             <button
               type="button"
               onClick={() => void openBatch()}
-              className="w-full cursor-pointer rounded-lg border border-dashed border-border/80 px-2.5 py-2.5 text-center text-[11px] text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/80 px-3 py-2.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
             >
-              点击批量配置业务输入字段，支持从 JSON / XML 样例一键导入
+              <Plus className="size-3.5" />
+              <span>添加输入字段</span>
             </button>
-          ) : (
-            <div className="space-y-1">
-              {entries.map(([name, spec]) => (
-                <div
-                  key={name}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background px-2.5 py-1.5"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-mono text-[11px] font-medium text-foreground">{name}</span>
-                      {spec.required && <span className="text-[10px] text-destructive">*</span>}
-                      <span className="shrink-0 rounded bg-muted px-1 py-0.25 text-[10px] text-muted-foreground">
-                        {types[spec.type ?? "string"] ?? spec.type}
-                      </span>
-                    </div>
-                    {spec.description && (
-                      <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">{spec.description}</div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className={iconButton}
-                    aria-label={"删除 " + name}
-                    onClick={() =>
-                      onChange(Object.fromEntries(Object.entries(fields).filter(([key]) => key !== name)))
-                    }
-                  >
-                    <X className="size-3.5" />
-                  </button>
+          )
+        ) : (
+          <div className="space-y-1.5">
+            {entries.map(([name, spec]) => (
+              <div
+                key={name}
+                onClick={readOnly ? undefined : () => void openBatch()}
+                className={`group flex items-center justify-between gap-2 rounded-lg border border-border/75 bg-muted/30 px-2.5 py-2 dark:bg-white/[0.03] ${
+                  readOnly
+                    ? "cursor-default"
+                    : "cursor-pointer transition-colors hover:border-border hover:bg-muted/55 dark:hover:bg-white/[0.06]"
+                }`}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="shrink-0 font-mono text-[11px] font-semibold text-blue-500">
+                    {"{x}"}
+                  </span>
+                  <span className="truncate font-mono text-[12px] font-medium text-foreground">
+                    {name}
+                  </span>
+                  {spec.description && (
+                    <span className="truncate text-[11.5px] text-muted-foreground">
+                      · {spec.description}
+                    </span>
+                  )}
                 </div>
-              ))}
-            </div>
-          )}
-        </Section>
+                <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+                  {spec.required && (
+                    <span className="text-[11px] text-muted-foreground/90">必填</span>
+                  )}
+                  <span className="font-mono text-[10.5px] text-muted-foreground/80">
+                    {typeTag(spec.type)}
+                  </span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      className="hidden size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive group-hover:inline-flex"
+                      aria-label={"删除 " + name}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onChange(
+                          Object.fromEntries(Object.entries(fields).filter(([key]) => key !== name)),
+                        );
+                      }}
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
 
   return <Section title="确认时填写" actions={
-    <button type="button" className={smallButton} onClick={()=>void editSingle()}><Plus className="size-3.5"/>添加字段</button>
+    readOnly ? undefined : <button type="button" className={smallButton} onClick={()=>void editSingle()}><Plus className="size-3.5"/>添加字段</button>
   }>
     {Object.entries(fields).map(([name,spec])=><div key={name} className="flex items-center rounded-lg border border-border/70 px-2 py-1">
-      <button type="button" onClick={()=>void editSingle([name,spec])} aria-label={"编辑 "+name} className="group flex min-w-0 flex-1 items-center gap-1 py-1.5 text-left">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1"><span className="truncate font-medium">{name}</span>{spec.required&&<span className="text-destructive">*</span>}
-            <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{types[spec.type??"string"]}</span>
+      {readOnly ? (
+        <div className="flex min-w-0 flex-1 items-center gap-1 py-1.5 text-left">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1"><span className="truncate font-medium">{name}</span>{spec.required&&<span className="text-destructive">*</span>}
+              <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{types[spec.type??"string"]}</span>
+            </div>
+            {spec.description&&<div className="mt-0.5 truncate text-muted-foreground">{spec.description}</div>}
           </div>
-          {spec.description&&<div className="mt-0.5 truncate text-muted-foreground">{spec.description}</div>}
         </div>
-        <Pencil className="size-3 shrink-0 opacity-0 group-hover:opacity-100"/>
-      </button>
-      <button type="button" className={iconButton} aria-label={"删除 "+name} onClick={()=>onChange(Object.fromEntries(Object.entries(fields).filter(([key])=>key!==name)))}><X className="size-3.5"/></button>
+      ) : (
+        <button type="button" onClick={()=>void editSingle([name,spec])} aria-label={"编辑 "+name} className="group flex min-w-0 flex-1 items-center gap-1 py-1.5 text-left">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1"><span className="truncate font-medium">{name}</span>{spec.required&&<span className="text-destructive">*</span>}
+              <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{types[spec.type??"string"]}</span>
+            </div>
+            {spec.description&&<div className="mt-0.5 truncate text-muted-foreground">{spec.description}</div>}
+          </div>
+          <Pencil className="size-3 shrink-0 opacity-0 group-hover:opacity-100"/>
+        </button>
+      )}
+      {!readOnly && <button type="button" className={iconButton} aria-label={"删除 "+name} onClick={()=>onChange(Object.fromEntries(Object.entries(fields).filter(([key])=>key!==name)))}><X className="size-3.5"/></button>}
     </div>)}
   </Section>;
 }

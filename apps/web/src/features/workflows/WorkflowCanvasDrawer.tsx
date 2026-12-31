@@ -2,6 +2,13 @@
 
 import { WorkflowSchedulePanel } from "./WorkflowSchedulePanel";
 import { WorkflowApiIntegrationModal, WorkflowPublishConfirmModal } from "./WorkflowApiIntegrationModal";
+import { WorkflowDebugDrawer } from "./WorkflowDebugDrawer";
+import { WorkflowTopToolbar } from "./WorkflowTopToolbar";
+import {
+  EnvVarEditorCard,
+  EnvironmentVariablesPanel,
+  SystemVariablesPanel,
+} from "./WorkflowVariableDrawers";
 import { WorkflowVersionSwitcher } from "./WorkflowVersionSwitcher";
 import { workflowQueries, useTenantMembers, useWorkflowCatalog } from "./workflowQueries";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -48,6 +55,7 @@ import { FitWorkflow, WorkflowOverview, type ViewportControlMode } from "./Workf
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { collectInputs } from "./WorkflowInputs";
 import { WorkflowHighlightContext, WorkflowNodeCard, type FlowNodeData } from "./WorkflowNodeCard";
+import { WORKFLOW_NODE_TOKENS } from "./nodes/workflowNodeTokens";
 import { WorkflowNodeInspector, type WorkflowInspectorSectionTab } from "./WorkflowNodeInspector";
 import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
@@ -76,15 +84,15 @@ import {
   type StepLocation,
   type WorkflowHoverFocus,
 } from "./workflowGraph";
-import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
   type HttpEntryKind,
   type WorkflowDSL,
+  type WorkflowEnvVarSpec,
   type WorkflowNodeRunItem,
   type WorkflowNodeSpec,
   type WorkflowNodeType,
-  type WorkflowStateFieldSpec,
+  type WorkflowRunItem,
   type WorkflowVersionItem,
   uploadLibraryFile,
   workflowsApi,
@@ -101,19 +109,20 @@ import {
   parseInteractionFields,
   type RuntimeInteractionAttachment,
 } from "./runtimeInteraction";
-import { useWorkflowRunTracker } from "./useWorkflowRunTracker";
+import {
+  useWorkflowRunTracker,
+  type WorkflowRunTrackerController,
+} from "./useWorkflowRunTracker";
+import type { WorkflowWorkspaceTab } from "@/lib/navigation";
 import {
   deriveEdgeFlowState,
+  isActiveWorkflowRunStatus,
   workflowStatusMeta,
 } from "./workflowRunStatus";
 import "@xyflow/react/dist/style.css";
 import { runElkLayout } from "./workflowLayout";
 import { WorkflowDataEdge, type FlowEdgeData } from "./WorkflowDataEdge";
 import { NODE_MINIMAP_COLORS } from "./nodes/workflowNodeTokens";
-import {
-  WorkflowEdgeRouteProvider,
-  WorkflowEdgeRouteSync,
-} from "./routing/WorkflowEdgeRouteContext";
 import {
   toReferencedWorkflowNode,
   WorkflowNodeContextMenu,
@@ -124,6 +133,23 @@ import {
 const nodeTypes = { workflowNode: WorkflowNodeCard };
 const edgeTypes = { workflowEdge: WorkflowDataEdge };
 
+export interface WorkflowDesignSessionState {
+  workflowId: string;
+  dsl: WorkflowDSL | null;
+  undoStack: WorkflowDSL[];
+  redoStack: WorkflowDSL[];
+  dirty: boolean;
+  selectedNodeId: string | null;
+  viewport: { x: number; y: number; zoom: number } | null;
+}
+
+export interface WorkflowDebugHandoff {
+  dslSnapshot: WorkflowDSL;
+  targetNodeId?: string | null;
+  autoRunSingleNode?: boolean;
+  returnTab: "design";
+}
+
 interface CanvasProps {
   session: AuthSession;
   workflowId: string;
@@ -132,6 +158,23 @@ interface CanvasProps {
   embedded?: boolean;
   /** Whether the workspace is currently in canvas focus mode (floating AI panel). */
   focusMode?: boolean;
+  /** When set to "design", physically unmounts run tracker, banners, execution overlays, and runtime interaction panels. */
+  workspaceTab?: "design" | "debug";
+  /** Open the in-canvas debug drawer immediately on mount (e.g. legacy ?tab=debug deep link). */
+  initialOpenDebug?: boolean;
+  /** Open the shared state/variables drawer immediately on mount. */
+  initialOpenVariables?: boolean;
+  /** Open the environment variables drawer immediately on mount. */
+  initialOpenEnv?: boolean;
+  onConsumeInitialPanel?: () => void;
+  designSession?: WorkflowDesignSessionState | null;
+  onDesignSessionChange?: (next: WorkflowDesignSessionState) => void;
+  onJumpToDebug?: (handoff: WorkflowDebugHandoff) => void;
+  onOpenApiModal?: (version?: WorkflowVersionItem | null) => void;
+  onOpenSettings?: () => void;
+  onToggleArchive?: () => void;
+  archiveBusy?: boolean;
+  onOpenWorkspaceTab?: (tab: WorkflowWorkspaceTab, opts?: { runId?: string | null; versionId?: string | null }) => void;
   statusHost?: HTMLElement | null;
   actionHost?: HTMLElement | null;
   /** Horizontal pixel inset occupied by an expanded left floating panel over the canvas. */
@@ -145,21 +188,97 @@ interface CanvasProps {
   onClose?: () => void;
   onWorkflowChanged?: () => void;
   onReferenceNode?: (node: ReferencedWorkflowNode) => void;
+  onViewingVersionChange?: (version: WorkflowVersionItem | null) => void;
 }
+
+const EMPTY_NODE_RUN_MAP = new Map<string, WorkflowNodeRunItem>();
+const NOOP_ASYNC = async () => undefined;
+const NOOP = () => undefined;
+const EMPTY_RUN_TRACKER: WorkflowRunTrackerController = {
+  runs: [],
+  resolvedRunId: null,
+  runDetail: null,
+  activeExecution: null,
+  starting: false,
+  nodeRunMap: EMPTY_NODE_RUN_MAP,
+  effectiveRunStatus: undefined,
+  liveProgress: null,
+  refetchRuns: NOOP_ASYNC,
+  refetchRunDetail: NOOP_ASYNC,
+  beginManualStart: NOOP,
+  commitStartedRun: NOOP,
+  abortManualStart: NOOP,
+  commitUpdatedRun: NOOP,
+  pinHistoryRun: NOOP,
+  followActiveRun: NOOP,
+};
 
 // A switch of tenant, principal, or workflow must not carry unsaved state to a different resource.
 export function WorkflowCanvasDrawer(props: CanvasProps) {
-  const { session, workflowId } = props;
-  return <WorkflowCanvas key={`${session.tenantId}:${session.principalId}:${workflowId}`} {...props} />;
+  const { session, workflowId, workspaceTab } = props;
+  const resetKey = `${session.tenantId}:${session.principalId}:${workflowId}`;
+  if (workspaceTab === "design") {
+    return <WorkflowCanvasCore key={`${resetKey}:design`} {...props} tracker={EMPTY_RUN_TRACKER} />;
+  }
+  return <WorkflowCanvasWithTracker key={resetKey} {...props} />;
 }
 
-function WorkflowCanvas({
+function WorkflowCanvasWithTracker(props: CanvasProps) {
+  const { session, workflowId, initialRunId = null, agentBusy = false } = props;
+  const { data: workflow } = useQuery({
+    ...workflowQueries(session, workflowId).detail,
+    staleTime: 5_000,
+  });
+  const tracker = useWorkflowRunTracker({
+    session,
+    workflowId,
+    initialRunId,
+    activeDsl: workflow?.draft_dsl ?? null,
+    agentBusy,
+  });
+  return <WorkflowCanvasCore {...props} tracker={tracker} />;
+}
+
+function computeDraftFingerprint(dsl: WorkflowDSL | null | undefined): string {
+  if (!dsl) return "00000000";
+  const canonical = JSON.stringify({
+    inputs: dsl.inputs ?? {},
+    state_schema: dsl.state_schema ?? {},
+    nodes: (dsl.nodes ?? []).map((n) => {
+      const rest = { ...n };
+      delete rest.position;
+      return rest;
+    }),
+    edges: dsl.edges ?? [],
+  });
+  let hash = 2166136261;
+  for (let i = 0; i < canonical.length; i += 1) {
+    hash ^= canonical.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function WorkflowCanvasCore({
   session,
   workflowId,
   initialRunId = null,
   initialNodeId = null,
   embedded = false,
   focusMode = false,
+  workspaceTab,
+  initialOpenDebug = false,
+  initialOpenVariables = false,
+  initialOpenEnv = false,
+  onConsumeInitialPanel,
+  designSession = null,
+  onDesignSessionChange,
+  onJumpToDebug,
+  onOpenApiModal,
+  onOpenSettings,
+  onToggleArchive,
+  archiveBusy = false,
+  onOpenWorkspaceTab,
   statusHost,
   actionHost,
   leftOverlayInset = 0,
@@ -170,7 +289,11 @@ function WorkflowCanvas({
   onClose,
   onWorkflowChanged,
   onReferenceNode,
-}: CanvasProps) {
+  onViewingVersionChange,
+  tracker,
+}: CanvasProps & { tracker: WorkflowRunTrackerController }) {
+  const isDesignTab = workspaceTab === "design";
+  const restoredSession = designSession && designSession.workflowId === workflowId ? designSession : null;
   const { theme } = useTheme();
   const modal = useModalHost();
   const queryClient = useQueryClient();
@@ -179,29 +302,65 @@ function WorkflowCanvas({
   const rightInspectorRef = useRef<HTMLElement | null>(null);
   const reactFlowRef = useRef<ReactFlowInstance<Node<FlowNodeData>, Edge<FlowEdgeData>> | null>(null);
   const [hoverFocus, setHoverFocus] = useState<WorkflowHoverFocus | null>(null);
-  const [viewportMode, setViewportMode] = useState<ViewportControlMode>("fit");
+  const [viewportMode, setViewportMode] = useState<ViewportControlMode>(
+    restoredSession?.viewport ? "manual" : "fit",
+  );
   const [focusSeq, setFocusSeq] = useState(0);
   const [rightOverlayInset, setRightOverlayInset] = useState(0);
   const [interactionOverlayWidth, setInteractionOverlayWidth] = useState(0);
 
-  const [dsl, setDsl] = useState<WorkflowDSL | null>(null);
+  const [dsl, setDsl] = useState<WorkflowDSL | null>(() => restoredSession?.dsl ?? null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
-  const [undoStack, setUndoStack] = useState<WorkflowDSL[]>([]);
-  const [redoStack, setRedoStack] = useState<WorkflowDSL[]>([]);
-  const [dirty, setDirty] = useState(false);
+  const [undoStack, setUndoStack] = useState<WorkflowDSL[]>(() => restoredSession?.undoStack ?? []);
+  const [redoStack, setRedoStack] = useState<WorkflowDSL[]>(() => restoredSession?.redoStack ?? []);
+  const [dirty, setDirty] = useState<boolean>(() => restoredSession?.dirty ?? false);
 
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => restoredSession?.selectedNodeId ?? null);
   const [activeTab, setActiveTab] = useState<
-    "interaction" | "inspector" | "state" | "runs" | "versions" | "schedules" | null
-  >(initialRunId ? "runs" : null);
+    "interaction" | "inspector" | "debug" | "state" | "env" | "runs" | "versions" | "schedules" | null
+  >(
+    isDesignTab
+      ? initialOpenDebug
+        ? "debug"
+        : initialOpenVariables
+          ? "state"
+          : initialOpenEnv
+            ? "env"
+            : null
+      : initialRunId
+        ? "runs"
+        : null,
+  );
+  // Explicit in-canvas debug session state (bound strictly to debugSessionId + draft fingerprint; zero historical leakage)
+  const [debugPanelOpen, setDebugPanelOpen] = useState<boolean>(isDesignTab && initialOpenDebug);
+  const [editingEnvVar, setEditingEnvVar] = useState<WorkflowEnvVarSpec | "new" | null>(null);
+  useEffect(() => {
+    if (activeTab !== "env") setEditingEnvVar(null);
+  }, [activeTab]);
+  useEffect(() => {
+    if (!isDesignTab) return;
+    if (initialOpenDebug) {
+      setDebugPanelOpen(true);
+      setActiveTab("debug");
+      onConsumeInitialPanel?.();
+    } else if (initialOpenVariables) {
+      setActiveTab("state");
+      onConsumeInitialPanel?.();
+    } else if (initialOpenEnv) {
+      setActiveTab("env");
+      onConsumeInitialPanel?.();
+    }
+  }, [isDesignTab, initialOpenDebug, initialOpenVariables, initialOpenEnv, onConsumeInitialPanel]);
+  const [debugSessionId, setDebugSessionId] = useState<string | null>(null);
+  const [debugDraftFingerprint, setDebugDraftFingerprint] = useState<string | null>(null);
+  const [debugRunDetail, setDebugRunDetail] = useState<WorkflowRunItem | null>(null);
+  const [debugSingleNodeResult, setDebugSingleNodeResult] = useState<WorkflowNodeRunItem | null>(null);
+  const [debugBusy, setDebugBusy] = useState<boolean>(false);
+  const [debugError, setDebugError] = useState<string | null>(null);
   const [inspectorSectionReq, setInspectorSectionReq] = useState<{
     tab: WorkflowInspectorSectionTab;
     seq: number;
   } | null>(null);
-  const [newStateKey, setNewStateKey] = useState("");
-  const [newStateType, setNewStateType] = useState<NonNullable<WorkflowStateFieldSpec["type"]>>("string");
-  const [newStateReducer, setNewStateReducer] = useState<NonNullable<WorkflowStateFieldSpec["reducer"]>>("replace");
-  const [newStateDesc, setNewStateDesc] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   useEffect(() => {
@@ -223,6 +382,16 @@ function WorkflowCanvas({
   const pasteCountRef = useRef(0);
   const [stepPicker, setStepPicker] = useState<StepLocation | null>(null);
   const stepPickerFromHoverRef = useRef(false);
+  const [pendingPlacement, setPendingPlacement] = useState<{
+    type: NewNodeType;
+    label: string;
+    description: string;
+    iconTone?: string;
+    httpEntryKind?: HttpEntryKind;
+    location?: StepLocation;
+    initialPointer: { x: number; y: number };
+  } | null>(null);
+  const placementGhostRef = useRef<HTMLDivElement | null>(null);
   const pickerHoverCloseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearPickerHoverTimer = useCallback(() => {
     if (pickerHoverCloseRef.current) {
@@ -231,6 +400,51 @@ function WorkflowCanvas({
     }
   }, []);
   useEffect(() => () => clearPickerHoverTimer(), [clearPickerHoverTimer]);
+
+  React.useLayoutEffect(() => {
+    if (!pendingPlacement || !placementGhostRef.current) return;
+    const { x, y } = pendingPlacement.initialPointer;
+    placementGhostRef.current.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }, [pendingPlacement]);
+
+  useEffect(() => {
+    if (!pendingPlacement) return;
+    const onPointerMove = (e: PointerEvent) => {
+      if (placementGhostRef.current) {
+        placementGhostRef.current.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingPlacement(null);
+      }
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      setPendingPlacement(null);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) {
+        setPendingPlacement(null);
+        return;
+      }
+      const target = e.target as globalThis.Node | null;
+      if (canvasContainerRef.current?.contains(target)) return;
+      setPendingPlacement(null);
+    };
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("contextmenu", onContextMenu, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [pendingPlacement]);
   const [mapOverride, setMapOverride] = useState<boolean | null>(null);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -254,7 +468,9 @@ function WorkflowCanvas({
   React.useLayoutEffect(() => {
     latestDsl.current = dsl;
   }, [dsl]);
-  const layoutSeededRef = useRef<string | null>(null);
+  const layoutSeededRef = useRef<string | null>(
+    restoredSession?.dsl && restoredSession.dirty ? `${workflowId}:restored` : null,
+  );
 
   const { data: workflow, isLoading } = useQuery({
     ...workflowQueries(session, workflowId).detail,
@@ -267,7 +483,15 @@ function WorkflowCanvas({
     [selectedVersionId, versions],
   );
   const isViewingVersion = Boolean(viewingVersion);
+  const canEditWorkflow = workflow?.can_edit !== false;
   const activeDsl = viewingVersion ? viewingVersion.dsl : dsl;
+
+  useEffect(() => {
+    onViewingVersionChange?.(viewingVersion);
+    return () => {
+      onViewingVersionChange?.(null);
+    };
+  }, [onViewingVersionChange, viewingVersion]);
 
   const {
     runs,
@@ -286,15 +510,63 @@ function WorkflowCanvas({
     commitUpdatedRun,
     pinHistoryRun,
     followActiveRun,
-  } = useWorkflowRunTracker({
-    session,
-    workflowId,
-    initialRunId,
-    activeDsl,
-    agentBusy,
-  });
+  } = isDesignTab ? EMPTY_RUN_TRACKER : tracker;
+
+  const draftFingerprint = useMemo(() => computeDraftFingerprint(activeDsl), [activeDsl]);
+  const isDebugOverlayActive = Boolean(
+    isDesignTab &&
+      debugPanelOpen &&
+      debugSessionId &&
+      debugDraftFingerprint &&
+      debugDraftFingerprint === draftFingerprint,
+  );
+  const debugNodeRunMap = useMemo(() => {
+    if (!isDebugOverlayActive) return EMPTY_NODE_RUN_MAP;
+    const map = new Map<string, WorkflowNodeRunItem>();
+    if (debugSingleNodeResult) {
+      map.set(debugSingleNodeResult.node_id, debugSingleNodeResult);
+      return map;
+    }
+    for (const nr of debugRunDetail?.nodes ?? []) {
+      map.set(nr.node_id, nr);
+    }
+    return map;
+  }, [isDebugOverlayActive, debugSingleNodeResult, debugRunDetail?.nodes]);
+
+  // Poll active in-canvas debug run ONLY while debug panel is open and the run is still active
+  const activeDebugRunId =
+    isDesignTab && debugPanelOpen && debugRunDetail && isActiveWorkflowRunStatus(debugRunDetail.status)
+      ? debugRunDetail.workflow_run_id
+      : null;
+  useEffect(() => {
+    if (!activeDebugRunId) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ctrl = new AbortController();
+    const poll = async () => {
+      try {
+        const latest = await workflowsApi(session).getRun(activeDebugRunId, ctrl.signal);
+        if (disposed || ctrl.signal.aborted) return;
+        setDebugRunDetail((cur) => (cur?.workflow_run_id === latest.workflow_run_id ? latest : cur));
+        if (isActiveWorkflowRunStatus(latest.status)) {
+          timer = setTimeout(() => void poll(), 1500);
+        }
+      } catch {
+        if (!disposed && !ctrl.signal.aborted) {
+          timer = setTimeout(() => void poll(), 2500);
+        }
+      }
+    };
+    timer = setTimeout(() => void poll(), 1200);
+    return () => {
+      disposed = true;
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeDebugRunId, session]);
 
   const effectiveNodeRunMap = useMemo(() => {
+    if (isDesignTab) return debugNodeRunMap;
     const keys = Object.keys(singleNodeRuns);
     if (keys.length === 0) return nodeRunMap;
     const merged = new Map(nodeRunMap);
@@ -302,7 +574,235 @@ function WorkflowCanvas({
       merged.set(nid, nr);
     }
     return merged;
-  }, [nodeRunMap, singleNodeRuns]);
+  }, [isDesignTab, debugNodeRunMap, nodeRunMap, singleNodeRuns]);
+
+  const closeDebugPanel = useCallback(() => {
+    setDebugPanelOpen(false);
+    setDebugSessionId(null);
+    setDebugDraftFingerprint(null);
+    setDebugRunDetail(null);
+    setDebugSingleNodeResult(null);
+    setDebugError(null);
+    setActiveTab((cur) => (cur === "debug" ? null : cur));
+  }, []);
+
+  const clearDebugSession = useCallback(() => {
+    setDebugSessionId(null);
+    setDebugDraftFingerprint(null);
+    setDebugRunDetail(null);
+    setDebugSingleNodeResult(null);
+    setDebugError(null);
+  }, []);
+
+  const openDebugPanel = useCallback(() => {
+    setStepPicker(null);
+    setHoverFocus(null);
+    setDebugPanelOpen(true);
+    setActiveTab("debug");
+  }, []);
+
+  const handleStartInCanvasDebugRun = useCallback(
+    async ({
+      inputs,
+      approvalStrategy,
+      mockSideEffects,
+    }: {
+      inputs: Record<string, unknown>;
+      approvalStrategy: "pause" | "auto_approve" | "auto_reject";
+      mockSideEffects: boolean;
+    }) => {
+      if (!activeDsl) return;
+      const fp = computeDraftFingerprint(activeDsl);
+      setDebugBusy(true);
+      setDebugError(null);
+      setDebugSingleNodeResult(null);
+      try {
+        const started = await workflowsApi(session).startRun(workflowId, {
+          trigger_type: "test",
+          environment: "debug",
+          version_id: null,
+          inputs,
+          dsl_override: activeDsl,
+          debug_review_mode: approvalStrategy,
+          execute_inline: true,
+        });
+        setDebugSessionId(started.workflow_run_id);
+        setDebugDraftFingerprint(fp);
+        setDebugRunDetail(started);
+        const firstInteresting =
+          (started.nodes ?? []).find((n) => n.status === "WAITING_APPROVAL" || n.status === "FAILED") ??
+          (started.nodes ?? [])[(started.nodes ?? []).length - 1];
+        if (firstInteresting) setSelectedNodeId(firstInteresting.node_id);
+      } catch (err) {
+        setDebugError(err instanceof Error ? err.message : "启动试运行失败");
+      } finally {
+        setDebugBusy(false);
+      }
+    },
+    [activeDsl, session, workflowId],
+  );
+
+  const handleRunInCanvasSingleNode = useCallback(
+    async (nodeId: string, inputs: Record<string, unknown>) => {
+      if (!activeDsl) return;
+      const spec = activeDsl.nodes.find((n) => n.id === nodeId);
+      if (!spec) return;
+      if (spec.type === "http_request") {
+        setDebugError("数据接口请求与网页采集节点当前已禁用");
+        return;
+      }
+      const fp = computeDraftFingerprint(activeDsl);
+      const label = spec.title?.trim() || nodeDisplayLabel(spec);
+      const startedAt = new Date().toISOString();
+      const ephemeralId = `single:${spec.id}:${Date.now()}`;
+      setDebugPanelOpen(true);
+      setActiveTab("debug");
+      setSelectedNodeId(spec.id);
+      setDebugBusy(true);
+      setDebugError(null);
+      setDebugRunDetail(null);
+      setDebugSessionId(ephemeralId);
+      setDebugDraftFingerprint(fp);
+      setRunningSingleNodeId(spec.id);
+      setDebugSingleNodeResult({
+        node_run_id: `single_pending_${spec.id}`,
+        workflow_run_id: ephemeralId,
+        node_id: spec.id,
+        node_type: spec.type,
+        attempt: 1,
+        status: "RUNNING",
+        inputs,
+        output_text: "",
+        output_data: {},
+        artifact_ids: [],
+        agent_run_id: null,
+        runtime_thread_id: null,
+        pending_interaction: null,
+        error_message: null,
+        side_effect_committed: false,
+        started_at: startedAt,
+        completed_at: null,
+        metrics: null,
+        logs: [{ ts: startedAt, level: "info", message: `开始单独运行节点「${label}」…` }],
+      });
+      try {
+        const result = await workflowsApi(session).runNode(workflowId, spec.id, {
+          dsl: activeDsl,
+          inputs,
+          source_run_id: debugRunDetail?.workflow_run_id ?? null,
+        });
+        setDebugSingleNodeResult(result);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "单独运行节点失败";
+        const endedAt = new Date().toISOString();
+        setDebugError(errMsg);
+        setDebugSingleNodeResult({
+          node_run_id: `single_err_${spec.id}`,
+          workflow_run_id: ephemeralId,
+          node_id: spec.id,
+          node_type: spec.type,
+          attempt: 1,
+          status: "FAILED",
+          inputs,
+          output_text: "",
+          output_data: {},
+          artifact_ids: [],
+          agent_run_id: null,
+          runtime_thread_id: null,
+          pending_interaction: null,
+          error_message: errMsg,
+          side_effect_committed: false,
+          started_at: startedAt,
+          completed_at: endedAt,
+          metrics: { duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)) },
+          logs: [
+            { ts: startedAt, level: "info", message: `开始单独运行节点「${label}」` },
+            { ts: endedAt, level: "error", message: "单独运行失败", detail: errMsg },
+          ],
+        });
+      } finally {
+        setDebugBusy(false);
+        setRunningSingleNodeId(null);
+      }
+    },
+    [activeDsl, debugRunDetail?.workflow_run_id, session, workflowId],
+  );
+
+  const handleSelectHistoryDebugRun = useCallback(
+    async (runId: string) => {
+      setDebugBusy(true);
+      setDebugError(null);
+      setDebugSingleNodeResult(null);
+      try {
+        const detail = await workflowsApi(session).getRun(runId);
+        setDebugSessionId(detail.workflow_run_id);
+        setDebugDraftFingerprint(draftFingerprint);
+        setDebugRunDetail(detail);
+        const firstNode = (detail.nodes ?? [])[(detail.nodes ?? []).length - 1];
+        if (firstNode) setSelectedNodeId(firstNode.node_id);
+      } catch (err) {
+        setDebugError(err instanceof Error ? err.message : "加载调试记录失败");
+      } finally {
+        setDebugBusy(false);
+      }
+    },
+    [draftFingerprint, session],
+  );
+
+  const handleRespondInCanvasDebugReview = useCallback(
+    async (nodeId: string, action: "approve" | "reject", comment: string) => {
+      if (!debugRunDetail) return;
+      setDebugError(null);
+      try {
+        const updated = await workflowsApi(session).respondReview(debugRunDetail.workflow_run_id, nodeId, {
+          approved: action === "approve",
+          action,
+          expected_revision: debugRunDetail.revision,
+          comment: comment.trim() || (action === "approve" ? "调试模拟通过" : "调试模拟驳回"),
+        });
+        setDebugRunDetail(updated);
+      } catch (err) {
+        setDebugError(err instanceof Error ? err.message : "提交模拟审批失败");
+      }
+    },
+    [debugRunDetail, session],
+  );
+
+  const handleCancelInCanvasDebugRun = useCallback(async () => {
+    if (!debugRunDetail) return;
+    setDebugError(null);
+    try {
+      const updated = await workflowsApi(session).cancelRun(debugRunDetail.workflow_run_id);
+      setDebugRunDetail(updated);
+    } catch (err) {
+      setDebugError(err instanceof Error ? err.message : "停止试运行失败");
+    }
+  }, [debugRunDetail, session]);
+
+  const savedViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(
+    restoredSession?.viewport ?? null,
+  );
+  const persistDesignSession = useCallback(
+    (override?: Partial<WorkflowDesignSessionState>) => {
+      if (!isDesignTab || !onDesignSessionChange) return;
+      const vp = reactFlowRef.current ? reactFlowRef.current.getViewport() : savedViewportRef.current;
+      savedViewportRef.current = vp;
+      onDesignSessionChange({
+        workflowId,
+        dsl: override?.dsl !== undefined ? override.dsl : latestDsl.current,
+        undoStack: override?.undoStack ?? undoStack,
+        redoStack: override?.redoStack ?? redoStack,
+        dirty: override?.dirty ?? dirty,
+        selectedNodeId: override?.selectedNodeId !== undefined ? override.selectedNodeId : selectedNodeId,
+        viewport: override?.viewport !== undefined ? override.viewport : vp,
+      });
+    },
+    [isDesignTab, onDesignSessionChange, workflowId, undoStack, redoStack, dirty, selectedNodeId],
+  );
+  useEffect(() => {
+    if (!isDesignTab || !onDesignSessionChange || !dsl) return;
+    persistDesignSession();
+  }, [isDesignTab, onDesignSessionChange, dsl, undoStack, redoStack, dirty, selectedNodeId, persistDesignSession]);
 
   const hasLlmNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "llm"));
   const hasKnowledgeNodes = Boolean(activeDsl?.nodes.some((n) => n.type === "knowledge"));
@@ -352,8 +852,8 @@ function WorkflowCanvas({
   }, []);
 
   const runtimeInteractions = useMemo(
-    () => extractRuntimeInteractions(runDetail, activeDsl),
-    [runDetail, activeDsl],
+    () => (isDesignTab ? [] : extractRuntimeInteractions(runDetail, activeDsl)),
+    [isDesignTab, runDetail, activeDsl],
   );
   const waitingInteractions = useMemo(
     () => runtimeInteractions.filter((item) => item.severity === "waiting"),
@@ -362,15 +862,17 @@ function WorkflowCanvas({
   const [selectedInteractionNodeId, setSelectedInteractionNodeId] = useState<string | null>(null);
   const activeInteraction = useMemo(
     () =>
-      runtimeInteractions.find((item) => item.nodeId === selectedInteractionNodeId) ??
-      runtimeInteractions[0] ??
-      null,
-    [runtimeInteractions, selectedInteractionNodeId],
+      isDesignTab
+        ? null
+        : (runtimeInteractions.find((item) => item.nodeId === selectedInteractionNodeId) ??
+          runtimeInteractions[0] ??
+          null),
+    [isDesignTab, runtimeInteractions, selectedInteractionNodeId],
   );
   const activeInteractionKey = activeInteraction?.key ?? null;
 
   const failedRunSummary = useMemo<WorkflowFailedRunSummary | null>(() => {
-    if (liveProgress || runDetail?.status !== "FAILED") return null;
+    if (isDesignTab || liveProgress || runDetail?.status !== "FAILED") return null;
     const failedNode = (runDetail.nodes ?? []).find((n) => n.status === "FAILED") ?? null;
     const failedTitle =
       (failedNode && activeDsl?.nodes.find((n) => n.id === failedNode.node_id)?.title?.trim()) ||
@@ -420,6 +922,7 @@ function WorkflowCanvas({
   // Auto-open the unified Runtime Interaction Panel when a new blocking waiting interaction arrives
   // without changing canvas viewport, zoom, or node coordinates.
   useEffect(() => {
+    if (isDesignTab) return;
     const firstAutoOpen = runtimeInteractions.find((item) => item.autoOpen) ?? null;
     if (!firstAutoOpen) {
       lastAutoOpenedInteractionKeyRef.current = null;
@@ -474,6 +977,12 @@ function WorkflowCanvas({
 
   const handleCanvasNodeClick = useCallback(
     (nodeId: string) => {
+      if (isDesignTab && activeTabRef.current === "debug") {
+        setStepPicker(null);
+        setHoverFocus(null);
+        setSelectedNodeId(nodeId);
+        return;
+      }
       const waitingMatch = waitingInteractions.find((item) => item.nodeId === nodeId);
       if (waitingMatch) {
         handleOpenRuntimeInteraction(waitingMatch.nodeId);
@@ -481,7 +990,7 @@ function WorkflowCanvas({
       }
       handleFocusNode(nodeId);
     },
-    [waitingInteractions, handleOpenRuntimeInteraction, handleFocusNode],
+    [isDesignTab, waitingInteractions, handleOpenRuntimeInteraction, handleFocusNode],
   );
 
   const handleLocateNode = useCallback((nodeId: string) => {
@@ -516,7 +1025,7 @@ function WorkflowCanvas({
 
   // Sync external initialRunId / initialNodeId changes (e.g. clicking an Attention item)
   useEffect(() => {
-    if (initialRunId) {
+    if (!isDesignTab && initialRunId) {
       setActiveTab("runs");
     }
     if (initialNodeId) {
@@ -524,7 +1033,7 @@ function WorkflowCanvas({
       setViewportMode("focus");
       setFocusSeq((s) => s + 1);
     }
-  }, [initialRunId, initialNodeId]);
+  }, [isDesignTab, initialRunId, initialNodeId]);
 
   const commitDsl = useCallback(
     (next: WorkflowDSL) => {
@@ -609,7 +1118,7 @@ function WorkflowCanvas({
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
-      if (!dsl) return;
+      if (!dsl || readOnly) return;
       if (!canDeleteNode(dsl, nodeId)) {
         setStatusMessage("输入节点为工作流起点，不可删除");
         return;
@@ -682,6 +1191,10 @@ function WorkflowCanvas({
       if (!activeDsl || runningSingleNodeId) return;
       if (spec.type === "http_request") {
         setStatusMessage("数据接口请求与网页采集节点当前已禁用");
+        return;
+      }
+      if (isDesignTab) {
+        void handleRunInCanvasSingleNode(spec.id, {});
         return;
       }
       const label = spec.title?.trim() || nodeDisplayLabel(spec);
@@ -764,7 +1277,7 @@ function WorkflowCanvas({
         setRunningSingleNodeId(null);
       }
     },
-    [activeDsl, resolvedRunId, runningSingleNodeId, session, workflowId],
+    [activeDsl, handleRunInCanvasSingleNode, isDesignTab, resolvedRunId, runningSingleNodeId, session, workflowId],
   );
 
   const handleEditLoopEdge = useCallback(
@@ -806,7 +1319,7 @@ function WorkflowCanvas({
     };
   }, [graphKey, activeDsl, seed]);
 
-  const readOnly = agentBusy || !!workflow?.archived || isViewingVersion;
+  const readOnly = agentBusy || !!workflow?.archived || !canEditWorkflow || isViewingVersion;
 
   const validationSummary = useMemo(
     () =>
@@ -832,7 +1345,7 @@ function WorkflowCanvas({
   const handleQuickAdd = useCallback((location: StepLocation) => setStepPicker(location), []);
 
   const loopCounts = useMemo<Record<string, number>>(() => {
-    const raw = runDetail?.outputs?._loop_counts;
+    const raw = (isDebugOverlayActive ? debugRunDetail?.outputs : runDetail?.outputs)?._loop_counts;
     if (!raw || typeof raw !== "object") return {};
     const result: Record<string, number> = {};
     for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -840,12 +1353,17 @@ function WorkflowCanvas({
       if (Number.isFinite(num) && num >= 0) result[key] = num;
     }
     return result;
-  }, [runDetail?.outputs]);
+  }, [isDebugOverlayActive, debugRunDetail?.outputs, runDetail?.outputs]);
 
   // Build React Flow nodes & edges whenever active DSL or run overlay updates.
   // Preserve existing React Flow node internals (measured, dragging) so updates NEVER flash/re-measure.
   useEffect(() => {
     if (!activeDsl || !graph) return;
+    const showOverlay = !isDesignTab || isDebugOverlayActive;
+    const overlayRunStatus = isDesignTab
+      ? (debugSingleNodeResult?.status ?? debugRunDetail?.status)
+      : effectiveRunStatus;
+    const overlayRunId = isDesignTab ? debugSessionId : resolvedRunId;
     setRfNodes((prevNodes) => {
       const prevById = new Map(prevNodes.map((n) => [n.id, n]));
       return activeDsl.nodes.map((spec, idx) => {
@@ -865,7 +1383,7 @@ function WorkflowCanvas({
           id: spec.id,
           type: "workflowNode",
           selected:
-            (spec.id === selectedNodeId && activeTab === "inspector") ||
+            (spec.id === selectedNodeId && (activeTab === "inspector" || activeTab === "debug")) ||
             (spec.id === activeInteraction?.nodeId && activeTab === "interaction"),
           deletable: false,
           position,
@@ -873,9 +1391,9 @@ function WorkflowCanvas({
             spec,
             dsl: activeDsl,
             graph,
-            nodeRun: effectiveNodeRunMap.get(spec.id),
-            runStatus: effectiveRunStatus,
-            runLabel: resolvedRunId ? `#${resolvedRunId.slice(-6)}` : undefined,
+            nodeRun: showOverlay ? effectiveNodeRunMap.get(spec.id) : undefined,
+            runStatus: showOverlay ? overlayRunStatus : undefined,
+            runLabel: showOverlay && overlayRunId ? `#${overlayRunId.slice(-6)}` : undefined,
             issues: validationSummary.byNode.get(spec.id),
             readOnly,
             modelNameMap,
@@ -923,13 +1441,15 @@ function WorkflowCanvas({
         }
       }
       const loopLane = isLoopBack ? loopLaneCursor++ : 0;
-      const loopCount = isLoopBack ? loopCounts[`${e.source}->${e.target}`] : undefined;
-      const flowState: FlowEdgeData["flowState"] = deriveEdgeFlowState(
-        srcRun?.status,
-        tgtRun?.status,
-        isLoopBack,
-        { branchMatched },
-      );
+      const loopCount = showOverlay && isLoopBack ? loopCounts[`${e.source}->${e.target}`] : undefined;
+      const flowState: FlowEdgeData["flowState"] = !showOverlay
+        ? "idle"
+        : deriveEdgeFlowState(
+            srcRun?.status,
+            tgtRun?.status,
+            isLoopBack,
+            { branchMatched },
+          );
       const labelText = branch ? branchLabelFor(srcNode, branch) : (e.condition_label ?? undefined);
       const pathRole = edgePathRoles.get(idx) ?? (isLoopBack ? "loop_back" : "trunk");
       return {
@@ -970,6 +1490,11 @@ function WorkflowCanvas({
     activeTab,
     activeInteraction?.nodeId,
     effectiveNodeRunMap,
+    isDesignTab,
+    isDebugOverlayActive,
+    debugRunDetail?.status,
+    debugSingleNodeResult?.status,
+    debugSessionId,
     loopCounts,
     effectiveRunStatus,
     resolvedRunId,
@@ -1067,7 +1592,7 @@ function WorkflowCanvas({
 
   const handleEdgesDelete = useCallback(
     (deletedEdges: Edge<FlowEdgeData>[]) => {
-      if (!dsl || deletedEdges.length === 0) return;
+      if (!dsl || readOnly || deletedEdges.length === 0) return;
       const indices = deletedEdges
         .map((e) => e.data?.edgeIndex)
         .filter((i): i is number => typeof i === "number")
@@ -1086,6 +1611,11 @@ function WorkflowCanvas({
   const [guides, setGuides] = useState<Guide[]>([]);
   const dragging = useRef(false);
   const handleNodesChange = (changes: NodeChange<Node<FlowNodeData>>[]) => {
+    if (readOnly) {
+      const safeChanges = changes.filter((c) => c.type !== "position" && c.type !== "remove");
+      if (safeChanges.length) onRfNodesChange(safeChanges);
+      return;
+    }
     const moves = changes.filter(
       (change): change is NodePositionChange => change.type === "position" && !!change.position,
     );
@@ -1139,7 +1669,7 @@ function WorkflowCanvas({
   );
 
   const handleAddNode = (type: NewNodeType, location?: StepLocation, httpEntryKind?: HttpEntryKind) => {
-    if (!dsl) return;
+    if (!dsl || readOnly) return;
     if ((type as string) === "http_request") return;
     const loc = location ?? stepPicker ?? (selectedNodeId ? { source: selectedNodeId } : {});
     setStepPicker(null);
@@ -1158,22 +1688,31 @@ function WorkflowCanvas({
     saving,
     error: saveError,
     flush,
-  } = useWorkflowAutosave(dirty ? dsl : null, async (snapshot) => {
-    const key = workflowQueries(session, workflowId).detail.queryKey;
-    const updated = await workflowsApi(session).updateDraft(workflowId, snapshot);
-    await queryClient.cancelQueries({ queryKey: key });
-    queryClient.setQueryData(key, { ...workflow, ...updated });
-    if (latestDsl.current === snapshot) {
-      setDirty(false);
-      void queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] });
-      void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
-    }
-  });
+  } = useWorkflowAutosave(
+    dirty ? dsl : null,
+    async (snapshot) => {
+      const key = workflowQueries(session, workflowId).detail.queryKey;
+      const updated = await workflowsApi(session).updateDraft(workflowId, snapshot);
+      await queryClient.cancelQueries({ queryKey: key });
+      queryClient.setQueryData(key, { ...workflow, ...updated });
+      if (latestDsl.current === snapshot) {
+        setDirty(false);
+        void queryClient.invalidateQueries({ queryKey: ["workflows", session.tenantId] });
+        void queryClient.invalidateQueries({ queryKey: ["workflows-list-all", session.tenantId] });
+      }
+    },
+    { flushOnUnmount: !isDesignTab },
+  );
   useEffect(() => {
     onPendingChange?.(dirty || saving);
   }, [dirty, saving, onPendingChange]);
 
   const handleOpenVersionApi = (ver: WorkflowVersionItem, justPublished = false) => {
+    if (isDesignTab && onOpenApiModal) {
+      persistDesignSession();
+      onOpenApiModal(ver);
+      return;
+    }
     void modal.open(
       WorkflowApiIntegrationModal,
       {
@@ -1490,7 +2029,7 @@ function WorkflowCanvas({
   }, [onTopBannerHeightChange, viewingVersion, liveProgress?.kind, failedRunSummary?.title]);
 
   const updateSelectedNode = (patch: Partial<WorkflowNodeSpec>) => {
-    if (!dsl || !selectedNodeId) return;
+    if (!dsl || !selectedNodeId || readOnly) return;
     commitDsl({
       ...dsl,
       nodes: dsl.nodes.map((n) => (n.id === selectedNodeId ? { ...n, ...patch } : n)),
@@ -1533,7 +2072,15 @@ function WorkflowCanvas({
   const blocked =
     !!busy || startingRun || !activeDsl || !!activeExecution || agentBusy || (!isViewingVersion && (dirty || saving));
   const publishDisabled =
-    !!busy || startingRun || !dsl || !!activeExecution || agentBusy || saving || hasValidationErrors || isViewingVersion;
+    !!busy ||
+    startingRun ||
+    !dsl ||
+    !!activeExecution ||
+    agentBusy ||
+    saving ||
+    hasValidationErrors ||
+    isViewingVersion ||
+    !canEditWorkflow;
   const showMap =
     mapOverride ??
     (rfNodes.length >= 8 || (rfNodes.length >= 5 && new Set(rfEdges.map((edge) => edge.source)).size < rfEdges.length));
@@ -1542,12 +2089,16 @@ function WorkflowCanvas({
       handleCloseRuntimeInteraction();
       return;
     }
+    if (activeTabRef.current === "debug") {
+      closeDebugPanel();
+      return;
+    }
     setActiveTab(null);
     setSelectedNodeId(null);
     setStepPicker(null);
     inspectorTabRef.current = "basic";
     setViewportMode((m) => (m === "focus" ? "manual" : m));
-  }, [handleCloseRuntimeInteraction]);
+  }, [handleCloseRuntimeInteraction, closeDebugPanel]);
 
   // Unified canvas keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Y or Shift+Z (redo),
   // Ctrl/Cmd+C (copy node), Ctrl/Cmd+V (paste node), Delete/Backspace (delete selected edge/node), Escape.
@@ -1671,9 +2222,12 @@ function WorkflowCanvas({
     activeTab &&
       (activeTab === "interaction"
         ? Boolean(activeInteraction)
-        : activeTab !== "inspector" || selectedSpec),
+        : activeTab === "debug"
+          ? Boolean(activeDsl)
+          : activeTab !== "inspector" || selectedSpec),
   );
-  const isInteractionOverlayOpen = detailPanelOpen && activeTab === "interaction";
+  const isInteractionOverlayOpen =
+    detailPanelOpen && (activeTab === "interaction" || activeTab === "debug");
 
   useEffect(() => {
     if (!detailPanelOpen) {
@@ -1692,8 +2246,8 @@ function WorkflowCanvas({
       const sr = surface.getBoundingClientRect();
       const pr = panel.getBoundingClientRect();
       const overlap = Math.max(0, Math.round(sr.right - pr.left));
-      if (activeTab === "interaction") {
-        // Interaction panel is strictly an overlay: keep FitWorkflow rightInset = 0 for zero viewport shift,
+      if (activeTab === "interaction" || activeTab === "debug") {
+        // Interaction and Debug drawers are strictly overlays: keep FitWorkflow rightInset = 0 for zero viewport shift,
         // while shifting ONLY the top-right canvas toolbar controls so they remain accessible.
         setRightOverlayInset(0);
         setInteractionOverlayWidth((prev) => (Math.abs(prev - overlap) >= 2 ? overlap : prev));
@@ -1751,7 +2305,7 @@ function WorkflowCanvas({
           {saving ? "保存中…" : dirty ? "待保存" : workflow && !workflow.archived ? "已保存" : ""}
         </span>
       )}
-      {hasValidationErrors && (
+      {!isDesignTab && hasValidationErrors && (
         <button
           type="button"
           data-testid="workflow-validation-pill"
@@ -1773,7 +2327,7 @@ function WorkflowCanvas({
             : validationSummary.globalIssues[0]?.message || `${validationSummary.errorCount} 处配置错误`}
         </button>
       )}
-      {activeExecution && !liveProgress && (
+      {!isDesignTab && activeExecution && !liveProgress && (
         <span className="shrink-0 whitespace-nowrap text-[11px] text-indigo-600 dark:text-indigo-400">
           {workflowStatusMeta(activeExecution.status).label}
         </span>
@@ -1817,74 +2371,164 @@ function WorkflowCanvas({
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
         {embedded && !statusHost ? statusIndicators : null}
         {message}
-        {workflow && (
-          <WorkflowVersionSwitcher
+        {isDesignTab && workflow ? (
+          <WorkflowTopToolbar
+            session={session}
+            workflowId={workflowId}
+            archived={workflow.archived}
+            archiveBusy={archiveBusy}
+            debugOpen={activeTab === "debug"}
+            debugDisabled={!activeDsl}
+            runsActive={false}
+            envOpen={activeTab === "env"}
+            variablesOpen={activeTab === "state"}
+            publishDisabled={publishDisabled}
+            publishDisabledReason={
+              !canEditWorkflow
+                ? "当前工作流为只读权限，无法发布"
+                : isViewingVersion
+                  ? "请先切回当前草稿后再发布"
+                  : hasValidationErrors
+                  ? "请先处理检查清单中的必填配置项"
+                  : saving
+                    ? "草稿保存中，请稍候"
+                    : undefined
+            }
+            latestVersionNum={workflow.latest_version_num}
+            publishedVersionId={workflow.published_version_id}
+            viewingVersionNum={viewingVersion?.version_num ?? null}
             versions={versions}
             selectedVersionId={selectedVersionId}
-            publishedVersionId={workflow.published_version_id}
             dirty={dirty}
             isRunning={isRunActive}
-            disabled={busy !== null}
-            canRename={!workflow.archived}
-            onSelectVersion={handleSelectVersion}
-            onRenameVersion={handleRenameVersion}
-            onOpenVersionApi={(ver) => handleOpenVersionApi(ver, false)}
-          />
-        )}
-        {workflow && (viewingVersion || versions.find((v) => v.version_id === workflow.published_version_id) || versions[0]) && (
-          <button
-            type="button"
-            data-testid="workflow-api-integration-btn"
-            title="查看固定版本 API 调用地址、入参出参契约与密钥"
-            onClick={() => {
+            versionDisabled={busy !== null}
+            canRenameVersion={!workflow.archived && canEditWorkflow}
+            activeDsl={activeDsl}
+            validationSummary={validationSummary}
+            onToggleDebug={() => {
+              if (activeTab === "debug") {
+                closeDebugPanel();
+              } else {
+                openDebugPanel();
+              }
+            }}
+            onToggleRuns={() => {
+              persistDesignSession();
+              onOpenWorkspaceTab?.("runs");
+            }}
+            onSelectRun={(runId) => {
+              persistDesignSession();
+              onOpenWorkspaceTab?.("runs", { runId });
+            }}
+            onToggleEnvVars={() => {
+              setEditingEnvVar(null);
+              setActiveTab((cur) => (cur === "env" ? null : "env"));
+            }}
+            onOpenSettings={() => {
+              persistDesignSession();
+              onOpenSettings?.();
+            }}
+            onToggleVariables={() => {
+              setActiveTab((cur) => (cur === "state" ? null : "state"));
+            }}
+            onPublish={() => void handlePublish()}
+            onOpenApi={() => {
               const target =
                 viewingVersion ??
                 versions.find((v) => v.version_id === workflow.published_version_id) ??
-                versions[0];
-              if (target) handleOpenVersionApi(target, false);
-            }}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
-          >
-            <Code2 className="size-3.5 shrink-0" /> API 接口
-          </button>
-        )}
-        {!workflow?.archived && (
-          <>
-            <button
-              type="button"
-              title={isViewingVersion ? "切回当前草稿后可发布新版本" : "将当前草稿固化为新的发布版本"}
-              disabled={publishDisabled}
-              onClick={() => void handlePublish()}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 py-1.5 text-xs enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Upload className="size-3.5 shrink-0" /> 发布
-            </button>
-            <button
-              type="button"
-              data-testid="workflow-run-btn"
-              title={
-                isRunActive
-                  ? "工作流正在运行中"
-                  : viewingVersion
-                    ? `按版本 v${viewingVersion.version_num} 运行`
-                    : workflow?.published_version_id
-                      ? `按已发布版本 v${workflow.latest_version_num} 运行`
-                      : "发布当前草稿并运行"
+                versions[0] ??
+                null;
+              if (onOpenApiModal) {
+                persistDesignSession();
+                onOpenApiModal(target);
+              } else if (target) {
+                handleOpenVersionApi(target, false);
               }
-              disabled={blocked || hasValidationErrors}
-              onClick={() => void handleStartRun("manual")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
-            >
-              {isRunActive ? (
-                <>
-                  <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" /> 运行中
-                </>
-              ) : (
-                <>
-                  <Play className="size-3.5 shrink-0" /> 运行
-                </>
-              )}
-            </button>
+            }}
+            onToggleArchive={onToggleArchive}
+            onSelectVersion={handleSelectVersion}
+            onRenameVersion={handleRenameVersion}
+            onOpenVersionApi={(ver) => handleOpenVersionApi(ver, false)}
+            onFocusNode={(nodeId) => handleFocusNode(nodeId, "basic")}
+          />
+        ) : (
+          <>
+            {workflow && (
+              <WorkflowVersionSwitcher
+                versions={versions}
+                selectedVersionId={selectedVersionId}
+                publishedVersionId={workflow.published_version_id}
+                dirty={dirty}
+                isRunning={isRunActive}
+                disabled={busy !== null}
+                canRename={!workflow.archived && canEditWorkflow}
+                onSelectVersion={handleSelectVersion}
+                onRenameVersion={handleRenameVersion}
+                onOpenVersionApi={(ver) => handleOpenVersionApi(ver, false)}
+              />
+            )}
+            {!workflow?.archived && (
+              <>
+                <button
+                  type="button"
+                  data-testid="workflow-run-btn"
+                  title={
+                    isRunActive
+                      ? "工作流正在运行中"
+                      : viewingVersion
+                        ? `按版本 v${viewingVersion.version_num} 运行`
+                        : workflow?.published_version_id
+                          ? `按已发布版本 v${workflow.latest_version_num} 运行`
+                          : "发布当前草稿并运行"
+                  }
+                  disabled={blocked || hasValidationErrors}
+                  onClick={() => void handleStartRun("manual")}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-neutral-900 px-2.5 text-xs font-medium text-white enabled:hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-neutral-200"
+                >
+                  {isRunActive ? (
+                    <>
+                      <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" /> 运行中
+                    </>
+                  ) : (
+                    <>
+                      <Play className="size-3.5 shrink-0" /> 运行
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  title={isViewingVersion ? "切回当前草稿后可发布新版本" : "将当前草稿固化为新的发布版本"}
+                  disabled={publishDisabled}
+                  onClick={() => void handlePublish()}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 text-xs text-foreground enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Upload className="size-3.5 shrink-0" /> 发布
+                </button>
+              </>
+            )}
+            {workflow && (
+              <button
+                type="button"
+                data-testid="workflow-api-integration-btn"
+                title="查看固定版本 API 调用地址、API Key 与调用示例"
+                onClick={() => {
+                  const target =
+                    viewingVersion ??
+                    versions.find((v) => v.version_id === workflow.published_version_id) ??
+                    versions[0] ??
+                    null;
+                  if (onOpenApiModal) {
+                    persistDesignSession();
+                    onOpenApiModal(target);
+                  } else if (target) {
+                    handleOpenVersionApi(target, false);
+                  }
+                }}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
+              >
+                <Code2 className="size-3.5 shrink-0" /> API
+              </button>
+            )}
           </>
         )}
         {!embedded && (
@@ -1951,7 +2595,7 @@ function WorkflowCanvas({
             <span className="shrink-0 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">只读快照</span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {!workflow?.archived && (
+            {!workflow?.archived && canEditWorkflow && (
               <button
                 type="button"
                 data-testid="workflow-restore-version-btn"
@@ -1973,20 +2617,22 @@ function WorkflowCanvas({
         </div>
       )}
 
-      <WorkflowLiveExecutionBanner
-        progress={liveProgress}
-        failedSummary={failedRunSummary}
-        onLocateNode={handleLocateNode}
-        onFollowActiveRun={followActiveRun}
-        onCancelRun={() => void handleCancelRun()}
-        cancelling={busy === "cancel"}
-        onRetryFailed={(nodeId) => void handleResumeFailed(nodeId)}
-        retrying={busy === "resume"}
-        activeInteraction={activeInteraction}
-        interactionCount={waitingInteractions.length}
-        interactionPanelOpen={isInteractionOverlayOpen}
-        onToggleInteractionPanel={activeInteraction ? handleToggleRuntimeInteraction : undefined}
-      />
+      {!isDesignTab && (
+        <WorkflowLiveExecutionBanner
+          progress={liveProgress}
+          failedSummary={failedRunSummary}
+          onLocateNode={handleLocateNode}
+          onFollowActiveRun={followActiveRun}
+          onCancelRun={() => void handleCancelRun()}
+          cancelling={busy === "cancel"}
+          onRetryFailed={(nodeId) => void handleResumeFailed(nodeId)}
+          retrying={busy === "resume"}
+          activeInteraction={activeInteraction}
+          interactionCount={waitingInteractions.length}
+          interactionPanelOpen={isInteractionOverlayOpen}
+          onToggleInteractionPanel={activeInteraction ? handleToggleRuntimeInteraction : undefined}
+        />
+      )}
       </div>
 
       <div className="@container relative flex min-h-0 flex-1 overflow-hidden">
@@ -2009,6 +2655,18 @@ function WorkflowCanvas({
             }
             className="pointer-events-none absolute top-3 right-3 left-3 z-10 flex flex-wrap items-center justify-between gap-1.5 text-xs transition-[left,right] duration-150 ease-out"
           >
+            {isViewingVersion || !canEditWorkflow ? (
+              <div
+                data-wf-canvas-overlay="true"
+                data-testid="workflow-canvas-readonly-pill"
+                className="pointer-events-auto flex h-10 items-center gap-2 rounded-xl border border-indigo-500/30 bg-background/95 px-3 text-xs text-indigo-700 shadow-sm dark:text-indigo-300"
+              >
+                <span className="size-1.5 rounded-full bg-indigo-500" />
+                <span className="font-medium">
+                  {isViewingVersion ? "只读快照 · 仅可查看，不可编辑" : "只读权限 · 仅可查看，不可编辑"}
+                </span>
+              </div>
+            ) : (
             <fieldset
               disabled={readOnly}
               data-wf-canvas-overlay="true"
@@ -2017,12 +2675,12 @@ function WorkflowCanvas({
               <div
                 className="relative"
                 onMouseEnter={() => {
-                  if (readOnly) return;
+                  if (readOnly || pendingPlacement) return;
                   clearPickerHoverTimer();
                   setStepPicker((cur) => {
                     if (cur) return cur;
                     stepPickerFromHoverRef.current = true;
-                    return selectedNodeId ? { source: selectedNodeId } : {};
+                    return {};
                   });
                 }}
                 onMouseLeave={() => {
@@ -2036,14 +2694,16 @@ function WorkflowCanvas({
               >
                 <button
                   type="button"
+                  data-testid="workflow-add-node-btn"
                   onClick={() => {
                     clearPickerHoverTimer();
+                    setPendingPlacement(null);
                     if (stepPicker && stepPickerFromHoverRef.current) {
                       stepPickerFromHoverRef.current = false;
                       return;
                     }
                     stepPickerFromHoverRef.current = false;
-                    setStepPicker((cur) => (cur ? null : selectedNodeId ? { source: selectedNodeId } : {}));
+                    setStepPicker((cur) => (cur ? null : {}));
                   }}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-foreground hover:bg-muted"
                 >
@@ -2088,10 +2748,27 @@ function WorkflowCanvas({
                             data-disabled={isDisabled ? "true" : undefined}
                             data-testid={`workflow-add-step-${item.key}`}
                             title={isDisabled ? item.description : undefined}
-                            onClick={() => {
+                            onClick={(e) => {
                               if (isDisabled) return;
+                              e.stopPropagation();
+                              const capturedLoc: StepLocation | undefined =
+                                stepPicker &&
+                                (stepPicker.source ||
+                                  stepPicker.branch ||
+                                  stepPicker.edgeIndex !== undefined)
+                                  ? { ...stepPicker }
+                                  : undefined;
                               stepPickerFromHoverRef.current = false;
-                              handleAddNode(item.type, undefined, item.httpEntryKind);
+                              setStepPicker(null);
+                              setPendingPlacement({
+                                type: item.type,
+                                label: item.label,
+                                description: item.description,
+                                iconTone: item.iconTone,
+                                httpEntryKind: item.httpEntryKind,
+                                location: capturedLoc,
+                                initialPointer: { x: e.clientX, y: e.clientY },
+                              });
                             }}
                             className={`flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs ${
                               isDisabled
@@ -2154,6 +2831,7 @@ function WorkflowCanvas({
                 <Redo2 className="size-3.5" />
               </button>
             </fieldset>
+            )}
             <div
               data-wf-canvas-overlay="true"
               className="pointer-events-auto flex h-10 items-center gap-0.5 rounded-xl border border-border/70 bg-background/95 px-1.5 shadow-sm"
@@ -2167,13 +2845,14 @@ function WorkflowCanvas({
               >
                 <MapIcon className="size-3.5" />
               </button>
-              {(
-                [
-                  ["state", "共享状态", Layers],
-                  ["runs", "运行历史", History],
-                  ["versions", "版本管理", Upload],
-                  ["schedules", "定时配置", Clock],
-                ] as const
+              {(isDesignTab
+                ? ([] as const)
+                : ([
+                    ["state", "共享状态", Layers],
+                    ["runs", "运行历史", History],
+                    ["versions", "版本管理", Upload],
+                    ["schedules", "定时配置", Clock],
+                  ] as const)
               ).map(([id, label, Icon]) => (
                 <button
                   key={id}
@@ -2194,7 +2873,6 @@ function WorkflowCanvas({
             </div>
           ) : (
             <WorkflowHighlightContext.Provider value={highlightSet}>
-              <WorkflowEdgeRouteProvider>
               <ReactFlow
                 nodes={rfNodes}
                 nodesDraggable={!readOnly}
@@ -2202,6 +2880,7 @@ function WorkflowCanvas({
                 deleteKeyCode={null}
                 onPaneClick={() => {
                   setContextMenu(null);
+                  if (activeTabRef.current === "debug") return;
                   closeDetails();
                 }}
                 minZoom={0.02}
@@ -2209,7 +2888,12 @@ function WorkflowCanvas({
                 onNodesChange={handleNodesChange}
                 onInit={(instance) => {
                   reactFlowRef.current = instance;
-                  zoom.current = instance.getZoom();
+                  if (restoredSession?.viewport) {
+                    void instance.setViewport(restoredSession.viewport);
+                    zoom.current = restoredSession.viewport.zoom;
+                  } else {
+                    zoom.current = instance.getZoom();
+                  }
                 }}
                 onMoveStart={(event) => {
                   setContextMenu(null);
@@ -2217,11 +2901,17 @@ function WorkflowCanvas({
                 }}
                 onMove={(_, viewport) => {
                   zoom.current = viewport.zoom;
+                  savedViewportRef.current = viewport;
+                }}
+                onMoveEnd={(_, viewport) => {
+                  savedViewportRef.current = viewport;
+                  persistDesignSession({ viewport });
                 }}
                 onEdgesChange={onRfEdgesChange}
                 onEdgesDelete={handleEdgesDelete}
                 onEdgeClick={(_, edge) => {
                   setContextMenu(null);
+                  if (readOnly) return;
                   if (edge.data?.edgeKind === "loop_back" && typeof edge.data.edgeIndex === "number") {
                     handleEditLoopEdge(edge.data.edgeIndex);
                   }
@@ -2245,15 +2935,14 @@ function WorkflowCanvas({
                 }}
                 nodeTypes={nodeTypes}
                 edgeTypes={edgeTypes}
-                connectionLineType={ConnectionLineType.SmoothStep}
-                connectionLineStyle={{ stroke: "var(--foreground)", strokeWidth: 1.75 }}
+                connectionLineType={ConnectionLineType.Bezier}
+                connectionLineStyle={{ stroke: "#155EEF", strokeWidth: 1.85 }}
                 proOptions={{ hideAttribution: true }}
                 style={{ background: "transparent" }}
                 colorMode={theme}
                 fitView
                 fitViewOptions={fitViewOptions}
               >
-                <WorkflowEdgeRouteSync dsl={activeDsl} />
                 <WorkflowCanvasBackground containerRef={canvasContainerRef} />
                 {guides.length > 0 && <AlignmentGuides guides={guides} />}
                 <Controls
@@ -2283,8 +2972,109 @@ function WorkflowCanvas({
                   />
                 )}
               </ReactFlow>
-              </WorkflowEdgeRouteProvider>
             </WorkflowHighlightContext.Provider>
+          )}
+          {pendingPlacement && (
+            <>
+              <div
+                data-testid="workflow-placement-overlay"
+                role="region"
+                aria-label={`放置节点 ${pendingPlacement.label}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const flowPos = reactFlowRef.current
+                    ? reactFlowRef.current.screenToFlowPosition({ x: e.clientX, y: e.clientY })
+                    : (() => {
+                        const rect = canvasContainerRef.current?.getBoundingClientRect();
+                        return {
+                          x: rect ? e.clientX - rect.left : 220,
+                          y: rect ? e.clientY - rect.top : 160,
+                        };
+                      })();
+                  const dropPos = {
+                    x: flowPos.x - WORKFLOW_NODE_TOKENS.widthPx / 2,
+                    y: flowPos.y - 34,
+                  };
+                  handleAddNode(
+                    pendingPlacement.type,
+                    {
+                      ...(pendingPlacement.location ?? {}),
+                      position: dropPos,
+                      exactPosition: true,
+                    },
+                    pendingPlacement.httpEntryKind,
+                  );
+                  setPendingPlacement(null);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setPendingPlacement(null);
+                }}
+                className="absolute inset-0 z-30 cursor-crosshair"
+              >
+                <div className="pointer-events-none flex justify-center pt-3">
+                  <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[#155EEF]/40 bg-background/95 px-3 py-1.5 text-xs text-foreground shadow-md backdrop-blur-sm">
+                    <span className="size-1.5 rounded-full bg-[#155EEF]" />
+                    <span>
+                      点击画布放置「<strong className="font-semibold">{pendingPlacement.label}</strong>」
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">Esc / 右键取消</span>
+                    <button
+                      type="button"
+                      data-testid="workflow-placement-cancel"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPendingPlacement(null);
+                      }}
+                      className="ml-0.5 cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              </div>
+              {typeof document !== "undefined" &&
+                createPortal(
+                  (() => {
+                    const GhostIcon = nodeSpecIcon(
+                      pendingPlacement.type,
+                      pendingPlacement.httpEntryKind,
+                    );
+                    return (
+                      <div
+                        ref={placementGhostRef}
+                        data-testid="workflow-placement-ghost"
+                        style={{
+                          width: WORKFLOW_NODE_TOKENS.widthPx,
+                          left: -(WORKFLOW_NODE_TOKENS.widthPx / 2),
+                          top: -34,
+                        }}
+                        className="pointer-events-none fixed z-[140] select-none rounded-xl border border-[#155EEF]/70 bg-background/90 px-3 py-2.5 shadow-xl ring-2 ring-[#155EEF]/20 backdrop-blur-xs"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className={`flex size-7 shrink-0 items-center justify-center rounded-lg shadow-2xs ${
+                              pendingPlacement.iconTone ?? NODE_ICON_TONES[pendingPlacement.type]
+                            }`}
+                          >
+                            <GhostIcon className="size-3.5" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-semibold text-foreground">
+                              {pendingPlacement.label}
+                            </div>
+                            <div className="truncate text-[10.5px] text-muted-foreground">
+                              点击画布放置
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })(),
+                  document.body,
+                )}
+            </>
           )}
           {contextMenu && contextMenuSpec && activeDsl && (
             <WorkflowNodeContextMenu
@@ -2295,18 +3085,23 @@ function WorkflowCanvas({
               canDelete={canDeleteNode(activeDsl, contextMenuSpec.id)}
               runningSingleNode={runningSingleNodeId === contextMenuSpec.id}
               canRunSingleNode={
+                !readOnly &&
                 !workflow?.archived &&
                 contextMenuSpec.type !== "http_request" &&
                 !runningSingleNodeId
               }
               runDisabledReason={
-                workflow?.archived
-                  ? "工作流已归档"
-                  : contextMenuSpec.type === "http_request"
-                    ? "该节点类型当前已禁用"
-                    : runningSingleNodeId
-                      ? "已有节点正在运行"
-                      : undefined
+                isViewingVersion
+                  ? "只读快照不支持单节点调试"
+                  : !canEditWorkflow
+                    ? "当前工作流为只读权限"
+                    : workflow?.archived
+                    ? "工作流已归档"
+                    : contextMenuSpec.type === "http_request"
+                      ? "该节点类型当前已禁用"
+                      : runningSingleNodeId
+                        ? "已有节点正在运行"
+                        : undefined
               }
               onRunSingle={() => {
                 setContextMenu(null);
@@ -2329,19 +3124,68 @@ function WorkflowCanvas({
           )}
         </div>
 
+        {/* Side-by-side floating Add/Edit Env Variable card (docked left of 环境变量 drawer) */}
+        {detailPanelOpen && activeTab === "env" && editingEnvVar !== null && dsl && !readOnly && (
+          <div
+            data-wf-canvas-overlay="true"
+            className="absolute top-3 right-[calc(min(27rem,calc(100%-1.5rem))+20px)] z-20 sm:right-[430px] lg:right-[450px]"
+          >
+            <EnvVarEditorCard
+              key={editingEnvVar === "new" ? "new" : editingEnvVar.id}
+              initial={editingEnvVar === "new" ? null : editingEnvVar}
+              existingNames={(dsl.env_vars ?? []).map((v) => v.name)}
+              onCancel={() => setEditingEnvVar(null)}
+              onSave={(saved) => {
+                const prevList = dsl.env_vars ?? [];
+                const exists = prevList.some((v) => v.id === saved.id);
+                const nextList = exists
+                  ? prevList.map((v) => (v.id === saved.id ? saved : v))
+                  : [...prevList, saved];
+                commitDsl({ ...dsl, env_vars: nextList });
+                setEditingEnvVar(null);
+              }}
+            />
+          </div>
+        )}
+
         {detailPanelOpen && activeTab && (
           <section
             ref={rightInspectorRef}
             aria-label="工作流详情"
             data-panel-context={activeTab}
             data-wf-canvas-overlay="true"
-            className={
-              activeTab === "interaction"
-                ? "absolute inset-y-0 right-0 z-20 flex w-[min(26rem,94%)] shrink-0 flex-col border-l border-border bg-card shadow-lg sm:w-[400px] lg:w-[420px]"
-                : "absolute inset-y-0 right-0 z-20 flex w-[min(27rem,94%)] shrink-0 flex-col border-l border-border bg-background shadow-sm @[720px]:static @[720px]:w-[420px] @[1280px]:w-[440px]"
-            }
+            className="absolute top-3 right-3 bottom-3 z-20 flex w-[min(27rem,calc(100%-1.5rem))] shrink-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-background/95 shadow-2xl backdrop-blur-sm dark:border-white/[0.1] dark:bg-[#1c1d21]/95 sm:w-[410px] lg:w-[430px]"
           >
-            {activeTab === "interaction" && activeInteraction ? (
+            {isDesignTab && activeTab === "debug" && activeDsl ? (
+              <WorkflowDebugDrawer
+                session={session}
+                workflowId={workflowId}
+                activeDsl={activeDsl}
+                draftFingerprint={draftFingerprint}
+                debugSessionId={debugSessionId}
+                debugDraftFingerprint={debugDraftFingerprint}
+                debugRunDetail={debugRunDetail}
+                singleNodeResult={debugSingleNodeResult}
+                selectedNodeId={selectedNodeId}
+                running={debugBusy || Boolean(runningSingleNodeId)}
+                errorMessage={debugError}
+                onSelectNode={(nid) => setSelectedNodeId(nid)}
+                onEditNode={(nid) => {
+                  setSelectedNodeId(nid);
+                  inspectorTabRef.current = "basic";
+                  setActiveTab("inspector");
+                  setInspectorSectionReq((prev) => ({ tab: "basic", seq: (prev?.seq ?? 0) + 1 }));
+                }}
+                onStartDebugRun={handleStartInCanvasDebugRun}
+                onRunSingleNode={handleRunInCanvasSingleNode}
+                onSelectHistoryDebugRun={handleSelectHistoryDebugRun}
+                onRespondDebugReview={handleRespondInCanvasDebugReview}
+                onCancelDebugRun={handleCancelInCanvasDebugRun}
+                onClearResult={clearDebugSession}
+                onClose={closeDebugPanel}
+                onDownloadFile={(fileId, filename) => void downloadFile(fileId, filename)}
+              />
+            ) : !isDesignTab && activeTab === "interaction" && activeInteraction ? (
               <WorkflowRuntimeInteractionPanel
                 interactions={runtimeInteractions}
                 activeInteraction={activeInteraction}
@@ -2391,190 +3235,99 @@ function WorkflowCanvas({
                 }
                 onResumeFailed={(nodeId) => handleResumeFailed(nodeId)}
               />
+            ) : activeTab === "inspector" && selectedSpec && activeDsl && graph ? (
+              <WorkflowNodeInspector
+                session={session}
+                workflowId={workflowId}
+                workflowVisibility={workflow?.visibility ?? "personal"}
+                workflowProjectId={workflow?.project_id ?? null}
+                dsl={activeDsl}
+                graph={graph}
+                spec={selectedSpec}
+                readOnly={readOnly}
+                scopedVariables={scopedVariables}
+                incomingSources={incomingSources}
+                nodeIssues={validationSummary.byNode.get(selectedSpec.id) ?? []}
+                selectedRunNode={selectedRunNode}
+                selectedRunId={isDesignTab ? debugSessionId : resolvedRunId}
+                pendingInteraction={isDesignTab ? null : selectedNodePendingInteraction}
+                onOpenRuntimeInteraction={handleOpenRuntimeInteraction}
+                requestedSectionTab={inspectorSectionReq}
+                onSectionTabChange={handleInspectorTabChange}
+                onUpdateNode={updateSelectedNode}
+                onCommitDsl={commitDsl}
+                onSelectNode={handleFocusNode}
+                onHoverFocus={setHoverFocus}
+                onCloseDetails={closeDetails}
+                onDeleteNode={handleDeleteNode}
+                onOpenStepPicker={(loc) => {
+                  stepPickerFromHoverRef.current = false;
+                  setStepPicker(loc);
+                }}
+                onResumeFailed={(nodeId) => void handleResumeFailed(nodeId)}
+                onRetryRun={(nodeId) => void handleResumeFailed(nodeId)}
+                onRunSingleNode={() => void handleRunSingleNode(selectedSpec)}
+                runningSingleNode={runningSingleNodeId === selectedSpec.id}
+                canRunSingleNode={
+                  !readOnly &&
+                  !workflow?.archived &&
+                  selectedSpec.type !== "http_request" &&
+                  !runningSingleNodeId
+                }
+                showBackToDebug={isDesignTab && debugPanelOpen}
+                onBackToDebug={() => setActiveTab("debug")}
+                onRecoverCredential={(nodeId, pending, openWizard) =>
+                  void handleRecoverCredential(nodeId, pending, openWizard)
+                }
+                onDownloadFile={(fileId, filename) => void downloadFile(fileId, filename)}
+              />
+            ) : activeTab === "state" && activeDsl ? (
+              <SystemVariablesPanel
+                dsl={activeDsl}
+                readOnly={readOnly}
+                onCommitDsl={commitDsl}
+                onClose={closeDetails}
+              />
+            ) : activeTab === "env" && activeDsl ? (
+              <EnvironmentVariablesPanel
+                dsl={activeDsl}
+                readOnly={readOnly}
+                editingVar={editingEnvVar}
+                onStartCreate={() => setEditingEnvVar("new")}
+                onStartEdit={(item) => setEditingEnvVar(item)}
+                onDelete={(id) => {
+                  if (!dsl) return;
+                  commitDsl({
+                    ...dsl,
+                    env_vars: (dsl.env_vars ?? []).filter((v) => v.id !== id),
+                  });
+                  if (editingEnvVar && editingEnvVar !== "new" && editingEnvVar.id === id) {
+                    setEditingEnvVar(null);
+                  }
+                }}
+                onOpenSettings={
+                  onOpenSettings
+                    ? () => {
+                        persistDesignSession();
+                        onOpenSettings();
+                      }
+                    : undefined
+                }
+                onClose={closeDetails}
+              />
             ) : (
             <>
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-2 text-sm font-medium">
-              {{ interaction: "运行时交互", inspector: "节点配置", state: "共享状态", runs: "运行历史", versions: "版本管理", schedules: "定时配置" }[activeTab]}
+              <div className="flex items-center gap-2">
+                <span>
+                  {{ interaction: "运行时交互", inspector: "节点配置", debug: "试运行", state: "系统变量", env: "环境变量", runs: "运行历史", versions: "版本管理", schedules: "定时配置" }[activeTab]}
+                </span>
+              </div>
               <button aria-label="关闭详情" className="rounded-lg p-1 hover:bg-muted" onClick={closeDetails}>
                 <X className="size-4" />
               </button>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs [overflow-wrap:anywhere]">
-              {activeTab === "state" && activeDsl && (
-                <div className="space-y-4" data-testid="workflow-state-panel">
-                  <p className="rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                    跨节点共享状态变量，各节点可通过{" "}
-                    <code className="font-mono text-[10px]">{`{{state.字段名}}`}</code> 读写。
-                  </p>
-                  <div className="space-y-2">
-                    {Object.entries(activeDsl.state_schema ?? {}).length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-border/80 px-3 py-4 text-center text-[11px] text-muted-foreground">
-                        暂无共享状态字段
-                      </div>
-                    ) : (
-                      Object.entries(activeDsl.state_schema ?? {}).map(([key, fspec]) => (
-                        <div
-                          key={key}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-border/80 px-3 py-2"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-medium text-foreground">state.{key}</span>
-                              <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">
-                                {fspec.type ?? "string"}
-                              </span>
-                              <span className="rounded bg-indigo-500/10 px-1 text-[10px] text-indigo-700 dark:text-indigo-300">
-                                {{ replace: "覆盖", append: "追加", merge: "合并" }[fspec.reducer ?? "replace"]}
-                              </span>
-                            </div>
-                            {fspec.description && (
-                              <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{fspec.description}</div>
-                            )}
-                          </div>
-                          {!readOnly && dsl && (
-                            <button
-                              type="button"
-                              aria-label={`删除状态字段 ${key}`}
-                              onClick={() => {
-                                const rest = { ...(dsl.state_schema ?? {}) };
-                                delete rest[key];
-                                commitDsl({ ...dsl, state_schema: rest });
-                              }}
-                              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
-                            >
-                              <X className="size-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  {!readOnly && dsl && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const clean = newStateKey.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-                        if (!clean) return;
-                        const defaultVal =
-                          newStateType === "list"
-                            ? []
-                            : newStateType === "json"
-                              ? {}
-                              : newStateType === "number"
-                                ? 0
-                                : newStateType === "boolean"
-                                  ? false
-                                  : "";
-                        commitDsl({
-                          ...dsl,
-                          state_schema: {
-                            ...(dsl.state_schema ?? {}),
-                            [clean]: {
-                              type: newStateType,
-                              reducer: newStateReducer,
-                              default: defaultVal,
-                              description: newStateDesc.trim(),
-                            },
-                          },
-                        });
-                        setNewStateKey("");
-                        setNewStateDesc("");
-                      }}
-                      className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3"
-                    >
-                      <div className="font-medium text-foreground">添加共享状态字段</div>
-                      <input
-                        type="text"
-                        aria-label="状态字段名"
-                        placeholder="字段名（如 draft / retry_notes）"
-                        value={newStateKey}
-                        onChange={(e) => setNewStateKey(e.target.value)}
-                        className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      />
-                      <div className="grid grid-cols-2 gap-2">
-                        <SelectMenu
-                          ariaLabel="状态字段类型"
-                          value={newStateType}
-                          onChange={(v) => setNewStateType(v as NonNullable<WorkflowStateFieldSpec["type"]>)}
-                          options={[
-                            { value: "string", label: "文本" },
-                            { value: "number", label: "数字" },
-                            { value: "boolean", label: "布尔" },
-                            { value: "list", label: "列表" },
-                            { value: "json", label: "JSON 对象" },
-                          ]}
-                          className="h-7 w-full text-xs"
-                        />
-                        <SelectMenu
-                          ariaLabel="状态写入方式"
-                          value={newStateReducer}
-                          onChange={(v) => setNewStateReducer(v as NonNullable<WorkflowStateFieldSpec["reducer"]>)}
-                          options={[
-                            { value: "replace", label: "覆盖 (replace)" },
-                            { value: "append", label: "追加 (append)" },
-                            { value: "merge", label: "合并 (merge)" },
-                          ]}
-                          className="h-7 w-full text-xs"
-                        />
-                      </div>
-                      <input
-                        type="text"
-                        aria-label="状态字段说明"
-                        placeholder="用途说明（可选）"
-                        value={newStateDesc}
-                        onChange={(e) => setNewStateDesc(e.target.value)}
-                        className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!newStateKey.trim()}
-                        className="w-full rounded-lg bg-foreground py-1.5 text-xs font-medium text-background disabled:opacity-40"
-                      >
-                        添加状态字段
-                      </button>
-                    </form>
-                  )}
-                </div>
-              )}
-
-              {activeTab === "inspector" && selectedSpec && activeDsl && graph && (
-                <WorkflowNodeInspector
-                  session={session}
-                  workflowId={workflowId}
-                  workflowVisibility={workflow?.visibility ?? "personal"}
-                  workflowProjectId={workflow?.project_id ?? null}
-                  dsl={activeDsl}
-                  graph={graph}
-                  spec={selectedSpec}
-                  readOnly={readOnly}
-                  scopedVariables={scopedVariables}
-                  incomingSources={incomingSources}
-                  nodeIssues={validationSummary.byNode.get(selectedSpec.id) ?? []}
-                  selectedRunNode={selectedRunNode}
-                  selectedRunId={resolvedRunId}
-                  pendingInteraction={selectedNodePendingInteraction}
-                  onOpenRuntimeInteraction={handleOpenRuntimeInteraction}
-                  requestedSectionTab={inspectorSectionReq}
-                  onSectionTabChange={handleInspectorTabChange}
-                  onUpdateNode={updateSelectedNode}
-                  onCommitDsl={commitDsl}
-                  onSelectNode={handleFocusNode}
-                  onHoverFocus={setHoverFocus}
-                  onCloseDetails={closeDetails}
-                  onDeleteNode={handleDeleteNode}
-                  onOpenStepPicker={(loc) => {
-                    stepPickerFromHoverRef.current = false;
-                    setStepPicker(loc);
-                  }}
-                  onResumeFailed={(nodeId) => void handleResumeFailed(nodeId)}
-                  onRetryRun={(nodeId) => void handleResumeFailed(nodeId)}
-                  onRecoverCredential={(nodeId, pending, openWizard) =>
-                    void handleRecoverCredential(nodeId, pending, openWizard)
-                  }
-                  onDownloadFile={(fileId, filename) => void downloadFile(fileId, filename)}
-                />
-              )}
-
               {activeTab === "runs" && (
                 <WorkflowExecutionTrace
                   runs={runs}

@@ -85,12 +85,27 @@ class AgentTurn:
 
 @workflow.defn
 class WorkflowExecution:
-    """Durable multi-node DAG workflow orchestrator executing waves in parallel across Worker crashes."""
+    """Durable multi-node DAG workflow orchestrator executing waves in parallel across Worker crashes.
+
+    Supports per-node activity timeouts and Continue-As-New rollover so long loops/large DAGs
+    never bloat Temporal Event History.
+    """
 
     @workflow.run
     async def run(self, ref: dict[str, str]) -> None:
+        waves_done = int(ref.get("waves_done") or "0")
+        max_total_waves = 500
+        rollover_batch = 40
         try:
-            for _ in range(100):
+            for local_wave in range(rollover_batch):
+                if waves_done >= max_total_waves:
+                    await workflow.execute_activity(
+                        "fail_workflow_run",
+                        {**ref, "error_message": f"Workflow exceeded maximum wave cap ({max_total_waves})"},
+                        start_to_close_timeout=timedelta(seconds=30),
+                        retry_policy=RetryPolicy(maximum_attempts=3),
+                    )
+                    return
                 plan: dict = await workflow.execute_activity(
                     "plan_workflow_wave",
                     ref,
@@ -103,12 +118,15 @@ class WorkflowExecution:
                 ready_nodes: list[str] = list(plan.get("ready_nodes") or [])
                 if not ready_nodes:
                     return
+                node_timeouts: dict[str, Any] = dict(plan.get("node_timeouts") or {})
                 results = await asyncio.gather(
                     *[
                         workflow.execute_activity(
                             "execute_workflow_node",
                             {**ref, "node_id": nid},
-                            start_to_close_timeout=timedelta(hours=2),
+                            start_to_close_timeout=timedelta(
+                                seconds=max(30, min(7200, int(node_timeouts.get(nid) or 300)))
+                            ),
                             heartbeat_timeout=timedelta(seconds=30),
                             retry_policy=RetryPolicy(maximum_attempts=1),
                         )
@@ -119,12 +137,9 @@ class WorkflowExecution:
                 for res in results:
                     if isinstance(res, BaseException):
                         raise res
-            await workflow.execute_activity(
-                "fail_workflow_run",
-                {**ref, "error_message": "Workflow exceeded maximum wave cap (100)"},
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
-            )
+                waves_done += 1
+                if local_wave + 1 >= rollover_batch or workflow.info().is_continue_as_new_suggested():
+                    workflow.continue_as_new({**ref, "waves_done": str(waves_done)})
         except ActivityError as exc:
             detail = str(getattr(exc, "cause", None) or exc)[:800]
             await workflow.execute_activity(
@@ -192,7 +207,8 @@ class TemporalWorkflowDispatch:
         _CLIENTS.run(asyncio.wait_for(self.start(ref), timeout=15.0), timeout=16.0)
 
     async def start(self, ref: dict[str, str]) -> None:
-        digest = hashlib.sha256(f"{self.queue}/wf/{ref['workflow_run_id']}/{ref['revision']}".encode()).hexdigest()
+        fencing = str(ref.get("fencing_token") or ref.get("revision") or "1")
+        digest = hashlib.sha256(f"{self.queue}/wf/{ref['workflow_run_id']}/f{fencing}".encode()).hexdigest()
         try:
             client = await _CLIENTS.get_client(self.target)
             await client.start_workflow(
@@ -200,7 +216,7 @@ class TemporalWorkflowDispatch:
                 ref,
                 id=f"wf-{digest}",
                 task_queue=self.queue,
-                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
             )
         except Exception as exc:
             if type(exc).__name__ != "WorkflowAlreadyStartedError":

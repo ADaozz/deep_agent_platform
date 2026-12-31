@@ -5,13 +5,18 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from apps.api.dependencies import ContainerDep, TenantCtxDep
 from apps.api.views import public_fields
+from packages.platform_core.domain.workflow_templates import get_workflow_template, list_workflow_templates
 from packages.platform_core.domain.workflow_wire import short_version_hash, version_invoke_path, version_ref_slug
-from packages.platform_core.domain.workflows import WorkflowScheduleType, WorkflowTriggerType
+from packages.platform_core.domain.workflows import (
+    WorkflowScheduleType,
+    WorkflowTriggerType,
+    execution_channel_of,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["workflows"])
 
@@ -41,6 +46,11 @@ class StartWorkflowRunRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     version_id: str | None = None
     trigger_type: WorkflowTriggerType = "manual"
+    environment: str | None = None
+    deployment_id: str | None = None
+    business_key: str | None = None
+    debug_review_mode: str | None = None
+    dsl_override: dict[str, Any] | None = None
     execute_inline: bool = False
 
 
@@ -48,16 +58,66 @@ class RunSingleNodeRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     dsl: dict[str, Any] | None = None
     source_run_id: str | None = None
+    mock_review_decision: str | None = None
 
 
 class HumanReviewResponseRequest(BaseModel):
-    approved: bool = True
+    approved: bool | None = None
     action: str | None = None
+    task_id: str | None = None
+    expected_revision: int | None = None
+    idempotency_key: str | None = None
     values: dict[str, Any] = Field(default_factory=dict)
     comment: str = ""
     reason: str = ""
     attachment_file_ids: list[str] = Field(default_factory=list, max_length=10)
     execute_inline: bool = False
+
+
+class CompleteApprovalTaskRequest(BaseModel):
+    action: str | None = None
+    approved: bool | None = None
+    expected_revision: int | None = None
+    idempotency_key: str | None = None
+    values: dict[str, Any] = Field(default_factory=dict)
+    comment: str = ""
+    reason: str = ""
+    attachment_file_ids: list[str] = Field(default_factory=list, max_length=10)
+    execute_inline: bool = False
+
+
+class UpdateWorkflowEnvironmentsRequest(BaseModel):
+    environment_configs: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateWorkflowApplicationRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    description: str = ""
+
+
+class CreateWorkflowDeploymentRequest(BaseModel):
+    version_id: str
+    environment: str
+    application_ids: list[str] = Field(default_factory=list)
+    connector_bindings: dict[str, str] | None = None
+    execution_policy: dict[str, Any] | None = None
+
+
+class UpdateWorkflowDeploymentRequest(BaseModel):
+    status: str | None = None
+    connector_bindings: dict[str, str] | None = None
+    application_ids: list[str] | None = None
+
+
+class RotateWorkflowApiKeyRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    revoke_old: bool = False
+
+
+class BindLegacyApiKeyRequest(BaseModel):
+    deployment_id: str
+    application_id: str
 
 
 class ResumeWorkflowRunRequest(BaseModel):
@@ -87,6 +147,8 @@ class CreateScheduleRequest(BaseModel):
     timezone: str = "Asia/Shanghai"
     inputs: dict[str, Any] = Field(default_factory=dict)
     version_id: str | None = None
+    environment: str = "prod"
+    deployment_id: str | None = None
 
 
 class UpdateScheduleRequest(BaseModel):
@@ -108,16 +170,20 @@ class ArchiveWorkflowRequest(BaseModel):
 class CreateWorkflowApiKeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     pinned_version_id: str | None = None
+    deployment_id: str | None = None
+    application_id: str | None = None
+    environment: str | None = None
     scopes: list[str] | None = None
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    allowed_delegated_approvers: list[str] | None = None
 
 
 def _ser_workflow(wf: Any) -> dict[str, Any]:
     return public_fields(
         wf,
         "workflow_id tenant_id workspace_id project_id owner_principal_id visibility name description "
-        "draft_dsl latest_version_num published_version_id source_conversation_id source_branch_id "
-        "archived created_at updated_at",
+        "draft_dsl environment_configs latest_version_num published_version_id source_conversation_id "
+        "source_branch_id archived created_at updated_at",
     )
 
 
@@ -131,10 +197,27 @@ def _ser_version(ver: Any) -> dict[str, Any]:
     )
 
 
+def _ser_application(app: Any) -> dict[str, Any]:
+    return public_fields(
+        app,
+        "application_id tenant_id workspace_id project_id workflow_id name description status created_by created_at updated_at",
+    )
+
+
+def _ser_deployment(dep: Any) -> dict[str, Any]:
+    return public_fields(
+        dep,
+        "deployment_id tenant_id workspace_id project_id workflow_id version_id environment status "
+        "connector_config_version connector_bindings execution_policy created_by created_at updated_at",
+    )
+
+
 def _ser_api_key(rec: Any, *, raw_key: str | None = None) -> dict[str, Any]:
     data = public_fields(
         rec,
-        "api_key_id workflow_id pinned_version_id name key_prefix scopes created_by expires_at last_used_at revoked_at created_at",
+        "api_key_id workflow_id pinned_version_id deployment_id application_id environment key_kind "
+        "rotated_from_key_id allowed_delegated_approvers name key_prefix scopes created_by expires_at "
+        "last_used_at revoked_at created_at",
     )
     if raw_key is not None:
         data["api_key"] = raw_key
@@ -142,11 +225,14 @@ def _ser_api_key(rec: Any, *, raw_key: str | None = None) -> dict[str, Any]:
 
 
 def _ser_run(run: Any) -> dict[str, Any]:
-    return public_fields(
+    data = public_fields(
         run,
-        "workflow_run_id workflow_id version_id workspace_id principal_id trigger_type schedule_id status "
-        "inputs outputs error_message fencing_token started_at completed_at created_at updated_at",
+        "workflow_run_id workflow_id version_id workspace_id principal_id trigger_type environment "
+        "deployment_id application_id api_key_id business_key revision caller_principal_type schedule_id "
+        "status inputs outputs error_message fencing_token started_at completed_at created_at updated_at",
     )
+    data["execution_channel"] = execution_channel_of(getattr(run, "trigger_type", None))
+    return data
 
 
 def _ser_node_metrics(nr: Any) -> dict[str, Any] | None:
@@ -370,8 +456,8 @@ def _ser_schedule(sc: Any) -> dict[str, Any]:
     return public_fields(
         sc,
         "schedule_id workflow_id version_id workspace_id owner_principal_id execution_principal_id name "
-        "schedule_type cron_expr run_at timezone inputs status last_run_id last_run_at next_run_at "
-        "created_at updated_at",
+        "schedule_type cron_expr run_at timezone environment deployment_id inputs status last_run_id "
+        "last_run_at next_run_at created_at updated_at",
     )
 
 
@@ -392,7 +478,11 @@ def list_workflows(
         include_archived=include_archived,
     )
     return [
-        {**_ser_workflow(item["workflow"]), **{k: v for k, v in item.items() if k != "workflow"}}
+        {
+            **_ser_workflow(item["workflow"]),
+            "can_edit": container.workflow_service.can_edit_workflow(ctx, item["workflow"]),
+            **{k: v for k, v in item.items() if k != "workflow"},
+        }
         for item in items
     ]
 
@@ -419,6 +509,7 @@ def get_workflow(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -
     wf, versions, schedules = container.workflow_service.get_workflow_detail(ctx, workflow_id)
     return {
         **_ser_workflow(wf),
+        "can_edit": container.workflow_service.can_edit_workflow(ctx, wf),
         "versions": [_ser_version(v) for v in versions],
         "schedules": [_ser_schedule(s) for s in schedules],
     }
@@ -435,13 +526,13 @@ def list_workflow_tools(workflow_id: str, ctx: TenantCtxDep, container: Containe
 @router.put("/workflows/{workflow_id}/draft")
 def update_workflow_draft(workflow_id: str, body: UpdateWorkflowDraftRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     wf, report = container.workflow_service.update_draft(ctx, workflow_id, body.dsl)
-    return {**_ser_workflow(wf), "validation": report.to_dict()}
+    return {**_ser_workflow(wf), "can_edit": True, "validation": report.to_dict()}
 
 
 @router.patch("/workflows/{workflow_id}/draft")
 def patch_workflow_draft(workflow_id: str, body: PatchWorkflowRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
     wf, report, changes = container.workflow_service.patch_workflow(ctx, workflow_id, body.operations)
-    return {**_ser_workflow(wf), "validation": report.to_dict(), "changes": changes}
+    return {**_ser_workflow(wf), "can_edit": True, "validation": report.to_dict(), "changes": changes}
 
 
 @router.post("/workflows/{workflow_id}/validate")
@@ -485,6 +576,78 @@ def rename_workflow_version(
     return _ser_version(ver)
 
 
+@router.put("/workflows/{workflow_id}/environments")
+def update_workflow_environments(
+    workflow_id: str,
+    body: UpdateWorkflowEnvironmentsRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    wf = container.workflow_service.update_environment_configs(ctx, workflow_id, body.environment_configs)
+    return _ser_workflow(wf)
+
+
+@router.get("/workflows/{workflow_id}/applications")
+def list_workflow_applications(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return [_ser_application(a) for a in container.workflow_service.list_applications(ctx, workflow_id)]
+
+
+@router.post("/workflows/{workflow_id}/applications", status_code=201)
+def create_workflow_application(
+    workflow_id: str,
+    body: CreateWorkflowApplicationRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    app = container.workflow_service.create_application(
+        ctx, workflow_id, name=body.name, description=body.description
+    )
+    return _ser_application(app)
+
+
+@router.get("/workflows/{workflow_id}/deployments")
+def list_workflow_deployments(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
+    return container.workflow_service.list_deployment_views(ctx, workflow_id)
+
+
+@router.post("/workflows/{workflow_id}/deployments", status_code=201)
+def create_workflow_deployment(
+    workflow_id: str,
+    body: CreateWorkflowDeploymentRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    dep = container.workflow_service.create_deployment(
+        ctx,
+        workflow_id,
+        version_id=body.version_id,
+        environment=body.environment,
+        application_ids=body.application_ids,
+        connector_bindings=body.connector_bindings,
+        execution_policy=body.execution_policy,
+    )
+    return _ser_deployment(dep)
+
+
+@router.patch("/workflows/{workflow_id}/deployments/{deployment_id}")
+def update_workflow_deployment(
+    workflow_id: str,
+    deployment_id: str,
+    body: UpdateWorkflowDeploymentRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    dep = container.workflow_service.update_deployment(
+        ctx,
+        workflow_id,
+        deployment_id,
+        status=body.status,
+        connector_bindings=body.connector_bindings,
+        application_ids=body.application_ids,
+    )
+    return _ser_deployment(dep)
+
+
 @router.get("/workflows/{workflow_id}/api-keys")
 def list_workflow_api_keys(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep) -> list[dict[str, Any]]:
     return [_ser_api_key(k) for k in container.workflow_service.list_api_keys(ctx, workflow_id)]
@@ -502,10 +665,51 @@ def create_workflow_api_key(
         workflow_id,
         name=body.name,
         pinned_version_id=body.pinned_version_id,
+        deployment_id=body.deployment_id,
+        application_id=body.application_id,
         scopes=body.scopes,
         expires_in_days=body.expires_in_days,
+        allowed_delegated_approvers=body.allowed_delegated_approvers,
     )
     return _ser_api_key(rec, raw_key=raw_key)
+
+
+@router.post("/workflows/{workflow_id}/api-keys/{api_key_id}/rotate", status_code=201)
+def rotate_workflow_api_key(
+    workflow_id: str,
+    api_key_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    body: RotateWorkflowApiKeyRequest | None = None,
+) -> dict[str, Any]:
+    req = body or RotateWorkflowApiKeyRequest()
+    rec, raw_key = container.workflow_service.rotate_api_key(
+        ctx,
+        workflow_id,
+        api_key_id,
+        name=req.name,
+        expires_in_days=req.expires_in_days,
+        revoke_old=req.revoke_old,
+    )
+    return _ser_api_key(rec, raw_key=raw_key)
+
+
+@router.post("/workflows/{workflow_id}/api-keys/{api_key_id}/bind")
+def bind_legacy_workflow_api_key(
+    workflow_id: str,
+    api_key_id: str,
+    body: BindLegacyApiKeyRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    rec = container.workflow_service.bind_legacy_api_key(
+        ctx,
+        workflow_id,
+        api_key_id,
+        deployment_id=body.deployment_id,
+        application_id=body.application_id,
+    )
+    return _ser_api_key(rec)
 
 
 @router.delete("/workflows/{workflow_id}/api-keys/{api_key_id}")
@@ -548,13 +752,19 @@ def ensure_workflow_conversation(
 
 @router.post("/workflows/{workflow_id}/runs", status_code=201)
 def start_workflow_run(workflow_id: str, body: StartWorkflowRunRequest, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
+    is_debug = body.environment == "debug" or body.trigger_type == "test"
     run = container.workflow_service.start_run(
         ctx,
         workflow_id,
         inputs=body.inputs,
         version_id=body.version_id,
         trigger_type=body.trigger_type,
-        execute_inline=body.execute_inline or body.trigger_type == "test",
+        environment=body.environment,  # type: ignore[arg-type]
+        deployment_id=body.deployment_id,
+        business_key=body.business_key,
+        debug_review_mode=body.debug_review_mode,
+        dsl_override=body.dsl_override,
+        execute_inline=body.execute_inline or is_debug,
     )
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
@@ -575,19 +785,105 @@ def run_single_workflow_node(
         inputs=body.inputs,
         dsl_override=body.dsl,
         source_run_id=body.source_run_id,
+        mock_review_decision=body.mock_review_decision,
     )
     return _ser_node_run(nr)
 
 
 @router.get("/workflows/{workflow_id}/runs")
-def list_workflow_runs(workflow_id: str, ctx: TenantCtxDep, container: ContainerDep, limit: int = 30) -> list[dict[str, Any]]:
-    return [_ser_run(r) for r in container.workflow_service.list_runs(ctx, workflow_id, limit=limit)]
+def list_workflow_runs(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    limit: int = 30,
+    channel: str | None = Query(default=None, pattern="^(internal|external_api)$"),
+    environment: str | None = None,
+    version_id: str | None = None,
+    deployment_id: str | None = None,
+    application_id: str | None = None,
+    business_key: str | None = None,
+    status: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> list[dict[str, Any]]:
+    return [
+        _ser_run(r)
+        for r in container.workflow_service.list_runs(
+            ctx,
+            workflow_id,
+            limit=limit,
+            channel=channel,  # type: ignore[arg-type]
+            environment=environment,
+            version_id=version_id,
+            deployment_id=deployment_id,
+            application_id=application_id,
+            business_key=business_key,
+            status=status,
+            since=since,
+            until=until,
+        )
+    ]
 
 
 @router.get("/workflow-runs/{workflow_run_id}")
 def get_workflow_run(workflow_run_id: str, ctx: TenantCtxDep, container: ContainerDep) -> dict[str, Any]:
-    run, nodes = container.workflow_service.get_run_detail(ctx, workflow_run_id)
-    return {**_ser_run(run), "dsl_snapshot": run.dsl_snapshot, "nodes": [_ser_node_run(n) for n in nodes]}
+    run, nodes, safe_snapshot, snapshot_available = container.workflow_service.get_safe_run_detail(ctx, workflow_run_id)
+    current_steps = [
+        {
+            "node_id": n.node_id,
+            "node_type": n.node_type,
+            "status": n.status.value,
+            "task_id": (n.pending_interaction or {}).get("task_id"),
+            "activation_seq": int((n.pending_interaction or {}).get("activation_seq") or n.attempt or 1),
+            "allowed_actions": (
+                ["approve", "reject", "skip"]
+                if (n.pending_interaction or {}).get("allow_skip")
+                else ["approve", "reject"]
+            ),
+            "prompt": (n.pending_interaction or {}).get("prompt"),
+        }
+        for n in nodes
+        if n.status.value in {"WAITING_APPROVAL", "WAITING_INPUT", "READY", "RUNNING"}
+    ]
+    return {
+        **_ser_run(run),
+        "dsl_snapshot": safe_snapshot,
+        "snapshot_available": snapshot_available,
+        "current_steps": current_steps,
+        "nodes": [_ser_node_run(n) for n in nodes],
+    }
+
+
+@router.get("/workflow-runs/{workflow_run_id}/approvals")
+def list_workflow_run_approvals(
+    workflow_run_id: str, ctx: TenantCtxDep, container: ContainerDep
+) -> list[dict[str, Any]]:
+    return container.workflow_service.list_run_approvals(ctx, workflow_run_id)
+
+
+@router.post("/workflow-tasks/{task_id}/complete")
+def complete_platform_approval_task(
+    task_id: str,
+    body: CompleteApprovalTaskRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    run = container.workflow_service.complete_approval_task(
+        ctx,
+        task_id,
+        action=body.action,
+        approved=body.approved,
+        expected_revision=body.expected_revision,
+        values=body.values,
+        comment=body.comment,
+        reason=body.reason or None,
+        attachment_file_ids=body.attachment_file_ids,
+        idempotency_key=body.idempotency_key,
+        execute_inline=body.execute_inline,
+        channel="internal",
+    )
+    _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
+    return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
 
 
 @router.post("/workflow-runs/{workflow_run_id}/cancel")
@@ -611,7 +907,9 @@ def respond_workflow_human_review(
     ctx: TenantCtxDep,
     container: ContainerDep,
 ) -> dict[str, Any]:
-    run = container.workflow_service.respond_human_review(ctx, workflow_run_id, node_id, **body.model_dump())
+    run = container.workflow_service.respond_human_review(
+        ctx, workflow_run_id, node_id, channel="internal", **body.model_dump()
+    )
     _, nodes = container.workflow_service.get_run_detail(ctx, run.workflow_run_id)
     return {**_ser_run(run), "nodes": [_ser_node_run(n) for n in nodes]}
 
@@ -676,3 +974,122 @@ def update_workflow_schedule(schedule_id: str, body: UpdateScheduleRequest, ctx:
 def delete_workflow_schedule(schedule_id: str, ctx: TenantCtxDep, container: ContainerDep) -> Response:
     container.workflow_service.update_schedule_status(ctx, schedule_id, status="cancelled")
     return Response(status_code=204)
+
+
+# ------------------------------------------------------------------
+# Built-in Initial Templates, Resource Lease Visibility & Webhook Outbox
+# ------------------------------------------------------------------
+
+
+class CreateFromTemplateRequest(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    workspace_id: str = Field(min_length=1, max_length=80)
+    name: str | None = Field(default=None, max_length=140)
+    project_id: str | None = Field(default=None, max_length=80)
+    visibility: str = Field(default="personal", pattern="^(personal|project|tenant)$")
+
+
+class ConfigureApplicationWebhookRequest(BaseModel):
+    callback_url: str | None = Field(default=None, max_length=1000)
+    callback_secret: str | None = Field(default=None, max_length=256)
+    callback_enabled: bool = True
+    outbound_allow_hosts: list[str] = Field(default_factory=list, max_length=50)
+
+
+@router.get("/workflow-templates")
+def get_workflow_templates(ctx: TenantCtxDep) -> list[dict[str, Any]]:
+    _ = ctx
+    return list_workflow_templates()
+
+
+@router.post("/workflows/from-template", status_code=201)
+def create_workflow_from_template(
+    body: CreateFromTemplateRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    tpl = get_workflow_template(body.template_id)
+    if tpl is None:
+        raise ValueError(f"Unknown workflow template '{body.template_id}'")
+    dsl = dict(tpl["dsl"])
+    if body.name and body.name.strip():
+        dsl["name"] = body.name.strip()
+    wf, report = container.workflow_service.create_workflow(
+        ctx,
+        workspace_id=body.workspace_id,
+        dsl=dsl,
+        project_id=body.project_id,
+        visibility=body.visibility,  # type: ignore[arg-type]
+    )
+    return {**_ser_workflow(wf), "validation": _ser_validation(report)}
+
+
+@router.get("/workflows/{workflow_id}/resource-states")
+def list_workflow_resource_states(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    environment: str = Query(default="prod", pattern="^(debug|test|prod|legacy)$"),
+    resource_type: str = Query(default="firewall_ip"),
+) -> dict[str, Any]:
+    container.workflow_service.get_workflow(ctx, workflow_id)
+    if container.resource_lease_service is None:
+        return {"action": "query", "environment": environment, "resource_type": resource_type, "count": 0, "items": []}
+    return container.resource_lease_service.query_resources(
+        ctx, environment=environment, resource_type=resource_type
+    )
+
+
+@router.patch("/workflows/{workflow_id}/applications/{application_id}/webhook")
+def configure_workflow_application_webhook(
+    workflow_id: str,
+    application_id: str,
+    body: ConfigureApplicationWebhookRequest,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    wf = container.workflow_service.get_workflow(ctx, workflow_id)
+    container.workflow_service._authorize_workflow_write(ctx, wf)
+    if container.webhook_outbox_service is None:
+        raise ValueError("WebhookOutboxService is unavailable")
+    return container.webhook_outbox_service.configure_application_webhook(
+        ctx,
+        workflow_id=workflow_id,
+        application_id=application_id,
+        callback_url=body.callback_url,
+        callback_secret=body.callback_secret,
+        callback_enabled=body.callback_enabled,
+        outbound_allow_hosts=body.outbound_allow_hosts,
+    )
+
+
+@router.get("/workflows/{workflow_id}/webhook-outbox")
+def list_workflow_webhook_outbox(
+    workflow_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+    status: str | None = Query(default=None, pattern="^(pending|retrying|delivered|dead)$"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, Any]]:
+    container.workflow_service.get_workflow(ctx, workflow_id)
+    if container.webhook_outbox_service is None:
+        return []
+    return container.webhook_outbox_service.list_outbox(
+        ctx, workflow_id=workflow_id, status=status, limit=limit
+    )
+
+
+@router.post("/workflows/{workflow_id}/webhook-outbox/{outbox_id}/replay")
+def replay_workflow_webhook_outbox(
+    workflow_id: str,
+    outbox_id: str,
+    ctx: TenantCtxDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    wf = container.workflow_service.get_workflow(ctx, workflow_id)
+    container.workflow_service._authorize_workflow_write(ctx, wf)
+    if container.webhook_outbox_service is None:
+        raise ValueError("WebhookOutboxService is unavailable")
+    return container.webhook_outbox_service.replay_outbox(
+        ctx, workflow_id=workflow_id, outbox_id=outbox_id
+    )

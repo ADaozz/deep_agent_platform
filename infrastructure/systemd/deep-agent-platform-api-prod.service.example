@@ -1,0 +1,15 @@
+[Unit]
+Description=Deep Agent Platform — FastAPI Control Plane API (Multi-Worker Production Example)
+After=network-online.target deep-agent-platform-postgres.service deep-agent-platform-redis.service deep-agent-platform-minio.service deep-agent-platform-openbao.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/neo/project/deep_agent_platform
+Environment=DAP_RUN_EMBEDDED_WORKFLOW_WORKER=false
+Environment=DAP_WORKFLOW_API_RATE_LIMIT_RPM=600
+ExecStart=/home/neo/project/deep_agent_platform/.venv/bin/uvicorn apps.api.main:app --host 0.0.0.0 --port 28000 --workers 4 --proxy-headers
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

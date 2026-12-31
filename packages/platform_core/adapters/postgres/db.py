@@ -85,7 +85,13 @@ class PostgresDatabase:
         # Restrict generic plans to stable reads where expanding nested RLS policies dominates.
         # Estimates for a generic plan can trigger thousands of JIT functions for a tiny page.
         # Keep the planner settings, just like identity, local to this transaction.
-        setup = "SELECT set_config('app.tenant_id', :tid, true), set_config('app.principal_id', :pid, true)"
+        setup = (
+            "SELECT set_config('app.tenant_id', :tid, true), "
+            "set_config('app.principal_id', :pid, true), "
+            "set_config('app.api_key_lookup', 'off', true), "
+            "set_config('app.system_scheduler', 'off', true), "
+            "set_config('app.invite_lookup', 'off', true)"
+        )
         if reuse_plan:
             setup += ", set_config('plan_cache_mode', 'force_generic_plan', true), set_config('jit', 'off', true)"
         with self._engine.begin() as conn:

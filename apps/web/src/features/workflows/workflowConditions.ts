@@ -114,7 +114,7 @@ function splitTopLevel(expr: string, sep: " and " | " or "): string[] {
   return parts;
 }
 
-const VAR_PATH_RE = String.raw`(?:inputs|nodes|state|loop)(?:\.[a-zA-Z0-9_-]+|\[(?:"[^"]+"|'[^']+')\])+`;
+const VAR_PATH_RE = String.raw`(?:inputs|nodes|state|loop|sys|env|approval)(?:\.[a-zA-Z0-9_-]+|\[(?:"[^"]+"|'[^']+')\])+`;
 
 function normalizeVarPath(raw: string): string {
   return raw.replace(/\[(?:"([^"]+)"|'([^']+)')\]/g, (_, a, b) => `.${a ?? b}`);

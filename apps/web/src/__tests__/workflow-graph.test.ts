@@ -7,7 +7,6 @@ import {
   canConnect,
   conditionBranchesOf,
   connectSteps,
-  directBranches,
   groupInputs,
   removeEdge,
   variablesFor,
@@ -32,7 +31,10 @@ describe("manual workflow graph operations", () => {
     expect(availableTypes(plan)).toContain("llm");
     expect(availableTypes(plan)).toContain("code");
     expect(availableTypes(plan)).not.toContain("parallel");
-    expect(availableTypes(plan)).not.toContain("merge");
+    expect(availableTypes(plan)).toContain("merge");
+    expect(availableTypes(plan)).toContain("timer");
+    expect(availableTypes(plan)).toContain("for_each");
+    expect(availableTypes(plan)).toContain("resource_lease");
     expect(availableTypes(plan)).not.toContain("input");
     const fork = addStep(plan, { type: "knowledge", id: "b", source: "start" });
     const join = connectSteps(fork, "b", "out");
@@ -158,22 +160,4 @@ describe("manual workflow graph operations", () => {
     );
   });
 
-  it("converts only simple unreferenced legacy parallel nodes on request", () => {
-    const legacy: WorkflowDSL = {
-      ...plan,
-      nodes: [...plan.nodes, { id: "split", type: "parallel" }],
-      edges: [
-        { source: "start", target: "split" },
-        { source: "split", target: "a" },
-        { source: "split", target: "out" },
-      ],
-    };
-    expect(directBranches(legacy, "split")?.edges).toEqual([
-      { source: "start", target: "a" },
-      { source: "start", target: "out" },
-    ]);
-    legacy.nodes = [...legacy.nodes, { id: "ref", type: "llm", instruction: "{{nodes.split.output}}" }];
-    expect(directBranches(legacy, "split")).toBeNull();
-    expect(legacy.nodes).toHaveLength(5);
-  });
 });

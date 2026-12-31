@@ -165,6 +165,8 @@ import {
   getPrimaryNavSection,
   loadNavPreferences,
   parseWorkspaceRoute,
+  resolveWorkflowInitialOverlay,
+  resolveWorkflowWorkspaceTab,
   saveNavPreferences,
   workspaceRouteToUrl,
 } from "@/lib/navigation";
@@ -968,7 +970,7 @@ export function WorkspaceApp() {
     if (route.kind !== "group" && !extraPanes.some((p) => p.target.kind === "group" && p.target.groupId === groupDrawerGroupId)) {
       setGroupDrawerGroupId(null);
     }
-    if (route.kind !== "chat" && route.kind !== "chat-new" && !extraPanes.some((p) => p.target.kind !== "group")) {
+    if (route.kind !== "chat" && route.kind !== "chat-new" && route.kind !== "group") {
       setWorkflowDrawer(null);
     }
 
@@ -997,7 +999,7 @@ export function WorkspaceApp() {
       return;
     }
     if (route.kind === "workflow") {
-      setActiveView("workflow");
+      if (activeView !== "workflow") setActiveView("workflow");
       updateNavPrefs((prev) => ({
         ...prev,
         recentWorkflowVisits: { ...prev.recentWorkflowVisits, [route.workflowId]: Date.now() },
@@ -3351,6 +3353,8 @@ export function WorkspaceApp() {
             session={session}
             workflowId={route.workflowId}
             pickerModels={pickerModels}
+            activeTab={resolveWorkflowWorkspaceTab(route)}
+            initialOverlay={resolveWorkflowInitialOverlay(route)}
             initialRunId={route.runId}
             initialNodeId={route.nodeId ?? null}
             initialPrompt={
@@ -3359,6 +3363,15 @@ export function WorkspaceApp() {
                 : null
             }
             onConsumeInitialPrompt={() => setPendingWorkflowPrompt(null)}
+            onNavigateTab={(tab, opts) => {
+              navigateTo({
+                kind: "workflow",
+                workflowId: route.workflowId,
+                tab,
+                runId: opts?.runId !== undefined ? opts.runId : tab === "runs" ? route.runId : null,
+                nodeId: opts?.nodeId ?? null,
+              });
+            }}
             isPinned={navPrefs.pinnedWorkflowIds.includes(route.workflowId)}
             onTogglePin={() => handleTogglePinWorkflow(route.workflowId)}
             onBackToList={() => navigateTo({ kind: "workflows" })}

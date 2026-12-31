@@ -189,7 +189,6 @@ export function analyzeWorkflowTopology(dsl: WorkflowDSL | null | undefined): Wo
     maxParallelWidth,
     hasParallel:
       parallelBranchCount > 1 ||
-      nodes.some((n) => n.type === "parallel") ||
       (maxParallelWidth > 1 && conditionCount === 0),
     parallelBranchCount,
     conditionCount,

@@ -1,0 +1,16 @@
+[Unit]
+Description=Deep Agent Platform — Dedicated Temporal Workflow Worker (Isolated from Agent Turns)
+After=network-online.target deep-agent-platform-postgres.service deep-agent-platform-redis.service deep-agent-platform-temporal.service
+Wants=deep-agent-platform-postgres.service deep-agent-platform-redis.service deep-agent-platform-temporal.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/neo/project/deep_agent_platform
+Environment=DAP_WORKFLOW_QUEUE=dap-workflow
+Environment=DAP_WORKFLOW_WORKER_CONCURRENCY=64
+ExecStart=/home/neo/project/deep_agent_platform/.venv/bin/python -m apps.workflow_worker.main
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

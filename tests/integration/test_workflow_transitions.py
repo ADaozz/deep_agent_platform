@@ -45,7 +45,7 @@ def test_terminal_runs_cannot_be_resurrected_by_a_late_activity_or_resume():
 
 def test_cancel_uses_bounded_statements_and_rolls_back_parent_and_nodes_together():
     with workspace() as (client, db, ctx, ws):
-        nodes = [{"id": f"n{i}", "type": "parallel" if i else "input"} for i in range(50)]
+        nodes = [{"id": f"n{i}", "type": "merge" if i else "input"} for i in range(50)]
         svc, rid, _ = start(client, ctx, ws, nodes)
 
         def stop_at_parent(_conn, _cursor, sql, *_):
@@ -155,7 +155,7 @@ def test_parallel_node_completion_preserves_every_state_append():
     with workspace() as (client, _, ctx, ws):
         branches = [f"child{i}" for i in range(4)]
         nodes = [{"id": "entry", "type": "input"}]
-        nodes.extend({"id": name, "type": "parallel", "state_updates": {"seen": name}} for name in branches)
+        nodes.extend({"id": name, "type": "merge", "state_updates": {"seen": name}} for name in branches)
         svc, rid, _ = start(client, ctx, ws, nodes, edges=[{"source": "entry", "target": n} for n in branches],
                             state_schema={"seen": {"type": "list", "default": [], "reducer": "append"}})
         assert svc.plan_next_wave(ctx, rid)["ready_nodes"] == ["entry"]
@@ -173,7 +173,7 @@ def test_parallel_node_completion_preserves_every_state_append():
 
 def test_execution_uses_loop_edges_from_snapshot_even_when_draft_was_replaced():
     with workspace() as (client, _, ctx, ws):
-        nodes = [{"id": "a", "type": "input"}, {"id": "b", "type": "parallel"}]
+        nodes = [{"id": "a", "type": "input"}, {"id": "b", "type": "merge"}]
         edges = [{"source": "a", "target": "b"},
                  {"id": "repeat", "source": "b", "target": "a", "edge_kind": "loop_back", "max_iterations": 3}]
         svc, rid, _ = start(client, ctx, ws, nodes, edges=edges)

@@ -18,6 +18,7 @@ class ReconciliationReport:
     quarantined: int = 0
     snapshots_cleaned: int = 0
     group_tasks_reconciled: int = 0
+    workflow_intents_dispatched: int = 0
 
 
 def reconcile_tenant_runs(
@@ -123,8 +124,16 @@ def reconcile_all_active_tenants(
                 total_gtasks += rep.group_tasks_reconciled
             except Exception as exc:  # noqa: BLE001
                 logger.debug("reconciler.tenant_principal_skipped tenant=%s error=%s", tid, type(exc).__name__)
+    wf_dispatched = 0
+    wf_svc = getattr(container, "workflow_service", None)
+    if wf_svc is not None and hasattr(wf_svc, "reconcile_dispatch_intents"):
+        try:
+            wf_dispatched = int(wf_svc.reconcile_dispatch_intents() or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("reconciler.workflow_intents_failed error=%s", type(exc).__name__)
     return ReconciliationReport(
         redispatched=total_redisp,
         quarantined=total_quar,
         group_tasks_reconciled=total_gtasks,
+        workflow_intents_dispatched=wf_dispatched,
     )

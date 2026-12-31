@@ -11,11 +11,12 @@ import {
   GitBranch,
   GitMerge,
   Globe,
+  Layers,
   Loader2,
+  Lock,
   Play,
   ShieldCheck,
   Sparkles,
-  Split,
   Upload,
   Webhook,
   Workflow,
@@ -69,14 +70,18 @@ export function nodeTypeIcon(type: WorkflowNodeType) {
       return Globe;
     case "condition":
       return GitBranch;
-    case "parallel":
-      return Split;
     case "merge":
       return GitMerge;
     case "human_review":
       return ShieldCheck;
     case "subworkflow":
       return Workflow;
+    case "timer":
+      return Clock;
+    case "for_each":
+      return Layers;
+    case "resource_lease":
+      return Lock;
     case "output":
       return FileOutput;
     default:

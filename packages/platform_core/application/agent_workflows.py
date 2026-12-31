@@ -71,35 +71,69 @@ _WORKFLOW_KEYWORDS = (
     "恢复运行",
     "试运行",
     "发布工作流",
+    "会签",
+    "或签",
+    "多数决",
+    "多级审批",
+    "资源租约",
+    "封禁",
+    "定时等待",
+    "批量拆项",
+    "工作流模板",
 )
 
 WORKFLOW_INSTRUCTIONS = (
-    "当前已按需加载 AI 原生工作流能力（支持同工作空间工作流状态查看、运行干预与 LangGraph 级别状态机编排）。\n"
+    "当前已按需加载 AI 原生工作流能力（支持同工作空间工作流状态查看、运行干预、内置模板实例化与可组合状态机编排）。\n"
     "1. 查看与干预当前工作空间的工作流：\n"
     "   - 先用 discover_workflows 查看同工作空间已有工作流、发布状态、调度与最近一次运行状态（latest_run_id/latest_run_status/active_run_count/waiting_human_count）。\n"
     "   - 用 list_workflow_runs 查看某工作流的历史或运行中记录；用 get_workflow_run 查看具体运行各节点的输入输出、报错原因与待审核项。\n"
     "   - 干预运行：支持 cancel_workflow_run 取消运行中任务、resume_workflow_run 恢复失败/中断任务（已提交外部副作用的节点不会盲目重跑）、respond_workflow_human_review 处理等待人工审核/输入的节点。\n"
-    "2. 创建或修改工作流时，先用 create_workflow_draft 或 patch_workflow 生成/更新结构化 DSL（schema_version='1.0'）：\n"
-    "   - 节点类型支持：input、file_parse（确定性文件解析节点，支持 Excel/CSV/PDF/Word/PPT/Markdown/JSON，配置 file_source='{{inputs.xxx}}' 或 file_ids 及 parse_mode='auto'|'table'|'template'|'text'）、"
-    "llm（大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates）、"
-    "code（确定性安全 Python 脚本 `def main(inputs, nodes, state):`，用于校验/归一化/编译，零 Token 消耗）、knowledge、tool（调用个人/组织已授权连接器工具）、"
-    "http_request（网页与社媒采集/数据接口请求节点，支持 http_entry_kind='web_collect'|'api_request'、http_scenario 如 xiaohongshu/x_twitter/douyin/web_traffic/ecommerce/maps_reviews/github_public/custom_api、http_auth_mode='connector'|'none'、connector_id、http_method、http_url、http_parse_mode='auto'|'json'|'html_text'|'raw'；严禁在 URL 或请求头明文硬编码 Cookie/Token/密码，所有凭证必须绑定连接器）、condition、"
-    "human_review（支持平台提醒与邮件/钉钉/Webhook 外部通知、待审核附件展示、单选/多选/文本字段、allow_skip、拒绝时中止或继续下游 on_reject='cancel'|'continue'，并支持审核原因与附件回传）、"
-    "subworkflow（引用同作用域已有工作流作为可复用子节点，通过 subworkflow_id 与 input_mapping 传参）、output（支持 text/markdown/json/html/docx/xlsx/pptx 交付，其中 html 支持可视化交互表单与报告）。\n"
-    "   - 共享状态通过顶层 state_schema 定义（支持 replace/append/merge Reducer），节点通过 state_updates 写回，模板和条件支持 {{state.xxx}} 与 loop.iteration。\n"
-    "   - 条件节点支持二元 expression（出边 condition_label='true'/'false'）或多路 cases（出边 condition_label 对应 case.id 或 'else'）。\n"
-    "   - 校验-修复等受控循环使用 edge_kind='loop_back' 指向祖先节点，必须配置 max_iterations（1..20），可选配置 loop_condition（安全条件表达式，满足时继续循环）与 stagnation_key 防止重复报错空转。\n"
-    "   - 并行步骤由同一上游分别连向多个后继，等待汇合时直接连向共同后继，不额外创建 parallel 或仅用于等待的 merge。\n"
-    "3. 修改已有工作流草稿必须使用 patch_workflow 增量修改，不得重复创建同名工作流。\n"
-    "4. 从当前对话提炼工作流时，先调用 extract_workflow_from_conversation 抽取任务目标与可变输入，"
-    "抽象为可复用参数化流程，不得机械重放工具日志或固化私有凭证。\n"
-    "5. 发布或运行前调用 validate_workflow / test_workflow 校验（测试模式自动阻断真实外部写副作用）。\n"
-    "6. 在最终回复中用简洁清晰的语言汇报工作流状态、改动点或 workflow_id，不要向用户暴露内部 JSON Schema 或 Temporal 术语。"
+    "2. 模板优先与创建/修改规则：\n"
+    "   - 创建多级审批、会签、或签、批量资源定时封禁/租约、定时跟进等标准业务流前，优先调用 list_workflow_templates 查看内置初始模板；匹配时用 create_workflow_from_template 一键实例化，再用 patch_workflow 增量微调。\n"
+    "   - 从零创建或修改草稿时使用 create_workflow_draft / patch_workflow（schema_version='1.0'）。修改已有草稿必须使用 patch_workflow，严禁重复创建同名工作流。\n"
+    "   - 只读工作流（已归档 archived=true、无编辑权限 can_edit=false、或已发布版本快照）严禁修改或发布；如用户试图修改只读工作流，应直接说明原因，不要尝试绕过。\n"
+    "3. 支持的节点原语（高内聚、可组合）：\n"
+    "   - input：定义多字段业务 inputs 与 input_contract（format='json'|'xml'、xml_root、文件类型字段 type='file'）。\n"
+    "   - file_parse：确定性文件解析（Excel/CSV/PDF/Word/PPT/Markdown/JSON，配 file_source='{{inputs.xxx}}' 或 file_ids 及 parse_mode='auto'|'table'|'template'|'text'）。\n"
+    "   - llm：大模型推理，支持 system_prompt/instruction、response_format='json_schema' + output_schema、state_updates、masking_policy。\n"
+    "   - code：安全 Python 脚本，支持通过 input_mapping 映射自定义入参（如 `def main(arg1, arg2):` 或兼容 `def main(inputs, nodes, state):`）及 output_schema 声明输出字段，支持 retry_policy 与 failure_policy。\n"
+    "   - knowledge：知识库检索；tool：调用个人/组织已授权的连接器工具。\n"
+    "   - condition：二元 expression（出边 condition_label='true'/'false'）或多路 cases（出边对应 case.id 或 'else'）。\n"
+    "   - 并行扇出与 merge 分支汇合：任意节点直接连出多条出边即可原生并行执行（不存在 parallel 节点类型）；使用 merge 节点汇合多条分支，支持 merge_join_mode='all'（全员/全部完成）| 'any'（任一完成）| 'quorum'（达到 merge_quorum 票）以及 merge_cancel_remaining=True（达成条件后自动取消其余分支及未完成审批待办）。\n"
+    "   - human_review：单步人工确认原语，原生支持通过/驳回双出口（出边 condition_label='approved' / 'rejected'）。接入外部 OA/业务系统时，必须使用零 PII 的 assignee_policy（type='submitter_manager'|'submitter_dept_head'|'biz_dept_owner'|'role'|'input_var'，配 code/level/label，如 {'type':'role','code':'FINANCE_APPROVER'} 或 {'type':'submitter_manager','level':1}）、业务进度文案 status_text 与 Return-Intent 指令 emit_commands，严禁在 DSL 中硬编码外部企业员工姓名/手机号/邮箱。\n"
+    "   - subworkflow：调用同作用域已发布子工作流（subworkflow_id + input_mapping）；子工作流内部包含 human_review 或 timer 时会自动异步挂起父流程并在完成后自动恢复，可将通用业务片段拆分为子工作流复用。\n"
+    "   - timer：耐久定时等待原语（timer_mode='duration' + timer_delay_seconds，或 timer_mode='until' + timer_until），等待期间完全释放 Worker 且崩溃可恢复。\n"
+    "   - for_each：批量拆项原语（items_source='{{inputs.items}}'、for_each_mode='code'|'tool'|'subworkflow'、for_each_on_error='continue'|'fail_fast'），支持单项失败容错隔离与逐项结果汇总。\n"
+    "   - resource_lease：声明式共享资源租约原语（lease_action='claim'|'release'|'query'、lease_resource_type、lease_keys_source、lease_ttl_seconds/lease_ttl_template、lease_merge_policy='presence_union'|'highest_priority'|'numeric_sum'、lease_reconcile_mode='connector'|'pull_ack'|'hybrid'），由平台在运行机制层自动合并跨流程重叠有效期、幂等去重与到期释放。\n"
+    "   - output：支持 output_contract（format='json'|'xml'、xml_root）、output_fields、masking_policy 脱敏及交付文件。\n"
+    "4. 架构铁律（严禁违反）：\n"
+    "   - 【严禁创建 http_request 节点】数据接口请求与网页采集节点已全局禁用，创建会被校验拦截；外部集成必须通过已授权 tool 连接器、发布固定版本业务 API、resource_lease(pull_ack) 或 Webhook Outbox 实现。\n"
+    "   - 【审批模式一律通过原语组合实现】不要在单节点配置旧审批模式或臆造“多级审批”单节点：\n"
+    "     * 多级逐级审批 = 多个 human_review 与 condition 串联，驳回走 rejected / else 出边；\n"
+    "     * 会签 = 上游节点直接连出多个并行 human_review → merge(merge_join_mode='all')；\n"
+    "     * 或签 = 上游节点直接连出多个并行 human_review → merge(merge_join_mode='any', merge_cancel_remaining=True)；\n"
+    "     * 多数决 = 上游节点直接连出多个并行 human_review → merge(merge_join_mode='quorum', merge_quorum=N, merge_cancel_remaining=True)。\n"
+    "   - 【跨流程共享资源竞争禁止拼装 Redis 锁】遇到批量 IP 定时封禁/解封、重叠有效期权限/配额申请等场景，必须使用 resource_lease 节点声明期望态，严禁在流程里编排“获取 Redis 锁 → 操作 → 释放锁”。\n"
+    "   - 【数据脱敏与受控循环】涉及手机号/身份证/银行卡等敏感字段时，在 llm 或 output 节点启用 masking_policy；校验-修复循环使用 edge_kind='loop_back' 指向祖先节点并设置 max_iterations（1..20）与 stagnation_key；共享状态通过 state_schema + state_updates 维护。\n"
+    "5. 从当前对话提炼工作流时，先调用 extract_workflow_from_conversation 抽取任务目标与可变输入，抽象为可复用参数化流程，不得固化私有凭证。\n"
+    "6. 发布或运行前调用 validate_workflow / test_workflow 校验（测试模式自动阻断真实外部写副作用）。\n"
+    "7. 在最终回复中用简洁清晰的语言汇报工作流状态、改动点或 workflow_id，不要向用户暴露内部 JSON Schema 或 Temporal 术语。"
 )
 
 
 class _DiscoverWorkflowsArgs(BaseModel):
     query: str = Field(default="", description="按名称或描述筛选已有工作流")
+
+
+class _ListTemplatesArgs(BaseModel):
+    category: str = Field(default="", description="可选按分类筛选模板（如 '审批协同' | '安全与资源协同' | '自动化跟进'）")
+
+
+class _CreateFromTemplateArgs(BaseModel):
+    template_id: str = Field(description="内置模板 ID（通过 list_workflow_templates 获取）")
+    name: str | None = Field(default=None, description="可选自定义工作流名称")
+    description: str | None = Field(default=None, description="可选自定义工作流描述")
+    visibility: str = Field(default="personal", description="'personal' | 'project' | 'tenant'")
 
 
 class _CreateDraftArgs(BaseModel):
@@ -187,6 +221,8 @@ class WorkflowCapabilityProvider:
     capability_version = WORKFLOW_CAPABILITY_VERSION
     tool_names = (
         "discover_workflows",
+        "list_workflow_templates",
+        "create_workflow_from_template",
         "create_workflow_draft",
         "inspect_workflow",
         "patch_workflow",
@@ -346,6 +382,8 @@ class WorkflowCapabilityProvider:
             return None
         all_summaries = (
             ("discover_workflows", "列出或检索当前工作空间的工作流及其最新运行状态、运行中/待审核数量"),
+            ("list_workflow_templates", "查看平台内置的初始工作流模板（多级审批、会签、或签、批量资源租约、定时跟进）"),
+            ("create_workflow_from_template", "基于内置模板快速创建可编辑的工作流草稿"),
             ("create_workflow_draft", "根据自然语言意图创建结构化工作流草稿"),
             ("inspect_workflow", "查看工作流草稿节点、连线与已发布版本"),
             ("patch_workflow", "增量修改已有工作流草稿节点、连线、触发条件或输入参数"),
@@ -480,6 +518,54 @@ class WorkflowCapabilityProvider:
             except Exception as exc:  # noqa: BLE001
                 return _err(exc)
 
+        def list_workflow_templates(category: str = "") -> str:
+            from packages.platform_core.domain.workflow_templates import list_workflow_templates as _list_tpls
+
+            cat = category.strip()
+            items = _list_tpls()
+            if cat:
+                items = [t for t in items if cat in str(t.get("category") or "")]
+            return json.dumps(
+                {
+                    "templates": [
+                        {
+                            "template_id": t["template_id"],
+                            "name": t["name"],
+                            "category": t["category"],
+                            "description": t["description"],
+                            "tags": t.get("tags") or [],
+                            "node_count": t.get("node_count") or len((t.get("dsl") or {}).get("nodes") or []),
+                        }
+                        for t in items
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        def create_workflow_from_template(
+            template_id: str,
+            name: str | None = None,
+            description: str | None = None,
+            visibility: str = "personal",
+        ) -> str:
+            ctx = self._live_ctx(scope)
+            if ctx is None:
+                return _err(AuthorizationError("权限已失效"))
+            try:
+                from packages.platform_core.domain.workflow_templates import get_workflow_template
+
+                tpl = get_workflow_template(template_id)
+                if tpl is None:
+                    raise ResourceNotFoundError(f"未找到内置工作流模板 '{template_id}'")
+                dsl = dict(tpl["dsl"])
+                if name and name.strip():
+                    dsl["name"] = name.strip()
+                if description is not None and description.strip():
+                    dsl["description"] = description.strip()
+                return create_workflow_draft(dsl=dsl, visibility=visibility)
+            except Exception as exc:  # noqa: BLE001
+                return _err(exc)
+
         def create_workflow_draft(dsl: dict[str, Any], visibility: str = "personal") -> str:
             ctx = self._live_ctx(scope)
             if ctx is None:
@@ -539,6 +625,8 @@ class WorkflowCapabilityProvider:
                         "description": wf.description,
                         "visibility": getattr(wf, "visibility", "personal"),
                         "project_id": getattr(wf, "project_id", None),
+                        "archived": bool(wf.archived),
+                        "can_edit": self._workflows.can_edit_workflow(ctx, wf),
                         "latest_version_num": wf.latest_version_num,
                         "published_version_id": wf.published_version_id,
                         "draft_dsl": wf.draft_dsl,
@@ -925,6 +1013,8 @@ class WorkflowCapabilityProvider:
 
         all_tools = (
             StructuredTool.from_function(discover_workflows, name="discover_workflows", description="列出或检索当前空间已有的工作流。", args_schema=_DiscoverWorkflowsArgs),
+            StructuredTool.from_function(list_workflow_templates, name="list_workflow_templates", description="查看内置工作流模板列表（多级审批、会签、或签、批量资源租约、定时跟进）。", args_schema=_ListTemplatesArgs),
+            StructuredTool.from_function(create_workflow_from_template, name="create_workflow_from_template", description="基于内置模板一键创建工作流草稿，之后可用 patch_workflow 增量微调。", args_schema=_CreateFromTemplateArgs),
             StructuredTool.from_function(create_workflow_draft, name="create_workflow_draft", description="创建新的结构化工作流草稿（schema_version='1.0'）。", args_schema=_CreateDraftArgs),
             StructuredTool.from_function(inspect_workflow, name="inspect_workflow", description="查看指定工作流草稿详情。", args_schema=_InspectWorkflowArgs),
             StructuredTool.from_function(patch_workflow, name="patch_workflow", description="通过结构化 Patch 增量修改已有工作流草稿，不重复创建工作流。", args_schema=_PatchWorkflowArgs),

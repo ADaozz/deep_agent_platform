@@ -13,14 +13,17 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  HelpCircle,
   Paperclip,
   Plus,
+  RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { SelectMenu } from "@/components/ui/select-menu";
@@ -31,16 +34,17 @@ import {
   type WorkflowOutputFieldSpec,
   type WorkflowResponseFieldSpec,
 } from "@/lib/api";
-import { fieldClass, MappingFields, Section, smallButton, TemplateField } from "./WorkflowFields";
+import { fieldClass, MappingFields, Section, smallButton, TemplateField, useWorkflowReadOnly } from "./WorkflowFields";
 import { WorkflowFieldBatchModal, type BatchOutputResult } from "./WorkflowFieldBatchModal";
 import { WorkflowHttpRequestSettings } from "./WorkflowHttpRequestSettings";
-import { HumanReviewSettingsSection } from "./WorkflowHumanReviewSettings";
+import { EmitCommandsEditor, HumanReviewSettingsSection } from "./WorkflowHumanReviewSettings";
 import { InputDefinitions } from "./WorkflowInputs";
 import { PythonCodeEditor } from "./PythonCodeEditor";
 import { SubworkflowSettingsSection } from "./WorkflowSubworkflowSettings";
-import { directBranches, type WorkflowVariable } from "./workflowGraph";
+import type { WorkflowVariable } from "./workflowGraph";
 import type { LocalizedNodeIssue } from "./workflowValidation";
 import { ConditionVisualEditor } from "./WorkflowConditionEditor";
+import { VariablePickerTrigger } from "./WorkflowVariablePicker";
 
 const OUTPUT_FORMATS = [
   { value: "html", label: "HTML 表单/报告", ext: ".html", Icon: Globe },
@@ -81,6 +85,7 @@ function StructuredOutputSchemaEditor({
   schema: Record<string, WorkflowOutputFieldSpec>;
   onChange: (next: Record<string, WorkflowOutputFieldSpec>) => void;
 }) {
+  const readOnly = useWorkflowReadOnly();
   const [newName, setNewName] = useState("");
   const [newType, setNewType] = useState<NonNullable<WorkflowOutputFieldSpec["type"]>>("string");
   const [newDesc, setNewDesc] = useState("");
@@ -112,65 +117,69 @@ function StructuredOutputSchemaEditor({
             </div>
             {field.description && <div className="truncate text-[10px] text-muted-foreground">{field.description}</div>}
           </div>
-          <button
-            type="button"
-            aria-label={`删除输出字段 ${name}`}
-            onClick={() => {
-              const rest = { ...schema };
-              delete rest[name];
-              onChange(rest);
-            }}
-            className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
-          >
-            <X className="size-3" />
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              aria-label={`删除输出字段 ${name}`}
+              onClick={() => {
+                const rest = { ...schema };
+                delete rest[name];
+                onChange(rest);
+              }}
+              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+            >
+              <X className="size-3" />
+            </button>
+          )}
         </div>
       ))}
-      <div className="space-y-1.5 pt-1">
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            aria-label="新增输出字段名"
-            placeholder="字段名（如 route / score）"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
-          />
-          <div className="w-20 shrink-0">
-            <SelectMenu
-              ariaLabel="输出字段类型"
-              value={newType}
-              onChange={(v) => setNewType(v as NonNullable<WorkflowOutputFieldSpec["type"]>)}
-              options={OUTPUT_FIELD_TYPES}
-              className="h-7 w-full text-[11px]"
+      {!readOnly && (
+        <div className="space-y-1.5 pt-1">
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              aria-label="新增输出字段名"
+              placeholder="字段名（如 route / score）"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
             />
+            <div className="w-20 shrink-0">
+              <SelectMenu
+                ariaLabel="输出字段类型"
+                value={newType}
+                onChange={(v) => setNewType(v as NonNullable<WorkflowOutputFieldSpec["type"]>)}
+                options={OUTPUT_FIELD_TYPES}
+                className="h-7 w-full text-[11px]"
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              aria-label="新增输出字段说明"
+              placeholder="字段含义说明（可选）"
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addField();
+                }
+              }}
+              className={`${fieldClass} h-7 flex-1 py-1 text-[11px]`}
+            />
+            <button
+              type="button"
+              onClick={addField}
+              disabled={!newName.trim()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background disabled:opacity-40"
+            >
+              <Plus className="size-3" /> 添加
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            aria-label="新增输出字段说明"
-            placeholder="字段含义说明（可选）"
-            value={newDesc}
-            onChange={(e) => setNewDesc(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                addField();
-              }
-            }}
-            className={`${fieldClass} h-7 flex-1 py-1 text-[11px]`}
-          />
-          <button
-            type="button"
-            onClick={addField}
-            disabled={!newName.trim()}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background disabled:opacity-40"
-          >
-            <Plus className="size-3" /> 添加
-          </button>
-        </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -186,6 +195,7 @@ function OutputNodeBusinessSettings({
   scopedVariables: WorkflowVariable[];
   onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
 }) {
+  const readOnly = useWorkflowReadOnly();
   const modal = useModalHost();
   const [showArtifactSection, setShowArtifactSection] = useState(
     Boolean(spec.artifact_type && spec.artifact_type !== "text"),
@@ -278,28 +288,30 @@ function OutputNodeBusinessSettings({
         <Section
           title="响应体协议与输出字段"
           actions={
-            <div className="flex items-center gap-1">
-              {hasApprovalNodes && (
+            readOnly ? undefined : (
+              <div className="flex items-center gap-1">
+                {hasApprovalNodes && (
+                  <button
+                    type="button"
+                    data-testid="output-apply-approval-preset-btn"
+                    onClick={applyApprovalPreset}
+                    title="自动填入审批结论、审批层级与完整审批记录字段（免写代码）"
+                    className={`${smallButton} border border-border/80 bg-muted/40 text-foreground`}
+                  >
+                    套用审批出参
+                  </button>
+                )}
                 <button
                   type="button"
-                  data-testid="output-apply-approval-preset-btn"
-                  onClick={applyApprovalPreset}
-                  title="自动填入审批结论、审批层级与完整审批记录字段（免写代码）"
-                  className={`${smallButton} border border-border/80 bg-muted/40 text-foreground`}
+                  data-testid="output-batch-config-btn"
+                  onClick={() => void openBatch()}
+                  className={`${smallButton} border border-border bg-background text-foreground`}
                 >
-                  套用审批出参
+                  <SlidersHorizontal className="size-3" />
+                  批量配置
                 </button>
-              )}
-              <button
-                type="button"
-                data-testid="output-batch-config-btn"
-                onClick={() => void openBatch()}
-                className={`${smallButton} border border-border bg-background text-foreground`}
-              >
-                <SlidersHorizontal className="size-3" />
-                批量配置
-              </button>
-            </div>
+              </div>
+            )
           }
         >
           <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]">
@@ -317,13 +329,19 @@ function OutputNodeBusinessSettings({
           </div>
 
           {entries.length === 0 ? (
-            <button
-              type="button"
-              onClick={() => void openBatch()}
-              className="w-full cursor-pointer rounded-lg border border-dashed border-border/80 px-2.5 py-2.5 text-center text-[11px] text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
-            >
-              点击批量配置业务输出字段并映射上游变量，支持 JSON / XML 响应体
-            </button>
+            readOnly ? (
+              <div className="rounded-lg border border-dashed border-border/75 px-2.5 py-2.5 text-center text-[11px] text-muted-foreground">
+                未配置结构化输出字段
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void openBatch()}
+                className="w-full cursor-pointer rounded-lg border border-dashed border-border/80 px-2.5 py-2.5 text-center text-[11px] text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+              >
+                点击批量配置业务输出字段并映射上游变量，支持 JSON / XML 响应体
+              </button>
+            )
           ) : (
             <div className="space-y-1">
               {entries.map(([name, fspec]) => (
@@ -343,18 +361,20 @@ function OutputNodeBusinessSettings({
                       {fspec.value_template || fspec.description || "自动匹配同名上游字段"}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label={`删除输出字段 ${name}`}
-                    onClick={() => {
-                      const next = { ...fields };
-                      delete next[name];
-                      onUpdateNode({ output_fields: next });
-                    }}
-                    className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
-                  >
-                    <X className="size-3" />
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      aria-label={`删除输出字段 ${name}`}
+                      onClick={() => {
+                        const next = { ...fields };
+                        delete next[name];
+                        onUpdateNode({ output_fields: next });
+                      }}
+                      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -372,6 +392,29 @@ function OutputNodeBusinessSettings({
           placeholder="可选：结合 {{nodes.a.output}} 生成汇总文本；配置了结构化输出字段时留空即自动序列化"
         />
       )}
+
+      {/* External API Terminal Status Text & Return-Intent Commands */}
+      <div className="space-y-3 rounded-xl border border-border/70 bg-muted/15 p-2.5">
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-foreground">对外终态文案 (status_text，可选)</div>
+          <input
+            type="text"
+            aria-label="输出对外终态文案"
+            disabled={readOnly}
+            readOnly={readOnly}
+            placeholder={readOnly ? "未配置" : "例如：审批已通过 / 采购单已驳回"}
+            value={spec.status_text ?? ""}
+            onChange={(e) => {
+              if (!readOnly) onUpdateNode({ status_text: e.target.value });
+            }}
+            className={`${fieldClass} h-8 text-xs`}
+          />
+        </div>
+        <EmitCommandsEditor
+          commands={spec.emit_commands ?? []}
+          onChange={(emit_commands) => onUpdateNode({ emit_commands })}
+        />
+      </div>
 
       {/* Collapsible Optional Artifact Export & Text Body Template */}
       <div className="rounded-xl border border-border/70 bg-muted/15">
@@ -409,11 +452,14 @@ function OutputNodeBusinessSettings({
                     <button
                       key={value}
                       type="button"
-                      onClick={() => onUpdateNode({ artifact_type: active ? null : value })}
-                      className={`flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors ${
+                      disabled={readOnly}
+                      onClick={() => {
+                        if (!readOnly) onUpdateNode({ artifact_type: active ? null : value });
+                      }}
+                      className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors disabled:cursor-default disabled:opacity-70 ${
                         active
                           ? "border-foreground/50 bg-foreground/[0.06] text-foreground"
-                          : "border-border/70 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                          : "border-border/70 bg-background text-muted-foreground enabled:cursor-pointer enabled:hover:bg-muted enabled:hover:text-foreground"
                       }`}
                     >
                       <FormatIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -430,13 +476,494 @@ function OutputNodeBusinessSettings({
             <Section title="输出文件名">
               <input
                 type="text"
+                disabled={readOnly}
+                readOnly={readOnly}
                 className={fieldClass}
-                placeholder="例如：审批回执.docx"
+                placeholder={readOnly ? "未配置" : "例如：审批回执.docx"}
                 value={spec.artifact_filename ?? ""}
-                onChange={(e) => onUpdateNode({ artifact_filename: e.target.value || null })}
+                onChange={(e) => {
+                  if (!readOnly) onUpdateNode({ artifact_filename: e.target.value || null });
+                }}
               />
             </Section>
           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const CODE_OUTPUT_TYPES: Array<{ value: NonNullable<WorkflowOutputFieldSpec["type"]>; label: string }> = [
+  { value: "string", label: "String" },
+  { value: "number", label: "Number" },
+  { value: "boolean", label: "Boolean" },
+  { value: "array", label: "Array" },
+  { value: "object", label: "Object" },
+];
+
+const CODE_EXCEPTION_OPTIONS: Array<{ value: "fail" | "fallback" | "skip"; label: string }> = [
+  { value: "fail", label: "无" },
+  { value: "fallback", label: "默认值" },
+  { value: "skip", label: "异常跳过" },
+];
+
+function DraftKeyInput({
+  value,
+  disabled,
+  ariaLabel,
+  placeholder,
+  pattern,
+  existingKeys,
+  onCommit,
+  className,
+}: {
+  value: string;
+  disabled?: boolean;
+  ariaLabel: string;
+  placeholder: string;
+  pattern: RegExp;
+  existingKeys: Set<string>;
+  onCommit: (nextKey: string) => void;
+  className: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  const tryCommit = (raw: string, restoreIfInvalid: boolean) => {
+    const clean = raw.replace(pattern, "");
+    if (clean && (clean === value || !existingKeys.has(clean))) {
+      if (clean !== value) onCommit(clean);
+      setDraft(clean);
+      return;
+    }
+    if (restoreIfInvalid) setDraft(value);
+  };
+
+  return (
+    <input
+      type="text"
+      disabled={disabled}
+      aria-label={ariaLabel}
+      value={draft}
+      placeholder={placeholder}
+      onChange={(e) => {
+        const nextRaw = e.target.value.replace(pattern, "");
+        setDraft(nextRaw);
+        if (nextRaw && nextRaw !== value && !existingKeys.has(nextRaw)) {
+          onCommit(nextRaw);
+        }
+      }}
+      onBlur={() => tryCommit(draft, true)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          tryCommit(draft, true);
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+}
+
+function CodeNodeSettingsSection({
+  spec,
+  scopedVariables,
+  readOnly,
+  codeError,
+  onUpdateNode,
+}: {
+  spec: WorkflowNodeSpec;
+  scopedVariables: WorkflowVariable[];
+  readOnly: boolean;
+  codeError?: string;
+  onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
+}) {
+  const inputEntries = Object.entries(spec.input_mapping ?? {});
+  const outputEntries = Object.entries(spec.output_schema ?? {});
+  const retryEnabled = (spec.retry_policy?.max_attempts ?? 1) > 1;
+  const exceptionMode = spec.failure_policy?.on_error ?? "fail";
+
+  const commitInputEntries = (next: Array<[string, string]>) => {
+    const obj: Record<string, string> = {};
+    for (const [k, v] of next) {
+      if (k) obj[k] = v;
+    }
+    onUpdateNode({ input_mapping: obj });
+  };
+
+  const handleAddInputVar = () => {
+    let idx = inputEntries.length + 1;
+    let name = `arg${idx}`;
+    const existing = new Set(inputEntries.map(([k]) => k));
+    while (existing.has(name)) {
+      idx += 1;
+      name = `arg${idx}`;
+    }
+    commitInputEntries([...inputEntries, [name, ""]]);
+  };
+
+  const handleSyncSignature = () => {
+    const argNames = inputEntries.map(([k]) => k.replace(/[^a-zA-Z0-9_]/g, "_")).filter(Boolean);
+    const sigArgs = argNames.length > 0 ? argNames.join(", ") : "inputs, nodes, state";
+    const cur = spec.code ?? "";
+    if (!cur.trim()) {
+      const outKeys = outputEntries.map(([k]) => k).filter(Boolean);
+      const returnBody =
+        outKeys.length > 0
+          ? outKeys.map((k) => `        "${k}": "",`).join("\n")
+          : `        "result": "",`;
+      onUpdateNode({
+        code: `def main(${sigArgs}):\n    return {\n${returnBody}\n    }\n`,
+      });
+      return;
+    }
+    const updated = cur.replace(/def\s+main\s*\([^)]*\)\s*:/, `def main(${sigArgs}):`);
+    if (updated !== cur) onUpdateNode({ code: updated });
+  };
+
+  const commitOutputEntries = (next: Array<[string, WorkflowOutputFieldSpec]>) => {
+    const obj: Record<string, WorkflowOutputFieldSpec> = {};
+    for (const [k, v] of next) {
+      if (k) obj[k] = v;
+    }
+    onUpdateNode({ output_schema: obj });
+  };
+
+  const handleAddOutputVar = () => {
+    const existing = new Set(outputEntries.map(([k]) => k));
+    let name = existing.has("result") ? `result_${outputEntries.length + 1}` : "result";
+    let n = outputEntries.length + 1;
+    while (existing.has(name)) {
+      n += 1;
+      name = `result_${n}`;
+    }
+    commitOutputEntries([...outputEntries, [name, { type: "string", description: "", required: true }]]);
+  };
+
+  return (
+    <div className="space-y-4" data-testid="code-node-settings">
+      {/* 1. 输入变量 */}
+      <div className="space-y-2" data-testid="code-input-vars-section">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-xs font-semibold text-foreground">输入变量</h4>
+          {!readOnly && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="将输入变量同步到 def main(...) 参数签名"
+                aria-label="同步入参到代码签名"
+                data-testid="code-sync-args-btn"
+                onClick={handleSyncSignature}
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <RefreshCw className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                title="添加输入变量"
+                aria-label="添加输入变量"
+                data-testid="code-add-input-btn"
+                onClick={handleAddInputVar}
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {inputEntries.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-border/75 bg-muted/15 px-2.5 py-2 text-[11px] text-muted-foreground">
+            点击右上角 + 添加代码入参，或在代码中直接读取 inputs / nodes / state
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {inputEntries.map(([varName, varTemplate], idx) => (
+              <div
+                key={`in-${idx}`}
+                data-testid={`code-input-row-${idx}`}
+                className="flex items-center gap-1.5"
+              >
+                <DraftKeyInput
+                  disabled={readOnly}
+                  ariaLabel={`输入变量名 ${idx + 1}`}
+                  value={varName}
+                  placeholder="arg1"
+                  pattern={/[^a-zA-Z0-9_]/g}
+                  existingKeys={new Set(inputEntries.filter((_, i) => i !== idx).map(([k]) => k))}
+                  onCommit={(nextKey) => {
+                    const next = inputEntries.map((entry, i) =>
+                      i === idx ? ([nextKey, entry[1]] as [string, string]) : entry,
+                    );
+                    commitInputEntries(next);
+                  }}
+                  className="h-7 w-[92px] shrink-0 rounded-md border border-border/70 bg-muted/35 px-2 font-mono text-xs text-foreground outline-none transition-colors focus:border-[#155EEF]/60 dark:border-white/[0.08] dark:bg-white/[0.05]"
+                />
+                <div className="min-w-0 flex-1">
+                  <VariablePickerTrigger
+                    ariaLabel={`输入变量值 ${idx + 1}`}
+                    testId={`code-input-var-${idx}`}
+                    value={varTemplate}
+                    variables={scopedVariables}
+                    placeholder="设置变量值"
+                    disabled={readOnly}
+                    fullWidth
+                    onChange={(path) => {
+                      const next = inputEntries.map((entry, i) =>
+                        i === idx ? ([entry[0], `{{${path}}}`] as [string, string]) : entry,
+                      );
+                      commitInputEntries(next);
+                    }}
+                  />
+                </div>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    aria-label={`删除输入变量 ${varName}`}
+                    onClick={() => commitInputEntries(inputEntries.filter((_, i) => i !== idx))}
+                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/75 transition-colors hover:bg-muted hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 2. Python3 Code Editor */}
+      <div className="space-y-1.5 border-t border-border/60 pt-3.5">
+        <PythonCodeEditor
+          value={spec.code ?? ""}
+          onChange={(code) => onUpdateNode({ code })}
+          disabled={readOnly}
+          hasError={Boolean(codeError)}
+          placeholder={`def main(arg1: str, arg2: str):\n    return {\n        "result": arg1 + arg2,\n    }`}
+        />
+        {codeError && (
+          <p role="alert" className="text-[11px] text-destructive">
+            {codeError}
+          </p>
+        )}
+      </div>
+
+      {/* 3. 输出变量 * */}
+      <div className="space-y-2 border-t border-border/60 pt-3.5" data-testid="code-output-vars-section">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="flex items-center gap-1 text-xs font-semibold text-foreground">
+            <span>输出变量</span>
+            <span className="text-destructive" aria-hidden="true">*</span>
+          </h4>
+          {!readOnly && (
+            <button
+              type="button"
+              title="添加输出变量"
+              aria-label="添加输出变量"
+              data-testid="code-add-output-btn"
+              onClick={handleAddOutputVar}
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          )}
+        </div>
+
+        {outputEntries.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-border/75 bg-muted/15 px-2.5 py-2 text-[11px] text-muted-foreground">
+            点击 + 声明返回字典中的输出字段（如 result），便于下游节点直接引用
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {outputEntries.map(([fieldName, fspec], idx) => (
+              <div
+                key={`out-${idx}`}
+                data-testid={`code-output-row-${idx}`}
+                className="flex items-center gap-1.5"
+              >
+                <DraftKeyInput
+                  disabled={readOnly}
+                  ariaLabel={`输出变量名 ${idx + 1}`}
+                  value={fieldName}
+                  placeholder="result"
+                  pattern={/[^a-zA-Z0-9_-]/g}
+                  existingKeys={new Set(outputEntries.filter((_, i) => i !== idx).map(([k]) => k))}
+                  onCommit={(nextKey) => {
+                    const next = outputEntries.map((entry, i) =>
+                      i === idx ? ([nextKey, entry[1]] as [string, WorkflowOutputFieldSpec]) : entry,
+                    );
+                    commitOutputEntries(next);
+                  }}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-border/70 bg-muted/35 px-2 font-mono text-xs text-foreground outline-none transition-colors focus:border-[#155EEF]/60 dark:border-white/[0.08] dark:bg-white/[0.05]"
+                />
+                <div className="w-[104px] shrink-0">
+                  <SelectMenu
+                    ariaLabel={`输出变量类型 ${idx + 1}`}
+                    testId={`code-output-type-${idx}`}
+                    disabled={readOnly}
+                    value={fspec.type ?? "string"}
+                    onChange={(nextType) => {
+                      const next = outputEntries.map((entry, i) =>
+                        i === idx
+                          ? ([
+                              entry[0],
+                              {
+                                ...entry[1],
+                                type: nextType as NonNullable<WorkflowOutputFieldSpec["type"]>,
+                              },
+                            ] as [string, WorkflowOutputFieldSpec])
+                          : entry,
+                      );
+                      commitOutputEntries(next);
+                    }}
+                    options={CODE_OUTPUT_TYPES}
+                    className="h-7 w-full rounded-md border border-border/70 bg-muted/35 px-2 text-xs shadow-none dark:border-white/[0.08] dark:bg-white/[0.05]"
+                  />
+                </div>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    aria-label={`删除输出变量 ${fieldName}`}
+                    onClick={() => commitOutputEntries(outputEntries.filter((_, i) => i !== idx))}
+                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/75 transition-colors hover:bg-muted hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 4. 失败时重试 */}
+      <div className="space-y-2 border-t border-border/60 pt-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-foreground">失败时重试</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={retryEnabled}
+            aria-label="失败时重试"
+            data-testid="code-retry-switch"
+            disabled={readOnly}
+            onClick={() =>
+              onUpdateNode({
+                retry_policy: {
+                  max_attempts: retryEnabled ? 1 : 3,
+                  backoff_seconds: spec.retry_policy?.backoff_seconds ?? 5,
+                  retry_on_side_effect: spec.retry_policy?.retry_on_side_effect ?? false,
+                },
+              })
+            }
+            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50 ${
+              retryEnabled ? "bg-[#155EEF]" : "bg-muted-foreground/30 dark:bg-white/[0.16]"
+            }`}
+          >
+            <span
+              className={`inline-block size-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                retryEnabled ? "translate-x-[18px]" : "translate-x-[3px]"
+              }`}
+            />
+          </button>
+        </div>
+        {retryEnabled && (
+          <div className="grid grid-cols-2 gap-2 pt-0.5 text-[11px]">
+            <label className="space-y-1">
+              <span className="text-muted-foreground">最大尝试次数</span>
+              <input
+                type="number"
+                min={2}
+                max={5}
+                disabled={readOnly}
+                value={spec.retry_policy?.max_attempts ?? 3}
+                onChange={(e) =>
+                  onUpdateNode({
+                    retry_policy: {
+                      ...spec.retry_policy,
+                      max_attempts: Math.max(2, Math.min(5, Number(e.target.value) || 2)),
+                    },
+                  })
+                }
+                className={`${fieldClass} h-7 py-1`}
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-muted-foreground">重试间隔（秒）</span>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                disabled={readOnly}
+                value={spec.retry_policy?.backoff_seconds ?? 5}
+                onChange={(e) =>
+                  onUpdateNode({
+                    retry_policy: {
+                      ...spec.retry_policy,
+                      max_attempts: spec.retry_policy?.max_attempts ?? 3,
+                      backoff_seconds: Math.max(1, Math.min(300, Number(e.target.value) || 5)),
+                    },
+                  })
+                }
+                className={`${fieldClass} h-7 py-1`}
+              />
+            </label>
+          </div>
+        )}
+      </div>
+
+      {/* 5. 异常处理 */}
+      <div className="space-y-2 border-t border-border/60 pt-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className="inline-flex items-center gap-1 text-xs font-semibold text-foreground"
+            title="节点执行异常时的处理策略：无（中断流程）、默认值（使用兜底输出继续）、异常跳过"
+          >
+            <span>异常处理</span>
+            <HelpCircle className="size-3.5 text-muted-foreground/75" />
+          </span>
+          <div className="w-[96px] shrink-0">
+            <SelectMenu
+              ariaLabel="代码节点异常处理"
+              testId="code-exception-select"
+              disabled={readOnly}
+              value={exceptionMode}
+              onChange={(val) =>
+                onUpdateNode({
+                  failure_policy: {
+                    on_error: val as "fail" | "skip" | "fallback",
+                    fallback_value: spec.failure_policy?.fallback_value,
+                  },
+                })
+              }
+              options={CODE_EXCEPTION_OPTIONS}
+              className="h-7 w-full rounded-md border border-border/70 bg-muted/35 px-2 text-xs shadow-none dark:border-white/[0.08] dark:bg-white/[0.06]"
+            />
+          </div>
+        </div>
+        {exceptionMode === "fallback" && (
+          <input
+            type="text"
+            disabled={readOnly}
+            aria-label="异常默认返回值"
+            placeholder="异常时的兜底返回值…"
+            value={
+              typeof spec.failure_policy?.fallback_value === "string"
+                ? spec.failure_policy.fallback_value
+                : spec.failure_policy?.fallback_value != null
+                  ? JSON.stringify(spec.failure_policy.fallback_value)
+                  : ""
+            }
+            onChange={(e) =>
+              onUpdateNode({
+                failure_policy: { on_error: "fallback", fallback_value: e.target.value },
+              })
+            }
+            className={`${fieldClass} h-7 py-1 text-xs`}
+          />
         )}
       </div>
     </div>
@@ -473,10 +1000,6 @@ export function WorkflowNodeSettings({
     enabled: spec.type === "tool" || spec.type === "human_review",
   });
 
-  const simplifiedParallel = useMemo(
-    () => (spec.type === "parallel" ? directBranches(dsl, spec.id) : null),
-    [dsl, spec.id, spec.type],
-  );
 
   const issueByField = useMemo(() => {
     const map = new Map<string, string>();
@@ -610,16 +1133,13 @@ export function WorkflowNodeSettings({
       )}
 
       {spec.type === "code" && (
-        <div className="space-y-4">
-          <Section title="Python 代码" required error={issueByField.get("code")}>
-            <PythonCodeEditor
-              value={spec.code ?? ""}
-              onChange={(code) => onUpdateNode({ code })}
-              disabled={readOnly}
-              hasError={Boolean(issueByField.get("code"))}
-            />
-          </Section>
-        </div>
+        <CodeNodeSettingsSection
+          spec={spec}
+          scopedVariables={scopedVariables}
+          readOnly={readOnly}
+          codeError={issueByField.get("code")}
+          onUpdateNode={onUpdateNode}
+        />
       )}
 
       {spec.type === "file_parse" && (
@@ -888,11 +1408,13 @@ export function WorkflowNodeSettings({
       {spec.type === "human_review" && (
         <HumanReviewSettingsSection
           session={session}
+          dsl={dsl}
           spec={spec}
           scopedVariables={scopedVariables}
           workflowTools={workflowTools}
           notifyError={issueByField.get("notify_channels")}
           onUpdateNode={onUpdateNode}
+          onCommitDsl={onCommitDsl}
         />
       )}
 
@@ -917,33 +1439,272 @@ export function WorkflowNodeSettings({
       )}
 
       {spec.type === "merge" && (
-        <div className="rounded-xl border border-border/70 bg-muted/30 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
-          等待上游 {incomingSources.length} 条分支全部完成后，自动按来源分组整理输出，供下游节点统一引用。
-          {incomingSources.length > 0 && (
-            <div className="mt-1.5 font-medium text-foreground">
-              上游分支：{incomingSources.map((s) => s.title || s.id).join("、")}
-            </div>
+        <div className="space-y-3" data-testid="merge-node-settings">
+          <Section title="汇合模式">
+            <SelectMenu
+              ariaLabel="汇合模式"
+              testId="merge-join-mode-select"
+              disabled={readOnly}
+              value={spec.merge_join_mode ?? "all"}
+              onChange={(v) => onUpdateNode({ merge_join_mode: v as "all" | "any" | "quorum" })}
+              options={[
+                { value: "all", label: "全部完成 (ALL · 会签)" },
+                { value: "any", label: "任一完成 (ANY · 或签)" },
+                { value: "quorum", label: "达到法定数量 (QUORUM · N 选 K)" },
+              ]}
+              className="h-8 w-full text-xs"
+            />
+          </Section>
+
+          {spec.merge_join_mode === "quorum" && (
+            <Section title="最少完成分支数 (K)">
+              <input
+                type="number"
+                disabled={readOnly}
+                min={1}
+                max={Math.max(1, incomingSources.length || 32)}
+                value={spec.merge_quorum ?? 2}
+                onChange={(e) => onUpdateNode({ merge_quorum: Math.max(1, Number(e.target.value) || 1) })}
+                className={`${fieldClass} h-8 font-mono text-xs`}
+              />
+            </Section>
+          )}
+
+          {(spec.merge_join_mode === "any" || spec.merge_join_mode === "quorum") && (
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-border/70 px-2.5 py-2 text-[11px]">
+              <span className="text-foreground/85">满足汇合条件后自动取消其余等待分支与待办</span>
+              <input
+                type="checkbox"
+                disabled={readOnly}
+                checked={spec.merge_cancel_remaining !== false}
+                onChange={(e) => onUpdateNode({ merge_cancel_remaining: e.target.checked })}
+                className="accent-indigo-600"
+              />
+            </label>
+          )}
+
+          <div className="rounded-xl border border-border/70 bg-muted/30 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
+            上游共连接 {incomingSources.length} 条分支。
+            {incomingSources.length > 0 && (
+              <div className="mt-1 font-medium text-foreground">
+                上游分支：{incomingSources.map((s) => s.title || s.id).join("、")}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {spec.type === "timer" && (
+        <div className="space-y-3" data-testid="timer-node-settings">
+          <Section title="定时模式">
+            <SelectMenu
+              ariaLabel="定时模式"
+              disabled={readOnly}
+              value={spec.timer_mode ?? "duration"}
+              onChange={(v) => onUpdateNode({ timer_mode: v as "duration" | "until" })}
+              options={[
+                { value: "duration", label: "相对延时（秒）" },
+                { value: "until", label: "指定时刻（ISO-8601 / 模板变量）" },
+              ]}
+              className="h-8 w-full text-xs"
+            />
+          </Section>
+          {(spec.timer_mode ?? "duration") === "duration" ? (
+            <Section title="延时秒数">
+              <input
+                type="number"
+                disabled={readOnly}
+                min={1}
+                max={31536000}
+                value={spec.timer_delay_seconds ?? 3600}
+                onChange={(e) => onUpdateNode({ timer_delay_seconds: Math.max(1, Number(e.target.value) || 60) })}
+                className={`${fieldClass} h-8 font-mono text-xs`}
+              />
+            </Section>
+          ) : (
+            <TemplateField
+              label="目标触发时刻"
+              rows={1}
+              value={spec.timer_until ?? ""}
+              onChange={(timer_until) => onUpdateNode({ timer_until })}
+              variables={scopedVariables}
+              placeholder="例如：2026-12-31T10:00:00+08:00 或 {{inputs.expire_at}}"
+            />
           )}
         </div>
       )}
 
-      {simplifiedParallel && (
-        <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/30 p-2.5">
-          <div className="text-[11px] text-muted-foreground">
-            当前旧版并行节点未被下游引用，可简化为直接并行分支。
+      {spec.type === "for_each" && (
+        <div className="space-y-3" data-testid="foreach-node-settings">
+          <TemplateField
+            label="待拆项列表来源"
+            rows={1}
+            value={spec.items_source ?? ""}
+            onChange={(items_source) => onUpdateNode({ items_source })}
+            variables={scopedVariables}
+            placeholder="例如：{{inputs.ips}}（支持数组或逗号/换行分隔）"
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <Section title="单项变量名">
+              <input
+                type="text"
+                disabled={readOnly}
+                value={spec.item_var ?? "item"}
+                onChange={(e) => onUpdateNode({ item_var: e.target.value.replace(/[^a-zA-Z0-9_]/g, "") || "item" })}
+                className={`${fieldClass} h-8 font-mono text-xs`}
+              />
+            </Section>
+            <Section title="单项失败策略">
+              <SelectMenu
+                ariaLabel="单项失败策略"
+                disabled={readOnly}
+                value={spec.for_each_on_error ?? "continue"}
+                onChange={(v) => onUpdateNode({ for_each_on_error: v as "continue" | "fail_fast" })}
+                options={[
+                  { value: "continue", label: "继续执行（逐项报告）" },
+                  { value: "fail_fast", label: "遇错即停" },
+                ]}
+                className="h-8 w-full text-xs"
+              />
+            </Section>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onCommitDsl(simplifiedParallel);
-              onCloseDetails();
-            }}
-            className={`${smallButton} border border-border bg-background text-foreground`}
-          >
-            转为直接并行分支
-          </button>
+          <Section title="处理方式">
+            <SelectMenu
+              ariaLabel="批量处理方式"
+              disabled={readOnly}
+              value={spec.for_each_mode ?? "code"}
+              onChange={(v) => onUpdateNode({ for_each_mode: v as "code" | "tool" | "subworkflow" })}
+              options={[
+                { value: "code", label: "Python 沙箱脚本" },
+                { value: "tool", label: "连接器工具" },
+                { value: "subworkflow", label: "子工作流" },
+              ]}
+              className="h-8 w-full text-xs"
+            />
+          </Section>
+          {(spec.for_each_mode ?? "code") === "code" && (
+            <PythonCodeEditor
+              value={spec.code ?? ""}
+              onChange={(code) => onUpdateNode({ code })}
+              disabled={readOnly}
+              placeholder={'def main(item, index):\n    return {"item": item, "ok": True}\n'}
+            />
+          )}
         </div>
       )}
+
+      {spec.type === "resource_lease" && (
+        <div className="space-y-3" data-testid="resource-lease-node-settings">
+          <div className="grid grid-cols-2 gap-2">
+            <Section title="租约动作">
+              <SelectMenu
+                ariaLabel="租约动作"
+                testId="lease-action-select"
+                disabled={readOnly}
+                value={spec.lease_action ?? "claim"}
+                onChange={(v) => onUpdateNode({ lease_action: v as "claim" | "release" | "query" })}
+                options={[
+                  { value: "claim", label: "申请 / 续期租约" },
+                  { value: "release", label: "释放租约" },
+                  { value: "query", label: "查询资源状态" },
+                ]}
+                className="h-8 w-full text-xs"
+              />
+            </Section>
+            <Section title="资源类型">
+              <input
+                type="text"
+                disabled={readOnly}
+                aria-label="资源类型"
+                value={spec.lease_resource_type ?? "firewall_ip"}
+                onChange={(e) => onUpdateNode({ lease_resource_type: e.target.value })}
+                placeholder="如 firewall_ip / iam_grant"
+                className={`${fieldClass} h-8 font-mono text-xs`}
+              />
+            </Section>
+          </div>
+          <TemplateField
+            label="资源键列表来源"
+            rows={1}
+            value={spec.lease_keys_source ?? ""}
+            onChange={(lease_keys_source) => onUpdateNode({ lease_keys_source })}
+            variables={scopedVariables}
+            placeholder="例如：{{inputs.ips}}"
+          />
+          {(spec.lease_action ?? "claim") === "claim" && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Section title="期望状态">
+                  <input
+                    type="text"
+                    disabled={readOnly}
+                    value={spec.lease_desired_state ?? "blocked"}
+                    onChange={(e) => onUpdateNode({ lease_desired_state: e.target.value })}
+                    placeholder="blocked / granted"
+                    className={`${fieldClass} h-8 font-mono text-xs`}
+                  />
+                </Section>
+                <Section title="状态合并策略">
+                  <SelectMenu
+                    ariaLabel="状态合并策略"
+                    disabled={readOnly}
+                    value={spec.lease_merge_policy ?? "presence_union"}
+                    onChange={(v) =>
+                      onUpdateNode({
+                        lease_merge_policy: v as "presence_union" | "highest_priority" | "numeric_sum",
+                      })
+                    }
+                    options={[
+                      { value: "presence_union", label: "存在即生效（并集）" },
+                      { value: "highest_priority", label: "最高优先级生效" },
+                      { value: "numeric_sum", label: "额度累加求和" },
+                    ]}
+                    className="h-8 w-full text-xs"
+                  />
+                </Section>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Section title="默认有效期（秒）">
+                  <input
+                    type="number"
+                    disabled={readOnly}
+                    min={1}
+                    max={31536000}
+                    value={spec.lease_ttl_seconds ?? 86400}
+                    onChange={(e) =>
+                      onUpdateNode({ lease_ttl_seconds: Math.max(1, Number(e.target.value) || 86400) })
+                    }
+                    className={`${fieldClass} h-8 font-mono text-xs`}
+                  />
+                </Section>
+                <Section title="外部收敛模式">
+                  <SelectMenu
+                    ariaLabel="外部收敛模式"
+                    disabled={readOnly}
+                    value={spec.lease_reconcile_mode ?? "hybrid"}
+                    onChange={(v) => onUpdateNode({ lease_reconcile_mode: v as "connector" | "pull_ack" | "hybrid" })}
+                    options={[
+                      { value: "hybrid", label: "混合（连接器 + 拉取回执）" },
+                      { value: "pull_ack", label: "仅拉取回执（内网安全设备）" },
+                      { value: "connector", label: "仅连接器主动收敛" },
+                    ]}
+                    className="h-8 w-full text-xs"
+                  />
+                </Section>
+              </div>
+              <TemplateField
+                label="动态有效期模板（可选）"
+                rows={1}
+                value={spec.lease_ttl_template ?? ""}
+                onChange={(lease_ttl_template) => onUpdateNode({ lease_ttl_template })}
+                variables={scopedVariables}
+                placeholder="例如：{{inputs.ttl_seconds}}（留空使用默认秒数）"
+              />
+            </>
+          )}
+        </div>
+      )}
+
     </>
   );
 }

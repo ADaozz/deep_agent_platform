@@ -244,9 +244,12 @@ ResponseEntity<String> resp = restTemplate.postForEntity(
     };
   }
 
+  const taskCompleteUrl = fullUrl.replace(/\/invoke$/, "/tasks/{task_id}/complete");
   return {
-    curl: `curl -X POST "${fullUrl}?mode=sync&wait_seconds=30" \\
+    curl: `curl -X POST "${fullUrl}?mode=sync&wait_seconds=8" \\
   -H "X-Workflow-Api-Key: ${apiKeyPlaceholder}" \\
+  -H "Idempotency-Key: req-unique-001" \\
+  -H "X-Business-Key: OA-2026-0001" \\
   -H "Content-Type: ${ctype}" \\
   -d '${sampleReq.replace(/'/g, "'\\''")}'`,
     python: `import requests
@@ -254,25 +257,38 @@ ResponseEntity<String> resp = restTemplate.postForEntity(
 url = "${fullUrl}"
 headers = {
     "X-Workflow-Api-Key": "${apiKeyPlaceholder}",
+    "Idempotency-Key": "req-unique-001",
+    "X-Business-Key": "OA-2026-0001",
     "Content-Type": "${ctype}",
 }
 body = '''${sampleReq}'''
 
-resp = requests.post(url, params={"mode": "sync", "wait_seconds": 30}, headers=headers, data=body.encode("utf-8"), timeout=35)
-# 200: 已完成返回最终结果; 202: 遇到人工审批挂起, 返回 run_id 与待审批节点
+resp = requests.post(url, params={"mode": "sync", "wait_seconds": 8}, headers=headers, data=body.encode("utf-8"), timeout=15)
+# 200: 已完成; 202: 挂起等待审批，返回 status_text / next_tasks / commands
 print(resp.status_code, resp.text)`,
-    java: `// Spring RestTemplate (${ctype})
+    java: `// Java 8 + Spring Boot 2（零回调、零 SDK、零反射）
 HttpHeaders headers = new HttpHeaders();
 headers.set("X-Workflow-Api-Key", "${apiKeyPlaceholder}");
+headers.set("Idempotency-Key", "req-" + orderId);
+headers.set("X-Business-Key", orderId);
 headers.set("Content-Type", "${ctype}");
 
 String payload = ${JSON.stringify(sampleReq)};
-ResponseEntity<String> resp = restTemplate.postForEntity(
-    "${fullUrl}?mode=sync&wait_seconds=30",
+ResponseEntity<Map> resp = restTemplate.postForEntity(
+    "${fullUrl}?mode=sync&wait_seconds=8",
     new HttpEntity<>(payload, headers),
-    String.class
+    Map.class
 );
-// statusCode 200 => COMPLETED, 202 => WAITING_APPROVAL (poll run_id or respond review)`,
+// 200 => COMPLETED, 202 => WAITING_APPROVAL (直接读取 status_text / next_tasks / commands)
+
+// OA 审批后同步推进（传外部脱敏审批人标识，本平台不存通讯录）:
+headers.set("X-External-Actor-Id", currentUser.getEmpNo());
+headers.set("X-External-Actor-Label", currentUser.getName());
+ResponseEntity<Map> next = restTemplate.postForEntity(
+    "${taskCompleteUrl}?mode=sync&wait_seconds=8".replace("{task_id}", taskId),
+    new HttpEntity<>("{\\"action\\":\\"approve\\",\\"comment\\":\\"同意\\"}", headers),
+    Map.class
+);`,
   };
 }
 
@@ -310,18 +326,19 @@ export function WorkflowApiIntegrationModal({
   const fullUrl = `${baseOrigin}${endpointPath}`;
 
   const schemaQuery = useQuery({
-    queryKey: ["workflow-version-schema", session.tenantId, workflowId, versionRef],
-    queryFn: () => workflowsApi(session).getVersionSchema(workflowId, versionRef),
+    queryKey: ["workflow-version-schema", session.tenantId, workflowId, session.principalId, versionRef],
+    queryFn: ({ signal }) => workflowsApi(session).getVersionSchema(workflowId, versionRef, signal),
   });
 
   const keysQuery = useQuery({
-    queryKey: ["workflow-api-keys", session.tenantId, workflowId],
-    queryFn: () => workflowsApi(session).listApiKeys(workflowId),
+    queryKey: ["workflow-api-keys", session.tenantId, workflowId, session.principalId],
+    queryFn: ({ signal }) => workflowsApi(session).listApiKeys(workflowId, signal),
   });
 
+  // Never inject live plaintext secrets into copyable snippets; always use a safe placeholder.
   const snippets = useMemo(
-    () => buildSnippets(fullUrl, schemaQuery.data, createdKeySecret || "dap_wf_YOUR_API_KEY"),
-    [fullUrl, schemaQuery.data, createdKeySecret],
+    () => buildSnippets(fullUrl, schemaQuery.data, "dap_wf_YOUR_API_KEY"),
+    [fullUrl, schemaQuery.data],
   );
 
   const handleCreateKey = async (e: React.FormEvent) => {

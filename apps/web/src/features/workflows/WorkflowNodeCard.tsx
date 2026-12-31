@@ -164,27 +164,16 @@ function BindingRow({
   binding,
   consumerNodeId,
   index,
-  onHoverFocus,
 }: {
   binding: VariableBinding;
   consumerNodeId: string;
   index: number;
-  onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }) {
   return (
     <div
       data-testid={index === 0 ? `wf-var-binding-${consumerNodeId}` : `wf-var-binding-${consumerNodeId}-${index}`}
-      onMouseEnter={() =>
-        onHoverFocus?.({
-          kind: "var",
-          path: binding.path,
-          sourceNodeId: binding.sourceNodeId,
-          consumerNodeId,
-        })
-      }
-      onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: consumerNodeId })}
       title={binding.sourceNodeTitle ? `来源：${binding.sourceNodeTitle} (${binding.path})` : binding.path}
-      className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-muted/45 px-2 py-1 text-[10.5px] transition-colors duration-150 ease-out hover:bg-muted/75 motion-reduce:transition-none"
+      className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-muted/45 px-2 py-1 text-[10.5px]"
     >
       <span className="max-w-[78px] shrink-0 truncate font-mono text-[10px] text-muted-foreground">
         {binding.paramName || "{x}"}
@@ -195,15 +184,11 @@ function BindingRow({
 }
 
 function OutputChipsRow({
-  nodeId,
   fields,
   consumerMap,
-  onHoverFocus,
 }: {
-  nodeId: string;
   fields: Array<{ name: string; type: string }>;
   consumerMap: Map<string, Array<{ targetNodeId: string; targetNodeTitle: string }>>;
-  onHoverFocus?: (focus: WorkflowHoverFocus | null) => void;
 }) {
   if (fields.length === 0) return null;
   const visible = fields.slice(0, 3);
@@ -217,14 +202,12 @@ function OutputChipsRow({
         return (
           <span
             key={f.name}
-            onMouseEnter={() => onHoverFocus?.({ kind: "output", sourceNodeId: nodeId, fieldName: f.name })}
-            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId })}
             title={
               hasConsumers
                 ? `被 ${consumers.map((c) => c.targetNodeTitle).join("、")} 引用`
                 : `${f.name} (${f.type})`
             }
-            className="inline-flex max-w-[112px] items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 transition-colors duration-150 ease-out hover:bg-muted motion-reduce:transition-none"
+            className="inline-flex max-w-[112px] items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85"
           >
             <span className="truncate">{f.name}</span>
             {hasConsumers && (
@@ -445,8 +428,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             quickAddTitle={`在「${port.label}」分支添加节点`}
             quickAddAriaLabel={`在 ${nodeTitle} ${port.label}分支添加节点`}
             onQuickAdd={onQuickAdd ? () => onQuickAdd({ source: spec.id, branch: port.id }) : undefined}
-            onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
-            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
           />
         );
       })}
@@ -475,8 +456,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             quickAddTitle={`在「${port.label}」出口添加节点`}
             quickAddAriaLabel={`在 ${nodeTitle} ${port.label}出口添加节点`}
             onQuickAdd={onQuickAdd ? () => onQuickAdd({ source: spec.id, branch: port.id }) : undefined}
-            onMouseEnter={() => onHoverFocus?.({ kind: "branch", sourceNodeId: spec.id, branchId: port.id })}
-            onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
           />
         );
       })}
@@ -530,8 +509,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
             {outputFields.slice(0, 4).map((f) => (
               <div
                 key={f.name}
-                onMouseEnter={() => onHoverFocus?.({ kind: "output", sourceNodeId: spec.id, fieldName: f.name })}
-                onMouseLeave={() => onHoverFocus?.({ kind: "node", nodeId: spec.id })}
                 className="flex items-center justify-between gap-2 rounded-md bg-muted/40 px-2 py-0.5 text-[10.5px]"
               >
                 <span className="truncate font-mono text-foreground/90">{f.name}</span>
@@ -552,24 +529,33 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     // Strictly show ONLY approver, compact rule summary (when present), and dual output ports —
     // never render truncated approval prompt template strings on the canvas card.
     const ruleSummaryParts: string[] = [];
+    if ((spec.emit_commands?.length ?? 0) > 0) ruleSummaryParts.push(`${spec.emit_commands!.length} 项指令`);
     if (spec.require_reason_on_reject) ruleSummaryParts.push("驳回必填原因");
     if ((spec.review_attachment_sources?.length ?? 0) > 0) ruleSummaryParts.push("带附件审核");
     if ((spec.notify_channels?.length ?? 0) > 0) ruleSummaryParts.push(`${spec.notify_channels!.length} 项外部通知`);
     if ((spec.review_fields?.length ?? 0) > 0) ruleSummaryParts.push(`${spec.review_fields!.length} 项审核表单`);
     if (spec.allow_skip) ruleSummaryParts.push("允许跳过");
 
+    const policyLabel = spec.assignee_policy
+      ? spec.assignee_policy.label?.trim() ||
+        spec.assignee_policy.code?.trim() ||
+        spec.assignee_policy.type
+      : null;
+
     const approverDisplay =
       approverLabels.length > 0
         ? approverLabels.length <= 2
           ? approverLabels.join("、")
           : `${approverLabels.slice(0, 2).join("、")} +${approverLabels.length - 2}`
-        : "任意有权限成员";
+        : policyLabel
+          ? `外部策略：${policyLabel}`
+          : "任意有权限成员";
 
     configurationNode = (
       <>
         <div className="flex items-center gap-1.5 text-[11px] text-foreground/90">
           <UserCheck className="size-3 shrink-0 text-muted-foreground" />
-          <span className="truncate font-medium" title={approverLabels.join("、") || "任意有权限成员"}>
+          <span className="truncate font-medium" title={approverLabels.join("、") || policyLabel || "任意有权限成员"}>
             {approverDisplay}
           </span>
         </div>
@@ -596,7 +582,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         <ConfigMetaRow left={modelLabel} right={spec.response_format === "json_schema" ? "JSON" : "TEXT"} />
         {missingInstruction && <InlineConfigError text="未配置提示词" testId={`wf-inline-error-${spec.id}`} />}
         {bindings.slice(0, 2).map((b, i) => (
-          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} />
         ))}
         {bindings.length > 2 && (
           <div className="text-[10px] text-muted-foreground">+{bindings.length - 2} 个变量引用</div>
@@ -605,7 +591,7 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     );
     if (spec.response_format === "json_schema" || hasDownstreamConsumer) {
       outputsNode = (
-        <OutputChipsRow nodeId={spec.id} fields={outputFields} consumerMap={consumerMap} onHoverFocus={onHoverFocus} />
+        <OutputChipsRow fields={outputFields} consumerMap={consumerMap} />
       );
     }
   } else if (spec.type === "code") {
@@ -615,13 +601,13 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         <ConfigMetaRow left="Python" right={bindings.length > 0 ? `${bindings.length} 项输入` : "沙箱执行"} monoLeft />
         {missingCode && <InlineConfigError text="未配置 def main() 代码" testId={`wf-inline-error-${spec.id}`} />}
         {bindings.slice(0, 2).map((b, i) => (
-          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} />
         ))}
       </>
     );
     if (outputFields.length > 0 && (outputFields[0]?.name !== "output" || hasDownstreamConsumer)) {
       outputsNode = (
-        <OutputChipsRow nodeId={spec.id} fields={outputFields} consumerMap={consumerMap} onHoverFocus={onHoverFocus} />
+        <OutputChipsRow fields={outputFields} consumerMap={consumerMap} />
       );
     }
   } else if (spec.type === "knowledge") {
@@ -650,7 +636,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                 binding={b}
                 consumerNodeId={spec.id}
                 index={i}
-                onHoverFocus={onHoverFocus}
               />
             ))
         ) : spec.query ? (
@@ -661,10 +646,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     if (hasDownstreamConsumer) {
       outputsNode = (
         <OutputChipsRow
-          nodeId={spec.id}
           fields={outputFields.slice(0, 2)}
           consumerMap={consumerMap}
-          onHoverFocus={onHoverFocus}
         />
       );
     }
@@ -687,7 +670,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
                 binding={b}
                 consumerNodeId={spec.id}
                 index={i}
-                onHoverFocus={onHoverFocus}
               />
             ))
         ) : spec.file_source ? (
@@ -698,10 +680,8 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
     if (hasDownstreamConsumer) {
       outputsNode = (
         <OutputChipsRow
-          nodeId={spec.id}
           fields={outputFields.slice(0, 3)}
           consumerMap={consumerMap}
-          onHoverFocus={onHoverFocus}
         />
       );
     }
@@ -715,17 +695,15 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
           <ConfigMetaRow left={spec.tool_name!} right={spec.has_side_effect ? "写操作" : undefined} monoLeft />
         )}
         {bindings.slice(0, 2).map((b, i) => (
-          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} />
         ))}
       </>
     );
     if (hasDownstreamConsumer) {
       outputsNode = (
         <OutputChipsRow
-          nodeId={spec.id}
           fields={outputFields.slice(0, 2)}
           consumerMap={consumerMap}
-          onHoverFocus={onHoverFocus}
         />
       );
     }
@@ -739,20 +717,75 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
           <ConfigMetaRow left={spec.subworkflow_name || spec.subworkflow_id!} right="子流程" />
         )}
         {bindings.slice(0, 2).map((b, i) => (
-          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} onHoverFocus={onHoverFocus} />
+          <BindingRow key={`${b.path}-${i}`} binding={b} consumerNodeId={spec.id} index={i} />
         ))}
       </>
     );
     if (hasDownstreamConsumer) {
       outputsNode = (
         <OutputChipsRow
-          nodeId={spec.id}
           fields={outputFields.slice(0, 2)}
           consumerMap={consumerMap}
-          onHoverFocus={onHoverFocus}
         />
       );
     }
+  } else if (spec.type === "merge") {
+    const incomingSources = incomingNodes(graph, spec.id);
+    const modeLabel =
+      spec.merge_join_mode === "any"
+        ? "ANY · 或签"
+        : spec.merge_join_mode === "quorum"
+          ? `QUORUM · ≥${spec.merge_quorum ?? 1}`
+          : "ALL · 会签";
+    configurationNode = (
+      <>
+        <ConfigMetaRow
+          left={modeLabel}
+          right={
+            incomingSources.length > 0
+              ? `${incomingSources.length} 条分支`
+              : spec.merge_join_mode !== "all" && spec.merge_cancel_remaining !== false
+                ? "取消其余分支"
+                : "全部分支"
+          }
+          monoLeft
+        />
+        {incomingSources.length > 0 && (
+          <div className="truncate text-[10px] text-muted-foreground">
+            {incomingSources.map((s) => s.title || s.id).join("、")}
+          </div>
+        )}
+      </>
+    );
+  } else if (spec.type === "timer") {
+    const timerMeta =
+      spec.timer_mode === "until"
+        ? spec.timer_until || "未设置时刻"
+        : `延时 ${spec.timer_delay_seconds ?? 60}s`;
+    configurationNode = <ConfigMetaRow left={timerMeta} right="耐久定时" monoLeft />;
+  } else if (spec.type === "for_each") {
+    configurationNode = (
+      <ConfigMetaRow
+        left={spec.items_source || "未绑定列表"}
+        right={spec.for_each_on_error === "fail_fast" ? "遇错即停" : "逐项容错"}
+        monoLeft
+      />
+    );
+  } else if (spec.type === "resource_lease") {
+    const actionLabel =
+      spec.lease_action === "release" ? "释放租约" : spec.lease_action === "query" ? "查询状态" : "声明租约";
+    configurationNode = (
+      <>
+        <ConfigMetaRow
+          left={`${actionLabel} · ${spec.lease_resource_type || "resource"}`}
+          right={spec.lease_reconcile_mode === "pull_ack" ? "拉取回执" : "自动收敛"}
+          monoLeft
+        />
+        {spec.lease_keys_source && (
+          <div className="truncate font-mono text-[10px] text-muted-foreground">{spec.lease_keys_source}</div>
+        )}
+      </>
+    );
   } else if (spec.type === "http_request") {
     const scenarioLabel =
       (spec.http_scenario && HTTP_SCENARIO_SHORT_LABELS[spec.http_scenario]) || nodeDisplayLabel(spec);
@@ -810,7 +843,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
               binding={b}
               consumerNodeId={spec.id}
               index={i}
-              onHoverFocus={onHoverFocus}
             />
           ))}
           {bindings.length > 3 && (
@@ -823,27 +855,6 @@ export const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected 
         <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
           <ArrowRight className="size-3 shrink-0" />
           <span className="truncate">汇总直接上游节点输出</span>
-        </div>
-      );
-    }
-  } else if (spec.type === "merge") {
-    const incomingSources = incomingNodes(graph, spec.id);
-    if (incomingSources.length > 0) {
-      configurationNode = (
-        <div className="truncate text-[10.5px] text-muted-foreground">
-          汇总 {incomingSources.length} 条分支：{incomingSources.map((s) => s.title || s.id).join("、")}
-        </div>
-      );
-    }
-  } else if (spec.type === "parallel") {
-    const outgoingTargets = (graph.outgoing.get(spec.id) ?? [])
-      .filter(({ edge }) => edge.edge_kind !== "loop_back")
-      .map(({ edge }) => graph.byId.get(edge.target))
-      .filter((n): n is WorkflowNodeSpec => Boolean(n));
-    if (outgoingTargets.length > 0) {
-      configurationNode = (
-        <div className="truncate text-[10.5px] text-muted-foreground">
-          并行 {outgoingTargets.length} 条分支：{outgoingTargets.map((t) => t.title || t.id).join("、")}
         </div>
       );
     }

@@ -207,7 +207,8 @@ _CANDIDATE_WORKFLOWS = """
     ) bn ON true
     WHERE r.tenant_id = :tid
       AND NOT w.archived
-      AND r.trigger_type <> 'test'
+      AND r.trigger_type NOT IN ('test', 'api')
+      AND COALESCE(r.environment, 'legacy') <> 'debug'
       AND (
           r.status IN ('WAITING_APPROVAL', 'WAITING_INPUT')
           OR (
@@ -268,6 +269,7 @@ _CANDIDATE_CONNECTIONS = """
               SELECT 1 FROM workflow.runs wr
               JOIN workflow.workflows w USING (tenant_id, workflow_id)
               WHERE wr.tenant_id = :tid AND wr.principal_id = :pid AND NOT w.archived
+                AND wr.trigger_type <> 'api'
                 AND wr.status IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_INPUT', 'FAILED')
                 AND wr.updated_at >= now() - interval '24 hours'
                 AND strpos(lower(coalesce(wr.error_message, '')), lower(ci.installation_id)) > 0
@@ -534,8 +536,14 @@ class PostgresAttentionInbox(PostgresRepository):
                     severity = "critical"
                     wf_installation_id = str(pi.get("connector_id") or "").strip() or None
                 elif r["status"] == "WAITING_INPUT":
-                    att_type, reason_code, desc, _ = _classify_run_wait(r["node_pending_interaction"])
-                    severity = "high" if att_type in {"human_approval", "secure_input"} else "normal"
+                    att_type = "human_input"
+                    reason_code = "workflow_human_input"
+                    # Privacy: never include sensitive prompt text in platform notifications
+                    desc = _sanitize_reason(
+                        f"节点「{resolved_node_title}」等待人工补充信息" if resolved_node_title else "等待人工补充信息以继续工作流",
+                        fallback="等待人工补充信息以继续工作流",
+                    )
+                    severity = "high"
                 else:
                     att_type = "human_approval"
                     reason_code = "workflow_human_approval"

@@ -30,6 +30,8 @@ export interface UseWorkflowRunTrackerParams {
   activeDsl: WorkflowDSL | null;
   agentBusy: boolean;
   runsLimit?: number;
+  enabled?: boolean;
+  allowHistoryFallback?: boolean;
 }
 
 export interface WorkflowRunTrackerController {
@@ -62,6 +64,8 @@ export function useWorkflowRunTracker({
   activeDsl,
   agentBusy,
   runsLimit = 20,
+  enabled = true,
+  allowHistoryFallback = true,
 }: UseWorkflowRunTrackerParams): WorkflowRunTrackerController {
   const queryClient = useQueryClient();
   const [state, dispatch] = useReducer(
@@ -77,21 +81,24 @@ export function useWorkflowRunTracker({
     refetch: refetchRuns,
   } = useQuery({
     ...queries.runs(runsLimit),
+    enabled,
     refetchInterval: (q) => {
+      if (!enabled) return false;
       const list = (q.state.data as WorkflowRunItem[] | undefined) ?? [];
       return resolveRunsListPollInterval(Boolean(findLatestActiveRun(list)), agentBusy, state.starting);
     },
   });
 
   useEffect(() => {
-    if (!runsFetched) return;
+    if (!enabled || !runsFetched) return;
     dispatch({ type: "sync_runs", runs });
-  }, [runsFetched, runs]);
+  }, [enabled, runsFetched, runs]);
 
-  const latestActiveFromList = useMemo(() => findLatestActiveRun(runs), [runs]);
+  const latestActiveFromList = useMemo(() => (enabled ? findLatestActiveRun(runs) : null), [enabled, runs]);
 
   const prevInitialRunIdRef = useRef<string | null>(initialRunId);
   useEffect(() => {
+    if (!enabled) return;
     if (initialRunId && initialRunId !== prevInitialRunIdRef.current) {
       dispatch({
         type: "external_select",
@@ -100,9 +107,15 @@ export function useWorkflowRunTracker({
       });
     }
     prevInitialRunIdRef.current = initialRunId;
-  }, [initialRunId, latestActiveFromList?.workflow_run_id]);
+  }, [enabled, initialRunId, latestActiveFromList?.workflow_run_id]);
 
-  const resolvedRunId = useMemo(() => resolveTrackedRunId(state, runs), [state, runs]);
+  const resolvedRunId = useMemo(() => {
+    if (!enabled) return null;
+    if (!allowHistoryFallback && state.mode === "follow-latest" && !state.starting) {
+      return latestActiveFromList?.workflow_run_id ?? null;
+    }
+    return resolveTrackedRunId(state, runs);
+  }, [enabled, allowHistoryFallback, state, runs, latestActiveFromList]);
 
   const trackedRunSummary = useMemo(
     () => (resolvedRunId ? (runs.find((r) => r.workflow_run_id === resolvedRunId) ?? null) : null),
@@ -114,10 +127,10 @@ export function useWorkflowRunTracker({
     refetch: refetchRunDetail,
   } = useQuery({
     queryKey: queries.runDetail(resolvedRunId ?? "__none__").queryKey,
-    queryFn: () => workflowsApi(session).getRun(resolvedRunId!),
-    enabled: Boolean(resolvedRunId) && !state.starting,
+    queryFn: ({ signal }) => workflowsApi(session).getRun(resolvedRunId!, signal),
+    enabled: enabled && Boolean(resolvedRunId) && !state.starting,
     refetchInterval: (q) =>
-      resolveRunDetailPollInterval(q.state.data?.status, trackedRunSummary?.status),
+      enabled ? resolveRunDetailPollInterval(q.state.data?.status, trackedRunSummary?.status) : false,
   });
 
   const runDetail =

@@ -1,20 +1,158 @@
 "use client";
 
-import { Bell, ChevronDown, ChevronRight, Paperclip, Plus, UserCheck, Webhook, Wrench, X } from "lucide-react";
+import {
+  Bell,
+  ChevronDown,
+  ChevronRight,
+  Paperclip,
+  Plus,
+  Terminal,
+  UserCheck,
+  Webhook,
+  Wrench,
+  X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { useModalHost } from "@/components/modal/ModalHost";
 import { LibraryPickerModal } from "@/components/modal/Modals";
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   type AuthSession,
+  type WorkflowAssigneePolicy,
+  type WorkflowCommandSpec,
+  type WorkflowDSL,
   type WorkflowHumanNotifyChannel,
   type WorkflowNodeSpec,
   type WorkflowTool,
 } from "@/lib/api";
-import { fieldClass, Section, smallButton, TemplateField } from "./WorkflowFields";
+import { fieldClass, Section, smallButton, TemplateField, useWorkflowReadOnly } from "./WorkflowFields";
 import { InputDefinitions, reviewFields, reviewInputs } from "./WorkflowInputs";
 import type { WorkflowVariable } from "./workflowGraph";
 import { useTenantMembers } from "./workflowQueries";
+
+const ASSIGNEE_POLICY_TYPES: Array<{
+  value: WorkflowAssigneePolicy["type"];
+  label: string;
+}> = [
+  { value: "role", label: "外部角色 / 审批组编码" },
+  { value: "submitter_manager", label: "发起人直属主管" },
+  { value: "submitter_dept_head", label: "发起人部门负责人" },
+  { value: "biz_dept_owner", label: "成本中心 / 归属部门负责人" },
+  { value: "input_var", label: "由入参变量动态指定" },
+];
+
+export function EmitCommandsEditor({
+  commands,
+  onChange,
+}: {
+  commands: WorkflowCommandSpec[];
+  onChange: (next: WorkflowCommandSpec[]) => void;
+}) {
+  const readOnly = useWorkflowReadOnly();
+  const [newCode, setNewCode] = useState("");
+  const [newParamsRaw, setNewParamsRaw] = useState("{}");
+  const [paramError, setParamError] = useState<string | null>(null);
+
+  const handleAdd = () => {
+    if (readOnly) return;
+    const cleanCode = newCode.trim().toUpperCase().replace(/\s+/g, "_");
+    if (!cleanCode) return;
+    let parsedParams: Record<string, unknown> = {};
+    const raw = newParamsRaw.trim();
+    if (raw) {
+      try {
+        const val = JSON.parse(raw);
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          setParamError("参数需为 JSON 对象，如 {\"amount\": \"{{inputs.amount}}\"}");
+          return;
+        }
+        parsedParams = val as Record<string, unknown>;
+      } catch {
+        setParamError("JSON 格式无效");
+        return;
+      }
+    }
+    setParamError(null);
+    onChange([...commands, { code: cleanCode, params: parsedParams }]);
+    setNewCode("");
+    setNewParamsRaw("{}");
+  };
+
+  return (
+    <Section title="外部下发业务指令 (commands)" error={paramError ?? undefined}>
+      {commands.length > 0 && (
+        <div className="space-y-1.5" data-testid="emit-commands-list">
+          {commands.map((cmd, idx) => (
+            <div
+              key={`${cmd.code}-${idx}`}
+              className="flex items-start justify-between gap-2 rounded-lg border border-border/75 bg-background px-2.5 py-1.5 text-[11px]"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 font-mono font-medium text-foreground">
+                  <Terminal className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{cmd.code}</span>
+                </div>
+                {cmd.params && Object.keys(cmd.params).length > 0 && (
+                  <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                    {JSON.stringify(cmd.params)}
+                  </div>
+                )}
+              </div>
+              {!readOnly && (
+                <button
+                  type="button"
+                  aria-label={`删除业务指令 ${cmd.code}`}
+                  onClick={() => onChange(commands.filter((_, i) => i !== idx))}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {commands.length === 0 && readOnly && (
+        <div className="rounded-lg border border-dashed border-border/70 px-2.5 py-2 text-[11px] text-muted-foreground">
+          未配置外部业务指令
+        </div>
+      )}
+      {!readOnly && (
+        <div className="space-y-1.5 rounded-lg border border-border/65 bg-background/60 p-2">
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              aria-label="业务指令码"
+              data-testid="emit-command-code-input"
+              placeholder="指令码，如 FREEZE_BUDGET"
+              value={newCode}
+              onChange={(e) => setNewCode(e.target.value)}
+              className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
+            />
+            <button
+              type="button"
+              data-testid="emit-command-add-btn"
+              disabled={!newCode.trim()}
+              onClick={handleAdd}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background disabled:opacity-40"
+            >
+              <Plus className="size-3" /> 添加
+            </button>
+          </div>
+          <input
+            type="text"
+            aria-label="业务指令参数 JSON"
+            data-testid="emit-command-params-input"
+            placeholder='参数 JSON，如 {"order_id":"{{inputs.order_id}}"}'
+            value={newParamsRaw}
+            onChange={(e) => setNewParamsRaw(e.target.value)}
+            className={`${fieldClass} h-7 py-1 font-mono text-[10.5px]`}
+          />
+        </div>
+      )}
+    </Section>
+  );
+}
 
 const ON_REJECT_OPTIONS: Array<{ value: "cancel" | "continue"; label: string }> = [
   { value: "cancel", label: "未连驳回边时中止流程" },
@@ -30,26 +168,42 @@ const ROLE_LABELS: Record<string, string> = {
 
 export function HumanReviewSettingsSection({
   session,
+  dsl,
   spec,
   scopedVariables,
   workflowTools,
   notifyError,
   onUpdateNode,
+  onCommitDsl,
 }: {
   session: AuthSession;
+  dsl?: WorkflowDSL;
   spec: WorkflowNodeSpec;
   scopedVariables: WorkflowVariable[];
   workflowTools: WorkflowTool[];
   notifyError?: string;
   onUpdateNode: (patch: Partial<WorkflowNodeSpec>) => void;
+  onCommitDsl?: (next: WorkflowDSL) => void;
 }) {
+  const readOnly = useWorkflowReadOnly();
   const modal = useModalHost();
   const { data: members = [] } = useTenantMembers(session, true);
-  const [showMoreOptions, setShowMoreOptions] = useState(Boolean(notifyError));
+  const [showMoreOptions, setShowMoreOptions] = useState(
+    Boolean(notifyError || (spec.emit_commands?.length ?? 0) > 0),
+  );
+  const [approverTab, setApproverTab] = useState<"platform" | "external">(
+    spec.assignee_policy ? "external" : "platform",
+  );
+  const [addingRole, setAddingRole] = useState(false);
+  const [newRoleCode, setNewRoleCode] = useState("");
+  const [newRoleName, setNewRoleName] = useState("");
 
   const channels = spec.notify_channels ?? [];
   const attachmentSources = spec.review_attachment_sources ?? [];
   const approverIds = spec.reviewer_principal_ids ?? [];
+  const externalRoles = dsl?.external_roles ?? [];
+  const policy = spec.assignee_policy ?? null;
+  const commands = spec.emit_commands ?? [];
 
   const memberMap = useMemo(
     () => new Map(members.map((m) => [m.principal_id, m])),
@@ -93,6 +247,7 @@ export function HumanReviewSettingsSection({
     if (spec.allow_skip) count++;
     if (spec.allow_agent_review) count++;
     if (spec.on_reject === "continue") count++;
+    if (commands.length > 0) count++;
     return count;
   }, [
     channels.length,
@@ -102,6 +257,7 @@ export function HumanReviewSettingsSection({
     spec.allow_skip,
     spec.allow_agent_review,
     spec.on_reject,
+    commands.length,
   ]);
 
   const updateChannel = (index: number, patch: Partial<WorkflowHumanNotifyChannel>) => {
@@ -149,53 +305,300 @@ export function HumanReviewSettingsSection({
     onUpdateNode({ reviewer_principal_ids: approverIds.filter((id) => id !== principalId) });
   };
 
+  const handleAddExternalRole = () => {
+    const cleanCode = newRoleCode.trim().toUpperCase().replace(/\s+/g, "_");
+    const cleanName = newRoleName.trim() || cleanCode;
+    if (!cleanCode) return;
+    if (dsl && onCommitDsl && !externalRoles.some((r) => r.code === cleanCode)) {
+      const nextNodes = dsl.nodes.map((n) =>
+        n.id === spec.id
+          ? {
+              ...n,
+              assignee_policy: {
+                type: "role" as const,
+                code: cleanCode,
+                label: cleanName,
+                level: 1,
+              },
+            }
+          : n,
+      );
+      onCommitDsl({
+        ...dsl,
+        external_roles: [...externalRoles, { code: cleanCode, name: cleanName }],
+        nodes: nextNodes,
+      });
+    } else {
+      onUpdateNode({
+        assignee_policy: { type: "role", code: cleanCode, label: cleanName, level: 1 },
+      });
+    }
+    setNewRoleCode("");
+    setNewRoleName("");
+    setAddingRole(false);
+  };
+
   return (
     <div className="space-y-4">
-      {/* 1. Core Setting: Approver Picker */}
-      <Section title="指定审批人">
-        <div className="space-y-2" data-testid="human-review-approver-picker">
-          {approverIds.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {approverIds.map((pid) => {
-                const member = memberMap.get(pid);
-                const label = member?.display_name?.trim() || member?.email?.trim() || pid;
-                return (
-                  <span
-                    key={pid}
-                    title={member?.email ? `${label} (${member.email})` : pid}
-                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-muted/45 px-2 py-1 text-[11px] font-medium text-foreground"
+      {/* 1. Core Setting: Dual-Channel Approver Config (Platform Members vs External Zero-PII Policy) */}
+      <Section
+        title="审批人配置"
+        actions={
+          <div className="inline-flex rounded-md border border-border/75 bg-muted/35 p-0.5 text-[10.5px]">
+            <button
+              type="button"
+              data-testid="human-approver-mode-platform"
+              onClick={() => setApproverTab("platform")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors ${
+                approverTab === "platform"
+                  ? "bg-background font-medium text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              平台内成员
+            </button>
+            <button
+              type="button"
+              data-testid="human-approver-mode-external"
+              onClick={() => setApproverTab("external")}
+              className={`cursor-pointer rounded px-1.5 py-0.5 transition-colors ${
+                approverTab === "external"
+                  ? "bg-background font-medium text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              外部策略
+              {policy && <span className="ml-1 inline-block size-1.5 rounded-full bg-[#155EEF]" />}
+            </button>
+          </div>
+        }
+      >
+        {approverTab === "platform" ? (
+          <div className="space-y-2" data-testid="human-review-approver-picker">
+            {approverIds.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {approverIds.map((pid) => {
+                  const member = memberMap.get(pid);
+                  const label = member?.display_name?.trim() || member?.email?.trim() || pid;
+                  return (
+                    <span
+                      key={pid}
+                      title={member?.email ? `${label} (${member.email})` : pid}
+                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-muted/45 px-2 py-1 text-[11px] font-medium text-foreground"
+                    >
+                      <UserCheck className="size-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span className="truncate">{label}</span>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          aria-label={`移除审批人 ${label}`}
+                          onClick={() => removeApprover(pid)}
+                          className="ml-0.5 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed border-border/75 bg-muted/20 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                未指定特定人（平台内运行时任意有权限成员均可审批）
+              </div>
+            )}
+
+            {!readOnly && availableMemberOptions.length > 0 && (
+              <SelectMenu
+                ariaLabel="添加审批人"
+                testId="human-add-approver-select"
+                value=""
+                placeholder="+ 添加审批人…"
+                onChange={addApprover}
+                options={availableMemberOptions}
+                className="h-8 w-full text-xs"
+              />
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2.5 rounded-xl border border-border/75 bg-muted/15 p-2.5" data-testid="human-review-external-policy">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-foreground">审批对象策略</span>
+                {policy && !readOnly && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateNode({ assignee_policy: null })}
+                    className="cursor-pointer text-[10.5px] text-muted-foreground hover:text-destructive"
                   >
-                    <UserCheck className="size-3 shrink-0 text-amber-600 dark:text-amber-400" />
-                    <span className="truncate">{label}</span>
+                    清除策略
+                  </button>
+                )}
+              </div>
+              <SelectMenu
+                ariaLabel="外部审批对象策略"
+                testId="human-assignee-policy-type"
+                disabled={readOnly}
+                value={policy?.type ?? ""}
+                placeholder="选择策略（如外部角色组 / 直属主管）"
+                onChange={(val) => {
+                  if (readOnly) return;
+                  if (!val) {
+                    onUpdateNode({ assignee_policy: null });
+                    return;
+                  }
+                  const pType = val as WorkflowAssigneePolicy["type"];
+                  const foundLabel = ASSIGNEE_POLICY_TYPES.find((o) => o.value === pType)?.label ?? "";
+                  onUpdateNode({
+                    assignee_policy: {
+                      type: pType,
+                      code: pType === "role" ? (externalRoles[0]?.code ?? "") : "",
+                      level: 1,
+                      label: pType === "role" ? (externalRoles[0]?.name ?? "") : foundLabel,
+                    },
+                  });
+                }}
+                options={[
+                  { value: "", label: "未配置（仅由 OA 自行路由）" },
+                  ...ASSIGNEE_POLICY_TYPES,
+                ]}
+                className="h-8 w-full text-xs"
+              />
+            </div>
+
+            {policy?.type === "role" && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-muted-foreground">角色 / 审批组编码（非敏感字典）</span>
+                  {!readOnly && (
                     <button
                       type="button"
-                      aria-label={`移除审批人 ${label}`}
-                      onClick={() => removeApprover(pid)}
-                      className="ml-0.5 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                      data-testid="human-add-external-role-toggle"
+                      onClick={() => setAddingRole((v) => !v)}
+                      className="cursor-pointer text-[10.5px] font-medium text-[#155EEF] hover:underline"
                     >
-                      <X className="size-2.5" />
+                      {addingRole ? "取消" : "+ 新增角色编码"}
                     </button>
-                  </span>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="rounded-lg border border-dashed border-border/75 bg-muted/20 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-              未指定特定人（任意有权限成员均可审批）
-            </div>
-          )}
+                  )}
+                </div>
+                {externalRoles.length > 0 && !addingRole && (
+                  <SelectMenu
+                    ariaLabel="选择外部角色编码"
+                    testId="human-external-role-select"
+                    disabled={readOnly}
+                    value={policy.code ?? ""}
+                    placeholder="选择角色编码…"
+                    onChange={(code) => {
+                      const matched = externalRoles.find((r) => r.code === code);
+                      onUpdateNode({
+                        assignee_policy: {
+                          ...policy,
+                          code,
+                          label: matched?.name || code,
+                        },
+                      });
+                    }}
+                    options={externalRoles.map((r) => ({
+                      value: r.code,
+                      label: `${r.name} (${r.code})`,
+                    }))}
+                    className="h-8 w-full text-xs"
+                  />
+                )}
+                {!readOnly && (addingRole || externalRoles.length === 0) && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="新角色编码"
+                      data-testid="human-new-role-code"
+                      placeholder="编码，如 FINANCE_AUDITOR"
+                      value={newRoleCode}
+                      onChange={(e) => setNewRoleCode(e.target.value)}
+                      className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
+                    />
+                    <input
+                      type="text"
+                      aria-label="新角色名称"
+                      data-testid="human-new-role-name"
+                      placeholder="名称，如 财务审核组"
+                      value={newRoleName}
+                      onChange={(e) => setNewRoleName(e.target.value)}
+                      className={`${fieldClass} h-7 flex-1 py-1 text-[11px]`}
+                    />
+                    <button
+                      type="button"
+                      data-testid="human-new-role-save"
+                      disabled={!newRoleCode.trim()}
+                      onClick={handleAddExternalRole}
+                      className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-lg bg-foreground px-2 text-[11px] font-medium text-background disabled:opacity-40"
+                    >
+                      保存
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
-          {availableMemberOptions.length > 0 && (
-            <SelectMenu
-              ariaLabel="添加审批人"
-              value=""
-              placeholder="+ 添加审批人…"
-              onChange={addApprover}
-              options={[{ value: "", label: "+ 添加审批人…" }, ...availableMemberOptions]}
-              className="h-8 w-full text-xs"
-            />
-          )}
-        </div>
+            {(policy?.type === "submitter_manager" || policy?.type === "submitter_dept_head") && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-muted-foreground">向上汇报层级</span>
+                <SelectMenu
+                  ariaLabel="向上层级"
+                  disabled={readOnly}
+                  value={String(policy.level ?? 1)}
+                  onChange={(v) =>
+                    onUpdateNode({ assignee_policy: { ...policy, level: Number(v) || 1 } })
+                  }
+                  options={[
+                    { value: "1", label: "第 1 级（直属）" },
+                    { value: "2", label: "第 2 级" },
+                    { value: "3", label: "第 3 级" },
+                  ]}
+                  className="h-7 w-32 text-[11px]"
+                />
+              </div>
+            )}
+
+            {policy?.type === "input_var" && (
+              <div className="space-y-1">
+                <span className="text-[11px] text-muted-foreground">入参或上游变量路径</span>
+                <SelectMenu
+                  ariaLabel="审批人变量路径"
+                  disabled={readOnly}
+                  value={policy.code ?? ""}
+                  placeholder="选择包含审批人标识的变量…"
+                  onChange={(path) =>
+                    onUpdateNode({
+                      assignee_policy: { ...policy, code: path, label: `变量 ${path}` },
+                    })
+                  }
+                  options={scopedVariables.map((v) => ({
+                    value: v.path,
+                    label: `${v.group} / ${v.path}`,
+                  }))}
+                  className="h-8 w-full text-xs"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1 pt-0.5">
+              <div className="text-[11px] font-medium text-foreground">对外进度文案 (status_text)</div>
+              <input
+                type="text"
+                aria-label="对外进度文案"
+                data-testid="human-status-text-input"
+                disabled={readOnly}
+                readOnly={readOnly}
+                placeholder={readOnly ? "未配置" : `默认：待${spec.title || "人工审批"}（支持 {{inputs.xxx}}）`}
+                value={spec.status_text ?? ""}
+                onChange={(e) => {
+                  if (!readOnly) onUpdateNode({ status_text: e.target.value });
+                }}
+                className={`${fieldClass} h-8 text-xs`}
+              />
+            </div>
+          </div>
+        )}
       </Section>
 
       {/* 2. Core Setting: Review Prompt */}
@@ -230,12 +633,17 @@ export function HumanReviewSettingsSection({
         </button>
 
         {showMoreOptions && (
-          <div className="space-y-4 border-t border-border/60 p-2.5" data-testid="human-review-more-options-body">
+          <fieldset
+            disabled={readOnly}
+            className="min-w-0 space-y-4 border-t border-border/60 p-2.5"
+            data-testid="human-review-more-options-body"
+          >
             {/* 待审核附件来源 */}
             <Section
               title="待审核附件（可选）"
               actions={
-                <div className="flex items-center gap-1.5">
+                readOnly ? undefined : (
+                  <div className="flex items-center gap-1.5">
                   {fileCandidates.length > 0 && (
                     <SelectMenu
                       ariaLabel="从上游变量添加审核附件"
@@ -265,6 +673,7 @@ export function HumanReviewSettingsSection({
                     <Plus className="size-3" /> 资料库
                   </button>
                 </div>
+                )
               }
             >
               {attachmentSources.length === 0 ? (
@@ -438,9 +847,6 @@ export function HumanReviewSettingsSection({
                 options={ON_REJECT_OPTIONS}
                 className="h-8 w-full text-xs"
               />
-              <p className="text-[10.5px] leading-relaxed text-muted-foreground">
-                在画布中直接从「驳回」出口连线到下游节点时，驳回将自动走该分支。
-              </p>
             </Section>
 
             <div className="space-y-1.5">
@@ -482,6 +888,11 @@ export function HumanReviewSettingsSection({
               </label>
             </div>
 
+            <EmitCommandsEditor
+              commands={commands}
+              onChange={(emit_commands) => onUpdateNode({ emit_commands })}
+            />
+
             <InputDefinitions
               review
               session={session}
@@ -490,7 +901,7 @@ export function HumanReviewSettingsSection({
                 onUpdateNode({ review_fields: reviewFields(fields, spec.review_fields) })
               }
             />
-          </div>
+          </fieldset>
         )}
       </div>
     </div>

@@ -6,17 +6,16 @@ import {
   AlertCircle,
   ArrowLeft,
   Bot,
-  Maximize2,
-  Minimize2,
+  Code2,
   Loader2,
+  Lock,
   PanelLeftClose,
-  PanelRightClose,
-  PanelRightOpen,
+  Settings2,
   ShieldAlert,
   Sparkles,
-  Workflow,
+  X,
 } from "lucide-react";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
 import { AttachmentMenuButton, AttachmentTray } from "@/components/chat/AttachmentTray";
@@ -35,6 +34,7 @@ import {
   type AuthSession,
   type HumanInputPrompt,
   type PresentationEventEnvelope,
+  type WorkflowVersionItem,
   applyPresentationEventToTrace,
   fetchBranchRuns,
   fetchMessages,
@@ -46,7 +46,16 @@ import {
   workflowsApi,
 } from "@/lib/api";
 import { type ComposerAttachment, emptyRun, useWorkspaceStore } from "@/lib/store";
-import { WorkflowCanvasDrawer } from "./WorkflowCanvasDrawer";
+import type { WorkflowLegacyOverlay, WorkflowWorkspaceTab } from "@/lib/navigation";
+import {
+  WorkflowCanvasDrawer,
+  type WorkflowDesignSessionState,
+} from "./WorkflowCanvasDrawer";
+import { WorkflowApiTabView } from "./WorkflowApiTabView";
+import { WorkflowRunsTabView } from "./WorkflowRunsTabView";
+import { WorkflowSettingsTabView } from "./WorkflowSettingsTabView";
+import { WorkflowTopToolbar } from "./WorkflowTopToolbar";
+import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
   encodeWorkflowNodeRefs,
   parseWorkflowNodeRefs,
@@ -64,17 +73,19 @@ function isForbiddenError(err: unknown): boolean {
 const SUGGESTIONS = [
   { label: "拆为多节点并加人工确认", prompt: "帮我拆解成多节点并在发布前加入人工确认节点" },
   { label: "按结果添加条件分支", prompt: "增加条件分支，根据分析结果走不同输出路径" },
-  { label: "每周五 17:00 定时运行", prompt: "配置为每周五 17:00 自动定时执行" },
 ] as const;
 
 export function WorkflowDetailView({
   session,
   workflowId,
   pickerModels = [{ id: "default", name: "默认模型", provider: "Deep Agent" }],
+  activeTab: controlledTab,
+  initialOverlay = null,
   initialRunId = null,
   initialNodeId = null,
   initialPrompt = null,
   onConsumeInitialPrompt,
+  onNavigateTab,
   onBackToList,
   onSelectCitation,
   onFocusChange,
@@ -83,10 +94,13 @@ export function WorkflowDetailView({
   session: AuthSession;
   workflowId: string;
   pickerModels?: PickerModel[];
+  activeTab?: WorkflowWorkspaceTab;
+  initialOverlay?: WorkflowLegacyOverlay | null;
   initialRunId?: string | null;
   initialNodeId?: string | null;
   initialPrompt?: string | null;
   onConsumeInitialPrompt?: () => void;
+  onNavigateTab?: (tab: WorkflowWorkspaceTab, opts?: { runId?: string | null; nodeId?: string | null }) => void;
   isPinned: boolean;
   onTogglePin: () => void;
   onBackToList: () => void;
@@ -99,7 +113,73 @@ export function WorkflowDetailView({
   const { selectedModelId, setSelectedModelId, runs, beginRun, patchRun } =
     useWorkspaceStore();
 
-  const [mode, setMode] = useState<"split" | "chat" | "canvas">("split");
+  const [localTab, setLocalTab] = useState<WorkflowWorkspaceTab>(() =>
+    controlledTab ?? (initialRunId ? "runs" : "design"),
+  );
+  const currentTab: WorkflowWorkspaceTab = controlledTab ?? localTab;
+  const [selectedRunIdState, setSelectedRunIdState] = useState<string | null>(initialRunId);
+  const [selectedNodeIdState, setSelectedNodeIdState] = useState<string | null>(initialNodeId);
+  const [selectedApiVersionId, setSelectedApiVersionId] = useState<string | null>(null);
+  const [apiModalOpen, setApiModalOpen] = useState<boolean>(initialOverlay === "api");
+  const [settingsModalOpen, setSettingsModalOpen] = useState<boolean>(initialOverlay === "settings");
+  const [archiveBusy, setArchiveBusy] = useState<boolean>(false);
+  const [pendingCanvasPanel, setPendingCanvasPanel] = useState<"debug" | "state" | "env" | null>(() =>
+    initialOverlay === "debug" ? "debug" : null,
+  );
+  const [designSession, setDesignSession] = useState<WorkflowDesignSessionState | null>(null);
+  const [viewingVersion, setViewingVersion] = useState<WorkflowVersionItem | null>(null);
+
+  useEffect(() => {
+    setSelectedRunIdState(initialRunId);
+  }, [initialRunId]);
+  useEffect(() => {
+    setSelectedNodeIdState(initialNodeId);
+  }, [initialNodeId]);
+  useEffect(() => {
+    if (initialOverlay === "api") setApiModalOpen(true);
+    else if (initialOverlay === "settings") setSettingsModalOpen(true);
+    else if (initialOverlay === "debug") setPendingCanvasPanel("debug");
+  }, [initialOverlay]);
+
+  useEffect(() => {
+    if (!apiModalOpen && !settingsModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setApiModalOpen(false);
+        setSettingsModalOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [apiModalOpen, settingsModalOpen]);
+
+  const openApiOverlay = useCallback((versionId?: string | null) => {
+    if (versionId !== undefined) setSelectedApiVersionId(versionId);
+    setSettingsModalOpen(false);
+    setApiModalOpen(true);
+  }, []);
+
+  const openSettingsOverlay = useCallback(() => {
+    setApiModalOpen(false);
+    setSettingsModalOpen(true);
+  }, []);
+
+  const navigateTab = useCallback(
+    (nextTab: WorkflowWorkspaceTab, opts?: { runId?: string | null; nodeId?: string | null }) => {
+      if (opts?.runId !== undefined) setSelectedRunIdState(opts.runId);
+      if (opts?.nodeId !== undefined) setSelectedNodeIdState(opts.nodeId);
+      if (onNavigateTab) {
+        onNavigateTab(nextTab, {
+          runId: opts?.runId !== undefined ? opts.runId : nextTab === "runs" ? selectedRunIdState : null,
+          nodeId: opts?.nodeId !== undefined ? opts.nodeId : null,
+        });
+      } else {
+        setLocalTab(nextTab);
+      }
+    },
+    [onNavigateTab, selectedRunIdState],
+  );
+
   const [floatingChatOpen, setFloatingChatOpen] = useState(() => Boolean(initialPrompt));
   const [statusHost, setStatusHost] = useState<HTMLDivElement | null>(null);
   const [actionHost, setActionHost] = useState<HTMLDivElement | null>(null);
@@ -112,18 +192,16 @@ export function WorkflowDetailView({
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(el);
     return () => observer.disconnect();
-  }, [actionHost]);
+  }, [actionHost, currentTab]);
   useEffect(() => {
-    onFocusChange?.(mode === "canvas");
+    onFocusChange?.(false);
     return () => onFocusChange?.(false);
-  }, [mode, onFocusChange]);
-  const narrow = width > 0 && width < 700;
+  }, [onFocusChange]);
   const tightCanvas = width > 0 && width < 760;
-  const isFocusMode = mode === "canvas";
-  const showCanvas = mode !== "chat";
+  const showCanvas = true;
   const floatingPanelWidth = width > 0 ? Math.min(400, Math.max(260, Math.min(360, width - 24))) : 360;
-  const leftOverlayInset = showCanvas && floatingChatOpen && !tightCanvas ? floatingPanelWidth + 24 : 0;
-  const topLeftInset = showCanvas ? (floatingChatOpen ? (tightCanvas ? 12 : floatingPanelWidth + 24) : 64) : 0;
+  const leftOverlayInset = floatingChatOpen && !tightCanvas ? floatingPanelWidth + 24 : 0;
+  const topLeftInset = floatingChatOpen ? (tightCanvas ? 12 : floatingPanelWidth + 24) : 64;
   const [topBannerHeight, setTopBannerHeight] = useState(0);
   const [promptInput, setPromptInput] = useState("");
   const [wfAttachments, setWfAttachments] = useState<ComposerAttachment[]>([]);
@@ -157,15 +235,15 @@ export function WorkflowDetailView({
     refetch: refetchWorkflow,
   } = useQuery(workflowQueries(session, workflowId).detail);
 
-  // Ensure a dedicated, group-isolated conversation for this workflow workspace
+  // Ensure a dedicated, group-isolated conversation for this workflow workspace (preserves conversation branch behavior).
   useEffect(() => {
     if (!workflow) return;
-    let cancelled = false;
+    const ctrl = new AbortController();
     setThreadBinding(null);
     workflowsApi(session)
-      .ensureConversation(workflowId)
+      .ensureConversation(workflowId, ctrl.signal)
       .then((res) => {
-        if (!cancelled) {
+        if (!ctrl.signal.aborted) {
           setThreadBinding({ conversationId: res.conversation_id, branchId: res.branch_id });
         }
       })
@@ -173,12 +251,35 @@ export function WorkflowDetailView({
         // Read-only viewers without write permission can still inspect canvas & runs.
       });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [session, workflowId, workflow?.workflow_id]);
 
+  // Abort any streaming chat SSE cleanly when leaving the Design tab
+  useEffect(() => {
+    if (currentTab !== "design" && streamRef.current) {
+      streamRef.current.ctrl.abort();
+      streamRef.current = null;
+    }
+  }, [currentTab]);
+
+  const runsHeaderValidation = useMemo(() => {
+    const dslForCheck = designSession?.dsl ?? workflow?.draft_dsl;
+    if (!dslForCheck) return undefined;
+    return buildWorkflowValidationSummary(dslForCheck, workflow?.validation?.issues, Boolean(designSession?.dirty));
+  }, [designSession?.dsl, designSession?.dirty, workflow?.draft_dsl, workflow?.validation?.issues]);
+
   const branchId = threadBinding?.branchId ?? null;
   const conversationId = threadBinding?.conversationId ?? null;
+  const isPermissionReadOnly = workflow?.can_edit === false;
+  const isVersionReadOnly = Boolean(viewingVersion);
+  const isAiReadOnly = Boolean(workflow?.archived) || isPermissionReadOnly || isVersionReadOnly;
+
+  useEffect(() => {
+    if (isAiReadOnly) {
+      setReferencedNodes([]);
+    }
+  }, [isAiReadOnly]);
 
   const { data: messages = [], isLoading: messagesLoading } = useQuery({
     queryKey: ["messages", branchId],
@@ -378,20 +479,25 @@ export function WorkflowDetailView({
     ]);
   }, [modal, session]);
 
-  const handleReferenceNode = useCallback((node: ReferencedWorkflowNode) => {
-    setFloatingChatOpen(true);
-    setReferencedNodes((prev) =>
-      prev.some((existing) => existing.id === node.id)
-        ? prev.map((existing) => (existing.id === node.id ? node : existing))
-        : [...prev, node],
-    );
-    window.setTimeout(() => {
-      promptInputRef.current?.focus();
-    }, 40);
-  }, []);
+  const handleReferenceNode = useCallback(
+    (node: ReferencedWorkflowNode) => {
+      if (isAiReadOnly) return;
+      setFloatingChatOpen(true);
+      setReferencedNodes((prev) =>
+        prev.some((existing) => existing.id === node.id)
+          ? prev.map((existing) => (existing.id === node.id ? node : existing))
+          : [...prev, node],
+      );
+      window.setTimeout(() => {
+        promptInputRef.current?.focus();
+      }, 40);
+    },
+    [isAiReadOnly],
+  );
 
   const handleSendInstruction = useCallback(
     async (rawText: string, effort?: PromptEffort) => {
+      if (isAiReadOnly) return;
       const clean = rawText.trim();
       const readyIds = wfAttachments.filter((a) => a.status === "ready" && a.fileId).map((a) => a.fileId!);
       if ((!clean && readyIds.length === 0 && referencedNodes.length === 0) || !branchId || !conversationId || sending) return;
@@ -426,6 +532,7 @@ export function WorkflowDetailView({
       beginRun,
       branchId,
       conversationId,
+      isAiReadOnly,
       queryClient,
       referencedNodes,
       selectedModelId,
@@ -440,13 +547,13 @@ export function WorkflowDetailView({
 
   // Auto-submit natural language prompt carried from /workflows creation bar
   useEffect(() => {
-    if (!initialPrompt || !branchId || !conversationId) return;
+    if (!initialPrompt || !branchId || !conversationId || isAiReadOnly) return;
     const key = `${workflowId}:${initialPrompt}`;
     if (initialPromptSentRef.current === key) return;
     initialPromptSentRef.current = key;
     onConsumeInitialPrompt?.();
     void handleSendInstruction(initialPrompt);
-  }, [initialPrompt, branchId, conversationId, workflowId, onConsumeInitialPrompt, handleSendInstruction]);
+  }, [initialPrompt, branchId, conversationId, isAiReadOnly, workflowId, onConsumeInitialPrompt, handleSendInstruction]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -520,85 +627,123 @@ export function WorkflowDetailView({
     );
   }
 
-  const isPublishedDef = !workflow.archived && Boolean(workflow.published_version_id);
+  const handleToggleArchive = async () => {
+    if (!workflow || archiveBusy) return;
+    if (!workflow.archived) {
+      const ok = await modal.confirm({
+        title: `归档工作流「${workflow.name}」？`,
+        description: "归档后将停止新调用与定时调度，历史运行记录仍可查看，可随时恢复。",
+        action: "确认归档",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setArchiveBusy(true);
+    try {
+      await workflowsApi(session).archive(workflow.workflow_id, !workflow.archived);
+      refreshWorkflowSurface();
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
 
   return (
     <section data-testid="workflow-detail-view" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Compact Top Breadcrumb & Separated Status Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 px-2 pt-0 pb-2 sm:px-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {/* Compact Single-Row Top Header: Back + Title + Status + Unified 4-Cluster Toolbar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             data-testid="workflow-back-to-list"
+            aria-label="返回工作流列表"
             disabled={draftPending}
             onClick={onBackToList}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
           >
             <ArrowLeft className="size-3.5" />
-            <span>工作流</span>
+            <span className="hidden sm:inline">工作流</span>
           </button>
-          <span className="text-muted-foreground/40">/</span>
-          <div className="flex min-w-0 items-center gap-2">
-            <Workflow className="size-4 shrink-0 text-indigo-500/80 dark:text-indigo-400" />
-            <h1 className="truncate text-sm font-semibold text-foreground">{workflow.name}</h1>
-          </div>
-          <div className="hidden items-center gap-1.5 pl-0.5 md:flex">
-            {isPublishedDef ? (
-              <>
-                <span
-                  data-testid="workflow-detail-status-badge"
-                  className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
-                >
-                  已发布
-                </span>
-                <span
-                  data-testid="workflow-detail-version-badge"
-                  className="rounded-md border border-border/75 bg-foreground/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-foreground/80"
-                >
-                  v{workflow.latest_version_num}
-                </span>
-              </>
-            ) : (
-              <span
-                data-testid="workflow-detail-status-badge"
-                className="rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground"
-              >
-                {workflow.archived ? "已归档" : "草稿"}
-              </span>
-            )}
-          </div>
+          <span className="text-muted-foreground/35">/</span>
+          <h1 className="max-w-[160px] truncate text-sm font-semibold text-foreground sm:max-w-[230px] lg:max-w-[290px]">
+            {workflow.name}
+          </h1>
+
+          {workflow.archived && (
+            <span
+              data-testid="workflow-detail-status-badge"
+              className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+            >
+              已归档
+            </span>
+          )}
           <div
             ref={setStatusHost}
             data-testid="workflow-title-status"
-            className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs"
+            className="hidden shrink-0 items-center gap-1.5 text-xs lg:flex"
           />
         </div>
 
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <div ref={setActionHost} className="flex min-w-0 flex-wrap items-center gap-2 text-xs" />
-          <div className="flex items-center gap-1">
-            {!narrow && (
-              <button
-                type="button"
-                className="rounded-lg p-2 hover:bg-muted"
-                aria-label={mode === "canvas" ? "退出专注" : "专注画布"}
-                title={mode === "canvas" ? "退出专注" : "专注画布"}
-                onClick={() => setMode(mode === "canvas" ? "split" : "canvas")}
-              >
-                {mode === "canvas" ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setMode(showCanvas ? "chat" : narrow ? "canvas" : "split")}
-              className="inline-flex items-center gap-1.5 rounded-lg p-2 text-xs hover:bg-muted"
-            >
-              {showCanvas ? <PanelRightClose className="size-4" /> : <PanelRightOpen className="size-4" />}
-              {showCanvas ? "收起画布" : "展开画布"}
-            </button>
-          </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {currentTab === "design" ? (
+            <div ref={setActionHost} className="flex shrink-0 items-center gap-1.5 text-xs" />
+          ) : (
+            <WorkflowTopToolbar
+              session={session}
+              workflowId={workflowId}
+              archived={workflow.archived}
+              archiveBusy={archiveBusy}
+              debugOpen={false}
+              runsActive
+              envOpen={false}
+              variablesOpen={false}
+              publishDisabled
+              publishDisabledReason="返回编排画布后可发布新版本"
+              latestVersionNum={workflow.latest_version_num}
+              publishedVersionId={workflow.published_version_id}
+              versions={workflow.versions ?? []}
+              selectedVersionId={null}
+              canRenameVersion={false}
+              activeDsl={designSession?.dsl ?? workflow.draft_dsl}
+              validationSummary={runsHeaderValidation}
+              onToggleDebug={() => {
+                setPendingCanvasPanel("debug");
+                navigateTab("design");
+              }}
+              onToggleRuns={() => navigateTab("design")}
+              onSelectRun={(rid) => navigateTab("runs", { runId: rid, nodeId: null })}
+              onToggleEnvVars={() => {
+                setPendingCanvasPanel("env");
+                navigateTab("design");
+              }}
+              onOpenSettings={openSettingsOverlay}
+              onToggleVariables={() => {
+                setPendingCanvasPanel("state");
+                navigateTab("design");
+              }}
+              onPublish={() => navigateTab("design")}
+              onOpenApi={() =>
+                openApiOverlay(workflow.published_version_id ?? workflow.versions?.[0]?.version_id ?? null)
+              }
+              onToggleArchive={() => void handleToggleArchive()}
+              onSelectVersion={() => navigateTab("design")}
+              onRenameVersion={async () => undefined}
+              onOpenVersionApi={(ver) => openApiOverlay(ver.version_id)}
+              onFocusNode={(nodeId) => navigateTab("design", { nodeId })}
+            />
+          )}
         </div>
       </header>
+
+      {currentTab === "runs" ? (
+        <WorkflowRunsTabView
+          session={session}
+          workflow={workflow}
+          selectedRunId={selectedRunIdState}
+          selectedNodeId={selectedNodeIdState}
+          onSelectRun={(rid) => navigateTab("runs", { runId: rid, nodeId: null })}
+          onSelectNode={(nid) => navigateTab("runs", { nodeId: nid })}
+        />
+      ) : (
       <div ref={workspace} className="relative flex min-h-0 flex-1 overflow-hidden">
         {showCanvas && !floatingChatOpen && (
           <button
@@ -632,7 +777,7 @@ export function WorkflowDetailView({
             showCanvas
               ? `absolute bottom-3 left-3 z-20 flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--wf-floating-panel-border)] bg-[var(--wf-floating-panel-bg)] shadow-[0_8px_28px_-12px_rgba(0,0,0,0.22)] transition-[opacity,transform,visibility,top] duration-200 ease-out dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.55)] ${
                   floatingChatOpen
-                    ? "translate-x-0 opacity-100"
+                    ? "translate-x-0 opacity-100 backdrop-blur-md backdrop-saturate-150"
                     : "pointer-events-none -translate-x-2 opacity-0"
                 }`
               : "flex min-h-0 min-w-0 flex-1 flex-col"
@@ -692,7 +837,7 @@ export function WorkflowDetailView({
               className="size-full overflow-y-auto px-3 pt-3 pb-4"
             >
               <div className="mx-auto flex min-h-full w-full max-w-2xl flex-col gap-3.5">
-                {branchId && !messagesLoading && !workflow.archived && messages.length === 0 && !activeRunId && (
+                {branchId && !messagesLoading && !isAiReadOnly && messages.length === 0 && !activeRunId && (
                   <div
                     data-testid="workflow-empty-guide"
                     className="flex flex-1 flex-col items-center justify-center px-2 py-6 text-center"
@@ -704,14 +849,14 @@ export function WorkflowDetailView({
                       通过自然语言完善此工作流
                     </h2>
                     <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
-                      描述节点、条件分支或定时规则，实时同步到画布。
+                      描述节点或条件分支，实时同步到画布。
                     </p>
                     <div className="mt-4 flex max-w-[300px] flex-wrap items-center justify-center gap-2">
                       {SUGGESTIONS.map((s) => (
                         <button
                           key={s.label}
                           type="button"
-                          disabled={draftPending || !branchId || sending || workflow.archived}
+                          disabled={draftPending || !branchId || sending || isAiReadOnly}
                           onClick={() => void handleSendInstruction(s.prompt)}
                           className={`cursor-pointer rounded-full border border-border/80 px-3.5 py-1.5 text-xs text-foreground/85 transition-colors disabled:opacity-40 ${
                             showCanvas
@@ -723,6 +868,30 @@ export function WorkflowDetailView({
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+                {!messagesLoading && isAiReadOnly && messages.length === 0 && !activeRunId && (
+                  <div
+                    data-testid="workflow-ai-readonly-empty"
+                    className="flex flex-1 flex-col items-center justify-center px-4 py-6 text-center"
+                  >
+                    <div className="mb-2.5 flex size-9 items-center justify-center rounded-2xl border border-border/70 bg-muted/40 text-muted-foreground">
+                      <Lock className="size-4" />
+                    </div>
+                    <h2 className="text-sm font-medium text-foreground">
+                      {isVersionReadOnly
+                        ? `v${viewingVersion!.version_num} 只读快照`
+                        : workflow.archived
+                          ? "工作流已归档"
+                          : "只读工作流"}
+                    </h2>
+                    <p className="mt-1.5 max-w-[240px] text-xs leading-relaxed text-muted-foreground">
+                      {isVersionReadOnly
+                        ? "已发布版本快照不可修改，切回草稿后可使用 AI 助手调整。"
+                        : workflow.archived
+                          ? "恢复工作流后可使用 AI 助手继续调整。"
+                          : "当前账号仅有查看权限，AI 助手不可修改此工作流。"}
+                    </p>
                   </div>
                 )}
 
@@ -844,12 +1013,29 @@ export function WorkflowDetailView({
                 }}
               />
               {workflow.archived ? (
-                <div className="rounded-full border border-border bg-background/70 px-4 py-2.5 text-center text-xs text-muted-foreground">
+                <div
+                  data-testid="workflow-ai-readonly-notice"
+                  className="rounded-full border border-border bg-background/70 px-4 py-2.5 text-center text-xs text-muted-foreground"
+                >
                   此工作流已归档，恢复后可继续修改或运行
+                </div>
+              ) : isVersionReadOnly ? (
+                <div
+                  data-testid="workflow-ai-readonly-notice"
+                  className="rounded-full border border-indigo-500/25 bg-indigo-500/[0.06] px-4 py-2.5 text-center text-xs text-indigo-700 dark:text-indigo-300"
+                >
+                  当前为 v{viewingVersion!.version_num} 只读快照，AI 不可修改，切回草稿后可继续调整
+                </div>
+              ) : isPermissionReadOnly ? (
+                <div
+                  data-testid="workflow-ai-readonly-notice"
+                  className="rounded-full border border-border bg-background/70 px-4 py-2.5 text-center text-xs text-muted-foreground"
+                >
+                  当前工作流为只读权限，AI 不可修改
                 </div>
               ) : (
                 <PromptBox
-                  className={showCanvas ? "bg-white dark:bg-[#242428]" : undefined}
+                  className={showCanvas ? "bg-white/70 dark:bg-[#2a2a2d]/65" : undefined}
                   inputRef={promptInputRef}
                   allowEmpty={wfAttachments.some((a) => a.status === "ready") || referencedNodes.length > 0}
                   disabled={
@@ -912,10 +1098,22 @@ export function WorkflowDetailView({
           <WorkflowCanvasDrawer
             session={session}
             workflowId={workflowId}
-            initialRunId={initialRunId}
-            initialNodeId={initialNodeId}
+            workspaceTab="design"
+            initialOpenDebug={pendingCanvasPanel === "debug"}
+            initialOpenVariables={pendingCanvasPanel === "state"}
+            initialOpenEnv={pendingCanvasPanel === "env"}
+            onConsumeInitialPanel={() => setPendingCanvasPanel(null)}
+            designSession={designSession}
+            onDesignSessionChange={setDesignSession}
+            onOpenApiModal={(ver) => openApiOverlay(ver?.version_id ?? null)}
+            onOpenSettings={openSettingsOverlay}
+            onToggleArchive={() => void handleToggleArchive()}
+            archiveBusy={archiveBusy}
+            onOpenWorkspaceTab={(tab, opts) => navigateTab(tab, opts)}
+            initialRunId={null}
+            initialNodeId={selectedNodeIdState}
             embedded
-            focusMode={isFocusMode}
+            focusMode={false}
             statusHost={statusHost}
             actionHost={actionHost}
             leftOverlayInset={leftOverlayInset}
@@ -925,9 +1123,92 @@ export function WorkflowDetailView({
             agentBusy={sending || isRunning || !!pendingInteraction}
             onWorkflowChanged={refreshWorkflowSurface}
             onReferenceNode={handleReferenceNode}
+            onViewingVersionChange={setViewingVersion}
           />
         </div>
       </div>
+      )}
+
+      {/* Streamlined API Access Modal */}
+      {apiModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="API 接入"
+          data-testid="workflow-api-modal"
+          onClick={() => setApiModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Code2 className="size-4 text-muted-foreground" />
+                <h2 className="text-[15px] font-semibold text-foreground">API 接入</h2>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭 API 接入面板"
+                data-testid="workflow-api-modal-close"
+                onClick={() => setApiModalOpen(false)}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <WorkflowApiTabView
+              session={session}
+              workflow={workflow}
+              initialVersionId={selectedApiVersionId}
+              onPublishRequested={() => {
+                setApiModalOpen(false);
+                navigateTab("design");
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Streamlined Workflow Settings Modal */}
+      {settingsModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="流程设置"
+          data-testid="workflow-settings-modal"
+          onClick={() => setSettingsModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Settings2 className="size-4 text-muted-foreground" />
+                <h2 className="text-[15px] font-semibold text-foreground">流程设置</h2>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭流程设置面板"
+                data-testid="workflow-settings-modal-close"
+                onClick={() => setSettingsModalOpen(false)}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <WorkflowSettingsTabView
+              session={session}
+              workflow={workflow}
+              activeDsl={designSession?.dsl ?? workflow.draft_dsl}
+              onWorkflowChanged={refreshWorkflowSurface}
+            />
+          </div>
+        </div>
+      )}
     </section>
   );
 }

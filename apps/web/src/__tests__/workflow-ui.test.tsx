@@ -161,24 +161,117 @@ describe("Workflow detail workspace", () => {
     expect(chat).not.toHaveTextContent(SAMPLE_WORKFLOW.name);
     expect(chat).not.toHaveTextContent(/个节点|无需手动拖拽/);
     const canvas = screen.getByTestId("workflow-canvas-drawer");
+    expect(canvas).toBeInTheDocument();
     expect(screen.queryByLabelText("工作流详情")).toBeNull();
-    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
-    click("专注画布");
-    expect(focus).toHaveBeenLastCalledWith(true);
-    click("退出专注");
-    click("收起画布");
-    for (const name of ["运行", "发布"]) {
-      expect(screen.getByRole("button", { name }).closest("header")).toBeTruthy();
-    }
-    expect(screen.queryByRole("button", { name: "试运行" })).toBeNull();
+    // Unified 4-cluster top toolbar replaces old tabs and more-menu
+    expect(screen.queryByTestId("workflow-workspace-tabs")).toBeNull();
+    expect(screen.queryByTestId("workflow-more-menu-btn")).toBeNull();
+    expect(screen.getByTestId("workflow-top-toolbar").closest("header")).toBeTruthy();
+    expect(screen.getByTestId("workflow-debug-toggle-btn")).toHaveTextContent("测试运行");
+    expect(screen.getByTestId("workflow-runs-toggle-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-checklist-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-env-vars-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-variables-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-publish-menu-btn")).toHaveTextContent("发布");
+    expect(screen.getByTestId("workflow-version-switcher")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "置顶工作流" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "归档工作流" })).toBeNull();
-    click("展开画布");
-    expect(screen.getByTestId("workflow-canvas-drawer")).toBe(canvas);
-    click("版本管理");
-    expect(screen.getByLabelText("工作流详情")).toBeInTheDocument();
-    click("关闭详情");
+    // Clicking [x] opens rounded floating 系统变量 drawer cleanly
+    fireEvent.click(screen.getByTestId("workflow-variables-btn"));
+    const detailDrawer = screen.getByLabelText("工作流详情");
+    expect(detailDrawer).toBeInTheDocument();
+    expect(detailDrawer.className).toContain("rounded-2xl");
+    expect(screen.getByTestId("workflow-state-panel")).toHaveTextContent("系统变量");
+    expect(screen.getByTestId("sys-var-user_id")).toBeInTheDocument();
+    // Clicking [ENV] opens 环境变量 drawer and side-by-side 添加环境变量 card
+    fireEvent.click(screen.getByTestId("workflow-env-vars-btn"));
+    expect(screen.getByTestId("workflow-env-vars-panel")).toHaveTextContent("环境变量");
+    fireEvent.click(screen.getByTestId("add-env-var-btn"));
+    expect(screen.getByTestId("workflow-env-var-editor-card")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("环境变量名"), { target: { value: "API_SECRET" } });
+    fireEvent.change(screen.getByLabelText("环境变量值"), { target: { value: "sk-123" } });
+    fireEvent.click(screen.getByTestId("env-var-save-btn"));
+    expect(screen.getByTestId("env-var-item-API_SECRET")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
     expect(screen.queryByLabelText("工作流详情")).toBeNull();
+  });
+
+  it("issues ZERO workflow run list/detail requests in Design mode and supports in-canvas debug, unified runs, API modal, and settings modal", async () => {
+    const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
+    const { ModalHostProvider } = await import("@/components/modal/ModalHost");
+    const { ThemeProvider } = await import("@/lib/theme");
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c_iso", branch_id: "b_iso" });
+      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json(SAMPLE_WORKFLOW);
+      return Response.json([]);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <ModalHostProvider>
+            <WorkflowDetailView
+              session={SESSION}
+              workflowId={SAMPLE_WORKFLOW.workflow_id}
+              isPinned={false}
+              onTogglePin={vi.fn()}
+              onBackToList={vi.fn()}
+              onSelectCitation={vi.fn()}
+            />
+          </ModalHostProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("workflow-canvas-surface");
+    // Give microtasks/effects a tick to confirm zero workflow run list/detail requests fire in default 编排 mode
+    await new Promise((r) => setTimeout(r, 80));
+
+    const workflowRunRequests = requestedUrls.filter(
+      (u) => u.includes(`/workflows/${SAMPLE_WORKFLOW.workflow_id}/runs`) || u.includes("/workflow-runs/"),
+    );
+    expect(workflowRunRequests).toEqual([]);
+    expect(screen.queryByTestId("workflow-live-execution-banner")).toBeNull();
+    expect(screen.queryByTestId("workflow-runtime-interaction-panel")).toBeNull();
+
+    // Old 编排/运行记录 tabs and 更多操作 button are removed; unified 4-cluster toolbar is present
+    expect(screen.queryByTestId("workflow-workspace-tabs")).toBeNull();
+    expect(screen.queryByTestId("workflow-more-menu-btn")).toBeNull();
+    expect(screen.getByTestId("workflow-top-toolbar")).toBeInTheDocument();
+
+    // Clicking 测试运行 opens the right-side debug drawer INSIDE the full React Flow canvas (no page switch!)
+    fireEvent.click(screen.getByTestId("workflow-debug-toggle-btn"));
+    await screen.findByTestId("workflow-debug-drawer");
+    expect(screen.getByTestId("workflow-canvas-surface")).toBeInTheDocument();
+    expect(screen.getByTestId("debug-start-run-btn")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("debug-drawer-close"));
+    expect(screen.queryByTestId("workflow-debug-drawer")).toBeNull();
+
+    // Opening API modal via Publish dropdown -> API 接入与密钥
+    fireEvent.click(screen.getByTestId("workflow-publish-menu-btn"));
+    fireEvent.click(await screen.findByTestId("workflow-api-integration-btn"));
+    await screen.findByTestId("workflow-api-modal");
+    fireEvent.click(screen.getByTestId("workflow-api-modal-close"));
+    expect(screen.queryByTestId("workflow-api-modal")).toBeNull();
+
+    // Opening Settings modal via Publish dropdown -> 环境与定时设置
+    fireEvent.click(screen.getByTestId("workflow-publish-menu-btn"));
+    fireEvent.click(await screen.findByTestId("workflow-open-settings-btn"));
+    await screen.findByTestId("workflow-settings-modal");
+    expect(screen.getByTestId("settings-env-connectors")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("workflow-settings-modal-close"));
+    expect(screen.queryByTestId("workflow-settings-modal")).toBeNull();
+
+    // Clicking Run History icon opens 运行历史 popover first, then 查看全部运行记录 opens unified runs view
+    fireEvent.click(screen.getByTestId("workflow-runs-toggle-btn"));
+    await screen.findByTestId("workflow-runs-popover");
+    fireEvent.click(screen.getByTestId("workflow-runs-view-all-btn"));
+    await screen.findByTestId("workflow-runs-tab");
+    expect(screen.getByTestId("runs-scope-prod")).toBeInTheDocument();
   });
 
   it("renders dual-layer dot grid with distinct pattern IDs, rAF pointer highlight, floating focus AI panel, and approval auto-expand", async () => {
@@ -272,19 +365,13 @@ describe("Workflow detail workspace", () => {
       // React Flow attribution link is hidden cleanly
       expect(screen.queryByLabelText("React Flow attribution")).toBeNull();
 
-      // Expand floating panel in normal mode, type draft, then switch to focus mode — same DOM node & layout
+      // Expand floating panel, type draft, verify frosted glass on outer panel & no nested blur
       fireEvent.click(toggleBtn);
       expect(chatPanel).toHaveAttribute("data-collapsed", "false");
       expect(toolbar.style.left).toBe("384px");
       const textarea = chatPanel.querySelector('textarea[data-slot="prompt-box-input"]') as HTMLTextAreaElement;
       expect(textarea).toBeTruthy();
       fireEvent.change(textarea, { target: { value: "增加一个人工审核节点" } });
-      expect(textarea.value).toBe("增加一个人工审核节点");
-
-      fireEvent.click(screen.getByRole("button", { name: "专注画布" }));
-      expect(screen.getByTestId("workflow-chat-panel")).toBe(chatPanel);
-      expect(chatPanel).toHaveAttribute("data-layout", "floating");
-      expect(chatPanel).toHaveAttribute("data-collapsed", "false");
       expect(textarea.value).toBe("增加一个人工审核节点");
 
       // Minimal Stitch header has no bulky "工作流 AI 助手" heading
@@ -315,11 +402,10 @@ describe("Workflow detail workspace", () => {
         expect(screen.queryByTestId("workflow-floating-chat-toggle")).toBeNull();
       });
 
-      // Returning from focus mode keeps exact same floating solid panel & draft without nested backdrop-blur flicker
-      fireEvent.click(screen.getByRole("button", { name: "退出专注" }));
+      // Expanded floating panel keeps frosted glass on outer container without nested backdrop-blur flicker on inner composer
       expect(screen.getByTestId("workflow-chat-panel")).toBe(chatPanel);
       expect(chatPanel).toHaveAttribute("data-layout", "floating");
-      expect(chatPanel.className).not.toContain("backdrop-blur");
+      expect(chatPanel.className).toContain("backdrop-blur-md");
       expect(chatPanel.querySelector('[data-slot="prompt-box"]')?.className).not.toContain("backdrop-blur");
       expect(toolbar.style.left).toBe("384px");
       expect(textarea.value).toBe("增加一个人工审核节点");
@@ -404,16 +490,19 @@ describe("Workflow detail workspace", () => {
       </QueryClientProvider>,
     );
 
-    // All 3 unified tabs appear right below node header: 基础设置 / 高级设置 / 执行详情
-    expect(screen.getByTestId("workflow-inspector-tab-basic")).toHaveTextContent("基础设置");
-    expect(screen.getByTestId("workflow-inspector-tab-advanced")).toHaveTextContent("高级设置");
-    expect(screen.getByTestId("workflow-inspector-tab-execution")).toHaveTextContent("执行详情");
+    // Exactly 2 unified underline tabs appear on every node: 设置 / 上次运行
+    const tabs = screen.getByTestId("workflow-inspector-tabs").querySelectorAll('[role="tab"]');
+    expect(tabs).toHaveLength(2);
+    expect(screen.getByTestId("workflow-inspector-tab-basic")).toHaveTextContent("设置");
+    expect(screen.getByTestId("workflow-inspector-tab-execution")).toHaveTextContent("上次运行");
+    expect(screen.queryByTestId("workflow-inspector-tab-advanced")).toBeNull();
+    expect(screen.getByLabelText("节点描述")).toBeInTheDocument();
 
-    // Switching to 高级设置 displays advanced controls cleanly
-    fireEvent.click(screen.getByTestId("workflow-inspector-tab-advanced"));
+    // Collapsible 高级设置 stays inside 设置 tab without cluttering top tabs
+    fireEvent.click(screen.getByTestId("workflow-inspector-advanced-toggle"));
     expect(screen.getByTestId("workflow-inspector-advanced-panel")).toBeInTheDocument();
 
-    // Switching to 执行详情 directly renders telemetry and run logs without duplicate 执行耗时 card
+    // Switching to 上次运行 directly renders telemetry and run logs without duplicate 执行耗时 card
     fireEvent.click(screen.getByTestId("workflow-inspector-tab-execution"));
     const details = screen.getByTestId("workflow-node-execution-details");
     expect(details).toBeInTheDocument();
@@ -592,11 +681,10 @@ describe("Workflow detail workspace", () => {
     );
 
     const switcher = await screen.findByTestId("workflow-version-switcher");
-    const publishBtn = screen.getByRole("button", { name: "发布" });
-    // Version switcher sits immediately before (to the left of) Publish inside header
-    expect(switcher.compareDocumentPosition(publishBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByTestId("workflow-detail-status-badge")).toHaveTextContent("已发布");
-    expect(screen.getByTestId("workflow-detail-version-badge")).toHaveTextContent("v2");
+    const publishBtn = screen.getByTestId("workflow-publish-menu-btn");
+    // Version switcher icon sits right of Publish button in the unified 4-cluster toolbar
+    expect(publishBtn.compareDocumentPosition(switcher) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByTestId("workflow-detail-version-badge")).toBeNull();
 
     // Open dropdown, rename v2 inline, verify PATCH and updated label
     fireEvent.click(switcher);
@@ -612,12 +700,278 @@ describe("Workflow detail workspace", () => {
     await waitFor(() => expect(renamePayload).toEqual({ name: "生产稳定版" }));
     await waitFor(() => expect(screen.getByTestId("workflow-version-menu")).toHaveTextContent("生产稳定版"));
 
-    // Select v1 snapshot -> shows read-only preview banner -> return to draft
+    // Empty guide omits removed schedule chip before switching to snapshot
+    const emptyGuide = await screen.findByTestId("workflow-empty-guide");
+    expect(emptyGuide.textContent).not.toContain("每周五 17:00 定时运行");
+
+    // Select v1 snapshot -> shows read-only preview banner & locks AI panel -> return to draft
     fireEvent.click(screen.getByText("初始基线"));
     await screen.findByTestId("workflow-version-preview-banner");
-    expect(screen.getByTestId("workflow-version-switcher")).toHaveTextContent("v1 · 初始基线");
+    expect(screen.getByTestId("workflow-version-switcher")).toHaveAttribute(
+      "title",
+      expect.stringContaining("v1 · 初始基线"),
+    );
+    expect(screen.getByTestId("workflow-ai-readonly-notice")).toHaveTextContent("只读快照，AI 不可修改");
+    expect(screen.getByTestId("workflow-ai-readonly-empty")).toHaveTextContent("v1 只读快照");
+    expect(screen.queryByTestId("workflow-empty-guide")).toBeNull();
     fireEvent.click(screen.getByTestId("workflow-back-to-draft-btn"));
     expect(screen.queryByTestId("workflow-version-preview-banner")).toBeNull();
+    expect(screen.queryByTestId("workflow-ai-readonly-notice")).toBeNull();
+    expect(await screen.findByTestId("workflow-empty-guide")).toBeInTheDocument();
+  });
+
+  it("auto-generates business form for in-canvas debug, unifies runs timeline, and picks connectors by name in settings", async () => {
+    const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
+    const { ModalHostProvider } = await import("@/components/modal/ModalHost");
+    const { ThemeProvider } = await import("@/lib/theme");
+
+    const wfWithTypedInputs = {
+      ...SAMPLE_WORKFLOW,
+      environment_configs: {
+        prod: { connector_bindings: { "slot:oa_writeback": "ins_oa_prod" } },
+        test: { connector_bindings: {} },
+        debug: { connector_bindings: {} },
+      },
+      draft_dsl: {
+        ...SAMPLE_WORKFLOW.draft_dsl,
+        inputs: {
+          title: { type: "string" as const, description: "采购单标题", required: true, default: "采购测试单" },
+          amount: { type: "number" as const, description: "申请金额", required: true, default: 65000 },
+        },
+        nodes: [
+          ...SAMPLE_WORKFLOW.draft_dsl.nodes,
+          { id: "oa_cb", type: "tool" as const, title: "回写 OA 审批结果", connector_id: "slot:oa_writeback", tool_name: "oa_callback" },
+        ],
+      },
+    };
+
+    const captured: { debugRunPayload: Record<string, unknown> | null } = { debugRunPayload: null };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c_r2", branch_id: "b_r2" });
+      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json(wfWithTypedInputs);
+      if (url.includes("/connectors/installations")) {
+        return Response.json([
+          {
+            installation: { installation_id: "ins_oa_test", definition_id: "def_1", scope: "organization", enabled: true, revoked_at: null, cached_tools: [] },
+            definition: { definition_id: "def_1", slug: "oa-test", display_name: "OA 测试连接器", transport: "http_api", auth_type: "bearer", enabled: true },
+            my_connection: null,
+          },
+          {
+            installation: { installation_id: "ins_oa_prod", definition_id: "def_2", scope: "organization", enabled: true, revoked_at: null, cached_tools: [] },
+            definition: { definition_id: "def_2", slug: "oa-prod", display_name: "OA 生产连接器", transport: "http_api", auth_type: "bearer", enabled: true },
+            my_connection: null,
+          },
+        ]);
+      }
+      if (url.includes(`/workflows/${SAMPLE_WORKFLOW.workflow_id}/runs`) && method === "POST") {
+        captured.debugRunPayload = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          workflow_run_id: "wfr_debug_r2",
+          workflow_id: SAMPLE_WORKFLOW.workflow_id,
+          environment: "debug",
+          trigger_type: "test",
+          status: "COMPLETED",
+          inputs: (captured.debugRunPayload?.inputs as Record<string, unknown>) ?? {},
+          outputs: { ok: true },
+          created_at: "2026-12-29T05:00:00Z",
+          nodes: [
+            {
+              node_run_id: "nr_1",
+              workflow_run_id: "wfr_debug_r2",
+              node_id: "in",
+              node_type: "input",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "采购测试单",
+              output_data: { title: "采购测试单", amount: 65000 },
+              artifact_ids: [],
+              started_at: "2026-12-29T05:00:00Z",
+              completed_at: "2026-12-29T05:00:01Z",
+              metrics: { duration_ms: 12 },
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url.includes(`/workflows/${SAMPLE_WORKFLOW.workflow_id}/runs`) && method === "GET") {
+        return Response.json([
+          {
+            workflow_run_id: "wfr_prod_1",
+            workflow_id: SAMPLE_WORKFLOW.workflow_id,
+            environment: "prod",
+            trigger_type: "api",
+            business_key: "OA-PO-65000",
+            status: "COMPLETED",
+            created_at: "2026-12-29T04:00:00Z",
+            nodes: [],
+          },
+          {
+            workflow_run_id: "wfr_test_1",
+            workflow_id: SAMPLE_WORKFLOW.workflow_id,
+            environment: "test",
+            trigger_type: "api",
+            business_key: "OA-TEST-999",
+            status: "COMPLETED",
+            created_at: "2026-12-29T04:05:00Z",
+            nodes: [],
+          },
+        ]);
+      }
+      if (url.endsWith("/workflow-runs/wfr_prod_1")) {
+        return Response.json({
+          workflow_run_id: "wfr_prod_1",
+          workflow_id: SAMPLE_WORKFLOW.workflow_id,
+          environment: "prod",
+          trigger_type: "api",
+          business_key: "OA-PO-65000",
+          status: "COMPLETED",
+          revision: 3,
+          dsl_snapshot: wfWithTypedInputs.draft_dsl,
+          created_at: "2026-12-29T04:00:00Z",
+          nodes: [
+            {
+              node_run_id: "nr_p1",
+              workflow_run_id: "wfr_prod_1",
+              node_id: "in",
+              node_type: "input",
+              attempt: 1,
+              status: "COMPLETED",
+              inputs: {},
+              output_text: "OA-PO-65000",
+              output_data: {},
+              artifact_ids: [],
+              started_at: "2026-12-29T04:00:00Z",
+              completed_at: "2026-12-29T04:00:01Z",
+              metrics: { duration_ms: 8 },
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/approvals")) return Response.json([]);
+      return Response.json([]);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <ModalHostProvider>
+            <WorkflowDetailView
+              session={SESSION}
+              workflowId={SAMPLE_WORKFLOW.workflow_id}
+              isPinned={false}
+              onTogglePin={vi.fn()}
+              onBackToList={vi.fn()}
+              onSelectCitation={vi.fn()}
+            />
+          </ModalHostProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("workflow-canvas-surface");
+
+    // 1. Open in-canvas debug drawer -> auto-generated business form works without writing JSON
+    fireEvent.click(screen.getByTestId("workflow-debug-toggle-btn"));
+    const form = await screen.findByTestId("debug-business-form");
+    expect(form).toHaveTextContent("采购单标题");
+    expect(form).toHaveTextContent("申请金额");
+    fireEvent.click(screen.getByTestId("debug-start-run-btn"));
+    await waitFor(() => expect(captured.debugRunPayload?.environment).toBe("debug"));
+    expect((captured.debugRunPayload?.inputs as Record<string, unknown>)?.amount).toBe(65000);
+    await screen.findByTestId("debug-execution-result");
+    fireEvent.click(screen.getByTestId("debug-drawer-close"));
+
+    // 2. Settings modal opens via Publish dropdown -> 环境与定时设置 and lists human-readable connector names
+    fireEvent.click(screen.getByTestId("workflow-publish-menu-btn"));
+    fireEvent.click(await screen.findByTestId("workflow-open-settings-btn"));
+    const envSection = await screen.findByTestId("settings-env-connectors");
+    expect(envSection).toHaveTextContent("回写 OA 审批结果");
+    expect(envSection).toHaveTextContent("测试环境未配置（不回退生产）");
+    expect(envSection).not.toHaveTextContent("逻辑槽位名");
+    fireEvent.click(screen.getByTestId("workflow-settings-modal-close"));
+
+    // 3. Clicking Run History icon opens 运行历史 popover showing recent runs; 查看全部运行记录 opens unified timeline
+    fireEvent.click(screen.getByTestId("workflow-runs-toggle-btn"));
+    await screen.findByTestId("workflow-runs-popover");
+    await screen.findByTestId("runs-popover-item-wfr_prod_1");
+    fireEvent.click(screen.getByTestId("workflow-runs-view-all-btn"));
+    await screen.findByTestId("runs-row-wfr_prod_1");
+    expect(screen.queryByTestId("runs-row-wfr_test_1")).toBeNull();
+    fireEvent.click(screen.getByTestId("runs-row-wfr_prod_1"));
+    await screen.findByTestId("runs-unified-timeline");
+    expect(screen.queryByTestId("runs-tech-info-panel")).toBeNull();
+    expect(screen.queryByTestId("runs-topology-modal")).toBeNull();
+    fireEvent.click(screen.getByTestId("runs-tech-info-toggle"));
+    expect(screen.getByTestId("runs-tech-info-panel")).toHaveTextContent("wfr_prod_1");
+    fireEvent.click(screen.getByTestId("runs-view-topology-btn"));
+    await screen.findByTestId("runs-topology-modal");
+    fireEvent.click(screen.getByTestId("runs-topology-modal-close"));
+  });
+
+  it("attaches picked node to cursor before dropping on canvas click, and cancels on Escape", async () => {
+    const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
+    const { ModalHostProvider } = await import("@/components/modal/ModalHost");
+    const { ThemeProvider } = await import("@/lib/theme");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c_pl", branch_id: "b_pl" });
+      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json(SAMPLE_WORKFLOW);
+      return Response.json([]);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <ModalHostProvider>
+            <WorkflowDetailView
+              session={SESSION}
+              workflowId={SAMPLE_WORKFLOW.workflow_id}
+              isPinned={false}
+              onTogglePin={vi.fn()}
+              onBackToList={vi.fn()}
+              onSelectCitation={vi.fn()}
+            />
+          </ModalHostProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("workflow-canvas-surface");
+
+    // 1. Pick 条件分支 from 添加节点 -> attaches ghost to cursor, does NOT immediately open inspector/add node
+    fireEvent.click(screen.getByTestId("workflow-add-node-btn"));
+    const condItem = await screen.findByTestId("workflow-add-step-condition");
+    fireEvent.click(condItem, { clientX: 320, clientY: 220 });
+
+    expect(screen.getByTestId("workflow-placement-overlay")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-placement-ghost")).toBeInTheDocument();
+    expect(screen.queryByTestId("workflow-node-inspector")).toBeNull();
+
+    // 2. Escape cancels placement cleanly without adding node
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("workflow-placement-overlay")).toBeNull();
+    expect(screen.queryByTestId("workflow-node-inspector")).toBeNull();
+
+    // 3. Pick 条件分支 again -> click on canvas overlay -> drops node and opens 2-tab inspector with IF/ELIF/ELSE
+    fireEvent.click(screen.getByTestId("workflow-add-node-btn"));
+    fireEvent.click(await screen.findByTestId("workflow-add-step-condition"), { clientX: 340, clientY: 240 });
+    const overlay = screen.getByTestId("workflow-placement-overlay");
+    fireEvent.click(overlay, { clientX: 520, clientY: 300 });
+
+    expect(screen.queryByTestId("workflow-placement-overlay")).toBeNull();
+    const inspector = await screen.findByTestId("workflow-node-inspector");
+    expect(inspector).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-inspector-tab-basic")).toHaveTextContent("设置");
+    expect(screen.getByTestId("workflow-inspector-tab-execution")).toHaveTextContent("上次运行");
+    expect(screen.getByTestId("workflow-condition-builder")).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-add-elif-btn")).toHaveTextContent("ELIF");
   });
 });
 
@@ -638,4 +992,46 @@ it("does not reuse the previous principal's card, history, or schedules in the s
   expect(screen.queryByText(SAMPLE_WORKFLOW.name)).toBeNull();
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
   expect(screen.queryByText(SAMPLE_WORKFLOW.name)).toBeNull();
+});
+
+it("locks both canvas and AI assistant when workflow has can_edit=false", async () => {
+  const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
+  const { ModalHostProvider } = await import("@/components/modal/ModalHost");
+  const { ThemeProvider } = await import("@/lib/theme");
+
+  const readOnlyWf = {
+    ...SAMPLE_WORKFLOW,
+    visibility: "tenant" as const,
+    can_edit: false,
+  };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c_ro", branch_id: "b_ro" });
+    if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json(readOnlyWf);
+    if (url.includes("/messages")) return Response.json([]);
+    if (url.includes("/runs")) return Response.json([]);
+    return Response.json([]);
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <ThemeProvider>
+      <QueryClientProvider client={qc}>
+        <ModalHostProvider>
+          <WorkflowDetailView
+            session={SESSION}
+            workflowId={SAMPLE_WORKFLOW.workflow_id}
+            isPinned={false}
+            onTogglePin={vi.fn()}
+            onBackToList={vi.fn()}
+            onSelectCitation={vi.fn()}
+          />
+        </ModalHostProvider>
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+
+  expect(await screen.findByTestId("workflow-canvas-readonly-pill")).toHaveTextContent("只读权限");
+  expect(screen.getByTestId("workflow-ai-readonly-notice")).toHaveTextContent("当前工作流为只读权限，AI 不可修改");
+  expect(screen.queryByTestId("workflow-empty-guide")).toBeNull();
 });

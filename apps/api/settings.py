@@ -48,6 +48,12 @@ class PlatformSettings(BaseSettings):
 
     # Temporal
     agent_queue: str = "dap-agent"
+    workflow_queue: str = "dap-workflow"
+    agent_worker_concurrency: int = 12
+    workflow_worker_concurrency: int = 64
+    run_embedded_workflow_worker: bool = True
+    workflow_stuck_node_timeout_seconds: int = 600
+    workflow_api_rate_limit_rpm: int = 300
     temporal_target: str = "127.0.0.1:27233"
 
     # Runtime & Skills

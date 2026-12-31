@@ -24,6 +24,7 @@ export function WorkflowVersionSwitcher({
   isRunning = false,
   disabled = false,
   canRename = true,
+  variant = "default",
   onSelectVersion,
   onRenameVersion,
   onOpenVersionApi,
@@ -35,6 +36,7 @@ export function WorkflowVersionSwitcher({
   isRunning?: boolean;
   disabled?: boolean;
   canRename?: boolean;
+  variant?: "default" | "icon";
   onSelectVersion: (versionId: string | null) => void;
   onRenameVersion: (versionId: string, name: string) => Promise<void>;
   onOpenVersionApi?: (version: WorkflowVersionItem) => void;
@@ -167,15 +169,37 @@ export function WorkflowVersionSwitcher({
             setOpen(true);
           }
         }}
-        className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs transition-colors enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 ${
-          selectedVersion
-            ? "border-indigo-500/45 bg-indigo-500/[0.07] text-indigo-700 dark:text-indigo-300"
-            : "border-border text-foreground"
-        }`}
+        className={
+          variant === "icon"
+            ? `relative inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border shadow-2xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                selectedVersion
+                  ? "border-indigo-500/45 bg-indigo-500/[0.08] text-indigo-600 dark:text-indigo-300"
+                  : "border-border/80 bg-muted/45 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:border-white/[0.1] dark:bg-[#222327] dark:hover:bg-white/[0.07] dark:hover:text-neutral-100"
+              }`
+            : `inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs transition-colors enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 ${
+                selectedVersion
+                  ? "border-indigo-500/45 bg-indigo-500/[0.07] text-indigo-700 dark:text-indigo-300"
+                  : "border-border text-foreground"
+              }`
+        }
       >
-        <History className="size-3.5 shrink-0 opacity-75" />
-        <span className="max-w-[144px] truncate font-medium">{triggerLabel}</span>
-        <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
+        {variant === "icon" ? (
+          <>
+            <History className="size-4 shrink-0" />
+            {selectedVersion && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-indigo-500"
+              />
+            )}
+          </>
+        ) : (
+          <>
+            <History className="size-3.5 shrink-0 opacity-75" />
+            <span className="max-w-[144px] truncate font-medium">{triggerLabel}</span>
+            <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
+          </>
+        )}
       </button>
 
       {open &&

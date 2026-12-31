@@ -31,9 +31,11 @@ export const nodeLabels: Record<WorkflowNodeType, string> = {
   condition: "条件分支",
   human_review: "人工确认",
   subworkflow: "子工作流",
+  timer: "定时等待",
+  for_each: "批量拆项",
+  resource_lease: "资源租约",
   output: "成果输出",
-  parallel: "并行",
-  merge: "按来源汇总",
+  merge: "分支汇合",
 };
 
 export const nodeDescriptions = {
@@ -44,8 +46,12 @@ export const nodeDescriptions = {
   knowledge: "从知识库检索相关内容",
   tool: "调用个人或组织已授权的连接器工具",
   condition: "根据单路或多路条件走不同路径",
-  human_review: "多渠道提醒、带附件审核及结果/原因回传",
-  subworkflow: "引用已有工作流作为可复用子节点接入",
+  merge: "汇合并行分支（支持全部完成 ALL / 任一完成 ANY / 多数决 QUORUM）",
+  human_review: "单步人工确认原语（通过分支与汇合组合实现多级/会签/或签）",
+  subworkflow: "调用可复用子工作流（支持子流程内人工审批暂停与自动恢复）",
+  timer: "耐久定时等待（支持延时或指定时刻，释放线程且崩溃可恢复）",
+  for_each: "将列表拆分为独立项并发处理，支持部分失败容错与逐项报告",
+  resource_lease: "声明式共享资源租约（自动合并重叠有效期、去重与到期释放）",
   output: "整理结果或生成 HTML / Word / Excel / PPT 交付文件",
   input: "定义运行时输入参数",
 };
@@ -161,7 +167,13 @@ export function removeEdge(dsl: WorkflowDSL, index: number): WorkflowDSL {
 }
 
 export type Point = { x: number; y: number };
-export type StepLocation = { source?: string; branch?: Branch; edgeIndex?: number; position?: Point };
+export type StepLocation = {
+  source?: string;
+  branch?: Branch;
+  edgeIndex?: number;
+  position?: Point;
+  exactPosition?: boolean;
+};
 export const fallbackPosition = (index: number) => ({ x: 40 + index * 330, y: 120 });
 
 function place(nodes: WorkflowNodeSpec[], desired: Point) {
@@ -239,11 +251,15 @@ export function addStep(
         ? "网页与社媒采集"
         : "数据接口请求"
       : nodeLabels[type];
+  const finalPosition =
+    request.exactPosition && request.position
+      ? { x: Math.round(request.position.x), y: Math.round(request.position.y) }
+      : place(nodes, desired);
   const node: WorkflowNodeSpec = {
     id,
     type,
     title: baseTitle + (count ? ` ${count + 1}` : ""),
-    position: place(nodes, desired),
+    position: finalPosition,
     ...(type === "http_request"
       ? entryKind === "web_collect"
         ? {
@@ -278,6 +294,29 @@ export function addStep(
         }
       : {}),
     ...(type === "subworkflow" ? { subworkflow_id: null, subworkflow_name: "", input_mapping: {} } : {}),
+    ...(type === "merge" ? { merge_join_mode: "all" as const, merge_cancel_remaining: true } : {}),
+    ...(type === "timer" ? { timer_mode: "duration" as const, timer_delay_seconds: 3600 } : {}),
+    ...(type === "for_each"
+      ? {
+          items_source: "",
+          item_var: "item",
+          for_each_mode: "code" as const,
+          for_each_on_error: "continue" as const,
+          for_each_concurrency: 4,
+          code: 'def main(item, index):\n    return {"item": item, "ok": True}\n',
+        }
+      : {}),
+    ...(type === "resource_lease"
+      ? {
+          lease_action: "claim" as const,
+          lease_resource_type: "firewall_ip",
+          lease_keys_source: "{{inputs.ips}}",
+          lease_desired_state: "blocked",
+          lease_ttl_seconds: 86400,
+          lease_merge_policy: "presence_union" as const,
+          lease_reconcile_mode: "hybrid" as const,
+        }
+      : {}),
   };
   let edges = dsl.edges;
   if (selectedEdge) {
@@ -316,36 +355,6 @@ export function groupInputs(dsl: WorkflowDSL, target: string, id: string): Workf
   };
 }
 
-export function directBranches(dsl: WorkflowDSL, id: string): WorkflowDSL | null {
-  const start = dsl.nodes.find((n) => n.id === id);
-  const incoming = dsl.edges.filter((e) => e.target === id);
-  const outgoing = dsl.edges.filter((e) => e.source === id);
-  if (
-    start?.type !== "parallel" ||
-    incoming.length !== 1 ||
-    !outgoing.length ||
-    outgoing.some((e) => e.condition_label != null) ||
-    Object.keys(start.input_mapping ?? {}).length
-  ) {
-    return null;
-  }
-  const nodes = dsl.nodes.filter((n) => n.id !== id);
-  const references = new RegExp(`nodes(?:\\.${id}(?![a-zA-Z0-9_-])|\\[)`);
-  if (nodes.some((n) => references.test(JSON.stringify(n)))) return null;
-  const edges = dsl.edges.filter((e) => e.target !== id && e.source !== id);
-  const parent = incoming[0];
-  for (const child of outgoing) {
-    if (edges.some((e) => e.source === parent.source && e.target === child.target) || parent.source === child.target) {
-      return null;
-    }
-    edges.push({
-      ...child,
-      source: parent.source,
-      ...(parent.condition_label != null ? { condition_label: parent.condition_label } : {}),
-    });
-  }
-  return { ...dsl, nodes, edges };
-}
 
 export function canDeleteNode(dsl: WorkflowDSL, nodeId: string): boolean {
   const node = dsl.nodes.find((n) => n.id === nodeId);

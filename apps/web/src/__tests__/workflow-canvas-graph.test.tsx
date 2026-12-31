@@ -142,10 +142,11 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     expect(screen.getByTitle("nodes.b.count")).toBeInTheDocument();
     expect(screen.getByTitle("nodes.b.output")).toBeInTheDocument();
 
-    // Clicking a variable inserts {{nodes.a.output}} into out's instruction
+    // Clicking a variable inserts a rendered variable chip for {{nodes.a.output}} into out's instruction
     fireEvent.click(screen.getByTitle("nodes.a.output"));
-    const instructionTextarea = screen.getByLabelText("任务说明");
-    expect(instructionTextarea).toHaveValue("{{nodes.a.output}}");
+    const instructionEditor = screen.getByLabelText("任务说明");
+    expect(instructionEditor).toHaveAttribute("data-raw-value", "{{nodes.a.output}}");
+    expect(instructionEditor.querySelector('[data-wf-var="nodes.a.output"]')).toBeTruthy();
   });
 
   it("supports condition true/false branch quick-add and excludes duplicate input / synthetic types from picker", async () => {
@@ -186,13 +187,18 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(trueBranchBtn);
     expect(screen.getByText("从「是否达标」（满足）添加下游节点")).toBeInTheDocument();
 
-    // Picker excludes duplicate "输入", synthetic "并行", and "汇总"
+    // Picker excludes duplicate "输入", while exposing composable control & resource primitives
     expect(screen.queryByRole("button", { name: /^输入/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^并行/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /^汇总/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^分支汇合/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^定时等待/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^批量拆项/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^资源租约/ })).toBeInTheDocument();
 
-    // Add a tool step on the "满足" branch
+    // Pick a tool step on the "满足" branch -> attaches to cursor -> click canvas overlay to place
     fireEvent.click(screen.getByRole("button", { name: /^工具/ }));
+    expect(screen.getByTestId("workflow-placement-ghost")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("workflow-placement-overlay"), { clientX: 600, clientY: 140 });
 
     await waitFor(() => {
       const latest = savedDsls.at(-1);
@@ -257,12 +263,13 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     // Clicking the incomplete node opens Dify-style inspector with clear Chinese required callout
     fireEvent.click(llmCard);
     const banner = await screen.findByTestId("workflow-node-issues-banner");
-    expect(banner).toHaveTextContent("还有 1 项必填配置待完善");
+    expect(banner).toHaveTextContent("待完善");
     expect(banner).toHaveTextContent("用户提示词");
 
-    // Filling the required instruction clears the node alert icon and banner immediately
+    // Filling the required instruction in the rich template editor clears the node alert icon and banner immediately
     const promptInput = screen.getByLabelText("用户提示词");
-    fireEvent.change(promptInput, { target: { value: "请围绕 {{inputs.topic}} 撰写简报" } });
+    promptInput.textContent = "请围绕 {{inputs.topic}} 撰写简报";
+    fireEvent.input(promptInput);
 
     await waitFor(() => {
       expect(screen.queryByTestId("workflow-node-issues-banner")).toBeNull();
@@ -295,9 +302,11 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(codeCard);
     expect(await screen.findByTestId("workflow-node-issues-banner")).toHaveTextContent("Python 代码");
 
-    // Open 共享状态 tab and add a shared state field
+    // Open 系统变量 / 共享状态 panel, expand collapsible 共享状态变量, and add a shared state field
     fireEvent.click(screen.getByRole("button", { name: "共享状态" }));
     const statePanel = await screen.findByTestId("workflow-state-panel");
+    expect(statePanel).toHaveTextContent("sys.user_id");
+    fireEvent.click(screen.getByTestId("workflow-shared-state-toggle"));
     expect(statePanel).toHaveTextContent("暂无共享状态字段");
     fireEvent.change(screen.getByLabelText("状态字段名"), { target: { value: "draft" } });
     fireEvent.click(screen.getByRole("button", { name: "添加状态字段" }));
@@ -311,7 +320,7 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     fireEvent.click(screen.getByTestId("wf-node-gate"));
     const condBuilder = await screen.findByTestId("workflow-condition-builder");
     expect(condBuilder).not.toHaveTextContent("以上条件均不满足时执行默认分支");
-    fireEvent.click(screen.getByRole("button", { name: /添加 ELIF 多路分支/ }));
+    fireEvent.click(screen.getByTestId("workflow-add-elif-btn"));
 
     await waitFor(() => {
       const latest = savedDsls.at(-1);
@@ -469,22 +478,25 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
     });
     expect(screen.queryByTestId("wf-node-metrics-out")).toBeNull();
 
-    // Hovering a variable binding on KB highlights source (start) & consumer (kb) while dimming unrelated node (out)
+    // Hovering anywhere on KB (including its binding row) uniformly highlights ALL connected edges
+    // & direct neighbors (both incoming start->kb AND outgoing kb->llm1) while dimming unrelated out
     const kbBinding = screen.getByTestId("wf-var-binding-kb");
     expect(kbBinding).toHaveTextContent("输入.question");
     fireEvent.mouseEnter(kbBinding);
     expect(screen.getByTestId("wf-node-start")).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByTestId("wf-node-llm1")).toHaveAttribute("data-highlighted", "true");
     expect(screen.getByTestId("wf-node-out")).toHaveAttribute("data-dimmed", "true");
-    fireEvent.mouseLeave(kbBinding);
+    fireEvent.mouseLeave(screen.getByTestId("wf-node-kb"));
 
     // Clicking a variable binding inside KB must select KB itself (never hijack selection to upstream start node)
     fireEvent.click(kbBinding);
     expect(await screen.findByDisplayValue("知识检索")).toBeInTheDocument();
 
-    // Clicking LLM node opens 3-tab inspector showing upstream bindings & NEXT STEP on 基础设置,
-    // and real metrics on 执行详情 tab
+    // Clicking LLM node opens 2-tab inspector showing inline variable chips & NEXT STEP on 设置,
+    // and real metrics on 上次运行 tab
     fireEvent.click(screen.getByTestId("wf-node-llm1"));
-    expect(await screen.findByTestId("workflow-inspector-bindings")).toHaveTextContent("知识检索.output");
+    const llmInspector = await screen.findByTestId("workflow-node-inspector");
+    expect(llmInspector.querySelector('[data-wf-var="nodes.kb.output"]')).not.toBeNull();
     expect(screen.getByTestId("workflow-next-step-section")).toHaveTextContent("最终输出");
     fireEvent.click(screen.getByTestId("workflow-inspector-tab-execution"));
     expect(screen.getByTestId("workflow-node-execution-details")).toHaveTextContent("1.2k tokens · 842ms");
@@ -676,11 +688,11 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       </QueryClientProvider>,
     );
 
-    // Initially connected: no validation issue on analyze, next-nodes shows analyze + "添加节点"
+    // Initially connected: no validation issue on analyze, next-nodes shows analyze + "添加并行节点"
     fireEvent.click(await screen.findByTestId("wf-node-start"));
     const nextSection = await screen.findByTestId("workflow-next-step-section");
     expect(nextSection).toHaveTextContent("智能分析");
-    expect(nextSection).toHaveTextContent("添加节点");
+    expect(nextSection).toHaveTextContent("添加并行节点");
     expect(screen.queryByTestId("wf-node-issue-analyze")).toBeNull();
     expect(screen.getByRole("button", { name: /^运行$/ })).not.toBeDisabled();
 

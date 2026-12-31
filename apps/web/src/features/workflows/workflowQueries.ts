@@ -1,22 +1,61 @@
 import { useQuery } from "@tanstack/react-query";
-import { fetchModels, fetchTenantMembers, knowledgeApi, workflowsApi, type AuthSession } from "@/lib/api";
+import {
+  fetchModels,
+  fetchTenantMembers,
+  knowledgeApi,
+  workflowsApi,
+  type AuthSession,
+  type WorkflowRunListFilters,
+} from "@/lib/api";
 
 export function workflowQueries(session: AuthSession, workflowId: string) {
   const { tenantId, principalId } = session;
   const key = (kind: string) => [kind, tenantId, workflowId, principalId] as const;
   const api = workflowsApi(session);
   return {
-    detail: { queryKey: key("workflow"), queryFn: () => api.get(workflowId), retry: false },
-    runs: (limit: number) => ({
-      queryKey: [...key("workflow-runs"), limit] as const,
-      queryFn: () => api.listRuns(workflowId, limit),
+    detail: {
+      queryKey: key("workflow"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.get(workflowId, signal),
+      retry: false,
+    },
+    runs: (limitOrFilters: number | WorkflowRunListFilters) => ({
+      queryKey: [...key("workflow-runs"), limitOrFilters] as const,
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listRuns(workflowId, limitOrFilters, signal),
     }),
     runDetail: (runId: string) => ({
       queryKey: ["workflow-run-detail", tenantId, runId, principalId] as const,
-      queryFn: () => api.getRun(runId),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.getRun(runId, signal),
     }),
-    schedules: { queryKey: key("workflow-schedules"), queryFn: () => api.listSchedules(workflowId) },
-    tools: { queryKey: key("workflow-inspector-tools"), queryFn: () => api.tools(workflowId), staleTime: 30_000, retry: false },
+    runApprovals: (runId: string) => ({
+      queryKey: ["workflow-run-approvals", tenantId, runId, principalId] as const,
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listRunApprovals(runId, signal),
+    }),
+    deployments: {
+      queryKey: key("workflow-deployments"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listDeployments(workflowId, signal),
+    },
+    applications: {
+      queryKey: key("workflow-applications"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listApplications(workflowId, signal),
+    },
+    apiKeys: {
+      queryKey: key("workflow-api-keys"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listApiKeys(workflowId, signal),
+    },
+    versionSchema: (versionRef: string) => ({
+      queryKey: ["workflow-version-schema", tenantId, workflowId, principalId, versionRef] as const,
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.getVersionSchema(workflowId, versionRef, signal),
+    }),
+    schedules: {
+      queryKey: key("workflow-schedules"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listSchedules(workflowId, signal),
+    },
+    tools: {
+      queryKey: key("workflow-inspector-tools"),
+      queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.tools(workflowId, signal),
+      staleTime: 30_000,
+      retry: false,
+    },
   };
 }
 

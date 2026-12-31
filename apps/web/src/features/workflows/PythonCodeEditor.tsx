@@ -1,7 +1,8 @@
 "use client";
 
-import { Upload } from "lucide-react";
+import { Check, Copy, Maximize2, Minimize2, Upload } from "lucide-react";
 import React, { useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 const PY_KEYWORDS = new Set([
   "and",
@@ -187,6 +188,18 @@ export function PythonCodeEditor({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importedName, setImportedName] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard permission errors cleanly.
+    }
+  };
 
   const lineCount = useMemo(() => Math.max(1, value.split("\n").length), [value]);
   const highlighted = useMemo(() => highlightPython(value), [value]);
@@ -230,23 +243,22 @@ export function PythonCodeEditor({
     }
   };
 
-  return (
+  const editorCard = (
     <div
       data-testid="python-code-editor"
-      className={`overflow-hidden rounded-xl border bg-muted/20 transition-colors focus-within:border-indigo-500/60 dark:bg-[#16171a] ${
-        hasError ? "border-destructive/75" : "border-border/80"
-      }`}
+      className={`flex flex-col overflow-hidden rounded-xl border bg-muted/20 transition-colors focus-within:border-[#155EEF]/60 dark:bg-[#1a1c21] ${
+        expanded ? "h-[min(82vh,680px)] w-[min(92vw,860px)] shadow-2xl" : ""
+      } ${hasError ? "border-destructive/75" : "border-border/80 dark:border-white/[0.08]"}`}
     >
-      {/* Compact editor bar with language badge, line count & .py import */}
-      <div className="flex items-center justify-between border-b border-border/60 bg-muted/35 px-2.5 py-1.5 text-[10.5px] text-muted-foreground dark:bg-white/[0.03]">
+      {/* Dify-style editor header bar: Python3 badge left, import / copy / expand right */}
+      <div className="flex shrink-0 items-center justify-between border-b border-border/60 bg-muted/35 px-3 py-2 text-[11px] text-muted-foreground dark:border-white/[0.07] dark:bg-white/[0.03]">
         <div className="flex items-center gap-2">
-          <span className="font-mono font-medium text-foreground/85">Python</span>
-          <span className="tabular-nums opacity-70">{lineCount} 行</span>
+          <span className="font-mono text-xs font-semibold text-foreground/90">Python3</span>
           {importedName && (
             <span className="truncate text-emerald-600 dark:text-emerald-400">已导入 {importedName}</span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           <input
             ref={fileInputRef}
             type="file"
@@ -259,25 +271,50 @@ export function PythonCodeEditor({
           <button
             type="button"
             disabled={disabled}
+            title="导入 .py 文件"
+            aria-label="导入 .py"
             data-testid="code-import-py-btn"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-foreground/85 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <Upload className="size-3" />
-            <span>导入 .py</span>
+            <Upload className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="复制代码"
+            aria-label="复制代码"
+            data-testid="code-copy-btn"
+            onClick={() => void handleCopy()}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+          </button>
+          <button
+            type="button"
+            title={expanded ? "退出全屏" : "展开编辑"}
+            aria-label={expanded ? "退出全屏" : "展开编辑"}
+            data-testid="code-expand-btn"
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            {expanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
           </button>
         </div>
       </div>
 
       {/* Editor Body: Line numbers gutter + syntax highlight layer + transparent editable textarea */}
-      <div className="relative flex h-[280px] min-h-[220px] resize-y overflow-hidden font-mono text-[11.5px] leading-[1.65]">
+      <div
+        className={`relative flex overflow-hidden font-mono text-[11.5px] leading-[1.65] ${
+          expanded ? "min-h-0 flex-1" : "h-[240px] min-h-[180px] resize-y"
+        }`}
+      >
         <div
           ref={gutterRef}
           aria-hidden="true"
           data-testid="python-code-line-numbers"
-          className="w-10 shrink-0 select-none overflow-hidden border-r border-border/50 bg-muted/25 py-2.5 pr-2 text-right tabular-nums text-[11.5px] leading-[1.65] text-muted-foreground/60 dark:bg-white/[0.02]"
+          className="w-9 shrink-0 select-none overflow-hidden py-2.5 pr-2 text-right tabular-nums text-[11.5px] leading-[1.65] text-muted-foreground/55"
         >
-          {Array.from({ length: lineCount }, (_, idx) => (
+          {Array.from({ length: Math.max(lineCount, 6) }, (_, idx) => (
             <div key={idx}>{idx + 1}</div>
           ))}
         </div>
@@ -316,4 +353,17 @@ export function PythonCodeEditor({
       </div>
     </div>
   );
+
+  if (expanded && typeof document !== "undefined") {
+    return createPortal(
+      <div
+        className="fixed inset-0 z-[140] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+        onClick={() => setExpanded(false)}
+      >
+        <div onClick={(e) => e.stopPropagation()}>{editorCard}</div>
+      </div>,
+      document.body,
+    );
+  }
+  return editorCard;
 }

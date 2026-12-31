@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WorkflowDSL } from "@/lib/api";
 
-export function useWorkflowAutosave(draft: WorkflowDSL | null, save: (value: WorkflowDSL) => Promise<void>) {
+export function useWorkflowAutosave(
+  draft: WorkflowDSL | null,
+  save: (value: WorkflowDSL) => Promise<void>,
+  opts?: { flushOnUnmount?: boolean },
+) {
+  const flushOnUnmount = opts?.flushOnUnmount ?? true;
   const pending = useRef(draft);
   const persist = useRef(save);
   const inFlight = useRef<Promise<boolean> | null>(null);
@@ -61,8 +66,10 @@ export function useWorkflowAutosave(draft: WorkflowDSL | null, save: (value: Wor
     window.addEventListener("beforeunload", warn);
     return () => {
       window.removeEventListener("beforeunload", warn);
-      void flush();
+      if (flushOnUnmount) {
+        void flush();
+      }
     };
-  }, [flush]);
+  }, [flush, flushOnUnmount]);
   return { saving, error, flush };
 }

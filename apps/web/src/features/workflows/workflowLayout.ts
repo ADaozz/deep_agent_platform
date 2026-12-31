@@ -34,7 +34,7 @@ export function estimateNodeHeight(dsl: WorkflowDSL, spec: WorkflowNodeSpec): nu
     const count = Math.min(4, Object.keys(spec.output_fields ?? {}).length);
     return count > 0 ? headerH + 38 + count * 26 + 12 : headerH + 54;
   }
-  if (spec.type === "merge" || spec.type === "parallel") {
+  if (spec.type === "merge") {
     return headerH + 36;
   }
   if (spec.type === "llm" || spec.type === "knowledge" || spec.type === "code" || spec.type === "http_request") {

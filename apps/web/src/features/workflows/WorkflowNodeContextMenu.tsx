@@ -25,10 +25,12 @@ const VALID_NODE_TYPES = new Set<WorkflowNodeType>([
   "knowledge",
   "code",
   "condition",
-  "parallel",
   "merge",
   "human_review",
   "subworkflow",
+  "timer",
+  "for_each",
+  "resource_lease",
   "output",
 ]);
 
@@ -280,8 +282,10 @@ export function WorkflowNodeContextMenu({
         type="button"
         role="menuitem"
         data-testid="node-ctx-reference"
+        disabled={readOnly}
+        title={readOnly ? "当前为只读模式，不可引用修改" : undefined}
         onClick={onReference}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-muted"
+        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-45"
       >
         <AtSign className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="flex-1">引用</span>

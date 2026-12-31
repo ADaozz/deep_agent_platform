@@ -43,10 +43,12 @@ export const NODE_TYPE_ICON_TOKENS: Record<WorkflowNodeType, string> = {
   tool: "bg-blue-500/10 text-blue-600 dark:bg-blue-400/12 dark:text-blue-400",
   http_request: "bg-muted text-muted-foreground",
   condition: "bg-violet-500/10 text-violet-600 dark:bg-violet-400/12 dark:text-violet-400",
-  parallel: "bg-slate-500/10 text-slate-600 dark:bg-slate-400/12 dark:text-slate-300",
   merge: "bg-purple-500/10 text-purple-600 dark:bg-purple-400/12 dark:text-purple-400",
   human_review: "bg-amber-500/12 text-amber-600 dark:bg-amber-400/12 dark:text-amber-400",
   subworkflow: "bg-rose-500/10 text-rose-600 dark:bg-rose-400/12 dark:text-rose-400",
+  timer: "bg-sky-500/10 text-sky-600 dark:bg-sky-400/12 dark:text-sky-400",
+  for_each: "bg-indigo-500/10 text-indigo-600 dark:bg-indigo-400/12 dark:text-indigo-400",
+  resource_lease: "bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/12 dark:text-emerald-400",
   output: "bg-teal-500/10 text-teal-600 dark:bg-teal-400/12 dark:text-teal-400",
 };
 
@@ -67,10 +69,12 @@ export const NODE_MINIMAP_COLORS: Record<WorkflowNodeType, string> = {
   tool: "#64748b",
   http_request: "#52525b",
   condition: "#78716c",
-  parallel: "#64748b",
   merge: "#64748b",
   human_review: "#b45309",
   subworkflow: "#64748b",
+  timer: "#0284c7",
+  for_each: "#4f46e5",
+  resource_lease: "#059669",
   output: "#0f766e",
 };
 

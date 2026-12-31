@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from packages.platform_core.application.workflow_service import WorkflowService
-from packages.platform_core.domain.identity import AuthenticationError, ResourceConflictError
+from packages.platform_core.domain.identity import AuthenticationError, AuthorizationError, ResourceConflictError
 from packages.platform_core.domain.tenancy import TenantContext, TenantRole
 from packages.platform_core.domain.workflow_masking import (
     mask_node_logs,
@@ -223,6 +223,7 @@ class _FakeRepo:
         self.runs: dict[str, WorkflowRunRecord] = {}
         self.node_runs: dict[str, dict[str, NodeRunRecord]] = {}
         self.api_keys: dict[str, WorkflowApiKeyRecord] = {}
+        self.approval_tasks: dict[str, Any] = {}
 
     def create_workflow(self, ctx: TenantContext, wf: WorkflowRecord) -> WorkflowRecord:
         self.workflows[wf.workflow_id] = wf
@@ -341,6 +342,49 @@ class _FakeRepo:
         yield state
         self.runs[workflow_run_id] = state.run
         self.node_runs[workflow_run_id] = dict(state.nodes)
+        for t in state.pending_approval_tasks:
+            self.approval_tasks[t.task_id] = t
+        for upd in state.approval_task_updates:
+            tid = upd.get("task_id")
+            if tid and tid in self.approval_tasks:
+                cur = self.approval_tasks[tid]
+                self.approval_tasks[tid] = replace(
+                    cur,
+                    status=upd.get("status", cur.status),
+                    decision=upd.get("decision", cur.decision),
+                    decided_by_actor_type=upd.get("decided_by_actor_type", cur.decided_by_actor_type),
+                    decided_by_principal_id=upd.get("decided_by_principal_id", cur.decided_by_principal_id),
+                    decided_by_label=upd.get("decided_by_label", cur.decided_by_label),
+                    decided_by_api_key_id=upd.get("decided_by_api_key_id", cur.decided_by_api_key_id),
+                    comment=upd.get("comment", cur.comment),
+                    values=upd.get("values", cur.values),
+                    attachment_file_ids=upd.get("attachment_file_ids", cur.attachment_file_ids),
+                    idempotency_key=upd.get("idempotency_key", cur.idempotency_key),
+                    decided_at=upd.get("decided_at", cur.decided_at),
+                )
+
+    def get_approval_task(self, ctx: TenantContext, task_id: str) -> Any | None:
+        t = self.approval_tasks.get(task_id)
+        return t if (t is not None and t.tenant_id == ctx.tenant_id) else None
+
+    def list_approval_tasks(
+        self,
+        ctx: TenantContext,
+        *,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        **_: Any,
+    ) -> list[Any]:
+        items = [t for t in self.approval_tasks.values() if t.tenant_id == ctx.tenant_id]
+        if workflow_id:
+            items = [t for t in items if t.workflow_id == workflow_id]
+        if workflow_run_id:
+            items = [t for t in items if t.workflow_run_id == workflow_run_id]
+        if status:
+            items = [t for t in items if t.status == status]
+        return items[:limit]
 
 
 class _FakeTenancy:
@@ -482,7 +526,18 @@ def test_versioned_api_invoke_hash_check_masking_and_approval_lifecycle() -> Non
     assert fmt_wait == "xml"
     assert root_wait == "approvalResult"
 
-    # 3) Approve via review response -> finishes workflow and masks API response phone!
+    # 3) Approve via external API channel -> finishes workflow and masks API response phone!
+    #    Attempting to approve an external API run from the internal channel MUST be blocked!
+    with pytest.raises(AuthorizationError, match="外部 API"):
+        svc.respond_human_review(
+            auth_ctx,
+            run.workflow_run_id,
+            "rev_1",
+            approved=True,
+            comment="禁止跨渠道代审",
+            execute_inline=True,
+            channel="internal",
+        )
     finished = svc.respond_human_review(
         auth_ctx,
         run.workflow_run_id,
@@ -490,6 +545,7 @@ def test_versioned_api_invoke_hash_check_masking_and_approval_lifecycle() -> Non
         approved=True,
         comment="同意报销",
         execute_inline=True,
+        channel="external_api",
     )
     assert finished.status == WorkflowRunStatus.COMPLETED
     finished, finished_nodes = svc.get_run_detail(auth_ctx, finished.workflow_run_id)
@@ -623,7 +679,13 @@ def test_zero_code_dual_exit_approval_and_auto_audit_trail() -> None:
     )
     assert run_rej.status == WorkflowRunStatus.WAITING_APPROVAL
     done_rej = svc.respond_human_review(
-        ctx_dept, run_rej.workflow_run_id, "dept_review", approved=False, comment="预算不足", execute_inline=True
+        ctx_dept,
+        run_rej.workflow_run_id,
+        "dept_review",
+        approved=False,
+        comment="预算不足",
+        execute_inline=True,
+        channel="external_api",
     )
     assert done_rej.status == WorkflowRunStatus.COMPLETED
     done_rej, nodes_rej = svc.get_run_detail(ctx_owner, done_rej.workflow_run_id)
@@ -640,8 +702,12 @@ def test_zero_code_dual_exit_approval_and_auto_audit_trail() -> None:
     _, run_2, _ = svc.invoke_published_version(
         ctx_owner, wf.workflow_id, vref, raw_inputs={"order_id": "ORD-2L", "amount": 12800}
     )
-    svc.respond_human_review(ctx_dept, run_2.workflow_run_id, "dept_review", approved=True, comment="同意", execute_inline=True)
-    done_2 = svc.respond_human_review(ctx_fin, run_2.workflow_run_id, "finance_review", approved=True, comment="合规", execute_inline=True)
+    svc.respond_human_review(
+        ctx_dept, run_2.workflow_run_id, "dept_review", approved=True, comment="同意", execute_inline=True, channel="external_api"
+    )
+    done_2 = svc.respond_human_review(
+        ctx_fin, run_2.workflow_run_id, "finance_review", approved=True, comment="合规", execute_inline=True, channel="external_api"
+    )
     assert done_2.status == WorkflowRunStatus.COMPLETED
     done_2, nodes_2 = svc.get_run_detail(ctx_owner, done_2.workflow_run_id)
     env_2, _, _ = svc.build_api_run_envelope(ver, done_2, nodes_2)
@@ -658,9 +724,15 @@ def test_zero_code_dual_exit_approval_and_auto_audit_trail() -> None:
     _, run_3, _ = svc.invoke_published_version(
         ctx_owner, wf.workflow_id, vref, raw_inputs={"order_id": "ORD-3L", "amount": 86000}
     )
-    svc.respond_human_review(ctx_dept, run_3.workflow_run_id, "dept_review", approved=True, comment="业务需要", execute_inline=True)
-    svc.respond_human_review(ctx_fin, run_3.workflow_run_id, "finance_review", approved=True, comment="预算内", execute_inline=True)
-    done_3 = svc.respond_human_review(ctx_owner, run_3.workflow_run_id, "ceo_review", approved=True, comment="批准", execute_inline=True)
+    svc.respond_human_review(
+        ctx_dept, run_3.workflow_run_id, "dept_review", approved=True, comment="业务需要", execute_inline=True, channel="external_api"
+    )
+    svc.respond_human_review(
+        ctx_fin, run_3.workflow_run_id, "finance_review", approved=True, comment="预算内", execute_inline=True, channel="external_api"
+    )
+    done_3 = svc.respond_human_review(
+        ctx_owner, run_3.workflow_run_id, "ceo_review", approved=True, comment="批准", execute_inline=True, channel="external_api"
+    )
     assert done_3.status == WorkflowRunStatus.COMPLETED
     done_3, nodes_3 = svc.get_run_detail(ctx_owner, done_3.workflow_run_id)
     env_3, _, _ = svc.build_api_run_envelope(ver, done_3, nodes_3)
@@ -763,3 +835,443 @@ def test_run_single_node_standalone_execution() -> None:
     # 6. Ephemeral execution must NOT pollute persisted workflow runs table
     assert len(repo.runs) == 0
 
+
+def test_event_cursor_hmac_scope_and_snapshot_sanitization() -> None:
+    from packages.platform_core.domain.workflow_events import (
+        InvalidEventCursorError,
+        compute_request_fingerprint,
+        decode_event_cursor,
+        encode_event_cursor,
+        sanitize_dsl_snapshot,
+    )
+
+    secret = "unit-test-secret-01"
+    tok = encode_event_cursor(
+        secret=secret,
+        tenant_id="ten_1",
+        workflow_id="wf_1",
+        deployment_id="wfd_1",
+        application_id="wfa_1",
+        environment="prod",
+        seq=42,
+        filter_hash="abc123",
+    )
+    decoded_seq = decode_event_cursor(
+        tok,
+        secret=secret,
+        tenant_id="ten_1",
+        workflow_id="wf_1",
+        deployment_id="wfd_1",
+        application_id="wfa_1",
+        environment="prod",
+        filter_hash="abc123",
+    )
+    assert decoded_seq == 42
+
+    # Tampered signature rejected
+    with pytest.raises(InvalidEventCursorError):
+        decode_event_cursor(
+            tok[:-2] + "AA",
+            secret=secret,
+            tenant_id="ten_1",
+            workflow_id="wf_1",
+            deployment_id="wfd_1",
+            application_id="wfa_1",
+            environment="prod",
+            filter_hash="abc123",
+        )
+
+    # Cross-application cursor rejected
+    with pytest.raises(InvalidEventCursorError):
+        decode_event_cursor(
+            tok,
+            secret=secret,
+            tenant_id="ten_1",
+            workflow_id="wf_1",
+            deployment_id="wfd_1",
+            application_id="wfa_OTHER",
+            environment="prod",
+            filter_hash="abc123",
+        )
+
+    # Request fingerprint is order-insensitive for dict keys, sensitive to business_key & file digests
+    fp1 = compute_request_fingerprint(inputs={"b": 2, "a": 1}, business_key="OA-1", file_digests=["h1"])
+    fp2 = compute_request_fingerprint(inputs={"a": 1, "b": 2}, business_key="OA-1", file_digests=["h1"])
+    fp3 = compute_request_fingerprint(inputs={"a": 1, "b": 3}, business_key="OA-1", file_digests=["h1"])
+    assert fp1 == fp2
+    assert fp1 != fp3
+
+    # Snapshot sanitization strips internal execution_auth & secret fields while keeping topology intact
+    raw_snap = {
+        "name": "OA Approval",
+        "metadata": {
+            "execution_auth": {"api_key_id": "wfk_secret", "connector_bindings": {"slot:oa": "ins_prod"}},
+            "pinned_skill_versions": {"audit": "v1"},
+        },
+        "nodes": [
+            {"id": "in_1", "type": "input", "title": "Start", "http_headers": {"Authorization": "Bearer secret"}},
+            {"id": "out_1", "type": "output", "title": "End"},
+        ],
+        "edges": [{"source": "in_1", "target": "out_1"}],
+    }
+    clean = sanitize_dsl_snapshot(raw_snap)
+    assert clean is not None
+    assert "execution_auth" not in (clean.get("metadata") or {})
+    assert clean["metadata"]["pinned_skill_versions"] == {"audit": "v1"}
+    assert "http_headers" not in clean["nodes"][0]
+    assert len(clean["edges"]) == 1
+
+
+def test_explicit_review_decision_and_unpinned_key_rejection() -> None:
+    ctx = _make_ctx()
+    repo = _FakeRepo()
+
+    class _FakeAudits:
+        def append(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    svc = WorkflowService(
+        repo=repo,
+        tenancy=_FakeTenancy(),
+        audits=_FakeAudits(),
+        agent_run_service=None,
+        file_service=None,
+        resolve_context=lambda pid, tid: ctx,
+    )
+    dsl = {
+        "name": "显式审批校验流",
+        "nodes": [
+            {"id": "in_1", "type": "input"},
+            {"id": "rev_1", "type": "human_review", "title": "主管审批"},
+            {"id": "out_1", "type": "output"},
+        ],
+        "edges": [
+            {"source": "in_1", "target": "rev_1"},
+            {"source": "rev_1", "target": "out_1", "condition_label": "approved"},
+        ],
+    }
+    wf, _ = svc.create_workflow(ctx, workspace_id="ws_1", dsl=dsl)
+    ver = svc.publish_workflow(ctx, wf.workflow_id)
+
+    # Unpinned API key creation MUST be rejected
+    with pytest.raises(ValueError, match="固定版本|部署"):
+        svc.create_api_key(ctx, wf.workflow_id, name="Unpinned Wildcard Key")
+
+    # Unknown scope MUST be rejected instead of silently dropped
+    with pytest.raises(ValueError, match="无效的接口权限作用域"):
+        svc.create_api_key(ctx, wf.workflow_id, name="Bad Scope Key", pinned_version_id=ver.version_id, scopes=["invoke", "super_admin"])
+
+    # Default scopes MUST exclude respond_review
+    key_rec, _ = svc.create_api_key(ctx, wf.workflow_id, name="Default Least Priv Key", pinned_version_id=ver.version_id)
+    assert key_rec.scopes == ["invoke", "read_run"]
+
+    # Empty approval decision (both approved=None and action=None) MUST be rejected
+    run = svc.start_run(ctx, wf.workflow_id, version_id=ver.version_id, execute_inline=True)
+    assert run.status == WorkflowRunStatus.WAITING_APPROVAL
+    with pytest.raises(ValueError, match="显式"):
+        svc.respond_human_review(ctx, run.workflow_run_id, "rev_1", execute_inline=True)
+
+    # Contradictory decision MUST be rejected
+    with pytest.raises(ValueError, match="冲突"):
+        svc.respond_human_review(ctx, run.workflow_run_id, "rev_1", approved=True, action="reject", execute_inline=True)
+
+
+def test_same_version_internal_vs_external_isolation_and_zero_pii_policy_commands() -> None:
+    """Same published version v1 runs strictly isolated across internal vs external_api channels,
+    with zero-PII external assignee_policy, OR-sign race protection, and Return-Intent commands[].
+    """
+    from packages.platform_core.domain.conversations import RunConflictError
+
+    ctx = _make_ctx()
+    repo = _FakeRepo()
+    attention_pings: list[str] = []
+
+    class _FakeAudits:
+        def append(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    class _SpyAttention:
+        def notify_blocking_change(self, c: TenantContext, *, broadcast_tenant: bool = False) -> None:
+            attention_pings.append(c.tenant_id)
+
+        def notify_activity_changed(self, c: TenantContext) -> None:
+            return None
+
+    svc = WorkflowService(
+        repo=repo,
+        tenancy=_FakeTenancy(),
+        audits=_FakeAudits(),
+        agent_run_service=None,
+        file_service=None,
+        resolve_context=lambda pid, tid: ctx,
+    )
+    svc.set_attention_notifier(_SpyAttention())
+
+    dsl = {
+        "name": "OA 采购审批（零通讯录+声明式指令）",
+        "external_roles": [
+            {"code": "FINANCE_AUDITOR", "name": "财务审核组", "description": "财务部所有复核会计"},
+            {"code": "GM", "name": "总经理"},
+        ],
+        "inputs": {
+            "order_id": {"type": "string", "required": True},
+            "amount": {"type": "number", "required": True},
+        },
+        "nodes": [
+            {"id": "in_1", "type": "input", "title": "提交采购单"},
+            {
+                "id": "fin_rev",
+                "type": "human_review",
+                "title": "财务复核",
+                "review_prompt": "请复核采购单 {{inputs.order_id}}（¥{{inputs.amount}}）",
+                "assignee_policy": {"type": "role", "code": "FINANCE_AUDITOR", "label": "财务审核组"},
+                "approval_mode": "any_one",
+                "status_text": "待财务审核组审批（¥{{inputs.amount}}）",
+                "emit_commands": [
+                    {
+                        "code": "FREEZE_BUDGET",
+                        "params": {"order_id": "{{inputs.order_id}}", "amount": "{{inputs.amount}}"},
+                    }
+                ],
+                "notify_platform": True,
+            },
+            {
+                "id": "out_ok",
+                "type": "output",
+                "title": "审批通过",
+                "status_text": "采购单已批准",
+                "output_fields": {
+                    "order_id": {"type": "string", "required": True, "value_template": "{{inputs.order_id}}"},
+                    "final_decision": {"type": "string", "required": True, "value_template": "{{approval.final_decision}}"},
+                },
+                "emit_commands": [
+                    {
+                        "code": "COMMIT_PURCHASE",
+                        "params": {"order_id": "{{inputs.order_id}}", "approved": True},
+                    }
+                ],
+            },
+        ],
+        "edges": [
+            {"source": "in_1", "target": "fin_rev"},
+            {"source": "fin_rev", "target": "out_ok", "condition_label": "approved"},
+        ],
+    }
+
+    wf, report = svc.create_workflow(ctx, workspace_id="ws_1", dsl=dsl)
+    assert report.valid
+    ver = svc.publish_workflow(ctx, wf.workflow_id, name="V1 OA 协议版")
+    vref = version_ref_slug(ver.version_num, ver.dsl_hash)
+
+    # Create external API key with respond_review scope (NO local allowed_delegated_approvers needed for external directory!)
+    key_rec, raw_key = svc.create_api_key(
+        ctx,
+        wf.workflow_id,
+        name="OA Prod Key",
+        pinned_version_id=ver.version_id,
+        scopes=["invoke", "read_run", "respond_review"],
+    )
+    api_ctx, authed_key = svc.authenticate_api_key(raw_key, workflow_id=wf.workflow_id, required_scope="invoke")
+
+    # 1) Start an EXTERNAL API run of v1
+    attention_pings.clear()
+    _, ext_run, ext_nodes = svc.invoke_published_version(
+        api_ctx,
+        wf.workflow_id,
+        vref,
+        raw_inputs={"order_id": "PO-65000", "amount": 65000},
+        mode="sync",
+        api_key=authed_key,
+        business_key="PO-65000",
+    )
+    assert ext_run.status == WorkflowRunStatus.WAITING_APPROVAL
+    assert ext_run.trigger_type == "api"
+    # External API run MUST NOT ping platform attention center or send notify_platform!
+    assert attention_pings == []
+    fin_node_ext = next(n for n in ext_nodes if n.node_id == "fin_rev")
+    assert fin_node_ext.pending_interaction["notify_platform"] is False
+
+    # Verify external envelope returns status_text, next_tasks (with policy & approval_mode), and commands[]
+    env_wait, _, _ = svc.build_api_run_envelope(ver, ext_run, ext_nodes)
+    assert env_wait["execution_channel"] == "external_api"
+    assert env_wait["status_text"] == "待财务审核组审批（¥65000）"
+    assert len(env_wait["next_tasks"]) == 1
+    t1 = env_wait["next_tasks"][0]
+    assert t1["approval_mode"] == "any_one"
+    assert t1["assignee_policy"]["type"] == "role"
+    assert t1["assignee_policy"]["code"] == "FINANCE_AUDITOR"
+    assert len(env_wait["commands"]) == 1
+    assert env_wait["commands"][0]["code"] == "FREEZE_BUDGET"
+    assert env_wait["commands"][0]["params"]["order_id"] == "PO-65000"
+    assert env_wait["commands"][0]["command_id"].startswith("cmd_")
+
+    # 2) Start an IN-PLATFORM manual run of the EXACT SAME published version v1!
+    int_run = svc.start_run(
+        ctx,
+        wf.workflow_id,
+        inputs={"order_id": "INT-001", "amount": 1000},
+        version_id=ver.version_id,
+        trigger_type="manual",
+        execute_inline=True,
+    )
+    assert int_run.status == WorkflowRunStatus.WAITING_APPROVAL
+    assert int_run.version_id == ext_run.version_id
+    # In-platform run DOES ping platform attention center and marks external commands as channel_skipped
+    assert len(attention_pings) >= 1
+    _, int_nodes = svc.get_run_detail(ctx, int_run.workflow_run_id)
+    fin_node_int = next(n for n in int_nodes if n.node_id == "fin_rev")
+    assert fin_node_int.output_data["_commands"][0]["channel_skipped"] is True
+
+    # 3) Channel isolation checks:
+    # - list_runs strictly separates internal vs external_api even on identical version_id
+    internal_runs = svc.list_runs(ctx, wf.workflow_id, channel="internal")
+    external_runs = svc.list_runs(ctx, wf.workflow_id, channel="external_api")
+    assert [r.workflow_run_id for r in internal_runs] == [int_run.workflow_run_id]
+    assert [r.workflow_run_id for r in external_runs] == [ext_run.workflow_run_id]
+
+    # - External API CANNOT access or approve the in-platform run of the same version
+    with pytest.raises(AuthorizationError, match="平台内运行"):
+        svc.assert_api_run_access(api_ctx, workflow_id=wf.workflow_id, ver=ver, run=int_run, api_key=authed_key)
+    with pytest.raises(AuthorizationError, match="平台内运行"):
+        svc.assert_api_run_access(ctx, workflow_id=wf.workflow_id, ver=ver, run=int_run, api_key=None)
+    with pytest.raises(AuthorizationError, match="外部审批接口禁止操作平台内运行实例"):
+        svc.respond_human_review(
+            api_ctx,
+            int_run.workflow_run_id,
+            "fin_rev",
+            approved=True,
+            api_key=authed_key,
+            external_actor_ref="emp_102",
+            channel="external_api",
+            execute_inline=True,
+        )
+
+    # - Platform internal channel CANNOT approve the external API run
+    with pytest.raises(AuthorizationError, match="外部 API"):
+        svc.respond_human_review(
+            ctx,
+            ext_run.workflow_run_id,
+            "fin_rev",
+            approved=True,
+            channel="internal",
+            execute_inline=True,
+        )
+
+    # 4) External API key WITHOUT X-External-Actor-Id or X-Delegated-Approver-Id MUST be rejected
+    with pytest.raises(AuthorizationError, match="X-External-Actor-Id"):
+        svc.respond_human_review(
+            api_ctx,
+            ext_run.workflow_run_id,
+            "fin_rev",
+            approved=True,
+            api_key=authed_key,
+            channel="external_api",
+            execute_inline=True,
+        )
+
+    # 5) Zero-PII OR-sign: OA user emp_102 (NOT in platform users table!) completes task -> advances immediately
+    task_id = t1["task_id"]
+    attention_pings.clear()
+    done_ext = svc.complete_approval_task(
+        api_ctx,
+        task_id,
+        action="approve",
+        comment="财务审核通过",
+        api_key=authed_key,
+        external_actor_ref="emp_102",
+        external_actor_label="王会计",
+        ver=ver,
+        workflow_id=wf.workflow_id,
+        execute_inline=True,
+        channel="external_api",
+    )
+    assert done_ext.status == WorkflowRunStatus.COMPLETED
+    assert attention_pings == []
+    done_ext, done_ext_nodes = svc.get_run_detail(api_ctx, done_ext.workflow_run_id)
+    env_done, _, _ = svc.build_api_run_envelope(ver, done_ext, done_ext_nodes, closed_task_ids=[task_id])
+    assert env_done["status"] == "COMPLETED"
+    assert env_done["status_text"] == "采购单已批准"
+    assert env_done["closed_task_ids"] == [task_id]
+    assert env_done["next_tasks"] == []
+    assert [c["code"] for c in env_done["commands"]] == ["FREEZE_BUDGET", "COMMIT_PURCHASE"]
+    approvals = svc.list_run_approvals(api_ctx, done_ext.workflow_run_id, workflow_id=wf.workflow_id, ver=ver, api_key=authed_key)
+    assert approvals[0]["decided_by_actor_type"] == "external_actor"
+    assert approvals[0]["decided_by_label"] == "王会计 (emp_102)"
+
+    # 6) OR-sign race safety: second finance user emp_103 clicking the same task_id gets conflict (409)!
+    with pytest.raises(RunConflictError):
+        svc.complete_approval_task(
+            api_ctx,
+            task_id,
+            action="approve",
+            api_key=authed_key,
+            external_actor_ref="emp_103",
+            external_actor_label="李会计",
+            ver=ver,
+            workflow_id=wf.workflow_id,
+            execute_inline=True,
+            channel="external_api",
+        )
+
+    # 7) Meanwhile, the in-platform manual run is still untouched and can be completed normally in-platform!
+    done_int = svc.respond_human_review(
+        ctx,
+        int_run.workflow_run_id,
+        "fin_rev",
+        approved=True,
+        comment="平台内正常审批",
+        channel="internal",
+        execute_inline=True,
+    )
+    assert done_int.status == WorkflowRunStatus.COMPLETED
+
+
+def test_readonly_and_archived_workflows_block_modifications() -> None:
+    owner_ctx = _make_ctx()
+    repo = _FakeRepo()
+
+    class _NoopAudits:
+        def append(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    svc = WorkflowService(
+        repo=repo,
+        tenancy=_FakeTenancy(),
+        audits=_NoopAudits(),
+        agent_run_service=None,
+        file_service=None,
+    )
+    member_ctx = TenantContext(
+        tenant_id=owner_ctx.tenant_id,
+        principal_id="u_readonly_member",
+        role=TenantRole.MEMBER,
+    )
+    dsl = {
+        "schema_version": "1.0",
+        "name": "组织只读保护测试流",
+        "nodes": [
+            {"id": "in_1", "type": "input", "title": "开始"},
+            {"id": "out_1", "type": "output", "title": "结束"},
+        ],
+        "edges": [{"source": "in_1", "target": "out_1"}],
+    }
+    wf, _ = svc.create_workflow(owner_ctx, workspace_id="ws_1", visibility="tenant", dsl=dsl)
+
+    # Owner can edit; non-owner regular org member is read-only
+    assert svc.can_edit_workflow(owner_ctx, wf) is True
+    assert svc.can_edit_workflow(member_ctx, wf) is False
+    with pytest.raises(AuthorizationError):
+        svc.patch_workflow(member_ctx, wf.workflow_id, [{"op": "update_node", "node_id": "out_1", "patch": {"title": "改名"}}])
+    with pytest.raises(AuthorizationError):
+        svc.update_draft(member_ctx, wf.workflow_id, dsl)
+    with pytest.raises(AuthorizationError):
+        svc.publish_workflow(member_ctx, wf.workflow_id)
+
+    # Archived workflow blocks even owner modifications (draft update, AI patch, publish)
+    svc.archive_workflow(owner_ctx, wf.workflow_id, archived=True)
+    with pytest.raises(AuthorizationError):
+        svc.update_draft(owner_ctx, wf.workflow_id, dsl)
+    with pytest.raises(AuthorizationError):
+        svc.patch_workflow(owner_ctx, wf.workflow_id, [{"op": "update_node", "node_id": "out_1", "patch": {"title": "改名"}}])
+    with pytest.raises(AuthorizationError):
+        svc.publish_workflow(owner_ctx, wf.workflow_id)

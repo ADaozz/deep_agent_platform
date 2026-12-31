@@ -1,4 +1,7 @@
-"""Dedicated Temporal activity host for scoped Agent turns."""
+"""Dedicated Temporal activity host for scoped Agent turns (with optional isolated Workflow Worker)."""
+
+from __future__ import annotations
+
 import asyncio
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,7 +16,8 @@ from temporalio.worker import Worker
 
 from apps.api.composition import build_container
 from apps.api.settings import PlatformSettings
-from packages.platform_core.adapters.temporal_dispatch import AgentTurn, GroupTurn, WorkflowExecution
+from apps.workflow_worker.main import run_workflow_worker_on_client
+from packages.platform_core.adapters.temporal_dispatch import AgentTurn, GroupTurn
 from packages.platform_core.application.worker_reconciler import reconcile_all_active_tenants
 from packages.runtime_adapter.skills_mount import cleanup_stale_snapshots
 
@@ -77,39 +81,6 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
         finally:
             stop.set()
 
-    @activity.defn(name="plan_workflow_wave")
-    async def plan_workflow_wave(ref: dict[str, str]) -> dict[str, Any]:
-        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-        return await asyncio.to_thread(
-            container.workflow_service.plan_next_wave, ctx, ref["workflow_run_id"],
-            fencing_token=int(ref.get("fencing_token", "1")), advance_controls=True,
-        )
-
-    @activity.defn(name="execute_workflow_node")
-    async def execute_workflow_node(ref: dict[str, str]) -> dict[str, Any]:
-        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                container.workflow_service.execute_single_node, ctx, ref["workflow_run_id"], ref["node_id"],
-                fencing_token=int(ref.get("fencing_token", "1")),
-            )
-        )
-        while not task.done():
-            activity.heartbeat()
-            await asyncio.wait([task], timeout=5)
-        return await task
-
-    @activity.defn(name="fail_workflow_run")
-    async def fail_workflow_run(ref: dict[str, str]) -> None:
-        ctx = await asyncio.to_thread(container.identity_service.worker_context, ref["principal"], ref["tenant"])
-        await asyncio.to_thread(
-            container.workflow_service.fail_run,
-            ctx,
-            ref["workflow_run_id"],
-            str(ref.get("error_message") or "Workflow execution failed"),
-            fencing_token=int(ref.get("fencing_token", "1")),
-        )
-
     @activity.defn(name="execute_group_task")
     async def execute_group_task(ref: dict[str, str]) -> None:
         try:
@@ -149,12 +120,29 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
     def _list_active_tenant_principals() -> dict[str, list[str]]:
         from sqlalchemy import text
 
-        with container.db.unscoped_transaction() as conn:
-            pids = list(
-                conn.execute(text("SELECT principal_id FROM identity.users WHERE is_active = true LIMIT 200"))
-                .scalars()
-                .all()
-            )
+        pids: list[str] = []
+        offset = 0
+        page_size = 500
+        while True:
+            with container.db.unscoped_transaction() as conn:
+                batch = list(
+                    conn.execute(
+                        text(
+                            "SELECT principal_id FROM identity.users WHERE is_active = true "
+                            "ORDER BY principal_id LIMIT :lim OFFSET :off"
+                        ),
+                        {"lim": page_size, "off": offset},
+                    )
+                    .scalars()
+                    .all()
+                )
+            if not batch:
+                break
+            pids.extend(str(p) for p in batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+
         mapping: dict[str, list[str]] = {}
         for pid in pids:
             try:
@@ -176,17 +164,13 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
                     bucket.append(pid)
         return mapping
 
-    async def _periodic_cleanup(stop_event: asyncio.Event) -> None:
+    async def _periodic_agent_cleanup(stop_event: asyncio.Event) -> None:
         ticks = 0
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=15.0)
             except TimeoutError:
                 ticks += 1
-                try:
-                    await asyncio.to_thread(container.workflow_service.tick_due_schedules)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("worker.schedule_tick_failed", error=str(exc))
                 if ticks % 4 == 0:
                     try:
                         report = await asyncio.to_thread(
@@ -207,7 +191,7 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
                     await asyncio.to_thread(cleanup_stale_snapshots, runtime_dir, max_age_seconds=3600.0)
 
     stop_cleanup = asyncio.Event()
-    cleanup_task = asyncio.create_task(_periodic_cleanup(stop_cleanup))
+    cleanup_task = asyncio.create_task(_periodic_agent_cleanup(stop_cleanup))
     try:
         client: Client | None = None
         backoff = 1.0
@@ -222,22 +206,24 @@ async def serve(settings: PlatformSettings, model_factory: Any = None) -> None:
                 await asyncio.sleep(backoff)
                 backoff = min(10.0, backoff * 2.0)
         assert client is not None
-        worker = Worker(
+        agent_worker = Worker(
             client,
             task_queue=settings.agent_queue,
-            workflows=[AgentTurn, WorkflowExecution, GroupTurn],
+            workflows=[AgentTurn, GroupTurn],
             activities=[
                 execute,
                 quarantine,
-                plan_workflow_wave,
-                execute_workflow_node,
-                fail_workflow_run,
                 execute_group_task,
                 fail_group_task,
             ],
-            max_concurrent_activities=12,
+            max_concurrent_activities=max(2, int(settings.agent_worker_concurrency or 12)),
         )
-        await worker.run()
+        runners = [agent_worker.run()]
+        if settings.run_embedded_workflow_worker:
+            runners.append(
+                run_workflow_worker_on_client(client, container, settings, stop_event=stop_cleanup)
+            )
+        await asyncio.gather(*runners)
     finally:
         stop_cleanup.set()
         cleanup_task.cancel()

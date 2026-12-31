@@ -56,7 +56,6 @@ def test_f3_workflow_lifecycle_parallel_human_review_docx_recovery_and_schedule_
                 "inputs": {"keyword": {"type": "string", "required": True, "default": "WF-M9"}},
                 "nodes": [
                     {"id": "inp", "type": "input", "title": "接收参数"},
-                    {"id": "par", "type": "parallel", "title": "并行收集"},
                     {"id": "kb_a", "type": "knowledge", "title": "检索项目记录", "query": "{{inputs.keyword}}"},
                     {"id": "kb_b", "type": "knowledge", "title": "复核里程碑", "query": "milestone"},
                     {"id": "mrg", "type": "merge", "title": "汇总资料"},
@@ -66,9 +65,8 @@ def test_f3_workflow_lifecycle_parallel_human_review_docx_recovery_and_schedule_
                     {"id": "doc_out", "type": "output", "title": "生成 Word 周报", "artifact_type": "docx", "artifact_filename": "weekly_report"},
                 ],
                 "edges": [
-                    {"source": "inp", "target": "par"},
-                    {"source": "par", "target": "kb_a"},
-                    {"source": "par", "target": "kb_b"},
+                    {"source": "inp", "target": "kb_a"},
+                    {"source": "inp", "target": "kb_b"},
                     {"source": "kb_a", "target": "mrg"},
                     {"source": "kb_b", "target": "mrg"},
                     {"source": "mrg", "target": "cond"},

@@ -40,7 +40,7 @@ export function SelectMenu({
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
 
-  const selected = options.find((o) => o.value === value) ?? options[0];
+  const selected = options.find((o) => o.value === value);
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current) return;
@@ -117,7 +117,9 @@ export function SelectMenu({
       >
         <span className="flex min-w-0 items-center gap-1.5">
           {selected?.icon && <span className="shrink-0 text-muted-foreground">{selected.icon}</span>}
-          <span className="truncate">{selected?.label ?? placeholder}</span>
+          <span className={cn("truncate", !selected && "text-muted-foreground")}>
+            {selected?.label ?? placeholder}
+          </span>
         </span>
         <ChevronDown
           className={cn(
