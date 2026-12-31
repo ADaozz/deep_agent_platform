@@ -25,7 +25,7 @@ import {
   type WorkflowNodeSpec,
   type WorkflowTool,
 } from "@/lib/api";
-import { fieldClass, Section, smallButton, TemplateField, useWorkflowReadOnly } from "./WorkflowFields";
+import { fieldClass, Section, smallButton, TemplateField, transparentFieldClass, useWorkflowReadOnly } from "./WorkflowFields";
 import { InputDefinitions, reviewFields, reviewInputs } from "./WorkflowInputs";
 import type { WorkflowVariable } from "./workflowGraph";
 import { useTenantMembers } from "./workflowQueries";
@@ -85,7 +85,7 @@ export function EmitCommandsEditor({
           {commands.map((cmd, idx) => (
             <div
               key={`${cmd.code}-${idx}`}
-              className="flex items-start justify-between gap-2 rounded-lg border border-border/75 bg-background px-2.5 py-1.5 text-[11px]"
+              className="flex items-start justify-between gap-2 rounded-lg border border-border/75 px-2.5 py-1.5 text-[11px]"
             >
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 font-mono font-medium text-foreground">
@@ -118,7 +118,7 @@ export function EmitCommandsEditor({
         </div>
       )}
       {!readOnly && (
-        <div className="space-y-1.5 rounded-lg border border-border/65 bg-background/60 p-2">
+        <div className="space-y-1.5">
           <div className="flex items-center gap-1.5">
             <input
               type="text"
@@ -127,14 +127,14 @@ export function EmitCommandsEditor({
               placeholder="指令码，如 FREEZE_BUDGET"
               value={newCode}
               onChange={(e) => setNewCode(e.target.value)}
-              className={`${fieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
+              className={`${transparentFieldClass} h-7 flex-1 py-1 font-mono text-[11px]`}
             />
             <button
               type="button"
               data-testid="emit-command-add-btn"
               disabled={!newCode.trim()}
               onClick={handleAdd}
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-foreground px-2.5 text-[11px] font-medium text-background disabled:opacity-40"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-foreground/15 px-2.5 text-[11px] font-medium text-foreground enabled:hover:bg-muted disabled:opacity-40"
             >
               <Plus className="size-3" /> 添加
             </button>
@@ -146,7 +146,7 @@ export function EmitCommandsEditor({
             placeholder='参数 JSON，如 {"order_id":"{{inputs.order_id}}"}'
             value={newParamsRaw}
             onChange={(e) => setNewParamsRaw(e.target.value)}
-            className={`${fieldClass} h-7 py-1 font-mono text-[10.5px]`}
+            className={`${transparentFieldClass} h-7 py-1 font-mono text-[10.5px]`}
           />
         </div>
       )}
@@ -612,7 +612,7 @@ export function HumanReviewSettingsSection({
       />
 
       {/* 3. Progressive Disclosure: Optional Review Rules, Attachments, Notifications & Custom Form */}
-      <div className="rounded-xl border border-border/70 bg-muted/15">
+      <div className="rounded-xl border border-border/70">
         <button
           type="button"
           data-testid="human-review-more-options-toggle"

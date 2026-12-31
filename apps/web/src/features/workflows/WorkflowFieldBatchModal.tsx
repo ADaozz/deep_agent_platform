@@ -12,7 +12,7 @@ import type {
   WorkflowWireFormat,
 } from "@/lib/api";
 import type { WorkflowVariable } from "./workflowGraph";
-import { fieldClass } from "./WorkflowFields";
+import { transparentFieldClass } from "./WorkflowFields";
 
 const KEY_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
 const XML_ROOT_RE = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/;
@@ -435,15 +435,15 @@ export function WorkflowFieldBatchModal({
     <form
       onSubmit={handleConfirm}
       data-testid={isInput ? "workflow-batch-input-modal" : "workflow-batch-output-modal"}
-      className="flex max-h-[82vh] flex-col gap-3 text-xs"
+      className="flex max-h-[82vh] flex-col gap-3 bg-inherit text-xs"
     >
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-border/75 pb-3 pr-7">
+      <div className="flex items-start justify-between gap-3 border-b border-foreground/10 pb-3 pr-7">
         <div>
           <h3 className="text-sm font-semibold text-foreground">
             {isInput ? "批量配置输入参数与请求体协议" : "批量配置输出字段与响应体协议"}
           </h3>
-          <p className="mt-0.5 text-[11px] text-muted-foreground">
+          <p className="mt-0.5 text-[11px] text-foreground/65">
             {isInput
               ? "一次增删多个业务入参，并设定外部后端调用时的请求报文格式与文件上传方式。"
               : "一次配置多个结构化返回字段并绑定上游变量，发布后将作为固定版本接口的响应契约。"}
@@ -452,22 +452,23 @@ export function WorkflowFieldBatchModal({
       </div>
 
       {/* Wire Contract Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/25 px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-foreground/10 px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[11px] font-medium text-foreground">
             {isInput ? "请求体格式" : "响应体格式"}
           </span>
-          <div className="inline-flex rounded-lg border border-border/80 bg-background p-0.5">
+          <div className="inline-flex rounded-lg border border-foreground/10 p-0.5">
             {(["json", "xml"] as const).map((fmt) => (
               <button
                 key={fmt}
                 type="button"
                 data-testid={`batch-format-${fmt}`}
+                aria-pressed={format === fmt}
                 onClick={() => setFormat(fmt)}
                 className={`cursor-pointer rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
                   format === fmt
-                    ? "bg-foreground text-background"
-                    : "text-muted-foreground hover:text-foreground"
+                    ? "text-foreground ring-1 ring-inset ring-foreground/35"
+                    : "text-foreground/65 hover:text-foreground"
                 }`}
               >
                 {fmt.toUpperCase()}
@@ -475,7 +476,7 @@ export function WorkflowFieldBatchModal({
             ))}
           </div>
           {format === "xml" && (
-            <label className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
+            <label className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-foreground/65">
               <span className="shrink-0 whitespace-nowrap">根节点</span>
               <input
                 type="text"
@@ -483,12 +484,12 @@ export function WorkflowFieldBatchModal({
                 value={xmlRoot}
                 onChange={(e) => setXmlRoot(e.target.value)}
                 placeholder={defaultRoot}
-                className={`${fieldClass} h-7 w-36 py-0.5 font-mono text-[11px]`}
+                className={`${transparentFieldClass} h-7 w-36 py-0.5 font-mono text-[11px]`}
               />
             </label>
           )}
         </div>
-        <span className="text-[11px] text-muted-foreground">
+        <span className="text-[11px] text-foreground/65">
           {isInput
             ? "文件也是入参字段，请在下方列表选择「File (文件)」类型"
             : "文件也是返回字段，请在下方列表选择「File (文件)」类型"}
@@ -501,7 +502,7 @@ export function WorkflowFieldBatchModal({
           <span className="font-medium text-foreground">
             {isInput ? "输入字段列表" : "输出字段列表"}
           </span>
-          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-muted-foreground">
+          <span className="rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-foreground/65">
             {nonEmptyRows.length} 项
           </span>
         </div>
@@ -513,7 +514,7 @@ export function WorkflowFieldBatchModal({
               setShowSampleImport((v) => !v);
               setSampleError("");
             }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-foreground/15 px-2.5 py-1 text-[11px] text-foreground/65 transition-colors hover:bg-muted hover:text-foreground"
           >
             <Code2 className="size-3.5" />
             从 {format.toUpperCase()} 样例导入
@@ -522,7 +523,7 @@ export function WorkflowFieldBatchModal({
             type="button"
             data-testid="batch-add-file-row"
             onClick={() => addEmptyRow("file")}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-foreground/15 px-2.5 py-1 text-[11px] text-foreground/65 transition-colors hover:bg-muted hover:text-foreground"
           >
             <Paperclip className="size-3.5" />
             添加文件字段
@@ -531,7 +532,7 @@ export function WorkflowFieldBatchModal({
             type="button"
             data-testid="batch-add-field-row"
             onClick={() => addEmptyRow("string")}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-foreground/15 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
           >
             <Plus className="size-3.5" />
             添加字段
@@ -541,7 +542,7 @@ export function WorkflowFieldBatchModal({
 
       {/* Optional Sample Import Panel */}
       {showSampleImport && (
-        <div className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-2.5">
+        <div className="space-y-2 rounded-xl border border-foreground/10 p-2.5">
           <textarea
             rows={4}
             data-testid="batch-sample-textarea"
@@ -552,14 +553,14 @@ export function WorkflowFieldBatchModal({
                 ? `<${xmlRoot || defaultRoot}>\n  <order_id>ORD-2026001</order_id>\n  <amount>128000</amount>\n  <urgent>true</urgent>\n</${xmlRoot || defaultRoot}>`
                 : '{\n  "order_id": "ORD-2026001",\n  "amount": 128000,\n  "urgent": true\n}'
             }
-            className={`${fieldClass} font-mono text-[11px]`}
+            className={`${transparentFieldClass} font-mono text-[11px]`}
           />
           {sampleError && <p className="text-[11px] text-destructive">{sampleError}</p>}
           <div className="flex items-center justify-end gap-1.5">
             <button
               type="button"
               onClick={() => setShowSampleImport(false)}
-              className="cursor-pointer rounded-lg px-2.5 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+              className="cursor-pointer rounded-lg px-2.5 py-1 text-[11px] text-foreground/65 hover:bg-muted"
             >
               收起
             </button>
@@ -567,7 +568,7 @@ export function WorkflowFieldBatchModal({
               type="button"
               data-testid="batch-sample-append-btn"
               onClick={() => handleImportSample(false)}
-              className="cursor-pointer rounded-lg border border-border bg-background px-2.5 py-1 text-[11px] font-medium hover:bg-muted"
+              className="cursor-pointer rounded-lg border border-foreground/15 px-2.5 py-1 text-[11px] font-medium hover:bg-muted"
             >
               解析并追加
             </button>
@@ -575,7 +576,7 @@ export function WorkflowFieldBatchModal({
               type="button"
               data-testid="batch-sample-replace-btn"
               onClick={() => handleImportSample(true)}
-              className="cursor-pointer rounded-lg bg-foreground px-2.5 py-1 text-[11px] font-medium text-background hover:opacity-90"
+              className="cursor-pointer rounded-lg border border-foreground/40 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
             >
               解析并覆盖全部
             </button>
@@ -584,8 +585,8 @@ export function WorkflowFieldBatchModal({
       )}
 
       {/* Multi-row Scrollable Table */}
-      <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-border/80 bg-background">
-        <div className="sticky top-0 z-10 grid grid-cols-[minmax(120px,1.15fr)_minmax(110px,0.9fr)_44px_minmax(130px,1.25fr)_minmax(110px,1fr)_68px] gap-2 border-b border-border/80 bg-muted/50 px-2.5 py-1.5 text-[10.5px] font-medium text-muted-foreground">
+      <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-foreground/10 bg-inherit">
+        <div className="sticky top-0 z-10 grid grid-cols-[minmax(120px,1.15fr)_minmax(110px,0.9fr)_44px_minmax(130px,1.25fr)_minmax(110px,1fr)_68px] gap-2 border-b border-foreground/10 bg-inherit px-2.5 py-1.5 text-[10.5px] font-medium text-foreground/65">
           <span>字段名 (Key)</span>
           <span>类型</span>
           <span className="text-center">必填</span>
@@ -594,7 +595,7 @@ export function WorkflowFieldBatchModal({
           <span className="text-right">操作</span>
         </div>
 
-        <div className="divide-y divide-border/60">
+        <div className="divide-y divide-foreground/10">
           {rows.map((row, idx) => {
             const err = rowErrors[row.rowId];
             return (
@@ -607,7 +608,7 @@ export function WorkflowFieldBatchModal({
                     placeholder={isInput ? "applicant_id" : "approved"}
                     value={row.key}
                     onChange={(e) => updateRow(row.rowId, { key: e.target.value })}
-                    className={`${fieldClass} h-7 py-0.5 font-mono text-[11px] ${err ? "border-destructive" : ""}`}
+                    className={`${transparentFieldClass} h-7 py-0.5 font-mono text-[11px] ${err ? "border-destructive" : ""}`}
                   />
                   <SelectMenu
                     ariaLabel={`字段类型 ${idx + 1}`}
@@ -615,7 +616,7 @@ export function WorkflowFieldBatchModal({
                     value={row.type}
                     onChange={(nextType) => updateRow(row.rowId, { type: nextType })}
                     options={typeOptions}
-                    className="h-7 w-full rounded-lg border-border bg-background px-2 text-[11px] font-normal shadow-none dark:border-border dark:bg-background"
+                    className="h-7 w-full rounded-lg border-foreground/15 bg-transparent px-2 text-[11px] font-normal shadow-none dark:border-foreground/15 dark:bg-transparent"
                   />
                   <div className="flex justify-center">
                     <input
@@ -629,7 +630,7 @@ export function WorkflowFieldBatchModal({
 
                   {isInput ? (
                     row.type === "file" ? (
-                      <div className="flex h-7 items-center gap-1.5 rounded-lg border border-dashed border-border/80 bg-muted/30 px-2 text-[11px] text-muted-foreground">
+                      <div className="flex h-7 items-center gap-1.5 rounded-lg border border-dashed border-foreground/10 px-2 text-[11px] text-foreground/65">
                         <Paperclip className="size-3 shrink-0" />
                         <span className="truncate font-mono">{fileMode}</span>
                       </div>
@@ -640,7 +641,7 @@ export function WorkflowFieldBatchModal({
                         placeholder={row.type === "boolean" ? "true / false" : "选填"}
                         value={row.defaultRaw}
                         onChange={(e) => updateRow(row.rowId, { defaultRaw: e.target.value })}
-                        className={`${fieldClass} h-7 py-0.5 font-mono text-[11px]`}
+                        className={`${transparentFieldClass} h-7 py-0.5 font-mono text-[11px]`}
                       />
                     )
                   ) : (
@@ -652,7 +653,7 @@ export function WorkflowFieldBatchModal({
                         placeholder="{{nodes.xxx.output}}"
                         value={row.valueTemplate}
                         onChange={(e) => updateRow(row.rowId, { valueTemplate: e.target.value })}
-                        className={`${fieldClass} h-7 min-w-0 flex-1 py-0.5 font-mono text-[11px]`}
+                        className={`${transparentFieldClass} h-7 min-w-0 flex-1 py-0.5 font-mono text-[11px]`}
                       />
                       {variables.length > 0 && (
                         <button
@@ -660,7 +661,7 @@ export function WorkflowFieldBatchModal({
                           title="插入上游变量"
                           aria-label={`为第 ${idx + 1} 行插入上游变量`}
                           onClick={() => setVarPickerRowId((cur) => (cur === row.rowId ? null : row.rowId))}
-                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border/80 bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-foreground/10 text-foreground/65 hover:bg-muted hover:text-foreground"
                         >
                           <Variable className="size-3.5" />
                         </button>
@@ -675,7 +676,7 @@ export function WorkflowFieldBatchModal({
                     placeholder="业务含义说明"
                     value={row.description}
                     onChange={(e) => updateRow(row.rowId, { description: e.target.value })}
-                    className={`${fieldClass} h-7 py-0.5 text-[11px]`}
+                    className={`${transparentFieldClass} h-7 py-0.5 text-[11px]`}
                   />
 
                   <div className="flex items-center justify-end gap-0.5">
@@ -684,7 +685,7 @@ export function WorkflowFieldBatchModal({
                       disabled={idx === 0}
                       aria-label="上移"
                       onClick={() => moveRow(idx, -1)}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-foreground/65 hover:bg-muted hover:text-foreground disabled:opacity-30"
                     >
                       <ArrowUp className="size-3" />
                     </button>
@@ -693,7 +694,7 @@ export function WorkflowFieldBatchModal({
                       disabled={idx === rows.length - 1}
                       aria-label="下移"
                       onClick={() => moveRow(idx, 1)}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-foreground/65 hover:bg-muted hover:text-foreground disabled:opacity-30"
                     >
                       <ArrowDown className="size-3" />
                     </button>
@@ -701,7 +702,7 @@ export function WorkflowFieldBatchModal({
                       type="button"
                       aria-label={`删除第 ${idx + 1} 行`}
                       onClick={() => removeRow(row.rowId)}
-                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-destructive"
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded text-foreground/65 hover:bg-muted hover:text-destructive"
                     >
                       <Trash2 className="size-3" />
                     </button>
@@ -710,8 +711,8 @@ export function WorkflowFieldBatchModal({
 
                 {/* Inline variable picker drawer for Output rows */}
                 {!isInput && varPickerRowId === row.rowId && groupedVariables.length > 0 && (
-                  <div className="mt-2 rounded-lg border border-border/80 bg-muted/35 p-2">
-                    <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-muted-foreground">
+                  <div className="mt-2 rounded-lg border border-foreground/10 p-2">
+                    <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-foreground/65">
                       <span>点选上游变量插入到「{row.key || `第 ${idx + 1} 行`}」</span>
                       <button
                         type="button"
@@ -724,7 +725,7 @@ export function WorkflowFieldBatchModal({
                     <div className="max-h-36 space-y-1.5 overflow-y-auto">
                       {groupedVariables.map(([group, vars]) => (
                         <div key={group} className="space-y-1">
-                          <div className="text-[10px] font-medium text-muted-foreground">{group}</div>
+                          <div className="text-[10px] font-medium text-foreground/65">{group}</div>
                           <div className="flex flex-wrap gap-1">
                             {vars.map((v) => (
                               <button
@@ -734,9 +735,9 @@ export function WorkflowFieldBatchModal({
                                   updateRow(row.rowId, { valueTemplate: `{{${v.path}}}` });
                                   setVarPickerRowId(null);
                                 }}
-                                className="cursor-pointer rounded-md border border-border/80 bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground hover:bg-muted"
+                                className="cursor-pointer rounded-md border border-foreground/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground hover:bg-muted"
                               >
-                                {v.label} <span className="text-muted-foreground">({v.path})</span>
+                                {v.label} <span className="text-foreground/65">({v.path})</span>
                               </button>
                             ))}
                           </div>
@@ -757,60 +758,60 @@ export function WorkflowFieldBatchModal({
       {hasFileSettings && (
         <div
           data-testid="batch-file-transfer-settings"
-          className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3"
+          className="space-y-2 rounded-xl border border-foreground/10 p-3"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
-              <Paperclip className="size-3.5 text-muted-foreground" />
+              <Paperclip className="size-3.5 text-foreground/65" />
               文件字段传输方式
             </span>
-            <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+            <span className="font-mono text-[10.5px] tabular-nums text-foreground/65">
               适用于列表中 {fileFieldRows.length} 个 File 字段
             </span>
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div className="space-y-1">
-              <span className="block text-[10.5px] text-muted-foreground">传输协议</span>
+              <span className="block text-[10.5px] text-foreground/65">传输协议</span>
               <SelectMenu
                 ariaLabel="文件传输方式"
                 testId="batch-file-mode-select"
                 value={fileMode}
                 onChange={(v) => setFileMode(v as WorkflowFileTransferMode)}
                 options={isInput ? INPUT_FILE_MODE_OPTIONS : OUTPUT_FILE_MODE_OPTIONS}
-                className="h-7 w-full rounded-lg border-border bg-background px-2 text-[11px] font-normal shadow-none dark:border-border dark:bg-background"
+                className="h-7 w-full rounded-lg border-foreground/15 bg-transparent px-2 text-[11px] font-normal shadow-none dark:border-foreground/15 dark:bg-transparent"
               />
             </div>
             <label className="space-y-1">
-              <span className="block text-[10.5px] text-muted-foreground">最大文件数（1–20）</span>
+              <span className="block text-[10.5px] text-foreground/65">最大文件数（1–20）</span>
               <input
                 type="number"
                 min={1}
                 max={20}
                 value={maxFiles}
                 onChange={(e) => setMaxFiles(Number(e.target.value) || 5)}
-                className={`${fieldClass} h-7 py-0.5 font-mono text-[11px]`}
+                className={`${transparentFieldClass} h-7 py-0.5 font-mono text-[11px]`}
               />
             </label>
             {isInput ? (
               <label className="space-y-1">
-                <span className="block text-[10.5px] text-muted-foreground">允许后缀（留空不限）</span>
+                <span className="block text-[10.5px] text-foreground/65">允许后缀（留空不限）</span>
                 <input
                   type="text"
                   placeholder="例如：pdf, docx, xlsx"
                   value={acceptedExts}
                   onChange={(e) => setAcceptedExts(e.target.value)}
-                  className={`${fieldClass} h-7 py-0.5 font-mono text-[11px]`}
+                  className={`${transparentFieldClass} h-7 py-0.5 font-mono text-[11px]`}
                 />
               </label>
             ) : (
               <label className="space-y-1">
-                <span className="block text-[10.5px] text-muted-foreground">附件来源模板（留空继承上游成果）</span>
+                <span className="block text-[10.5px] text-foreground/65">附件来源模板（留空继承上游成果）</span>
                 <input
                   type="text"
                   placeholder="{{nodes.xxx.artifact_ids}}"
                   value={outputFileSourcesRaw}
                   onChange={(e) => setOutputFileSourcesRaw(e.target.value)}
-                  className={`${fieldClass} h-7 py-0.5 font-mono text-[11px]`}
+                  className={`${transparentFieldClass} h-7 py-0.5 font-mono text-[11px]`}
                 />
               </label>
             )}
@@ -824,8 +825,8 @@ export function WorkflowFieldBatchModal({
           {submitError}
         </p>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/75 pt-3">
-        <div className="text-[11px] tabular-nums text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-foreground/10 pt-3">
+        <div className="text-[11px] tabular-nums text-foreground/65">
           共 {nonEmptyRows.length} 个字段
           {nonEmptyFileCount > 0 ? `（含 ${nonEmptyFileCount} 个文件字段 · ${fileMode}）` : ""} · {format.toUpperCase()}
           {format === "xml" ? ` <${xmlRoot || defaultRoot}>` : ""}
@@ -834,14 +835,14 @@ export function WorkflowFieldBatchModal({
           <button
             type="button"
             onClick={dismiss}
-            className="cursor-pointer rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="cursor-pointer rounded-lg border border-foreground/15 px-3 py-1.5 text-xs text-foreground/65 hover:bg-muted hover:text-foreground"
           >
             取消
           </button>
           <button
             type="submit"
             data-testid="batch-fields-confirm-btn"
-            className="cursor-pointer rounded-lg bg-foreground px-3.5 py-1.5 text-xs font-medium text-background hover:opacity-90"
+            className="cursor-pointer rounded-lg border border-foreground/40 px-3.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
           >
             确认保存（{nonEmptyRows.length} 个字段）
           </button>

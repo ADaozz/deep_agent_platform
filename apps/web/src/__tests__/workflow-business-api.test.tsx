@@ -87,9 +87,14 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
     // No separate external carry-files toggle outside the field list
     expect(screen.queryByTestId("batch-carry-files-toggle")).toBeNull();
     expect(screen.queryByTestId("batch-file-transfer-settings")).toBeNull();
+    expect(screen.getByTestId("batch-format-json")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("batch-row-key-0")).toHaveClass("bg-transparent");
+    expect(screen.getByTestId("batch-row-type-0")).toHaveClass("bg-transparent", "dark:bg-transparent");
 
     // Switch to XML and set root
     fireEvent.click(screen.getByTestId("batch-format-xml"));
+    expect(screen.getByTestId("batch-format-xml")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("batch-format-json")).toHaveAttribute("aria-pressed", "false");
     fireEvent.change(screen.getByTestId("batch-xml-root-input"), { target: { value: "expenseRequest" } });
 
     // Fill first row, add second row and choose Number via SelectMenu, then add a unified File field row
@@ -105,6 +110,7 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
     fireEvent.change(screen.getByTestId("batch-row-key-2"), { target: { value: "invoice_file" } });
     fireEvent.change(screen.getByTestId("batch-row-desc-2"), { target: { value: "发票附件" } });
     expect(screen.getByTestId("batch-file-transfer-settings")).toBeTruthy();
+    expect(screen.getByTestId("batch-file-transfer-settings").className).not.toMatch(/\bbg-/);
 
     fireEvent.click(screen.getByTestId("batch-fields-confirm-btn"));
 
@@ -133,6 +139,8 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
     );
 
     fireEvent.click(screen.getByTestId("batch-sample-import-toggle"));
+    expect(screen.getByTestId("batch-sample-textarea")).toHaveClass("bg-transparent");
+    expect(screen.getByTestId("batch-sample-textarea").parentElement?.className).not.toMatch(/\bbg-/);
     fireEvent.change(screen.getByTestId("batch-sample-textarea"), {
       target: { value: '{"approved": true, "comment": "ok", "score": 98}' },
     });
@@ -343,6 +351,9 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
 
     // Add a Return-Intent command
     fireEvent.click(screen.getByTestId("human-review-more-options-toggle"));
+    expect(screen.getByTestId("emit-command-code-input")).toHaveClass("bg-transparent");
+    expect(screen.getByTestId("emit-command-params-input")).toHaveClass("bg-transparent");
+    expect(screen.getByTestId("emit-command-params-input").parentElement?.className).not.toMatch(/\bbg-/);
     fireEvent.change(screen.getByTestId("emit-command-code-input"), { target: { value: "freeze_budget" } });
     fireEvent.change(screen.getByTestId("emit-command-params-input"), {
       target: { value: '{"amount":"{{inputs.amount}}"}' },

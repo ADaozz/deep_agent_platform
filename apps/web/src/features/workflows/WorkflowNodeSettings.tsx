@@ -34,7 +34,7 @@ import {
   type WorkflowOutputFieldSpec,
   type WorkflowResponseFieldSpec,
 } from "@/lib/api";
-import { fieldClass, MappingFields, Section, smallButton, TemplateField, useWorkflowReadOnly } from "./WorkflowFields";
+import { fieldClass, MappingFields, Section, smallButton, TemplateField, transparentFieldClass, useWorkflowReadOnly } from "./WorkflowFields";
 import { WorkflowFieldBatchModal, type BatchOutputResult } from "./WorkflowFieldBatchModal";
 import { WorkflowHttpRequestSettings } from "./WorkflowHttpRequestSettings";
 import { EmitCommandsEditor, HumanReviewSettingsSection } from "./WorkflowHumanReviewSettings";
@@ -394,7 +394,7 @@ function OutputNodeBusinessSettings({
       )}
 
       {/* External API Terminal Status Text & Return-Intent Commands */}
-      <div className="space-y-3 rounded-xl border border-border/70 bg-muted/15 p-2.5">
+      <div className="space-y-3 rounded-xl border border-border/70 p-2.5">
         <div className="space-y-1">
           <div className="text-[11px] font-medium text-foreground">对外终态文案 (status_text，可选)</div>
           <input
@@ -407,7 +407,7 @@ function OutputNodeBusinessSettings({
             onChange={(e) => {
               if (!readOnly) onUpdateNode({ status_text: e.target.value });
             }}
-            className={`${fieldClass} h-8 text-xs`}
+            className={`${transparentFieldClass} h-8 text-xs`}
           />
         </div>
         <EmitCommandsEditor

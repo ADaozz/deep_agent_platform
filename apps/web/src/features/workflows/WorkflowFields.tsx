@@ -11,8 +11,10 @@ export function useWorkflowReadOnly(): boolean {
   return React.useContext(WorkflowReadOnlyContext);
 }
 
-export const fieldClass =
-  "block min-w-0 w-full rounded-lg border border-border bg-background px-2.5 py-2 text-xs leading-5 text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-indigo-500/70 focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-60";
+const fieldBaseClass =
+  "block min-w-0 w-full rounded-lg border px-2.5 py-2 text-xs leading-5 text-foreground outline-none transition-colors focus:border-indigo-500/70 focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-60";
+export const fieldClass = `${fieldBaseClass} border-border bg-background placeholder:text-muted-foreground/70`;
+export const transparentFieldClass = `${fieldBaseClass} border-foreground/15 bg-transparent placeholder:text-foreground/50`;
 export const smallButton =
   "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40";
 export const iconButton =
