@@ -17,3 +17,4 @@ export * from "./api/skills";
 export * from "./api/connectors";
 export * from "./api/workflows";
 export * from "./api/groups";
+export type { GroupMessageBlock, ResourceBlock } from "./api/groupBlocks";

@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 export interface ManagedComposerVeilProps {
   active: boolean;
   mode?: "active" | "idle";
+  status?: string;
   agentName?: string | null;
   busy?: boolean;
   canTerminate?: boolean;
@@ -26,6 +27,7 @@ export interface ManagedComposerVeilProps {
 export function ManagedComposerVeil({
   active,
   mode = "active",
+  status,
   agentName,
   busy = false,
   canTerminate = false,
@@ -35,6 +37,7 @@ export function ManagedComposerVeil({
   const reduced = Boolean(useReducedMotion());
   const displayName = agentName?.trim() || "Bot";
   const isActive = mode === "active";
+  const showHintOnly = !isActive && status && status !== "idle";
   const transition = reduced ? { duration: 0 } : { duration: 0.16, ease: "easeOut" as const };
 
   return (
@@ -52,7 +55,7 @@ export function ManagedComposerVeil({
           exit={{ opacity: 0 }}
           transition={transition}
           className={cn(
-            "pointer-events-auto absolute inset-0 z-10 flex cursor-not-allowed items-center justify-between gap-3 rounded-[28px] px-4 py-3 sm:px-5",
+            "pointer-events-auto absolute inset-0 z-10 flex cursor-not-allowed items-center justify-between gap-2 rounded-[28px] px-3 py-2",
             "bg-neutral-100/[0.97] ring-1 ring-inset ring-black/[0.08]",
             "dark:bg-[#1e1e20]/[0.97] dark:ring-white/[0.1]",
           )}
@@ -68,16 +71,20 @@ export function ManagedComposerVeil({
                 <Bot className="size-3.5" />
               )}
             </span>
-            <div className="min-w-0 text-left">
-              <p className="truncate text-[13px] font-medium leading-tight text-foreground">
-                {isActive ? `${displayName} 正在执行任务` : `${displayName} 托管待命中`}
-              </p>
-              <p className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
-                {isActive
-                  ? "消息区可正常滚动预览，如需直接发言请先接手会话"
-                  : "输入框已锁定，点击右侧「接手会话」即可直接对话"}
-              </p>
-            </div>
+            {showHintOnly ? (
+              <p className="text-xs text-muted-foreground">接手后可继续对话</p>
+            ) : (
+              <div className="min-w-0 text-left">
+                <p className="truncate text-[13px] font-medium leading-tight text-foreground">
+                  {isActive ? `${displayName} 正在执行任务` : `${displayName} 托管待命中`}
+                </p>
+                <p className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
+                  {isActive
+                    ? "消息区可正常滚动预览，如需直接发言请先接手会话"
+                    : "输入框已锁定，点击右侧「接手会话」即可直接对话"}
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">

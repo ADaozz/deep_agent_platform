@@ -24,7 +24,7 @@ export interface PresentationEventEnvelope {
 }
 
 /** Feed only completed SSE data fields to the consumer. A partial frame is retried on reconnect. */
-export async function* eventData(session: AuthSession, path: string, signal: AbortSignal, after = 0) {
+export async function* eventData(session: AuthSession, path: string, signal: AbortSignal, after = 0, onConnected?: () => void) {
   const response = await request(API_BASE + path, {
     headers: {
       ...authHeaders(session),
@@ -35,6 +35,7 @@ export async function* eventData(session: AuthSession, path: string, signal: Abo
   });
   if (!response.body) throw new Error("Empty event stream");
   const reader = response.body.getReader();
+  if (!signal.aborted) onConnected?.();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   const decoder = new TextDecoder();
   let partial = "";
@@ -141,10 +142,13 @@ export function subscribeGroupEvents(
   void (async () => {
     const path = `/groups/${encodeURIComponent(groupId)}/events`;
     let consecutiveFailures = 0;
+    let firstAttempt = true;
     while (!signal.aborted) {
       let sawAny = false;
       try {
-        for await (const data of eventData(session, path, signal)) {
+        const reconnect = firstAttempt ? undefined : () => onEvent({ type: "reconnected", group_id: groupId });
+        firstAttempt = false;
+        for await (const data of eventData(session, path, signal, 0, reconnect)) {
           if (signal.aborted) return;
           sawAny = true;
           consecutiveFailures = 0;

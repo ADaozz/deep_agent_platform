@@ -54,6 +54,7 @@ import {
 import { WorkflowApiTabView } from "./WorkflowApiTabView";
 import { WorkflowRunsTabView } from "./WorkflowRunsTabView";
 import { WorkflowSettingsTabView } from "./WorkflowSettingsTabView";
+import { WorkflowVersionStatus } from "./WorkflowUsage";
 import { WorkflowTopToolbar } from "./WorkflowTopToolbar";
 import { buildWorkflowValidationSummary } from "./workflowValidation";
 import {
@@ -83,6 +84,7 @@ export function WorkflowDetailView({
   initialOverlay = null,
   initialRunId = null,
   initialNodeId = null,
+  initialVersionId = null,
   initialPrompt = null,
   onConsumeInitialPrompt,
   onNavigateTab,
@@ -98,6 +100,7 @@ export function WorkflowDetailView({
   initialOverlay?: WorkflowLegacyOverlay | null;
   initialRunId?: string | null;
   initialNodeId?: string | null;
+  initialVersionId?: string | null;
   initialPrompt?: string | null;
   onConsumeInitialPrompt?: () => void;
   onNavigateTab?: (tab: WorkflowWorkspaceTab, opts?: { runId?: string | null; nodeId?: string | null }) => void;
@@ -664,7 +667,7 @@ export function WorkflowDetailView({
             <span className="hidden sm:inline">工作流</span>
           </button>
           <span className="text-muted-foreground/35">/</span>
-          <h1 className="max-w-[160px] truncate text-sm font-semibold text-foreground sm:max-w-[230px] lg:max-w-[290px]">
+          <h1 title={workflow.name} className="max-w-[160px] truncate text-sm font-semibold text-foreground sm:max-w-[230px] lg:max-w-[290px]">
             {workflow.name}
           </h1>
 
@@ -681,6 +684,10 @@ export function WorkflowDetailView({
             data-testid="workflow-title-status"
             className="hidden shrink-0 items-center gap-1.5 text-xs lg:flex"
           />
+          {currentTab === "design" && !workflow.archived && (
+            <WorkflowVersionStatus workflow={workflow} pending={draftPending}
+              onOpen={runId => navigateTab("runs", { runId, nodeId: null })} />
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -1112,6 +1119,7 @@ export function WorkflowDetailView({
             onOpenWorkspaceTab={(tab, opts) => navigateTab(tab, opts)}
             initialRunId={null}
             initialNodeId={selectedNodeIdState}
+            initialVersionId={initialVersionId}
             embedded
             focusMode={false}
             statusHost={statusHost}

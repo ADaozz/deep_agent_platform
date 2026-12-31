@@ -2,7 +2,6 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeft,
   Bot,
   Brain,
   ChevronDown,
@@ -65,6 +64,10 @@ import {
 import { type CitationRef, openExternalWebCitation } from "@/components/citation/types";
 import { ChatSelectionToolbar, QuoteCommentModal, type SelectionQuoteContext } from "@/components/chat/ChatSelectionActions";
 import { CommandPalette } from "@/components/chat/CommandPalette";
+import { useChatOpeningScroll, type MessageFocus } from "./useChatOpeningScroll";
+import { groupResourceNavigation } from "./groupResourceNavigation";
+import { unavailableConversation, useBranchRunRecovery, useConversationDetail } from "./useConversationState";
+import { expectedControlVersion, ManagedSessionHeader, useSessionControls } from "./ManagedSession";
 import { ManagedComposerVeil } from "@/components/chat/ManagedTakeoverOverlay";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
 import { InlineFailureStatus, sanitizeFailureDetail } from "@/components/chat/InlineFailureStatus";
@@ -132,7 +135,6 @@ import {
   fetchArtifacts,
   fetchAttention,
   fetchBranchRuns,
-  fetchConversation,
   fetchConversations,
   fetchLibraryFiles,
   fetchMessages,
@@ -141,16 +143,13 @@ import {
   fetchProjects,
   groupsApi,
   logoutSession,
-  redelegateConversation,
   refreshSessionFromCookie,
   restoreSessionFromToken,
   retryRun,
-  sendRunCommand,
   setStoredActiveSpaceId,
   startRun,
   streamRunPresentationEvents,
   submitHumanInput,
-  takeoverConversation,
   updateConversation,
   updateConversationMemoryPolicy,
   uploadLibraryFile,
@@ -158,7 +157,7 @@ import {
 } from "@/lib/api";
 import { ReferencedMessage } from "@/features/conversation-graph/BranchComparisonDialog";
 import { BranchNavigation } from "@/features/conversation-graph/BranchNavigation";
-import { fetchBranches, forkBranch, type PendingInteraction } from "@/lib/api";
+import { connectorAuthInteraction, forkBranch, type PendingInteraction } from "@/lib/api";
 import {
   type NavPreferences,
   type WorkspaceRoute,
@@ -915,37 +914,10 @@ export function WorkspaceApp() {
     [setInspectedArtifact, setInspectedCitation],
   );
 
-  const handleSelectAttention = useCallback(
-    (item: AttentionItem) => {
-      setNavOpen(false);
-      if (item.kind === "connector_auth" || item.type === "connector_auth") {
-        openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" });
-        return;
-      }
-      if (item.workflow_id) {
-        navigateTo({
-          kind: "workflow",
-          workflowId: item.workflow_id,
-          runId: item.workflow_run_id ?? null,
-          nodeId: item.node_id ?? null,
-        });
-        return;
-      }
-      const targetConvId = item.session_id || item.conversation_id;
-      if (targetConvId) {
-        navigateTo({
-          kind: "chat",
-          conversationId: targetConvId,
-          branchId: item.branch_id ?? null,
-        });
-        return;
-      }
-      if (item.group_id) {
-        navigateTo({ kind: "group", groupId: item.group_id });
-      }
-    },
-    [navigateTo, openSettings],
+  const openConnectors = useCallback(
+    () => openSettings({ initialTab: "extensions", initialExtensionsTab: "connectors" }), [openSettings],
   );
+
 
   const handleDismissAttention = useCallback(
     async (itemId: string) => {
@@ -1021,39 +993,11 @@ export function WorkspaceApp() {
         setPromptInput(chatDraftsRef.current.get(nextScope) ?? "");
         prevDraftScopeRef.current = nextScope;
       }
-      if (route.branchId) {
-        setActiveConversation(route.conversationId, route.branchId, true);
-      } else {
-        setActiveView("chat");
-      }
+      setActiveView("chat");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route]);
 
-  // If user directly visits /chat/:conversationId without ?branch=..., resolve default_branch_id cleanly;
-  // also ensure /chat/:conversationId?branch=... stays synced after session hydration (e.g. full page reload).
-  useEffect(() => {
-    if (!session || route.kind !== "chat") return;
-    if (route.branchId) {
-      if (activeConversationId !== route.conversationId || activeBranchId !== route.branchId) {
-        setActiveConversation(route.conversationId, route.branchId, true);
-      }
-      return;
-    }
-    let cancelled = false;
-    fetchBranches(session, route.conversationId)
-      .then((list) => {
-        if (cancelled || !list.length) return;
-        const def = list.find((b) => b.is_default) ?? list[0];
-        setActiveConversation(route.conversationId, def.branch_id, true);
-      })
-      .catch(() => {
-        if (!cancelled) setNoticeError("无法加载该对话，可能不存在或无权限访问。");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeBranchId, activeConversationId, route, session, setActiveConversation]);
   const {
     activeRunId,
     activeRunStatus,
@@ -1075,46 +1019,24 @@ export function WorkspaceApp() {
     if (activeRunId && activeBranchId) patchRun(activeBranchId, activeRunId, () => ({ activeRunStatus, pendingInteraction }));
   }, [patchRun, activeBranchId, activeRunId]);
 
-  const { data: branches = [] } = useQuery({
-    queryKey: ["branches", activeConversationId],
-    queryFn: () => fetchBranches(session!, activeConversationId!),
-    enabled: !!session && !!activeConversationId,
-  });
-
-  const {
-    data: activeConversationDetail,
-    refetch: refetchActiveConversation,
-  } = useQuery<ConversationItem>({
-    queryKey: ["conversation-detail", session?.tenantId, session?.principalId, activeConversationId],
-    queryFn: () => fetchConversation(session!, activeConversationId!),
-    enabled: !!session && !!activeConversationId && route.kind === "chat",
-    refetchInterval: (query) => {
-      const data = query.state.data;
-      if (!data || data.manager_kind !== "group_agent") return false;
-      if (isRunning) return false;
-      return data.session_status === "running" || data.session_status === "waiting" ? 2500 : 6000;
-    },
-  });
-
-  const isManagedSession = activeConversationDetail?.manager_kind === "group_agent";
-  const isManagedByAgent = isManagedSession && activeConversationDetail?.control_owner === "agent";
-  const isTakeoverActive =
-    isManagedByAgent &&
-    !pendingInteraction &&
-    (isRunning ||
-      activeConversationDetail?.session_status === "running" ||
-      activeConversationDetail?.session_status === "paused" ||
-      activeConversationDetail?.session_status === "waiting");
-  const isManagedIdleLocked =
-    isManagedByAgent &&
-    !isTakeoverActive &&
-    activeConversationDetail?.session_status === "idle";
-  const [controlBusy, setControlBusy] = useState(false);
-  const [controlError, setControlError] = useState<string | null>(null);
-
+  const disconnectRun = useCallback((branchId: string) => {
+    streams.current.get(branchId)?.ctrl.abort();
+    streams.current.delete(branchId);
+  }, []);
+  const { detail: activeConversationDetail, denied, error: conversationError } = useConversationDetail(
+    session, route.kind === "chat" ? route.conversationId : null, route.kind === "chat" ? route.branchId : null, disconnectRun,
+  );
+  const branches = activeConversationDetail?.branches ?? [];
+  const routedChatId = route.kind === "chat" ? route.conversationId : null;
+  const routedBranchId = route.kind === "chat" ? route.branchId ?? activeConversationDetail?.default_branch_id : null;
+  const currentChat = !!activeConversationDetail && activeConversationDetail.conversation_id === activeConversationId
+    && !!activeBranchId && activeBranchId === routedBranchId;
   useEffect(() => {
-    setControlError(null);
-  }, [activeConversationId, activeRunId]);
+    if (session && routedChatId && routedBranchId &&
+      (activeConversationId !== routedChatId || activeBranchId !== routedBranchId)) {
+      setActiveConversation(routedChatId, routedBranchId, true);
+    }
+  }, [activeBranchId, activeConversationId, routedChatId, routedBranchId, session, setActiveConversation]);
 
   useEffect(() => {
     const pid = activeConversationDetail?.project_id ?? null;
@@ -1122,56 +1044,11 @@ export function WorkspaceApp() {
     setExpandedProjectIds((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
   }, [activeConversationDetail?.project_id]);
 
-  const handleTakeoverManagedSession = useCallback(async () => {
-    if (!session || !activeConversationId || !activeConversationDetail || controlBusy) return;
-    setControlBusy(true);
-    setControlError(null);
-    try {
-      const updated = await takeoverConversation(session, activeConversationId, activeConversationDetail.control_version);
-      const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
-      queryClient.setQueryData<ConversationItem>(detailKey, (prev) => (prev ? { ...prev, ...updated } : updated));
-      void refetchActiveConversation();
-      if (activeConversationDetail.manager_group_id) {
-        void queryClient.invalidateQueries({
-          queryKey: ["group-managed-sessions", session.tenantId, session.principalId, session.workspaceId, activeConversationDetail.manager_group_id],
-        });
-      }
-      window.requestAnimationFrame(() => {
-        promptBoxInputRef.current?.focus();
-      });
-    } catch (err) {
-      setControlError(err instanceof Error ? err.message : "接手会话失败，请刷新后重试");
-    } finally {
-      setControlBusy(false);
-    }
-  }, [session, activeConversationId, activeConversationDetail, controlBusy, refetchActiveConversation, queryClient]);
-
-  const handleRedelegateManagedSession = useCallback(async () => {
-    if (!session || !activeConversationId || !activeConversationDetail || controlBusy) return;
-    setControlBusy(true);
-    setControlError(null);
-    try {
-      const updated = await redelegateConversation(session, activeConversationId, activeConversationDetail.control_version);
-      const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
-      queryClient.setQueryData<ConversationItem>(detailKey, (prev) => (prev ? { ...prev, ...updated } : updated));
-      void refetchActiveConversation();
-      if (activeConversationDetail.manager_group_id) {
-        void queryClient.invalidateQueries({
-          queryKey: ["group-managed-sessions", session.tenantId, session.principalId, session.workspaceId, activeConversationDetail.manager_group_id],
-        });
-      }
-    } catch (err) {
-      setControlError(err instanceof Error ? err.message : "交回托管失败，请刷新后重试");
-    } finally {
-      setControlBusy(false);
-    }
-  }, [session, activeConversationId, activeConversationDetail, controlBusy, refetchActiveConversation, queryClient]);
-
   async function fork(node: string) {
     if (!session || !activeConversationId || !activeBranchId) return;
     try {
       const created = await forkBranch(session, activeBranchId, node, "");
-      await queryClient.invalidateQueries({ queryKey: ["branches", activeConversationId] });
+      await queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, activeConversationId] });
       if (useWorkspaceStore.getState().activeBranchId === activeBranchId) {
         navigateTo({ kind: "chat", conversationId: activeConversationId, branchId: created.branch_id });
       }
@@ -1392,11 +1269,11 @@ export function WorkspaceApp() {
   const { data: messages = [] } = useQuery({
     queryKey: ["messages", activeBranchId],
     queryFn: () => fetchMessages(session!, activeBranchId!),
-    enabled: !!session && !!activeBranchId,
+    enabled: currentChat && !!session && !!activeBranchId,
   });
 
   const chatViewportRef = useRef<HTMLDivElement>(null);
-  const initialScrolledBranchRef = useRef<string | null>(null);
+  const [messageFocus, setMessageFocus] = useState<MessageFocus>();
   const [chatAwayFromBottom, setChatAwayFromBottom] = useState(false);
 
   const scrollChatToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
@@ -1417,28 +1294,13 @@ export function WorkspaceApp() {
     setChatAwayFromBottom(distanceFromBottom >= 72);
   }, []);
 
-  useEffect(() => {
-    initialScrolledBranchRef.current = null;
-    setChatAwayFromBottom(false);
-  }, [activeBranchId]);
-
-  useEffect(() => {
-    if (!activeBranchId || messages.length === 0) return;
-    if (initialScrolledBranchRef.current === activeBranchId) return;
-    initialScrolledBranchRef.current = activeBranchId;
-    scrollChatToBottom("auto");
-    const raf = window.requestAnimationFrame(() => scrollChatToBottom("auto"));
-    const timer = window.setTimeout(() => scrollChatToBottom("auto"), 90);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
-    };
-  }, [activeBranchId, messages.length, scrollChatToBottom]);
+  useEffect(() => { setChatAwayFromBottom(false); }, [activeBranchId]);
+  useChatOpeningScroll(chatViewportRef, activeConversationId, activeBranchId, messages, scrollChatToBottom, messageFocus);
 
   const { data: artifacts = [] } = useQuery({
     queryKey: ["artifacts", activeConversationId],
     queryFn: () => fetchArtifacts(session!, activeConversationId!),
-    enabled: !!session && !!activeConversationId,
+    enabled: currentChat && !!session && !!activeConversationId,
   });
 
   const {
@@ -1483,7 +1345,8 @@ export function WorkspaceApp() {
       const setRunStatus = (activeRunStatus: string, pendingInteraction?: PendingInteraction | null) =>
         patchRun(branchId, runId, () => ({ activeRunStatus, pendingInteraction: pendingInteraction ?? null }));
       const handleEvent = (evt: PresentationEventEnvelope) => {
-        if (ctrl.signal.aborted || evt.run_id !== runId || evt.branch_id !== branchId ||
+        if (ctrl.signal.aborted || useWorkspaceStore.getState().runs[branchId]?.activeRunId !== runId ||
+            evt.run_id !== runId || evt.branch_id !== branchId ||
             evt.conversation_id !== conversationId || evt.tenant_id !== session.tenantId) return;
         lastSequencesRef.current[runId] = evt.sequence;
         if (evt.event_type === "MessageDelta") {
@@ -1527,11 +1390,12 @@ export function WorkspaceApp() {
             setInteractionReceipt(null);
             setInteractionError(null);
           }
-          setRunStatus("WAITING_INPUT", {
+          setRunStatus("WAITING_INPUT", connectorAuthInteraction(evt.payload) ?? {
             kind: "human_input",
             prompt: (evt.payload.prompt as HumanInputPrompt) ?? {},
           });
-        } else if (evt.event_type === "RunStateChanged") {
+        } else if (evt.event_type === "RunStateChanged" ||
+          (evt.event_type === "RunCompleted" && evt.payload.status === "WAITING_INPUT")) {
           const nextRunStatus = String(evt.payload.status ?? "RUNNING");
           const eventError =
             typeof evt.payload.error === "string" && evt.payload.error.trim()
@@ -1542,6 +1406,18 @@ export function WorkspaceApp() {
             errorMessage: nextRunStatus === "FAILED" ? (eventError ?? current.errorMessage) : null,
             retrying: false,
           }));
+          if (nextRunStatus === "WAITING_INPUT") {
+            const pending = connectorAuthInteraction(evt.payload);
+            if (pending) setRunStatus(nextRunStatus, pending);
+            else void fetchBranchRuns(session, branchId).then(rows => {
+              if (ctrl.signal.aborted) return;
+              const interaction = rows.find(row => row.run_id === runId)?.pending_interaction;
+              if (interaction?.kind === "connector_auth") {
+                patchRun(branchId, runId, current => current.activeRunStatus === "WAITING_INPUT"
+                  ? { pendingInteraction: interaction } : {});
+              }
+            }).catch(() => {});
+          }
           const mappedSessionStatus =
             nextRunStatus === "PAUSED"
               ? "paused"
@@ -1675,44 +1551,15 @@ export function WorkspaceApp() {
     [session, patchRun, queryClient],
   );
 
-  // Reconnect automatically if returning to a branch with an active, waiting, or failed background run
-  const managedSessionStatus = activeConversationDetail?.session_status;
-  useEffect(() => {
-    if (!session || !activeBranchId || !activeConversationId) return;
-    let cancelled = false;
-    fetchBranchRuns(session, activeBranchId)
-      .then((branchRuns) => {
-        if (cancelled || streams.current.has(activeBranchId)) return;
-        const latest = branchRuns[0];
-        if (!latest) return;
-        if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING", "WAITING_INPUT", "PAUSED"].includes(latest.status)) {
-          beginRun(activeBranchId, latest.run_id);
-          patchRun(activeBranchId, latest.run_id, () => ({
-            activeRunStatus: latest.status,
-            pendingInteraction: latest.pending_interaction,
-            errorMessage: null,
-            retrying: false,
-          }));
-          if (["QUEUED", "PREPARING", "RECOVERING", "RUNNING"].includes(latest.status)) {
-            subscribeToRun(latest.run_id, activeBranchId, activeConversationId);
-          }
-        } else if (latest.status === "FAILED") {
-          beginRun(activeBranchId, latest.run_id);
-          patchRun(activeBranchId, latest.run_id, () => ({
-            activeRunStatus: "FAILED",
-            pendingInteraction: null,
-            errorMessage: latest.error_message ?? "任务未完成。请核对已执行的操作后再试。",
-            retrying: false,
-          }));
-        } else if (useWorkspaceStore.getState().runs[activeBranchId]?.activeRunId === latest.run_id) {
-          patchRun(activeBranchId, latest.run_id, () => emptyRun);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [session, activeBranchId, activeConversationId, managedSessionStatus, beginRun, patchRun, subscribeToRun]);
+  const {
+    control: handleRunControlCommand, controlBusy, controlError, setControlError,
+    isManagedSession, isTakeoverActive, isManagedIdleLocked, canCancelQueued, canCancelWorkflow, steer: handleSteerRun,
+  } = useSessionControls(
+    session, activeConversationDetail, activeConversationId, activeBranchId, activeRunId, isRunning, !!pendingInteraction,
+    subscribeToRun, () => promptBoxInputRef.current?.focus(),
+  );
+
+  useBranchRunRecovery(session, currentChat ? activeConversationDetail : undefined, activeBranchId, subscribeToRun, disconnectRun);
 
   useEffect(() => { setNoticeError(null); }, [activeConversationId, activeBranchId]);
 
@@ -1879,6 +1726,7 @@ export function WorkspaceApp() {
       }
 
       const run = await startRun(session, branchId, {
+        expected_version: expectedControlVersion(activeConversationDetail, activeConversationId),
         prompt: text.trim(),
         attachment_ids: readyIds,
         knowledge_space_id: selectedSpace?.space_id,
@@ -1950,7 +1798,7 @@ export function WorkspaceApp() {
     const idem = `retry-${activeRunId}-${Date.now()}`;
     patchRun(activeBranchId, activeRunId, () => ({ retrying: true }));
     try {
-      const resumed = await retryRun(session, activeRunId, idem);
+      const resumed = await retryRun(session, activeRunId, expectedControlVersion(activeConversationDetail, activeConversationId), idem);
       patchRun(activeBranchId, activeRunId, () => ({
         activeRunStatus: resumed.status || "RECOVERING",
         streamingText: "",
@@ -1979,6 +1827,7 @@ export function WorkspaceApp() {
     activeRunId,
     activeBranchId,
     activeConversationId,
+    activeConversationDetail,
     retryingActiveRun,
     patchRun,
     queryClient,
@@ -2041,7 +1890,7 @@ export function WorkspaceApp() {
       setInteractionError(null);
       setInteractionReceipt(null);
       try {
-        await submitHumanInput(session, activeRunId, values, secrets);
+        await submitHumanInput(session, activeRunId, values, secrets, expectedControlVersion(activeConversationDetail, activeConversationId));
         setRunStatus("RUNNING", null);
         setInteractionReceipt(Object.keys(secrets).length > 0 ? "已安全提交信息" : "已提交补充信息");
         void queryClient.invalidateQueries({ queryKey: ["attention"] });
@@ -2058,6 +1907,7 @@ export function WorkspaceApp() {
       activeRunId,
       activeBranchId,
       activeConversationId,
+      activeConversationDetail,
       pendingInteraction,
       interactionBusy,
       setRunStatus,
@@ -2080,63 +1930,6 @@ export function WorkspaceApp() {
     [session, archived, modal, handleSend],
   );
 
-  const handleRunControlCommand = useCallback(
-    async (command: "pause" | "continue" | "cancel") => {
-      if (!session || !activeRunId || controlBusy) return;
-      setControlBusy(true);
-      setControlError(null);
-      try {
-        await sendRunCommand(session, activeRunId, command);
-        if (command === "continue" && activeBranchId && activeConversationId) {
-          setRunStatus("RECOVERING", null);
-          subscribeToRun(activeRunId, activeBranchId, activeConversationId);
-        } else if (command === "cancel" && activeBranchId) {
-          setRunStatus(activeRunStatus === "RUNNING" || activeRunStatus === "PREPARING" ? "CANCELLING" : "CANCELLED", null);
-          if (isManagedSession && activeConversationId) {
-            const detailKey = ["conversation-detail", session.tenantId, session.principalId, activeConversationId];
-            queryClient.setQueryData<ConversationItem>(detailKey, (prev) =>
-              prev ? { ...prev, session_status: "cancelled" } : prev,
-            );
-          }
-        }
-        if (isManagedSession) {
-          void refetchActiveConversation();
-        }
-      } catch (err) {
-        setControlError(err instanceof Error ? err.message : "操作失败，请稍后重试");
-      } finally {
-        setControlBusy(false);
-      }
-    },
-    [
-      session,
-      activeRunId,
-      activeBranchId,
-      activeConversationId,
-      activeRunStatus,
-      controlBusy,
-      isManagedSession,
-      setRunStatus,
-      subscribeToRun,
-      refetchActiveConversation,
-      queryClient,
-    ],
-  );
-
-  const handleSteerRun = useCallback(
-    async (instruction: string) => {
-      const clean = instruction.trim();
-      if (!session || !activeRunId || !clean) return;
-      setControlError(null);
-      try {
-        await sendRunCommand(session, activeRunId, "steer", { text: clean });
-      } catch (err) {
-        setControlError(err instanceof Error ? err.message : "补充指令发送失败");
-      }
-    },
-    [session, activeRunId],
-  );
-
   const handlePaste = (e: React.ClipboardEvent) => {
     const items = Array.from(e.clipboardData.items);
     const pastedFiles = items
@@ -2153,10 +1946,11 @@ export function WorkspaceApp() {
   const primaryPaneTarget = useMemo<WorkspacePaneTarget>(() => {
     if (route.kind === "group") return { kind: "group", groupId: route.groupId };
     if (route.kind === "chat") {
-      return { kind: "chat", conversationId: route.conversationId, branchId: route.branchId };
+      const branchId = route.branchId ?? (route.conversationId === activeConversationId ? activeBranchId : null);
+      return { kind: "chat", conversationId: route.conversationId, branchId };
     }
     return { kind: "chat-new" };
-  }, [route]);
+  }, [route, activeConversationId, activeBranchId]);
 
   const hasRightPreviewDrawer = Boolean(
     inspectedArtifact || inspectedCitation || drawerProject || workflowDrawer || groupDrawerGroupId,
@@ -2184,8 +1978,6 @@ export function WorkspaceApp() {
       (c) =>
         !groupConvIds.has(c.conversation_id) &&
         !wfConvIds.has(c.conversation_id) &&
-        !(c.title || "").startsWith("群组 · ") &&
-        !(c.title || "").startsWith("工作流 · ") &&
         c.has_messages !== false,
     );
   }, [conversations, groups, workflows]);
@@ -2253,43 +2045,74 @@ export function WorkspaceApp() {
         return;
       }
       setNavOpen(false);
+      setFocusedPaneId(PRIMARY_PANE_ID);
       navigatePaneTarget(target);
     },
     [allPanes, compact, handleOpenInSplitPane, isMultiPaneRoute, maxVisiblePanes, navigatePaneTarget, triggerPaneFlash],
   );
 
   const handleOpenManagedSession = useCallback(
-    (conversationId: string, branchId?: string) => {
+    (conversationId: string, branchId?: string, split = false) => {
       setGroupDrawerGroupId(null);
       setWorkflowDrawer(null);
       setProjectDrawerId(null);
       setNoticeError(null);
-      const target: WorkspacePaneTarget = {
-        kind: "chat",
-        conversationId,
-        branchId: branchId ?? null,
-      };
-      const targetId = paneTargetIdentity(target);
-      if (targetId && isMultiPaneRoute) {
-        const existing = allPanes.find((p) => paneTargetIdentity(p.target) === targetId);
-        if (existing) {
-          setFocusedPaneId(existing.paneId);
-          triggerPaneFlash(existing.paneId);
-          return;
+      handleLocateOrOpenPaneTarget({ kind: "chat", conversationId, branchId: branchId ?? null }, split || isSplitMode);
+    },
+    [handleLocateOrOpenPaneTarget, isSplitMode],
+  );
+
+  const handleSelectAttention = useCallback(
+    (item: AttentionItem) => {
+      setNavOpen(false);
+      if (item.kind === "connector_auth" || item.type === "connector_auth") {
+        if (item.session_id && item.run_id) {
+          handleLocateOrOpenPaneTarget({ kind: "chat", conversationId: item.session_id, branchId: item.branch_id ?? null });
         }
-      }
-      if (isSplitMode) {
-        handleOpenInSplitPane(target);
+        openConnectors();
         return;
       }
-      navigateTo({
-        kind: "chat",
-        conversationId,
-        branchId: branchId ?? null,
-      });
+      if (item.workflow_id) {
+        navigateTo({
+          kind: "workflow",
+          workflowId: item.workflow_id,
+          runId: item.workflow_run_id ?? null,
+          nodeId: item.node_id ?? null,
+        });
+        return;
+      }
+      const targetConvId = item.session_id || item.conversation_id;
+      if (targetConvId) {
+        handleLocateOrOpenPaneTarget({
+          kind: "chat",
+          conversationId: targetConvId,
+          branchId: item.branch_id ?? null,
+        });
+        return;
+      }
+      if (item.group_id) {
+        handleLocateOrOpenPaneTarget({ kind: "group", groupId: item.group_id });
+      }
     },
-    [allPanes, handleOpenInSplitPane, isMultiPaneRoute, isSplitMode, navigateTo, triggerPaneFlash],
+    [navigateTo, openConnectors, handleLocateOrOpenPaneTarget],
   );
+
+  const groupBlockActions = {
+    onOpenManagedSession: handleOpenManagedSession,
+    messageFocus,
+    canSplit: !compact && allPanes.length < maxVisiblePanes,
+    onOpenResource: session ? groupResourceNavigation({
+      session, modal, navigate: navigateTo, openProject: openProjectDrawer, refreshProjects: refetchProjects,
+      locate: (target, split, resource) => {
+        setMessageFocus(resource?.message_id ? { resource, consume: () => setMessageFocus(undefined) } : undefined);
+        handleLocateOrOpenPaneTarget(target, split || isSplitMode);
+      },
+      openAttention: handleSelectAttention, openGroup: openGroupDrawer, openSettings,
+      openProfile: () => openProfile("profile"), openManagement: () => openScopeManagement(),
+      openFile: file => { setPreviewChatArtifact(null); setPreviewChatFile(file); },
+      openArtifact: artifact => { setPreviewChatFile(null); setPreviewChatArtifact(artifact); },
+    }) : undefined,
+  };
 
   const handleClosePane = useCallback(
     (paneId: string) => {
@@ -2581,9 +2404,7 @@ export function WorkspaceApp() {
                     (c) =>
                       c.project_id === proj.project_id &&
                       c.manager_kind !== "group_agent" &&
-                      c.has_messages !== false &&
-                      !(c.title || "").startsWith("群组 · ") &&
-                      !(c.title || "").startsWith("工作流 · "),
+                      c.has_messages !== false,
                   );
                   const projManagedConvs = conversations.filter(
                     (c) => c.project_id === proj.project_id && c.manager_kind === "group_agent",
@@ -2701,7 +2522,7 @@ export function WorkspaceApp() {
                                   type="button"
                                   onClick={() => {
                                     setNavOpen(false);
-                                    navigateTo({ kind: "group", groupId: grp.group_id });
+                                    handleLocateOrOpenPaneTarget({ kind: "group", groupId: grp.group_id });
                                   }}
                                   className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors ${
                                     route.kind === "group" && route.groupId === grp.group_id
@@ -2726,7 +2547,7 @@ export function WorkspaceApp() {
                                         onClick={() => {
                                           setNavOpen(false);
                                           setActiveProjectId(proj.project_id);
-                                          navigateTo({
+                                          handleLocateOrOpenPaneTarget({
                                             kind: "chat",
                                             conversationId: conv.conversation_id,
                                             branchId: conv.default_branch_id,
@@ -2921,8 +2742,6 @@ export function WorkspaceApp() {
                 c.manager_kind !== "group_agent" &&
                 !groupConvIds.has(c.conversation_id) &&
                 !wfConvIds.has(c.conversation_id) &&
-                !(c.title || "").startsWith("群组 · ") &&
-                !(c.title || "").startsWith("工作流 · ") &&
                 (c.has_messages !== false || (route.kind === "chat" && route.conversationId === c.conversation_id)),
             );
             const pinnedOrder = navPrefs.pinnedConversationIds;
@@ -3287,11 +3106,11 @@ export function WorkspaceApp() {
             activeProjectId={activeProjectId}
             pinnedGroupIds={navPrefs.pinnedGroupIds}
             onTogglePin={handleTogglePinGroup}
-            onSelectGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
+            onSelectGroup={(gid) => handleLocateOrOpenPaneTarget({ kind: "group", groupId: gid })}
             onOpenGroupInSplit={
               !compact && maxVisiblePanes >= 2
                 ? (gid) => {
-                    navigateTo({ kind: "group", groupId: gid });
+                    handleLocateOrOpenPaneTarget({ kind: "group", groupId: gid });
                   }
                 : undefined
             }
@@ -3343,7 +3162,7 @@ export function WorkspaceApp() {
               if (opts?.initialPrompt) {
                 setPendingWorkflowPrompt({ workflowId: wfId, prompt: opts.initialPrompt });
               }
-              navigateTo({ kind: "workflow", workflowId: wfId, runId: null });
+              navigateTo({ kind: "workflow", workflowId: wfId, runId: opts?.runId ?? null });
             }}
           />
         ) : route.kind === "workflow" && session ? (
@@ -3357,6 +3176,7 @@ export function WorkspaceApp() {
             initialOverlay={resolveWorkflowInitialOverlay(route)}
             initialRunId={route.runId}
             initialNodeId={route.nodeId ?? null}
+            initialVersionId={route.versionId ?? null}
             initialPrompt={
               pendingWorkflowPrompt?.workflowId === route.workflowId
                 ? pendingWorkflowPrompt.prompt
@@ -3403,88 +3223,17 @@ export function WorkspaceApp() {
             onAddToGroup={(f) => void handleAddFileToGroup(f)}
           />
         ) : (() => {
-          const primaryChatNode = (
+          const primaryChatNode = route.kind === "chat" && !currentChat ? (
+            <div className="m-auto text-sm text-muted-foreground" role="status">
+              {denied ? unavailableConversation : conversationError ? "会话加载失败" : "正在加载会话"}
+            </div>
+          ) : (
           <>
             {isManagedSession && activeConversationDetail && (
-              <div
-                data-testid="managed-session-header"
-                className="relative z-30 mx-auto flex w-full max-w-3xl shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 pt-1 pb-2 sm:flex-nowrap sm:px-6"
-              >
-                <div className="flex min-w-0 flex-1 basis-full items-center gap-1.5 overflow-hidden sm:basis-auto">
-                  {activeConversationDetail.manager_group_id && (
-                    <button
-                      type="button"
-                      data-testid="managed-session-back-group"
-                      onClick={() =>
-                        navigateTo({ kind: "group", groupId: activeConversationDetail.manager_group_id! })
-                      }
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.08]"
-                    >
-                      <ArrowLeft className="size-3.5 shrink-0" />
-                      <span className="max-w-[112px] truncate sm:max-w-[140px]">
-                        {activeConversationDetail.group_name || "返回群聊"}
-                      </span>
-                    </button>
-                  )}
-                  <span className="shrink-0 text-muted-foreground/40">/</span>
-                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs text-foreground">
-                    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
-                      <Bot className="size-3" />
-                    </span>
-                    <span className="shrink-0 font-medium">
-                      {activeConversationDetail.agent_name || "群组角色"}
-                    </span>
-                    <span className="min-w-0 truncate text-muted-foreground">
-                      · {activeConversationDetail.title}
-                    </span>
-                  </span>
-                </div>
-                <div className="ml-auto flex shrink-0 items-center gap-2">
-                  <span
-                    data-testid="managed-session-control-badge"
-                    data-emphasis={isTakeoverActive ? "secondary" : "default"}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px]",
-                      isTakeoverActive
-                        ? "bg-foreground/[0.045] font-normal text-muted-foreground"
-                        : isManagedByAgent
-                          ? "bg-foreground/[0.05] font-normal text-muted-foreground"
-                          : "bg-foreground/[0.08] font-medium text-foreground/85",
-                    )}
-                  >
-                    {isTakeoverActive && (
-                      <span
-                        aria-hidden="true"
-                        className="size-1.5 shrink-0 rounded-full bg-muted-foreground/55"
-                      />
-                    )}
-                    {isTakeoverActive
-                      ? "角色托管中"
-                      : isManagedByAgent
-                        ? activeConversationDetail.session_status === "completed"
-                          ? "托管已完成"
-                          : activeConversationDetail.session_status === "cancelled"
-                            ? "托管已终止"
-                            : activeConversationDetail.session_status === "failed"
-                              ? "托管已中断"
-                              : "角色待命"
-                        : activeConversationDetail.control_principal_id === session?.principalId
-                          ? "你已接手"
-                          : "成员已接管"}
-                  </span>
-                  {!isManagedByAgent && (
-                    <button
-                      type="button"
-                      data-testid="managed-session-redelegate-btn"
-                      disabled={controlBusy}
-                      onClick={() => void handleRedelegateManagedSession()}
-                      className="inline-flex cursor-pointer items-center rounded-full border border-border/80 bg-background/80 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
-                    >
-                      交回托管
-                    </button>
-                  )}
-                </div>
-              </div>
+              <ManagedSessionHeader detail={activeConversationDetail} principalId={session?.principalId}
+                busy={controlBusy} canCancelQueued={canCancelQueued} canCancelWorkflow={canCancelWorkflow} canPause={!!activeRunId && activeRunStatus === "RUNNING"}
+                onOpenGroup={groupId => handleLocateOrOpenPaneTarget({ kind: "group", groupId })}
+                control={handleRunControlCommand} />
             )}
             {controlError && (
               <div className="px-3 sm:px-6">
@@ -3660,7 +3409,7 @@ export function WorkspaceApp() {
                           messageId={msg.node_id}
                           scrollAnchor={msg.role === "user" && msg.node_id === lastUserNodeId && !failedUserMessageNode}
                         >
-                          <div className="group/message">
+                          <div className="group/message" data-chat-message={msg.node_id}>
                             <div className={msg.role === "user" ? "flex justify-end" : "space-y-3"}>
                               {msg.role === "system" && msg.references ? (
                                 <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -3795,7 +3544,7 @@ export function WorkspaceApp() {
                 })()}
 
                 {/* Active Run: Level 1 Single-Line AiStatus, Level 0 Streaming Response, or Inline Agent Failure */}
-                {activeRunId && !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId) && (
+                {activeRunId && (pendingInteraction?.kind === "connector_auth" || !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId)) && (
                   <MessageScrollerItem messageId={`active-run-${activeRunId}`}>
                   <div className="space-y-3" data-testid="active-run-surface">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3872,7 +3621,9 @@ export function WorkspaceApp() {
                       <InteractionHost
                         key={activeRunId}
                         interaction={pendingInteraction}
-                        busy={interactionBusy}
+                        busy={pendingInteraction?.kind === "connector_auth" ? controlBusy : interactionBusy}
+                        onOpenConnectors={openConnectors}
+                        onRetryConnector={isManagedSession ? () => void handleRunControlCommand("continue") : undefined}
                         error={interactionError}
                         onHumanInput={(values, secrets) => void handleHumanInputSubmit(values, secrets)}
                       />
@@ -3975,6 +3726,7 @@ export function WorkspaceApp() {
                   disabled={
                     archived ||
                     !session ||
+                    (!!activeConversationId && !activeConversationDetail) ||
                     sending ||
                     !!pendingInteraction ||
                     activeRunStatus === "PAUSED" ||
@@ -4082,9 +3834,10 @@ export function WorkspaceApp() {
                   active={isTakeoverActive || isManagedIdleLocked}
                   mode={isTakeoverActive ? "active" : "idle"}
                   agentName={activeConversationDetail?.agent_name}
+                  status={activeConversationDetail?.session_status}
                   busy={controlBusy}
                   canTerminate={isTakeoverActive && isRunning && Boolean(activeRunId)}
-                  onTakeover={() => void handleTakeoverManagedSession()}
+                  onTakeover={() => void handleRunControlCommand("takeover")}
                   onTerminate={() => void handleRunControlCommand("cancel")}
                 />
                 </div>
@@ -4109,7 +3862,7 @@ export function WorkspaceApp() {
                 onInspectRun={(runId) => {
                   void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
                 }}
-                onOpenManagedSession={handleOpenManagedSession}
+                {...groupBlockActions}
                 onSelectCitation={handleSelectCitation}
               />
             ) : (
@@ -4134,9 +3887,7 @@ export function WorkspaceApp() {
                   onInspectRun={(runId) => {
                     void modal.open(ExecutionDetailModal, { session, runId }, { wide: true });
                   }}
-                  onOpenManagedSession={(cid, bid) =>
-                    handleOpenInSplitPane({ kind: "chat", conversationId: cid, branchId: bid ?? null })
-                  }
+                  {...groupBlockActions}
                   onSelectCitation={handleSelectCitation}
                 />
               );
@@ -4145,12 +3896,14 @@ export function WorkspaceApp() {
               <SplitChatPane
                 session={session}
                 paneId={pane.paneId}
+                messageFocus={messageFocus}
                 target={pane.target}
                 pickerModels={pickerModels}
                 selectedModelId={selectedModelId}
                 onChangeModelId={setSelectedModelId}
                 onTargetChange={(next) => handleUpdateExtraPaneTarget(pane.paneId, next)}
                 onSubscribeToRun={subscribeToRun}
+                onDisconnectRun={disconnectRun}
                 onSelectCitation={handleSelectCitation}
                 onPreviewFile={(file) => {
                   setPreviewChatArtifact(null);
@@ -4160,8 +3913,9 @@ export function WorkspaceApp() {
                   setPreviewChatFile(null);
                   setPreviewChatArtifact(art);
                 }}
+                onOpenConnectors={openConnectors}
                 onOpenWorkflowCanvas={(id, runId) => openWorkflowCanvas(id, runId)}
-                onOpenGroup={(gid) => handleOpenInSplitPane({ kind: "group", groupId: gid })}
+                onOpenGroup={(gid) => handleLocateOrOpenPaneTarget({ kind: "group", groupId: gid }, true)}
                 onWorkflowsChanged={() => void refetchWorkflows()}
               />
             );
@@ -4430,8 +4184,9 @@ export function WorkspaceApp() {
 
       <AttentionCenter
         session={session}
+        bottomInset={isSplitMode ? 144 : undefined}
         onSelectAttention={handleSelectAttention}
-        onOpenGroup={(gid) => navigateTo({ kind: "group", groupId: gid })}
+        onOpenGroup={(gid) => handleLocateOrOpenPaneTarget({ kind: "group", groupId: gid })}
         onSelectStandalone={(item) => {
           if (item.workflow_id) {
             navigateTo({
@@ -4442,7 +4197,7 @@ export function WorkspaceApp() {
             return;
           }
           if (item.conversation_id) {
-            navigateTo({
+            handleLocateOrOpenPaneTarget({
               kind: "chat",
               conversationId: item.conversation_id,
               branchId: item.branch_id ?? null,

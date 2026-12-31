@@ -302,6 +302,9 @@ export interface WorkflowItem {
   draft_dsl: WorkflowDSL;
   latest_version_num: number;
   published_version_id: string | null;
+  publication_state?: "draft" | "published" | "changed";
+  published_version_num?: number | null;
+  external_usage?: WorkflowExternalUsage[];
   source_conversation_id: string | null;
   source_branch_id: string | null;
   archived: boolean;
@@ -329,6 +332,28 @@ export interface WorkflowItem {
   latest_run_at?: string | null;
   active_run_count?: number;
   waiting_human_count?: number;
+}
+
+export interface WorkflowExternalUsage {
+  application_id: string | null;
+  application_name: string | null;
+  environment: string;
+  version_id: string | null;
+  version_num: number | null;
+  version_ref: string | null;
+  run_count: number;
+  active_count: number;
+  waiting_count: number;
+  latest_run_id: string;
+  latest_status: WorkflowRunStatus;
+  latest_at: string;
+  active_run_id: string | null;
+}
+
+export interface WorkflowListItem extends WorkflowItem {
+  publication_state: "draft" | "published" | "changed";
+  published_version_num: number | null;
+  external_usage: WorkflowExternalUsage[];
 }
 
 export interface WorkflowVersionItem {
@@ -589,7 +614,7 @@ export function workflowsApi(session: AuthSession) {
       opts?: { project_id?: string | null; visibility?: "personal" | "project" | "tenant" | null },
       signal?: AbortSignal,
     ) => {
-      return http.get<WorkflowItem[]>("/workflows", {
+      return http.get<WorkflowListItem[]>("/workflows", {
         include_archived: includeArchived || undefined,
         project_id: opts?.project_id,
         visibility: opts?.visibility,

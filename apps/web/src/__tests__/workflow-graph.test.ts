@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowDSL } from "@/lib/api";
+import { buildWorkflowValidationSummary } from "@/features/workflows/workflowValidation";
 import {
   addStep,
   availableTypes,
@@ -27,6 +28,18 @@ export const plan: WorkflowDSL = {
 };
 
 describe("manual workflow graph operations", () => {
+  it("rejects stale branch links and case IDs that dispatch to the same path", () => {
+    const dsl: WorkflowDSL = {
+      ...plan,
+      nodes: [plan.nodes[0], { id: "a", type: "condition", cases: [
+        { id: "A", expression: "True" }, { id: "a", expression: "False" },
+      ] }, plan.nodes[2]],
+      edges: [plan.edges[0], { source: "a", target: "out", condition_label: "true" }],
+    };
+    const issues = buildWorkflowValidationSummary(dsl, [], true).byNode.get("a") ?? [];
+    expect(issues.map(i => i.code)).toEqual(expect.arrayContaining(["unknown_condition_branch", "duplicate_condition_case"]));
+  });
+
   it("fans out and joins directly, without synthetic nodes or overlapping cards", () => {
     expect(availableTypes(plan)).toContain("llm");
     expect(availableTypes(plan)).toContain("code");

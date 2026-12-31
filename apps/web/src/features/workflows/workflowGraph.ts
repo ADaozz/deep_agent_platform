@@ -166,6 +166,30 @@ export function removeEdge(dsl: WorkflowDSL, index: number): WorkflowDSL {
   return { ...dsl, edges: dsl.edges.filter((_, i) => i !== index) };
 }
 
+/** Save a condition and its port changes together, including every parallel edge. */
+export function patchWorkflowNode(dsl: WorkflowDSL, id: string, patch: Partial<WorkflowNodeSpec>): WorkflowDSL {
+  const current = dsl.nodes.find(n => n.id === id);
+  if (!current) return dsl;
+  const updated = { ...current, ...patch };
+  let edges = dsl.edges;
+  if (current.type === "condition" && patch.cases?.length) {
+    const first = patch.cases[0].id;
+    const keep = new Set(patch.cases.map(c => c.id.toLowerCase()));
+    const removed = new Set(current.cases?.map(c => c.id.toLowerCase()).filter(key => !keep.has(key)));
+    delete updated.expression;
+    edges = edges.flatMap(edge => {
+      if (edge.source !== id || !edge.condition_label) return edge;
+      if (removed.has(edge.condition_label.trim().toLowerCase())) return [];
+      if (current.cases?.length) return edge;
+      const port = branchOf(edge.condition_label);
+      if (port === "true") return { ...edge, condition_label: first };
+      if (port === "false") return { ...edge, condition_label: "else" };
+      return edge;
+    });
+  }
+  return { ...dsl, edges, nodes: dsl.nodes.map(n => n === current ? updated : n) };
+}
+
 export type Point = { x: number; y: number };
 export type StepLocation = {
   source?: string;

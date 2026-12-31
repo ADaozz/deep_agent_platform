@@ -46,6 +46,16 @@ describe("Adaptive multi-pane workspace rules & collapsible sidebar", () => {
     expect(restored.visible).toHaveLength(3);
   });
 
+  it("focuses only the matching conversation branch when opening a split", () => {
+    const primary = { kind: "chat" as const, conversationId: "c1", branchId: "b1" };
+    const branch = { ...primary, branchId: "b2" };
+    const opened = openSplitPane([], primary, branch, 3, PRIMARY_PANE_ID);
+    expect(opened.extraPanes.map(pane => pane.target)).toEqual([branch]);
+    const again = openSplitPane(opened.extraPanes, primary, branch, 3, PRIMARY_PANE_ID);
+    expect(again.focusedPaneId).toBe(opened.extraPanes[0].paneId);
+    expect(again.extraPanes).toHaveLength(1);
+  });
+
   it("deduplicates targets and respects maxTotal in openSplitPane", () => {
     const primary = { kind: "chat" as const, conversationId: "c1", branchId: "b1" };
     const r1 = openSplitPane([], primary, { kind: "group", groupId: "g1" }, 3, PRIMARY_PANE_ID);

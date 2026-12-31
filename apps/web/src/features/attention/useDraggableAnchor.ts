@@ -14,9 +14,10 @@ export function anchorToCoords(
   anchor: PersistedAnchor,
   vw: number,
   vh: number,
+  bottomInset = VIEWPORT_SAFE_MARGIN,
 ): { x: number; y: number } {
   const x = anchor.edge === "left" ? VIEWPORT_SAFE_MARGIN : Math.max(VIEWPORT_SAFE_MARGIN, vw - TRIGGER_SIZE - VIEWPORT_SAFE_MARGIN);
-  const maxY = Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - VIEWPORT_SAFE_MARGIN);
+  const maxY = Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - bottomInset);
   const y = clamp(Math.round(anchor.yRatio * vh - TRIGGER_SIZE / 2), VIEWPORT_SAFE_MARGIN, maxY);
   return { x, y };
 }
@@ -27,10 +28,12 @@ export function anchorToCoords(
  */
 export function useDraggableAnchor({
   anchor,
+  bottomInset = VIEWPORT_SAFE_MARGIN,
   onCommitAnchor,
   onClickTrigger,
 }: {
   anchor: PersistedAnchor;
+  bottomInset?: number;
   onCommitAnchor: (next: PersistedAnchor) => void;
   onClickTrigger: () => void;
 }) {
@@ -61,13 +64,13 @@ export function useDraggableAnchor({
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  const restingCoords = anchorToCoords(anchor, viewport.w, viewport.h);
+  const restingCoords = anchorToCoords(anchor, viewport.w, viewport.h, bottomInset);
   const coords = dragPos ?? restingCoords;
 
   const onPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
       if (e.button !== 0) return;
-      const cur = anchorToCoords(anchor, window.innerWidth, window.innerHeight);
+      const cur = anchorToCoords(anchor, window.innerWidth, window.innerHeight, bottomInset);
       dragRef.current = {
         pointerId: e.pointerId,
         startClientX: e.clientX,
@@ -78,7 +81,7 @@ export function useDraggableAnchor({
       };
       e.currentTarget.setPointerCapture?.(e.pointerId);
     },
-    [anchor],
+    [anchor, bottomInset],
   );
 
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
@@ -93,9 +96,9 @@ export function useDraggableAnchor({
     const vh = window.innerHeight;
     setDragPos({
       x: clamp(st.originX + dx, VIEWPORT_SAFE_MARGIN, Math.max(VIEWPORT_SAFE_MARGIN, vw - TRIGGER_SIZE - VIEWPORT_SAFE_MARGIN)),
-      y: clamp(st.originY + dy, VIEWPORT_SAFE_MARGIN, Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - VIEWPORT_SAFE_MARGIN)),
+      y: clamp(st.originY + dy, VIEWPORT_SAFE_MARGIN, Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - bottomInset)),
     });
-  }, []);
+  }, [bottomInset]);
 
   const finishDrag = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>, cancelled = false) => {
@@ -122,7 +125,7 @@ export function useDraggableAnchor({
       const finalY = clamp(
         st.originY + (e.clientY - st.startClientY),
         VIEWPORT_SAFE_MARGIN,
-        Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - VIEWPORT_SAFE_MARGIN),
+        Math.max(VIEWPORT_SAFE_MARGIN, vh - TRIGGER_SIZE - bottomInset),
       );
       const centerX = finalX + TRIGGER_SIZE / 2;
       const centerY = finalY + TRIGGER_SIZE / 2;
@@ -132,7 +135,7 @@ export function useDraggableAnchor({
       setDragPos(null);
       if (!cancelled) onCommitAnchor({ edge, yRatio });
     },
-    [onCommitAnchor],
+    [bottomInset, onCommitAnchor],
   );
 
   const onClick = useCallback(() => {

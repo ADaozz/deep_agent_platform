@@ -1,6 +1,17 @@
 import { type AuthSession, apiClient, segment } from "./transport";
 import { type MemoryPolicyPayload } from "./memory";
+import type { BranchItem } from "./branches";
 import { type TokenUsage } from "./trace";
+
+export type ManagedSessionStatus =
+  | "queued"
+  | "idle"
+  | "running"
+  | "waiting"
+  | "paused"
+  | "completed"
+  | "cancelled"
+  | "failed";
 
 export interface ConversationItem {
   conversation_id: string;
@@ -15,6 +26,10 @@ export interface ConversationItem {
   manager_kind?: "user" | "group_agent";
   manager_group_id?: string | null;
   manager_agent_id?: string | null;
+  coordinator_agent_id?: string | null;
+  coordinator_name?: string | null;
+  task_id?: string | null;
+  source_message_id?: string | null;
   group_name?: string | null;
   agent_name?: string | null;
   agent_avatar?: string | null;
@@ -22,7 +37,11 @@ export interface ConversationItem {
   control_principal_id?: string | null;
   control_version?: number;
   trigger_source?: "user" | "group_message" | "group_agent" | "schedule" | "workflow";
-  session_status?: "idle" | "running" | "waiting" | "paused" | "completed" | "cancelled" | "failed";
+  session_status?: ManagedSessionStatus;
+  latest_run_id?: string | null;
+  latest_run_status?: string | null;
+  execution_status?: string | null;
+  branches?: BranchItem[];
   last_summary?: string;
   execution_policy?: Record<string, unknown>;
   updated_at?: string;
@@ -107,9 +126,16 @@ export interface HumanInputPrompt {
   [key: string]: unknown;
 }
 
-export interface PendingInteraction {
-  kind: "human_input";
-  prompt?: HumanInputPrompt;
+export type PendingInteraction =
+  | { kind: "human_input"; prompt?: HumanInputPrompt }
+  | { kind: "connector_auth"; installation_id: string; interaction_id: string };
+
+export function connectorAuthInteraction(payload: Record<string, unknown>): PendingInteraction | null {
+  const value = payload.pending_interaction ?? (payload.kind ? payload : payload.prompt);
+  if (!value || typeof value !== "object" || !("kind" in value) || value.kind !== "connector_auth"
+    || !("installation_id" in value) || typeof value.installation_id !== "string"
+    || !("interaction_id" in value) || typeof value.interaction_id !== "string") return null;
+  return { kind: value.kind, installation_id: value.installation_id, interaction_id: value.interaction_id };
 }
 
 export interface RunItem {
@@ -143,22 +169,22 @@ export function fetchConversation(session: AuthSession, conversationId: string):
 export function takeoverConversation(
   session: AuthSession,
   conversationId: string,
-  expectedVersion?: number,
+  expectedVersion: number,
 ): Promise<ConversationItem> {
   return apiClient(session).post(
     `/conversations/${segment(conversationId)}/takeover`,
-    expectedVersion !== undefined ? { expected_version: expectedVersion } : {},
+    { expected_version: expectedVersion },
   );
 }
 
 export function redelegateConversation(
   session: AuthSession,
   conversationId: string,
-  expectedVersion?: number,
+  expectedVersion: number,
 ): Promise<ConversationItem> {
   return apiClient(session).post(
     `/conversations/${segment(conversationId)}/redelegate`,
-    expectedVersion !== undefined ? { expected_version: expectedVersion } : {},
+    { expected_version: expectedVersion },
   );
 }
 
@@ -220,6 +246,7 @@ export function startRun(
     permission_mode?: string;
     reasoning_effort?: string;
     idempotency_key?: string;
+    expected_version?: number;
   },
 ): Promise<RunItem> {
   return apiClient(session).post(`/branches/${segment(branchId)}/runs`, body);
@@ -230,11 +257,12 @@ export function sendRunCommand(
   runId: string,
   command_type: string,
   payload: Record<string, unknown> = {},
+  expectedVersion?: number,
   idempotencyKey?: string,
 ): Promise<{ command_id: string; status: string }> {
   const idempotency_key =
     idempotencyKey ?? `${command_type}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  return apiClient(session).post(`/runs/${segment(runId)}/commands`, { command_type, idempotency_key, payload });
+  return apiClient(session).post(`/runs/${segment(runId)}/commands`, { command_type, idempotency_key, payload, expected_version: expectedVersion });
 }
 
 export type RetryRunResponse = RunItem & {
@@ -245,11 +273,12 @@ export type RetryRunResponse = RunItem & {
 export function retryRun(
   session: AuthSession,
   runId: string,
+  expectedVersion?: number,
   idempotencyKey?: string,
 ): Promise<RetryRunResponse> {
   const idempotency_key =
     idempotencyKey ?? `retry-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  return apiClient(session).post(`/runs/${segment(runId)}/retry`, { idempotency_key });
+  return apiClient(session).post(`/runs/${segment(runId)}/retry`, { idempotency_key, expected_version: expectedVersion });
 }
 
 /** Submit structured input; secret fields travel separately and are never written to run commands. */
@@ -258,6 +287,9 @@ export function submitHumanInput(
   runId: string,
   values: Record<string, unknown>,
   secrets?: Record<string, string>,
+  expectedVersion?: number,
 ): Promise<{ run_id: string; status: string }> {
-  return apiClient(session).post(`/runs/${segment(runId)}/human-input`, { values, ...(secrets && Object.keys(secrets).length ? { secrets } : {}) });
+  return apiClient(session).post(`/runs/${segment(runId)}/human-input`, {
+    values, expected_version: expectedVersion, ...(secrets && Object.keys(secrets).length ? { secrets } : {}),
+  });
 }

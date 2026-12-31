@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ModalHostProvider } from "@/components/modal/ModalHost";
+import { parseGroupBlocks, verifiedBlock } from "@/lib/api/groupBlocks";
 import { GroupChatView } from "@/features/groups/GroupChatView";
 import type { AuthSession, GroupDetailResponse, GroupMessageItem } from "@/lib/api";
 
@@ -92,6 +94,8 @@ const MESSAGES: GroupMessageItem[] = [
     reply_to_node_id: null,
     mentions: ["架构师"],
     proactive: false,
+    schema_version: 1,
+    blocks: [],
   },
   {
     node_id: "m2",
@@ -108,6 +112,8 @@ const MESSAGES: GroupMessageItem[] = [
     reply_to_node_id: null,
     mentions: [],
     proactive: false,
+    schema_version: 1,
+    blocks: [],
   },
   {
     node_id: "m3",
@@ -124,6 +130,8 @@ const MESSAGES: GroupMessageItem[] = [
     reply_to_node_id: null,
     mentions: [],
     proactive: false,
+    schema_version: 1,
+    blocks: [],
   },
 ];
 
@@ -777,7 +785,13 @@ describe("GroupChatView (Dots-style IM layout)", () => {
 });
 
 describe("Group chat lifecycle", () => {
-  function fixture() {
+  function fixture(options: {
+    messages?: () => unknown[];
+    tasks?: unknown[];
+    resolveBlock?: (path: string) => Response;
+    post?: (body: { content: string; idempotency_key: string; reply_to_node_id: string | null }) => Response | Promise<Response>;
+  } = {}) {
+    const open = vi.fn();
     let events!: ReadableStreamDefaultController<Uint8Array>;
     let revoked = false;
     const reads = { messages: 0, tasks: 0, posts: 0 };
@@ -789,27 +803,38 @@ describe("Group chat lifecycle", () => {
       if (path.endsWith("/events")) return new Response(new ReadableStream({ start(c) { events = c; } }));
       if (init?.method === "POST") {
         reads.posts++;
+        if (options.post) return options.post(JSON.parse(String(init.body)));
         return new Response("暂时无法发送", { status: 503 });
       }
       if (path.endsWith("/messages")) {
         reads.messages++;
-        return Response.json(MESSAGES);
+        return Response.json(options.messages?.() ?? MESSAGES);
       }
+      if (path.includes("/blocks/")) return options.resolveBlock?.(path) ?? new Response(null, { status: 403 });
+      if (path.endsWith("/sessions")) return Response.json([]);
       if (path.endsWith("/tasks")) {
         reads.tasks++;
-        return Response.json([]);
+        return Response.json(options.tasks ?? []);
       }
       return Response.json(DETAIL);
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const view = (session: AuthSession) => (
+    const view = (session: AuthSession, active = true, split = false) => (
       <QueryClientProvider client={client}>
-        <GroupChatView session={session} groupId="grp_1" onOpenDrawer={vi.fn()} onSelectCitation={vi.fn()} />
+        <ModalHostProvider>
+          {active && <GroupChatView key={split ? "split" : "single"} canSplit compactHeader={split}
+            session={session} groupId="grp_1" onOpenDrawer={vi.fn()}
+            onOpenManagedSession={open} onSelectCitation={vi.fn()} />}
+        </ModalHostProvider>
       </QueryClientProvider>
     );
     const result = render(view(SESSION));
+    open.mockImplementation((_id, _branch, split) => { if (split) result.rerender(view(SESSION, true, true)); });
     return {
-      reads,
+      reads, open,
+      disconnect() { events.close(); },
+      leave() { result.rerender(view(SESSION, false)); },
+      back() { result.rerender(view(SESSION)); },
       deny() { revoked = true; },
       otherMember() {
         result.rerender(view({ ...SESSION, principalId: "usr_other", token: "revoked" }));
@@ -819,6 +844,186 @@ describe("Group chat lifecycle", () => {
       },
     };
   }
+
+  it("shows the running status once when the task is already visible in its session block", async () => {
+    fixture({
+      messages: () => [{ ...MESSAGES[1], blocks: [{
+        block_id: "block_a", type: "execution_session", title: "核对台账", status: "running",
+        task_id: "a", resource: { type: "conversation", id: "conv_a" },
+      }] }],
+      tasks: [{ task_id: "a", status: "RUNNING", owner_agent_id: MESSAGES[1].sender_id }],
+    });
+    await screen.findByText("核对台账");
+    await screen.findByTestId("group-stop-button");
+    expect(screen.queryByTestId("group-status-bubble")).toBeNull();
+    expect(screen.getAllByText("执行中")).toHaveLength(1);
+  });
+
+  it("excludes legacy envelopes from both the timeline and resource actions", async () => {
+    const resource = { type: "conversation", id: "conv_1" };
+    const blocks = [{ type: "execution_session", block_id: "legacy", title: "旧会话", resource }];
+    fixture({ messages: () => [
+      MESSAGES[0], { ...MESSAGES[1], blocks, schema_version: undefined },
+      { ...MESSAGES[2], blocks, schema_version: 2 }, { ...MESSAGES[1], node_id: "bad", blocks: null },
+    ] });
+    await screen.findByTestId("group-msg-m1");
+    for (const id of ["m2", "m3", "bad"]) expect(screen.queryByTestId(`group-msg-${id}`)).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开旧会话" })).toBeNull();
+  });
+
+  it("rejects oversized block collections and ambiguous ids across task groups", () => {
+    const items = Array.from({ length: 21 }, (_, i) => ({
+      block_id: `item_${i}`, type: "execution_session", title: "核验",
+      resource: { type: "conversation", id: `conv_${i}` },
+    }));
+    const group = { type: "task_group", block_id: "group", title: "任务", items: items.slice(0, 12) };
+    expect(parseGroupBlocks(items.slice(0, 20))).toHaveLength(20);
+    expect(parseGroupBlocks([group])[0].type).toBe("task_group");
+    expect(parseGroupBlocks(items)).toEqual([]);
+    expect(parseGroupBlocks([{ ...group, items: items.slice(0, 13) }])).toEqual([]);
+    expect(parseGroupBlocks([items[0], group])).toEqual([]);
+    expect(parseGroupBlocks([group, { ...group, block_id: "other" }])).toEqual([]);
+  });
+
+  it("counts uncertain results separately and shows execution phases", async () => {
+    const items = ["unverified", "cleanup_pending", "analysis_ready", "partial_success", "waiting_authorization"].map((status, i) => ({
+      type: "execution_session", block_id: `item_${i}`, title: "核验", status, phase: i === 4 ? "同步审批记录" : undefined,
+      resource: { type: "conversation", id: `conv_${i}` },
+    }));
+    fixture({ messages: () => [{ ...MESSAGES[1], blocks: [{ type: "task_group", block_id: "group", title: "核验任务", items }] }] });
+    fireEvent.click(await screen.findByText("核验任务"));
+    for (const count of ["待核实 2", "已整理 1", "部分成功 1", "等待 1"]) expect(screen.getByText(count)).toBeVisible();
+    expect(screen.getByText(/同步审批记录/)).toBeVisible();
+    expect(screen.getByText("待授权")).toBeVisible();
+  });
+
+  it("keeps the latest message visible after the group is narrowed again", async () => {
+    const resize = new Map<Element, () => void>();
+    const observer = window.ResizeObserver;
+    window.ResizeObserver = class extends observer {
+      constructor(private cb: ResizeObserverCallback) { super(cb); }
+      observe(element: Element) {
+        resize.set(element, () => this.cb([], this));
+      }
+    };
+    try {
+      fixture();
+      await screen.findByTestId("group-msg-m3");
+      const list = screen.getByLabelText("群组消息");
+      let height = 900;
+      Object.defineProperties(list, { scrollHeight: { get: () => height }, clientHeight: { value: 400 } });
+      fireEvent.scroll(list, { target: { scrollTop: 500 } });
+      height = 1030;
+      resize.get(screen.getByTestId("group-chat-content-container"))?.();
+      expect(list.scrollTop).toBeGreaterThanOrEqual(630);
+      height = 1210;
+      resize.get(list)?.();
+      expect(list.scrollTop).toBeGreaterThanOrEqual(810);
+      let anchorTop = -10;
+      vi.spyOn(screen.getByTestId("group-msg-m2"), "getBoundingClientRect")
+        .mockImplementation(() => new DOMRect(0, anchorTop, 100, 60));
+      fireEvent.scroll(list, { target: { scrollTop: 101 } });
+      height = 1500;
+      anchorTop += 92;
+      resize.get(list)?.();
+      expect(list.scrollTop).toBe(193);
+    } finally {
+      window.ResizeObserver = observer;
+    }
+  });
+
+  it("opens the selected same-name task by verified branch and refreshes its status in place", async () => {
+    const task = (n: number, status: string) => ({
+      block_id: `child_${n}`, type: "execution_session", title: "验证发布", status, agent_name: "测试官",
+      resource: { type: "conversation", id: `conv_${n}`, branch_id: `br_${n}` },
+    });
+    let status = "running";
+    const { open, emit, disconnect } = fixture({
+      messages: () => [{ ...MESSAGES[1], schema_version: 1, blocks: [
+        { block_id: "tasks", type: "task_group", title: "发布任务", items: [task(1, "completed"), task(2, status)] },
+      ] }],
+      resolveBlock: path => path === "/api/v1/groups/grp_1/messages/m2/blocks/child_2"
+        ? Response.json(task(2, status)) : new Response(null, { status: 404 }),
+    });
+    await screen.findByTestId("group-bubble-m2");
+    expect(screen.getByText("发布任务").closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("发布任务"));
+    fireEvent.click(screen.getAllByRole("button", { name: "打开验证发布" })[1]);
+    await waitFor(() => expect(open).toHaveBeenCalledWith("conv_2", "br_2", false));
+    status = "waiting_authorization";
+    emit("managed_session_updated", 5);
+    await screen.findByText("待授权");
+    status = "failed";
+    disconnect();
+    await screen.findByText("失败 1", {}, { timeout: 1800 });
+    expect(screen.getAllByRole("button", { name: "打开验证发布" })).toHaveLength(2);
+  });
+
+  it("keeps the expanded task, draft, selection and scroll when the first split remounts the group in one commit", async () => {
+    const task = { block_id: "task", type: "execution_session", title: "核对审批分支", status: "completed",
+      resource: { type: "conversation", id: "conv_2", branch_id: "br_2" } };
+    const { open, back } = fixture({
+      messages: () => [MESSAGES[0], { ...MESSAGES[1], schema_version: 1, reply_to_node_id: "m1", blocks: [
+        { block_id: "tasks", type: "task_group", title: "审批任务", items: [task] },
+      ] }],
+      resolveBlock: () => Response.json(task),
+    });
+    fireEvent.click(await screen.findByText("审批任务"));
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "请保留草稿，暂不发布。" } });
+    input.setSelectionRange(1, 4);
+    fireEvent.scroll(screen.getByLabelText("群组消息"), { target: { scrollTop: 134 } });
+    fireEvent.click(screen.getByRole("button", { name: "在新分屏中打开核对审批分支" }));
+    await waitFor(() => expect(open).toHaveBeenCalledWith("conv_2", "br_2", true));
+    expect(input.isConnected).toBe(false);
+    const restored = await screen.findByRole("textbox");
+    expect(restored).toHaveValue("请保留草稿，暂不发布。");
+    expect(restored).toHaveProperty("selectionStart", 1);
+    expect(restored).toHaveProperty("selectionEnd", 4);
+    expect(screen.getByLabelText("群组消息").scrollTop).toBe(134);
+    expect(screen.getByRole("button", { name: "打开核对审批分支" })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByText("审批任务").closest("details")).toHaveAttribute("open");
+    expect(screen.queryByTestId("group-quote-m2")).toBeNull();
+    fireEvent.change(restored, { target: { value: "补充草稿" } });
+    back();
+    expect(await screen.findByRole("textbox")).toHaveValue("补充草稿");
+    expect(screen.getByText("审批任务").closest("details")).toHaveAttribute("open");
+  });
+
+  it("rejects revoked, redirected and malformed resource links", async () => {
+    const item = { type: "execution_session", title: "发布验证", block_id: "valid",
+      resource: { type: "conversation", id: "conv_1", branch_id: "br_1" } };
+    const { open } = fixture({
+      messages: () => [{ ...MESSAGES[1], schema_version: 1, blocks: [
+        item, { ...item, block_id: "gone", title: "已移除" },
+        { ...item, block_id: "bad", resource: { type: "conversation", id: "https://example.org" } },
+      ] }],
+      resolveBlock: path => path.endsWith("/gone") ? new Response(null, { status: 403 }) :
+        Response.json({ ...item, resource: { ...item.resource, branch_id: "br_2" } }),
+    });
+    await screen.findByTestId("group-bubble-m2");
+    expect(screen.getAllByRole("button", { name: "打开发布验证" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "打开发布验证" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开已移除" }));
+    await waitFor(() => expect(screen.getAllByText("资源不可用")).toHaveLength(3));
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("restores the same member's group draft, selection and scroll position after returning", async () => {
+    const { leave, back } = fixture();
+    await screen.findByTestId("group-bubble-m1");
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "未发送草稿" } });
+    input.setSelectionRange(1, 3);
+    const list = screen.getByLabelText("群组消息");
+    fireEvent.scroll(list, { target: { scrollTop: 280 } });
+    leave();
+    back();
+    await screen.findByTestId("group-bubble-m1");
+    expect(screen.getByRole("textbox")).toHaveValue("未发送草稿");
+    expect(screen.getByRole("textbox")).toHaveProperty("selectionStart", 1);
+    expect(screen.getByLabelText("群组消息").scrollTop).toBe(280);
+  });
 
   it("does not reuse a draft or cached messages when another member opens the same group", async () => {
     const { otherMember } = fixture();
@@ -846,6 +1051,62 @@ describe("Group chat lifecycle", () => {
     emit("message_created");
     await screen.findByTestId("group-detail-error");
     expect(screen.queryByTestId("group-bubble-m1")).toBeNull();
+  });
+
+  it("preserves a group send key across a lost response and remount, then rotates after success or editing", async () => {
+    const keys: string[] = [];
+    const { leave, back } = fixture({ post(body) {
+      keys.push(body.idempotency_key);
+      if (keys.length === 2) return Response.json({ tasks: [] });
+      return new Response("断线", { status: 503 });
+    } });
+    const send = () => fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "核对" } });
+    send();
+    leave();
+    back();
+    await screen.findByDisplayValue("核对");
+    send();
+    await waitFor(() => expect(screen.queryByTestId("group-stop-button")).toBeNull());
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "核对" } });
+    send();
+    await screen.findByText("断线");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "修订" } });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "核对" } });
+    send();
+    await screen.findByText("断线");
+    expect(keys).toHaveLength(4);
+    expect(keys[0]).toMatch(/^\S{1,128}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(new Set([keys[0], keys[2], keys[3]]).size).toBe(3);
+  });
+
+  it("reuses a quote send key only for an unchanged comment on the same message", async () => {
+    const keys: string[] = [];
+    const { reads, otherMember } = fixture({ post(body) {
+      expect(body.reply_to_node_id).toBe("m2");
+      keys.push(body.idempotency_key);
+      return new Response("断线" + keys.length, { status: 503 });
+    } });
+    const bubble = await screen.findByTestId("group-bubble-m2");
+    const range = document.createRange();
+    range.selectNodeContents(bubble);
+    range.getBoundingClientRect = () => new DOMRect(100, 100, 150, 20);
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(bubble);
+    fireEvent.click(await screen.findByTestId("chat-selection-comment-btn"));
+    const input = await screen.findByLabelText("输入评论内容");
+    for (const [index, comment] of ["确认", "确认", "修订"].entries()) {
+      fireEvent.change(input, { target: { value: comment } });
+      fireEvent.click(screen.getByTestId("quote-comment-send-btn"));
+      await screen.findByText("断线" + (index + 1));
+    }
+    expect(reads.posts).toBe(3);
+    expect(keys[0]).toMatch(/^\S{1,128}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+    otherMember();
+    await waitFor(() => expect(screen.queryByTestId("quote-comment-modal")).toBeNull());
   });
 
   it("keeps IME confirmation separate from sending and restores a failed draft", async () => {
@@ -956,4 +1217,18 @@ describe("Group chat lifecycle", () => {
     expect(scrollSpy).not.toHaveBeenCalled();
     expect(bubble).toHaveAttribute("data-spotlight", "true");
   });
+});
+
+
+it("only opens revalidated manual guidance in the matching platform surface", () => {
+  const item = { type: "manual_action", title: "安装与授权连接器", block_id: "hint", reason: "需要本人授权",
+    resource: { type: "manual_action", id: "authorize_connector", group_id: "grp_1", destination: "connectors" } };
+  const [selected] = parseGroupBlocks([item]);
+  expect(selected.type).toBe("manual_action");
+  if (selected.type === "error" || selected.type === "task_group") throw new Error("missing hint");
+  expect(verifiedBlock(item, selected, "ws_org")).toMatchObject(item);
+  for (const changed of [{ group_id: "grp_else" }, { destination: "skills" }, { destination: "https://example.org" }]) {
+    expect(() => verifiedBlock({ ...item, resource: { ...item.resource, ...changed } }, selected, "ws_org")).toThrow();
+  }
+  expect(parseGroupBlocks([{ ...item, resource: { ...item.resource, destination: "unknown" } }])[0].type).toBe("error");
 });

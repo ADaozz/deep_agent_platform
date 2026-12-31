@@ -154,19 +154,18 @@ export function WorkspaceSplitPickerButton({
         conv.session_status === "failed"
           ? conv.session_status
           : undefined;
+      const target: WorkspacePaneTarget = {
+        kind: "chat", conversationId: conv.conversation_id, branchId: conv.default_branch_id,
+      };
       return {
-        key: `chat:${conv.conversation_id}`,
+        key: paneTargetIdentity(target)!,
         kind: "chat",
         title: conv.title || "新对话",
         isManagedBot: conv.manager_kind === "group_agent",
         status,
         timestampIso: conv.updated_at,
         timestampMs: parseExecutionTimeMs(conv.updated_at),
-        target: {
-          kind: "chat",
-          conversationId: conv.conversation_id,
-          branchId: conv.default_branch_id,
-        },
+        target,
         testId: `split-picker-conv-${conv.conversation_id}`,
       };
     });

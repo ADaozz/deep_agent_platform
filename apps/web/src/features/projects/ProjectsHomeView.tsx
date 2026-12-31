@@ -113,9 +113,7 @@ export function ProjectsHomeView({
         (c) =>
           c.project_id === p.project_id &&
           c.manager_kind !== "group_agent" &&
-          c.has_messages !== false &&
-          !(c.title || "").startsWith("群组 · ") &&
-          !(c.title || "").startsWith("工作流 · "),
+          c.has_messages !== false,
       ).length;
       const grps = groups.filter(
         (g) => !g.archived && (g.project_id === p.project_id || (g.linked_project_ids ?? []).includes(p.project_id)),

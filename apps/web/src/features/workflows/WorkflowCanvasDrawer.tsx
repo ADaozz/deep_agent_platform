@@ -72,6 +72,7 @@ import {
   canConnect,
   computeHoverHighlight,
   conditionBranchesOf,
+  patchWorkflowNode,
   connectSteps,
   fallbackPosition,
   NODE_ICON_TONES,
@@ -155,6 +156,7 @@ interface CanvasProps {
   workflowId: string;
   initialRunId?: string | null;
   initialNodeId?: string | null;
+  initialVersionId?: string | null;
   embedded?: boolean;
   /** Whether the workspace is currently in canvas focus mode (floating AI panel). */
   focusMode?: boolean;
@@ -264,6 +266,7 @@ function WorkflowCanvasCore({
   workflowId,
   initialRunId = null,
   initialNodeId = null,
+  initialVersionId = null,
   embedded = false,
   focusMode = false,
   workspaceTab,
@@ -310,7 +313,7 @@ function WorkflowCanvasCore({
   const [interactionOverlayWidth, setInteractionOverlayWidth] = useState(0);
 
   const [dsl, setDsl] = useState<WorkflowDSL | null>(() => restoredSession?.dsl ?? null);
-  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
+  const [selectedVersionId, setSelectedVersionId] = useState<string | null>(initialVersionId);
   const [undoStack, setUndoStack] = useState<WorkflowDSL[]>(() => restoredSession?.undoStack ?? []);
   const [redoStack, setRedoStack] = useState<WorkflowDSL[]>(() => restoredSession?.redoStack ?? []);
   const [dirty, setDirty] = useState<boolean>(() => restoredSession?.dirty ?? false);
@@ -2030,10 +2033,7 @@ function WorkflowCanvasCore({
 
   const updateSelectedNode = (patch: Partial<WorkflowNodeSpec>) => {
     if (!dsl || !selectedNodeId || readOnly) return;
-    commitDsl({
-      ...dsl,
-      nodes: dsl.nodes.map((n) => (n.id === selectedNodeId ? { ...n, ...patch } : n)),
-    });
+    commitDsl(patchWorkflowNode(dsl, selectedNodeId, patch));
   };
 
   const downloadFile = async (fileId: string, filename?: string) => {
@@ -2302,7 +2302,8 @@ function WorkflowCanvasCore({
         </span>
       ) : (
         <span role="status" className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">
-          {saving ? "保存中…" : dirty ? "待保存" : workflow && !workflow.archived ? "已保存" : ""}
+          {viewingVersion ? `查看 v${viewingVersion.version_num}` : saving ? "保存中…" : dirty ? "待保存"
+            : workflow && !workflow.archived ? "草稿已保存" : ""}
         </span>
       )}
       {!isDesignTab && hasValidationErrors && (
@@ -2354,9 +2355,9 @@ function WorkflowCanvasCore({
                   <span className="whitespace-nowrap rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
                     已发布
                   </span>
-                  <span className="whitespace-nowrap rounded-md border border-border/75 bg-foreground/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-foreground/80">
-                    v{workflow.latest_version_num}
-                  </span>
+                  {workflow.published_version_num != null && (
+                    <span className="font-mono text-[10.5px] tabular-nums">v{workflow.published_version_num}</span>
+                  )}
                 </div>
               ) : (
                 <span className="shrink-0 whitespace-nowrap rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
@@ -2478,7 +2479,7 @@ function WorkflowCanvasCore({
                       : viewingVersion
                         ? `按版本 v${viewingVersion.version_num} 运行`
                         : workflow?.published_version_id
-                          ? `按已发布版本 v${workflow.latest_version_num} 运行`
+                          ? `按已发布版本${workflow.published_version_num != null ? " v" + workflow.published_version_num : ""} 运行`
                           : "发布当前草稿并运行"
                   }
                   disabled={blocked || hasValidationErrors}

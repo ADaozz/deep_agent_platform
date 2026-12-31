@@ -16,7 +16,6 @@ import {
   HelpCircle,
   ListFilter,
   Loader2,
-  PauseCircle,
   ShieldAlert,
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -37,6 +36,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { SESSION_STATUS_META } from "./sessionStatus";
 import { ACTIVE_TASK_STATUSES, groupKeys } from "./groupFeed";
 
 const STATUS_META: Record<
@@ -78,19 +78,6 @@ const STATUS_META: Record<
     textClass: "text-muted-foreground",
     icon: Ban,
   },
-};
-
-const SESSION_STATUS_META: Record<
-  ManagedSessionStatus,
-  { label: string; textClass: string; icon: React.ComponentType<{ className?: string }>; spin?: boolean }
-> = {
-  idle: { label: "待命", textClass: "text-muted-foreground", icon: Clock },
-  running: { label: "执行中", textClass: "text-sky-600 dark:text-sky-400", icon: Loader2, spin: true },
-  waiting: { label: "等待处理", textClass: "text-violet-600 dark:text-violet-400", icon: HelpCircle },
-  paused: { label: "已暂停", textClass: "text-amber-600 dark:text-amber-400", icon: PauseCircle },
-  completed: { label: "已完成", textClass: "text-emerald-600 dark:text-emerald-400", icon: CheckCircle2 },
-  cancelled: { label: "已取消", textClass: "text-muted-foreground", icon: Ban },
-  failed: { label: "失败", textClass: "text-rose-600 dark:text-rose-400", icon: AlertCircle },
 };
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"] as const;
@@ -363,7 +350,7 @@ export function GroupActivityPanel({
       }
       if (selectedStatus !== "all") {
         const statusMatch: Record<GroupTaskStatus, ManagedSessionStatus[]> = {
-          QUEUED: ["running"],
+          QUEUED: ["queued"],
           RUNNING: ["running"],
           WAITING_APPROVAL: ["waiting"],
           WAITING_INPUT: ["waiting"],

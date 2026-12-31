@@ -31,7 +31,7 @@ import { useModalHost, type ModalComponentProps } from "@/components/modal/Modal
 import { Button } from "@/components/ui/button";
 import { WorkflowCanvasBackground } from "@/features/workflows/WorkflowCanvasBackground";
 import {
-  fetchBranches,
+  fetchConversation,
   fetchGraph,
   forkBranch,
   updateBranch,
@@ -113,9 +113,9 @@ function ConversationGraphInner({
 
   // Live branches query keeps graph in sync after rename/archive/restore/fork.
   const { data: liveBranches = initialBranches } = useQuery({
-    queryKey: ["branches", conversation],
-    queryFn: () => fetchBranches(session, conversation),
-    initialData: initialBranches,
+    queryKey: ["conversation-detail", session.tenantId, session.principalId, conversation],
+    queryFn: () => fetchConversation(session, conversation),
+    select: detail => detail?.branches ?? [],
     staleTime: 10_000,
     refetchOnWindowFocus: false,
   });
@@ -328,7 +328,7 @@ function ConversationGraphInner({
       try {
         const created = await forkBranch(session, branchId, nodeId, chosenName);
         await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["branches", conversation] }),
+          queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, conversation] }),
           queryClient.invalidateQueries({ queryKey: ["graph", session.tenantId, conversation] }),
         ]);
         resolve(created.branch_id);
@@ -350,7 +350,7 @@ function ConversationGraphInner({
       setActionError(null);
       try {
         await updateBranch(session, branch.branch_id, { name: nextName });
-        await queryClient.invalidateQueries({ queryKey: ["branches", conversation] });
+        await queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, conversation] });
       } catch {
         setActionError("未能重命名分支，请稍后重试。");
       } finally {
@@ -367,7 +367,7 @@ function ConversationGraphInner({
       setActionError(null);
       try {
         await updateBranch(session, branch.branch_id, { archived: !branch.archived });
-        await queryClient.invalidateQueries({ queryKey: ["branches", conversation] });
+        await queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, conversation] });
       } catch {
         setActionError(
           !branch.archived ? "未能归档，请检查该分支是否有未结束的任务。" : "未能恢复分支，请稍后重试。",

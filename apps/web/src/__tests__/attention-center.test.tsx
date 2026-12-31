@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { anchorToCoords, TRIGGER_SIZE } from "@/features/attention/useDraggableAnchor";
 import { AttentionCenter } from "@/features/attention/AttentionCenter";
 import { useAttentionStore } from "@/features/attention/attentionStore";
 import { buildAttentionTree } from "@/features/attention/attentionTree";
@@ -169,6 +170,13 @@ describe("Global Attention Center", () => {
     expect(orgRoot.children[0].maxSeverity).toBe("critical");
     expect(orgRoot.children[0].label).toBe("验收标准审查");
     expect(orgRoot.children[1].label).toBe("平台开发项目 / 研发协同群 / 研究员");
+  });
+
+  it("keeps the entire bell above the split composer when the viewport shrinks", () => {
+    const anchor = { edge: "right" as const, yRatio: 0.88 };
+    const { y } = anchorToCoords(anchor, 1366, 768, 144);
+    expect(y + TRIGGER_SIZE).toBeLessThanOrEqual(768 - 144);
+    expect(anchorToCoords(anchor, 1366, 768).y).toBeGreaterThan(y);
   });
 
   it("computes viewport-clamped floating positions and falls back to bottom-sheet on narrow viewports", () => {

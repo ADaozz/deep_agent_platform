@@ -11,13 +11,32 @@ export function InteractionHost({
   busy = false,
   error,
   onHumanInput,
+  onOpenConnectors,
+  onRetryConnector,
 }: {
   interaction: PendingInteraction | null;
+  onOpenConnectors?: () => void;
+  onRetryConnector?: () => void;
   busy?: boolean;
   error?: string | null;
   onHumanInput: (values: Record<string, unknown>, secrets: Record<string, string>) => void;
 }) {
   if (!interaction) return null;
+  if (interaction.kind === "connector_auth") {
+    return (
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border p-3 text-xs">
+        <span className="mr-auto text-muted-foreground">等待连接器授权</span>
+        {onOpenConnectors && <button type="button" onClick={onOpenConnectors} disabled={busy}
+          className="cursor-pointer rounded-full border px-3 py-1.5 hover:bg-muted disabled:opacity-50">
+          打开连接器
+        </button>}
+        {onRetryConnector && <button type="button" onClick={onRetryConnector} disabled={busy}
+          className="cursor-pointer rounded-full bg-foreground px-3 py-1.5 text-background disabled:opacity-50">
+          授权后重试
+        </button>}
+      </div>
+    );
+  }
   return (
     <HumanInputInteraction
       prompt={interaction.prompt ?? {}}

@@ -1,7 +1,10 @@
 "use client";
 
+import { useStore } from "zustand";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUp, AtSign, Bot, ChevronRight, Loader2, Paperclip, Plus, Square, Users, X } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MessageFocus } from "@/components/chat/useChatOpeningScroll";
 import { ChatSelectionToolbar, QuoteCommentModal, type SelectionQuoteContext } from "@/components/chat/ChatSelectionActions";
 import { VoiceRecorderButton } from "@/components/chat/VoiceRecorderButton";
 import type { CitationRef } from "@/components/citation/types";
@@ -16,10 +19,13 @@ import {
   groupsApi,
   uploadLibraryFile,
 } from "@/lib/api";
+import { timelinePosition, restoreTimeline, type TimelinePosition } from "./groupPosition";
 import { GroupActivityPanel } from "./GroupActivityPanel";
-import { ACTIVE_TASK_STATUSES, groupKeys, useGroupFeed } from "./groupFeed";
+import { ACTIVE_TASK_STATUSES, displayedSessionTasks, groupKeys, useGroupFeed } from "./groupFeed";
 import { useDismiss } from "@/components/ui/useDismiss";
 import { GroupComposerReplyBar } from "./GroupReplyQuote";
+import type { BlockActions } from "./GroupMessageBlocks";
+import { createGroupComposer, newGroupSubmissionKey } from "./groupSubmission";
 import { GroupTimeline } from "./GroupTimeline";
 
 function formatTaskError(raw: string): string {
@@ -29,41 +35,62 @@ function formatTaskError(raw: string): string {
   return `Agent 执行失败：${raw}`;
 }
 
-interface GroupChatProps {
+interface GroupViewMemory {
+  composer: ReturnType<typeof createGroupComposer>;
+  selection: [number, number];
+  position: TimelinePosition;
+  expanded: string[];
+  selectedBlock?: string;
+}
+
+interface GroupChatProps extends BlockActions {
   session: AuthSession;
   groupId: string;
   compactHeader?: boolean;
+  messageFocus?: MessageFocus;
   pendingAttachment?: LibraryFile | null;
   onConsumePendingAttachment?: () => void;
   onOpenDrawer: () => void;
   onBackToGroups?: () => void;
   onOpenModelSettings?: () => void;
   onInspectRun?: (runId: string) => void;
-  onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
   onSelectCitation: (citation: CitationRef, siblings: CitationRef[]) => void;
 }
 
 export function GroupChatView(props: GroupChatProps) {
-  const scope = groupKeys(props.session, props.groupId).detail;
-  return <GroupChatSession key={JSON.stringify(scope)} {...props} />;
+  const client = useQueryClient();
+  const viewKey = useMemo(() => groupKeys(props.session, props.groupId).view, [props.session, props.groupId]);
+  const scope = JSON.stringify(viewKey);
+  const [snapshot, setSnapshot] = useState<{ scope: string; viewKey: string[]; saved?: GroupViewMemory }>();
+
+  // Opening the first split replaces the old group in one commit. Its cleanup writes the draft after render.
+  useLayoutEffect(() => {
+    if (snapshot?.scope === scope) return;
+    setSnapshot({ scope, viewKey, saved: client.getQueryData<GroupViewMemory>(viewKey) });
+  }, [client, scope, snapshot, viewKey]);
+
+  if (snapshot?.scope !== scope) return null;
+  return <GroupChatSession key={scope} {...props} viewKey={snapshot.viewKey} saved={snapshot.saved} />;
 }
 
 function GroupChatSession({
   session,
   groupId,
   compactHeader = false,
+  messageFocus,
   pendingAttachment,
   onConsumePendingAttachment,
   onOpenDrawer,
   onBackToGroups,
   onOpenModelSettings,
   onInspectRun,
-  onOpenManagedSession,
-  onSelectCitation,
-}: GroupChatProps) {
+  onOpenManagedSession, onOpenResource, canSplit,
+  onSelectCitation, viewKey, saved,
+}: GroupChatProps & { viewKey: string[]; saved?: GroupViewMemory }) {
   const modal = useOptionalModalHost();
-  const [input, setInput] = useState("");
-  const [sending, setSending] = useState(false);
+  const client = useQueryClient();
+  const [composer] = useState(() => saved?.composer ?? createGroupComposer());
+  const { draft: { input, attachedFiles, replyId }, sending } = useStore(composer.store);
   const [stopping, setStopping] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -73,18 +100,17 @@ function GroupChatSession({
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorIsModelMissing, setErrorIsModelMissing] = useState(false);
-  const [replyTo, setReplyTo] = useState<GroupMessageItem | null>(null);
-  const [attachedFiles, setAttachedFiles] = useState<LibraryFile[]>([]);
   const [uploading, setUploading] = useState(false);
 
   useEffect(() => {
     if (!pendingAttachment) return;
-    setAttachedFiles((prev) =>
-      prev.some((f) => f.file_id === pendingAttachment.file_id) ? prev : [...prev, pendingAttachment],
-    );
+    const files = composer.store.getState().draft.attachedFiles;
+    if (!files.some(f => f.file_id === pendingAttachment.file_id)) {
+      composer.edit({ attachedFiles: [...files, pendingAttachment] });
+    }
     onConsumePendingAttachment?.();
     inputRef.current?.focus();
-  }, [pendingAttachment, onConsumePendingAttachment]);
+  }, [composer, pendingAttachment, onConsumePendingAttachment]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -95,7 +121,15 @@ function GroupChatSession({
   const msgRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
-  const prevMessageCountRef = useRef<number | null>(null);
+  const positionRef = useRef<TimelinePosition | undefined>(saved?.position);
+  const selectedRef = useRef(saved?.selectedBlock);
+  const [selectedBlock, setSelectedBlock] = useState(saved?.selectedBlock);
+  const selectBlock = useCallback((id: string) => {
+    selectedRef.current = id;
+    setSelectedBlock(id);
+    const list = scrollContainerRef.current;
+    if (list) positionRef.current = timelinePosition(list, msgRefs.current, id);
+  }, []);
   const initialScrolledGroupRef = useRef<string | null>(null);
 
   const {
@@ -103,13 +137,31 @@ function GroupChatSession({
     refetchMessages, tasks, refetchTasks, managedSessions, hasMoreTasks, loadingMoreTasks, handleLoadMoreTasks,
   } = useGroupFeed(session, groupId);
 
+  const replyTo = replyId ? messages.find(m => m.node_id === replyId) ?? null : null;
+  const ready = Boolean(detail?.group);
+  useLayoutEffect(() => {
+    const list = scrollContainerRef.current;
+    const textarea = inputRef.current;
+    if (!ready || !list || !textarea) return;
+    if (saved) textarea.setSelectionRange(...saved.selection);
+    return () => {
+      client.setQueryData<GroupViewMemory>(viewKey, {
+        composer,
+        selection: [textarea.selectionStart, textarea.selectionEnd],
+        position: timelinePosition(list, msgRefs.current, selectedRef.current),
+        selectedBlock: selectedRef.current,
+        expanded: Array.from(list.querySelectorAll("details[open][data-task-group]"), el => el.getAttribute("data-task-group")!),
+      });
+    };
+  }, [client, composer, ready, saved, viewKey]);
+
   // Auto-grow single-line composer textarea as input wraps.
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-  }, [input]);
+  }, [input, ready]);
 
   const scrollToLatest = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollContainerRef.current;
@@ -124,17 +176,40 @@ function GroupChatSession({
     }
   }, []);
 
-  // Jump straight to the latest message when entering a historical group chat.
-  useEffect(() => {
-    if (messagesLoading || messages.length === 0) return;
+  useLayoutEffect(() => {
+    const list = scrollContainerRef.current;
+    if (!list || messagesLoading || messages.length === 0) return;
     if (initialScrolledGroupRef.current === groupId) return;
     initialScrolledGroupRef.current = groupId;
+    if (saved) {
+      for (const group of list.querySelectorAll<HTMLDetailsElement>("details[data-task-group]")) {
+        group.open = saved.expanded.includes(group.dataset.taskGroup!);
+      }
+      restoreTimeline(list, msgRefs.current, saved.position);
+      isNearBottomRef.current = list.scrollHeight - list.clientHeight - list.scrollTop < 72;
+      setIsAwayFromBottom(!isNearBottomRef.current);
+      return;
+    }
     scrollToLatest("auto");
     const raf = window.requestAnimationFrame(() => {
       scrollToLatest("auto");
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [groupId, messagesLoading, messages.length, scrollToLatest]);
+  }, [groupId, ready, saved, messagesLoading, messages, scrollToLatest]);
+
+  useLayoutEffect(() => {
+    const list = scrollContainerRef.current;
+    if (!ready || !list || messagesLoading) return;
+    positionRef.current = timelinePosition(list, msgRefs.current, selectedRef.current);
+    const observer = new ResizeObserver(() => {
+      if (!list.clientHeight || !positionRef.current) return;
+      restoreTimeline(list, msgRefs.current, positionRef.current);
+    });
+    observer.observe(list);
+    // Expanding a task group can move the last message before the pane itself resizes.
+    if (list.firstElementChild) observer.observe(list.firstElementChild);
+    return () => observer.disconnect();
+  }, [ready, messagesLoading]);
 
   const prevLatestMsgIdRef = useRef<string | null>(null);
   const latestMessageId = messages.length > 0 ? messages[messages.length - 1].node_id : null;
@@ -154,6 +229,7 @@ function GroupChatSession({
   const handleTimelineScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    positionRef.current = timelinePosition(el, msgRefs.current, selectedRef.current);
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 72;
     isNearBottomRef.current = nearBottom;
@@ -216,14 +292,14 @@ function GroupChatSession({
   }, [allMentionCandidates, mentionQuery]);
 
   const handleInputChange = (val: string) => {
-    setInput(val);
+    composer.edit({ input: val });
     const match = val.match(/(?:^|\s)@([^\s@]*)$/);
     setMentionQuery(match ? match[1] : null);
   };
 
   const insertMention = (name: string) => {
     const replaced = input.replace(/(^|\s)@([^\s@]*)$/, `$1@${name} `);
-    setInput(replaced);
+    composer.edit({ input: replaced });
     setMentionQuery(null);
     inputRef.current?.focus();
   };
@@ -234,7 +310,7 @@ function GroupChatSession({
     setError(null);
     try {
       const uploaded = await Promise.all(Array.from(files).map((f) => uploadLibraryFile(session, f)));
-      setAttachedFiles((prev) => [...prev, ...uploaded]);
+      composer.edit({ attachedFiles: [...composer.store.getState().draft.attachedFiles, ...uploaded] });
     } catch {
       setError("文件上传失败，请重试");
     } finally {
@@ -281,20 +357,38 @@ function GroupChatSession({
     }, prefersReduced ? 950 : 1600);
   }, []);
 
+  useEffect(() => {
+    const target = messageFocus?.resource;
+    if (!ready || messagesLoading || target?.type !== "group" || target.id !== groupId || !target.message_id) return;
+    const frame = window.requestAnimationFrame(() => {
+      handleJumpToMessage(target.message_id!);
+      messageFocus?.consume();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [ready, messagesLoading, messageFocus, groupId, handleJumpToMessage]);
+
   const handleMentionSender = useCallback((senderName: string) => {
-    setInput(text => `${text}${text && !text.endsWith(" ") ? " " : ""}@${senderName} `);
+    const text = composer.store.getState().draft.input;
+    composer.edit({ input: `${text}${text && !text.endsWith(" ") ? " " : ""}@${senderName} ` });
     inputRef.current?.focus();
-  }, []);
+  }, [composer]);
 
   const handleStartReply = useCallback((msg: GroupMessageItem) => {
-    setReplyTo(msg);
+    composer.edit({ replyId: msg.node_id });
     setComposerFocused(true);
     inputRef.current?.focus();
-  }, []);
+  }, [composer]);
+
+  const quoteDialog = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => { quoteDialog.current?.abort(); }, [ready]);
 
   const handleOpenQuoteComment = useCallback(
     (ctx: SelectionQuoteContext) => {
       if (!modal || group?.archived) return;
+      quoteDialog.current?.abort();
+      const dialog = new AbortController();
+      quoteDialog.current = dialog;
+      let attempt: { content: string; key: string } | undefined;
       void modal.open(QuoteCommentModal, {
         quoteText: ctx.text,
         mentionCandidates: allMentionCandidates,
@@ -303,12 +397,16 @@ function GroupChatSession({
         onSend: async (formatted: string) => {
           setError(null);
           setErrorIsModelMissing(false);
+          if (attempt?.content !== formatted) attempt = { content: formatted, key: newGroupSubmissionKey() };
           const res = await groupsApi(session).postMessage(groupId, {
+            idempotency_key: attempt.key,
             content: formatted,
             reply_to_node_id: ctx.nodeId ?? null,
             attachment_ids: [],
             trigger_agents: true,
           });
+          attempt = undefined;
+          if (dialog.signal.aborted) return;
           const failedTask = res.tasks?.find((t) => t.status === "FAILED" && t.error_message);
           if (failedTask?.error_message) {
             setErrorIsModelMissing(/model is not configured/i.test(failedTask.error_message));
@@ -317,6 +415,8 @@ function GroupChatSession({
           await Promise.all([refetchMessages(), refetchTasks()]);
           scrollToLatest("smooth");
         },
+      }, { signal: dialog.signal }).finally(() => {
+        if (quoteDialog.current === dialog) quoteDialog.current = null;
       });
     },
     [
@@ -334,28 +434,19 @@ function GroupChatSession({
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = input.trim();
-    if ((!text && attachedFiles.length === 0) || sending) return;
-    const replyTarget = replyTo;
-    const filesToSend = attachedFiles;
-    // Clear composer immediately on submit so sent text never lingers while Agents execute.
-    setInput("");
-    setReplyTo(null);
-    setAttachedFiles([]);
+    if (sending || (!input.trim() && !attachedFiles.length)) return;
     setMentionQuery(null);
-    if (inputRef.current) {
-      inputRef.current.style.height = "auto";
-    }
-    setSending(true);
     setError(null);
     setErrorIsModelMissing(false);
     try {
-      const res = await groupsApi(session).postMessage(groupId, {
-        content: text,
-        reply_to_node_id: replyTarget?.node_id ?? null,
-        attachment_ids: filesToSend.map((f) => f.file_id),
+      const res = await composer.send((draft, key) => groupsApi(session).postMessage(groupId, {
+        idempotency_key: key,
+        content: draft.input.trim(),
+        reply_to_node_id: draft.replyId,
+        attachment_ids: draft.attachedFiles.map(f => f.file_id),
         trigger_agents: true,
-      });
+      }));
+      if (!res) return;
       const failedTask = res.tasks?.find((t) => t.status === "FAILED" && t.error_message);
       if (failedTask?.error_message) {
         setErrorIsModelMissing(/model is not configured/i.test(failedTask.error_message));
@@ -366,15 +457,7 @@ function GroupChatSession({
       const msg = err instanceof Error ? err.message : "消息发送失败";
       setErrorIsModelMissing(/model is not configured/i.test(msg));
       setError(msg);
-      // Do not replace a new draft typed while this request was in flight.
-      if (!inputRef.current?.value) {
-        setInput(input);
-        setReplyTo(current => current ?? replyTarget);
-        setAttachedFiles(current => current.length ? current : filesToSend);
-      }
       await refetchMessages();
-    } finally {
-      setSending(false);
     }
   };
 
@@ -384,6 +467,10 @@ function GroupChatSession({
   );
   const runningAgentCount = activeTasks.length;
   const isExecuting = runningAgentCount > 0 || sending;
+  const displayedTasks = useMemo(() => displayedSessionTasks(messages), [messages]);
+  const showExecutionStatus = isExecuting && (
+    isAwayFromBottom || sending || activeTasks.some(task => !displayedTasks.has(task.task_id))
+  );
 
   const handleStopTasks = async () => {
     if (stopping) return;
@@ -594,8 +681,8 @@ function GroupChatSession({
         <GroupTimeline
           session={session} groupId={groupId} detail={detail} queryKey={queryKey} messages={messages}
           messagesLoading={messagesLoading} agentToneMap={agentToneMap}
-          managedSessions={managedSessions}
-          onOpenManagedSession={onOpenManagedSession}
+          onOpenResource={onOpenResource} canSplit={canSplit} onOpenManagedSession={onOpenManagedSession}
+          selectedBlock={selectedBlock} selectBlock={selectBlock}
           msgRefs={msgRefs} scrollContainerRef={scrollContainerRef}
           highlightedNodeId={highlightState?.nodeId ?? null}
           highlightSeq={highlightState?.seq ?? 0}
@@ -621,12 +708,12 @@ function GroupChatSession({
 
           <div
             className={`pointer-events-none absolute bottom-full left-1/2 z-20 mb-2.5 -translate-x-1/2 transition-all duration-200 ${
-              isExecuting
+              showExecutionStatus
                 ? "translate-y-0 scale-100 opacity-100"
                 : "translate-y-1 scale-95 opacity-0"
             }`}
           >
-            {isExecuting && (
+            {showExecutionStatus && (
               <button
                 type="button"
                 data-testid="group-status-bubble"
@@ -724,7 +811,7 @@ function GroupChatSession({
                   <button
                     type="button"
                     aria-label={`移除 ${f.filename}`}
-                    onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.file_id !== f.file_id))}
+                    onClick={() => composer.edit({ attachedFiles: attachedFiles.filter(x => x.file_id !== f.file_id) })}
                     className="rounded-full p-0.5 text-muted-foreground hover:text-foreground"
                   >
                     <X className="size-3" />
@@ -797,7 +884,7 @@ function GroupChatSession({
                   replyTo={replyTo}
                   tone={replyTone}
                   onJump={handleJumpToMessage}
-                  onCancel={() => setReplyTo(null)}
+                  onCancel={() => composer.edit({ replyId: null })}
                 />
 
                 <div
@@ -845,7 +932,7 @@ function GroupChatSession({
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === "Escape" && mentionQuery === null && replyTo) {
                         e.preventDefault();
-                        setReplyTo(null);
+                        composer.edit({ replyId: null });
                         return;
                       }
                       if (e.key === "Enter" && !e.shiftKey) {
@@ -878,7 +965,7 @@ function GroupChatSession({
                         void handleUploadFiles(dt.files);
                       } else {
                         void uploadLibraryFile(session, file)
-                          .then((uploaded) => setAttachedFiles((prev) => [...prev, uploaded]))
+                          .then((uploaded) => composer.edit({ attachedFiles: [...composer.store.getState().draft.attachedFiles, uploaded] }))
                           .catch(() => setError("语音上传失败，请重试"));
                       }
                     }}

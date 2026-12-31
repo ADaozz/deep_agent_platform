@@ -26,8 +26,8 @@ export function workflowQueries(session: AuthSession, workflowId: string) {
       queryKey: ["workflow-run-detail", tenantId, runId, principalId] as const,
       queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.getRun(runId, signal),
     }),
-    runApprovals: (runId: string) => ({
-      queryKey: ["workflow-run-approvals", tenantId, runId, principalId] as const,
+    runApprovals: (runId: string, revision: number | undefined) => ({
+      queryKey: ["workflow-run-approvals", tenantId, runId, principalId, revision] as const,
       queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.listRunApprovals(runId, signal),
     }),
     deployments: {

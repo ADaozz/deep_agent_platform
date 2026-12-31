@@ -21,11 +21,13 @@ import { useNotificationMotion } from "./useNotificationMotion";
 
 export function AttentionCenter({
   session,
+  bottomInset,
   onSelectAttention,
   onOpenGroup,
   onSelectStandalone,
 }: {
   session: AuthSession | null;
+  bottomInset?: number;
   onSelectAttention: (item: AttentionItem) => void;
   onOpenGroup: (groupId: string) => void;
   onSelectStandalone: (item: StandaloneActivityItem) => void;
@@ -147,6 +149,7 @@ export function AttentionCenter({
 
   const { coords, viewport, isDragging, handlers } = useDraggableAnchor({
     anchor,
+    bottomInset,
     onCommitAnchor: setAnchor,
     onClickTrigger: handleTriggerClick,
   });

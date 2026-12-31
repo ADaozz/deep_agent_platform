@@ -82,6 +82,37 @@ afterEach(() => {
 });
 
 describe("GroupDrawer & CreateGroupModal progressive disclosure", () => {
+  it("retries a managed session and its initial instruction with one group send key", async () => {
+    const requests: { title: string; initial_instruction: string; idempotency_key: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/groups/grp_1")) return Response.json(DETAIL);
+      if (String(input).endsWith("/agents/gag_eng/sessions") && init?.method === "POST") {
+        requests.push(JSON.parse(String(init.body)));
+        return new Response("断线" + requests.length, { status: 503 });
+      }
+      return Response.json([]);
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ModalHostProvider>
+          <GroupDrawer session={SESSION} groupId="grp_1" onClose={vi.fn()}
+            onGroupArchived={vi.fn()} onOpenManagedSession={vi.fn()} />
+        </ModalHostProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "操作 工程师" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "发起托管会话" }));
+    fireEvent.change(screen.getByPlaceholderText(/任务主题/), { target: { value: "报告" } });
+    for (const [index, instruction] of ["核对", "核对", "修订"].entries()) {
+      fireEvent.change(screen.getByPlaceholderText(/初始任务指令/), { target: { value: instruction } });
+      fireEvent.click(screen.getByRole("button", { name: "创建并启动" }));
+      await screen.findByText("断线" + (index + 1));
+    }
+    expect(requests[0]).toEqual({ title: "报告", initial_instruction: "核对", idempotency_key: expect.stringMatching(/^\S{1,128}$/) });
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[2].idempotency_key).not.toBe(requests[0].idempotency_key);
+  });
+
   it("keeps GroupDrawer minimal by default and opens AddGroupAgentModal on demand", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);

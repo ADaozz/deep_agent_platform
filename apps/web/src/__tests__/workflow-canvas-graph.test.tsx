@@ -286,10 +286,16 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
         { id: "start", type: "input", title: "输入", position: { x: 40, y: 120 } },
         { id: "check", type: "code", title: "规则校验", code: "", position: { x: 320, y: 120 } },
         { id: "gate", type: "condition", title: "分流", expression: "True", position: { x: 600, y: 120 } },
+        { id: "finance", type: "output", title: "财务会签" },
+        { id: "legal", type: "output", title: "法务会签" },
+        { id: "direct", type: "output", title: "直通审批" },
       ],
       edges: [
         { source: "start", target: "check" },
         { source: "check", target: "gate" },
+        { source: "gate", target: "finance", condition_label: "true" },
+        { source: "gate", target: "legal", condition_label: "true" },
+        { source: "gate", target: "direct", condition_label: "false" },
       ],
     };
 
@@ -326,6 +332,17 @@ describe("WorkflowCanvasDrawer branching, convergence & scoped variables", () =>
       const latest = savedDsls.at(-1);
       const gateNode = latest?.nodes.find((n) => n.id === "gate");
       expect(gateNode?.cases?.length).toBe(2);
+    });
+    const saved = savedDsls.at(-1)!;
+    const gate = saved.nodes.find(n => n.id === "gate")!;
+    expect(gate.cases![0].expression).toBe("True");
+    expect(saved.edges.filter(edge => edge.source === "gate").map(edge => edge.condition_label))
+      .toEqual([gate.cases![0].id, gate.cases![0].id, "else"]);
+    expect(gate.expression).toBeFalsy();
+    fireEvent.click(screen.getByLabelText("移除 CASE 1"));
+    await waitFor(() => {
+      expect(savedDsls.at(-1)?.edges.filter(edge => edge.source === "gate"))
+        .toEqual([{ source: "gate", target: "direct", condition_label: "else" }]);
     });
   });
 

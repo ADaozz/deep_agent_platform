@@ -8,7 +8,7 @@ import { CredentialsPanel } from "@/features/capabilities/CredentialsPanel";
 import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { ScopeManagementModal } from "@/features/management/ScopeManagementModal";
 import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
-import type { AuthSession, GroupItem, ProjectItem, WorkflowItem } from "@/lib/api";
+import type { AuthSession, GroupItem, ProjectItem, WorkflowListItem } from "@/lib/api";
 
 const SESSION: AuthSession = {
   token: "tok",
@@ -327,7 +327,7 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
       },
     ];
 
-    const workflows: WorkflowItem[] = [
+    const workflows: WorkflowListItem[] = [
       {
         workflow_id: "wf_1",
         tenant_id: "ten_acme",
@@ -343,6 +343,9 @@ describe("M4: Shared ScopeManagementModal & Scoped Group/Workflow Lists", () => 
         draft_dsl: { name: "自动化发布流程", nodes: [], edges: [] },
         latest_version_num: 1,
         published_version_id: "v1",
+        published_version_num: 1,
+        publication_state: "published",
+        external_usage: [],
         source_conversation_id: null,
         source_branch_id: null,
         archived: false,

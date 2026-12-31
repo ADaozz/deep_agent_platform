@@ -1,6 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ModalHostProvider } from "@/components/modal/ModalHost";
+import { SplitChatPane } from "@/components/chat/SplitChatPane";
 import { ManagedComposerVeil } from "@/components/chat/ManagedTakeoverOverlay";
 import { PromptBox } from "@/components/ui/prompt-box";
 import { GroupActivityPanel } from "@/features/groups/GroupActivityPanel";
@@ -89,6 +91,258 @@ const managedSessions: ManagedSessionItem[] = [
 ];
 
 describe("Role-Managed Sessions UI", () => {
+  function split(branchId = "br_m1") {
+    const openGroup = vi.fn();
+    const openConnectors = vi.fn();
+    const subscribe = vi.fn();
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <ModalHostProvider>
+          <SplitChatPane session={session} paneId="p1"
+            target={{ kind: "chat", conversationId: "conv_m1", branchId }} pickerModels={[]}
+            selectedModelId="default" onChangeModelId={vi.fn()} onTargetChange={vi.fn()}
+            onSubscribeToRun={subscribe} onOpenConnectors={openConnectors} onSelectCitation={vi.fn()} onPreviewFile={vi.fn()}
+            onPreviewArtifact={vi.fn()} onOpenWorkflowCanvas={vi.fn()} onOpenGroup={openGroup} onWorkflowsChanged={vi.fn()} />
+        </ModalHostProvider>
+      </QueryClientProvider>,
+    );
+
+    return { openGroup, openConnectors, subscribe, client };
+  }
+
+  it("hides cached messages and controls as soon as access is revoked", async () => {
+    let allowed = true;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/conv_m1")) return allowed
+        ? Response.json({ ...managedSessions[0], default_branch_id: "br_private", branches: [], session_status: "completed" })
+        : Response.json({ detail: "Forbidden" }, { status: 403 });
+      if (String(url).endsWith("/messages")) return Response.json([{
+        node_id: "msg_a", role: "user", content: "私有执行记录", run_id: "run_m1", attachments: [],
+      }]);
+      return Response.json([]);
+    });
+    try {
+      const { client } = split("br_private");
+      await screen.findByText("私有执行记录");
+      await screen.findByTestId("managed-session-header");
+      allowed = false;
+      void client.invalidateQueries({ queryKey: ["conversation-detail"] });
+      await screen.findByText("会话不可用或已失去访问权限");
+      expect(screen.queryByText("私有执行记录")).toBeNull();
+      expect(screen.queryByTestId("managed-session-header")).toBeNull();
+      expect(client.getQueryData(["messages", "br_private"])).toBeUndefined();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("restores the failed attempt and drops stale controls on a terminal status update", async () => {
+    let status = "PAUSED";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_sync", branches: [], session_status: status.toLowerCase(),
+        latest_run_id: "run_sync", latest_run_status: status, control_owner: "user", control_principal_id: session.principalId,
+      });
+      if (String(url).endsWith("/runs")) return Response.json([{ run_id: "run_sync", status }]);
+      return Response.json([]);
+    });
+    try {
+      const { client } = split("br_sync");
+      await screen.findByRole("button", { name: "继续" });
+      status = "FAILED";
+      await client.invalidateQueries({ queryKey: ["conversation-detail"] });
+      await screen.findByRole("button", { name: "重新生成" });
+      expect(screen.queryByRole("button", { name: "继续" })).toBeNull();
+      status = "CANCELLED";
+      await client.invalidateQueries({ queryKey: ["conversation-detail"] });
+      await waitFor(() => expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull());
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("can stop a waiting workflow after the parent chat run has ended", async () => {
+    const writes: unknown[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") {
+        writes.push([String(url), JSON.parse(String(init.body))]);
+        return Response.json({ status: "CANCELLED" });
+      }
+      if (String(url).endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_workflow", branches: [], session_status: "waiting",
+        latest_run_id: "run_wf", latest_run_status: "COMPLETED", execution_status: "RUNNING",
+      });
+      if (String(url).endsWith("/runs")) return Response.json([{ run_id: "run_wf", status: "COMPLETED" }]);
+      return Response.json([]);
+    });
+    try {
+      split("br_workflow");
+      fireEvent.click(await screen.findByRole("button", { name: "取消工作流" }));
+      await waitFor(() => expect(writes).toEqual([["/api/v1/groups/grp_1/sessions/conv_m1/control", {
+        action: "cancel", expected_version: 1, expected_run_id: "run_wf", idempotency_key: expect.any(String),
+      }]]));
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("sends the displayed managed version when starting and stopping a run on a fork", async () => {
+    const writes: Array<[string, unknown]> = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (init?.method === "POST") {
+        writes.push([path, JSON.parse(String(init.body))]);
+        return Response.json({ run_id: "run_fork" });
+      }
+      if (path.endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_m1", branches: [], session_status: "idle",
+        control_owner: "user", control_principal_id: session.principalId, control_version: 9,
+      });
+      return Response.json([]);
+    });
+    try {
+      split("br_fork");
+      await screen.findByText("你已接手");
+      fireEvent.change(screen.getByLabelText("输入任务或添加文件"), { target: { value: "复核" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送，长按选择思考深度" }));
+      fireEvent.click(await screen.findByRole("button", { name: "停止" }));
+      await waitFor(() => expect(writes).toHaveLength(2));
+      expect(writes).toEqual([
+        ["/api/v1/branches/br_fork/runs", expect.objectContaining({ prompt: "复核", expected_version: 9 })],
+        ["/api/v1/runs/run_fork/commands", expect.objectContaining({ command_type: "cancel", expected_version: 9 })],
+      ]);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("shows both roles in a split and submits the displayed control version for each transfer", async () => {
+    const transfers: unknown[] = [];
+    const detail = { ...managedSessions[0], default_branch_id: "br_m1", branches: [], coordinator_name: "发布经理", control_version: 4 };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (path.endsWith("/takeover") || path.endsWith("/redelegate")) {
+        transfers.push(JSON.parse(String(init?.body)));
+        detail.control_owner = path.endsWith("/takeover") ? "user" : "agent";
+        detail.control_version++;
+        return Response.json(detail);
+      }
+      return Response.json(path.endsWith("/conv_m1") ? detail : []);
+    });
+    try {
+      const { openGroup } = split();
+      fireEvent.click(await screen.findByRole("button", { name: "接手会话" }));
+      fireEvent.click(await screen.findByRole("button", { name: "交回托管" }));
+      await waitFor(() => expect(transfers).toEqual([{ expected_version: 4 }, { expected_version: 5 }]));
+      await screen.findByText("角色托管中");
+      expect(screen.getByText(/发布经理/)).toBeVisible();
+      expect(screen.getByText(/执行 · 研究员/)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: /返回群聊/ }));
+      expect(openGroup).toHaveBeenCalledWith("grp_1");
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("cancels a queued assignment before its first run starts", async () => {
+    const writes: unknown[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") {
+        writes.push([String(url), JSON.parse(String(init.body))]);
+        return Response.json({ run_id: null, status: "CANCELLED" });
+      }
+      if (String(url).endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_queued", branches: [], latest_run_id: null, task_id: "gtk_wait",
+        session_status: writes.length ? "cancelled" : "queued", control_version: 3,
+      });
+      return Response.json([]);
+    });
+    try {
+      split("br_queued");
+      fireEvent.click(await screen.findByRole("button", { name: "取消排队" }));
+      await screen.findByText("已取消");
+      expect(writes).toEqual([["/api/v1/groups/grp_1/sessions/conv_m1/control", {
+        action: "cancel", expected_version: 3, expected_run_id: null, expected_task_id: "gtk_wait", idempotency_key: expect.any(String),
+      }]]);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("refreshes a replacement run in the same session even if status stays running", async () => {
+    let runId = "run_old";
+    const writes: unknown[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (init?.method === "POST") {
+        writes.push([String(url), JSON.parse(String(init.body))]);
+        return Response.json({ run_id: runId });
+      }
+      const completed = runId === "run_done";
+      if (String(url).endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_replace", branches: [], latest_run_id: runId,
+        session_status: completed ? "completed" : "running", control_owner: "user", control_principal_id: session.principalId,
+      });
+      if (String(url).endsWith("/runs")) return Response.json([{ run_id: runId, status: completed ? "COMPLETED" : "RUNNING" }]);
+      if (String(url).endsWith("/messages")) return Response.json([{
+        node_id: runId, role: "user", content: runId, run_id: runId, created_at: "2026-12-16T00:30:00Z", attachments: [],
+      }]);
+      return Response.json([]);
+    });
+    try {
+      const { client, subscribe } = split("br_replace");
+      await screen.findByText("run_old");
+      await screen.findByText("你已接手");
+      runId = "run_new";
+      await client.invalidateQueries({ queryKey: ["conversation-detail"] });
+      await waitFor(() => expect(subscribe).toHaveBeenCalledWith("run_new", "br_replace", "conv_m1"));
+      await screen.findByText("run_new");
+      fireEvent.change(screen.getByLabelText("输入补充指令…"), { target: { value: "继续检查" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送补充指令" }));
+      await waitFor(() => expect(writes).toEqual([["/api/v1/groups/grp_1/sessions/conv_m1/instruct", {
+        instruction: "继续检查", mode: "steer", expected_version: 1,
+        expected_run_id: "run_new", idempotency_key: expect.any(String),
+      }]]));
+      runId = "run_done";
+      await client.invalidateQueries({ queryKey: ["conversation-detail"] });
+      await screen.findByText("run_done");
+      await waitFor(() => expect(screen.queryByRole("button", { name: "停止" })).toBeNull());
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("waits for explicit retry of a connector authorization in the same managed session", async () => {
+    const writes: unknown[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = String(url);
+      if (init?.method === "POST") {
+        writes.push([path, JSON.parse(String(init.body))]);
+        return Response.json({ run_id: "run_connector" });
+      }
+      if (path.endsWith("/conv_m1")) return Response.json({
+        ...managedSessions[0], default_branch_id: "br_m1", branches: [], session_status: "waiting", control_version: 7, latest_run_id: "run_connector",
+      });
+      if (path.endsWith("/runs")) return Response.json([{
+        run_id: "run_connector", status: "WAITING_INPUT", pending_interaction: {
+          kind: "connector_auth", installation_id: "ci_1", interaction_id: "int_1",
+        },
+      }]);
+      return Response.json([]);
+    });
+    try {
+      const { openConnectors, subscribe } = split();
+      fireEvent.click(await screen.findByRole("button", { name: "打开连接器" }));
+      expect(openConnectors).toHaveBeenCalledOnce();
+      expect(writes).toEqual([]);
+      fireEvent.click(screen.getByRole("button", { name: "授权后重试" }));
+      await waitFor(() => expect(subscribe).toHaveBeenCalledWith("run_connector", "br_m1", "conv_m1"));
+      expect(writes).toEqual([["/api/v1/groups/grp_1/sessions/conv_m1/control", { action: "resume", expected_version: 7, expected_run_id: "run_connector", idempotency_key: expect.any(String) }]]);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("lists managed sessions in GroupActivityPanel and opens the conversation directly on click", () => {
     const onOpenManagedSession = vi.fn();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

@@ -127,7 +127,7 @@ export function BranchNavigation({
           branch.branch_id,
           nextName ? { name: nextName } : { archived: !branch.archived },
         );
-        await client.invalidateQueries({ queryKey: ["branches", conversation] });
+        await client.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, conversation] });
       } catch {
         setError(
           !rename && !branch.archived

@@ -37,20 +37,28 @@ import {
 
 import { useDismiss } from "@/components/ui/useDismiss";
 import { groupKeys, useGroupDetail } from "./groupFeed";
+import { newGroupSubmissionKey } from "./groupSubmission";
 
-export function GroupDrawer({
-  session,
-  groupId,
-  onClose,
-  onGroupArchived,
-  onOpenManagedSession,
-}: {
+interface GroupDrawerProps {
   session: AuthSession;
   groupId: string;
   onClose: () => void;
   onGroupArchived: () => void;
   onOpenManagedSession?: (conversationId: string, branchId?: string) => void;
-}) {
+}
+
+export function GroupDrawer(props: GroupDrawerProps) {
+  const scope = groupKeys(props.session, props.groupId).sessions;
+  return <GroupDrawerContent key={JSON.stringify(scope)} {...props} />;
+}
+
+function GroupDrawerContent({
+  session,
+  groupId,
+  onClose,
+  onGroupArchived,
+  onOpenManagedSession,
+}: GroupDrawerProps) {
   const modal = useModalHost();
   const queryClient = useQueryClient();
 
@@ -75,6 +83,8 @@ export function GroupDrawer({
   const [creatingSessionAgentId, setCreatingSessionAgentId] = useState<string | null>(null);
   const [sessionTitleDraft, setSessionTitleDraft] = useState("");
   const [sessionPromptDraft, setSessionPromptDraft] = useState("");
+  const creation = React.useRef<{ key: string; pending: boolean } | null>(null);
+  React.useLayoutEffect(() => () => { creation.current = null; }, []);
 
   const { data: detail, refetch } = useGroupDetail(session, groupId);
   const { data: managedSessions = [], refetch: refetchManagedSessions } = useQuery<ManagedSessionItem[]>({
@@ -92,31 +102,42 @@ export function GroupDrawer({
     return map;
   }, [managedSessions]);
 
+  const resetSessionForm = (agentId: string | null) => {
+    creation.current = null;
+    setCreatingSessionAgentId(agentId);
+    setSessionTitleDraft("");
+    setSessionPromptDraft("");
+  };
+
   const handleCreateManagedSession = async (e: React.FormEvent, agentId: string) => {
     e.preventDefault();
     const title = sessionTitleDraft.trim();
-    if (!title || busy) return;
+    if (!title || busy || creation.current?.pending) return;
+    const attempt = creation.current ?? { key: newGroupSubmissionKey(), pending: false };
+    creation.current = attempt;
+    attempt.pending = true;
     setBusy(true);
     setError(null);
     try {
       const created = await groupsApi(session).createManagedSession(groupId, agentId, {
+        idempotency_key: attempt.key,
         title,
         initial_instruction: sessionPromptDraft.trim(),
       });
-      setCreatingSessionAgentId(null);
-      setSessionTitleDraft("");
-      setSessionPromptDraft("");
       await Promise.all([
         refetchManagedSessions(),
         queryClient.invalidateQueries({
           queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
         }),
       ]);
+      if (creation.current !== attempt) return;
+      resetSessionForm(null);
       onClose();
       onOpenManagedSession?.(created.conversation_id, created.branch_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建托管会话失败");
+      if (creation.current === attempt) setError(err instanceof Error ? err.message : "创建托管会话失败");
     } finally {
+      attempt.pending = false;
       setBusy(false);
     }
   };
@@ -555,9 +576,7 @@ export function GroupDrawer({
                             role="menuitem"
                             onClick={() => {
                               setAgentMenuId(null);
-                              setCreatingSessionAgentId(a.agent_id);
-                              setSessionTitleDraft("");
-                              setSessionPromptDraft("");
+                              resetSessionForm(a.agent_id);
                             }}
                             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-muted"
                           >
@@ -608,21 +627,29 @@ export function GroupDrawer({
                       type="text"
                       autoFocus
                       value={sessionTitleDraft}
-                      onChange={(e) => setSessionTitleDraft(e.target.value)}
+                      disabled={busy}
+                      onChange={(e) => {
+                        creation.current = null;
+                        setSessionTitleDraft(e.target.value);
+                      }}
                       placeholder="任务主题（如：Q3 竞品调研）"
                       className="w-full rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:border-foreground/40"
                     />
                     <textarea
                       rows={2}
                       value={sessionPromptDraft}
-                      onChange={(e) => setSessionPromptDraft(e.target.value)}
+                      disabled={busy}
+                      onChange={(e) => {
+                        creation.current = null;
+                        setSessionPromptDraft(e.target.value);
+                      }}
                       placeholder="初始任务指令（可选，留空为待命）"
                       className="w-full resize-none rounded-lg border border-border bg-background px-2 py-1 text-xs outline-none focus:border-foreground/40"
                     />
                     <div className="flex items-center justify-end gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setCreatingSessionAgentId(null)}
+                        onClick={() => resetSessionForm(null)}
                         className="rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"
                       >
                         取消

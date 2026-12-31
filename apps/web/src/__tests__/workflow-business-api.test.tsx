@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModalHostProvider } from "@/components/modal/ModalHost";
@@ -353,7 +353,7 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
     });
   });
 
-  it("isolates external API runs as strictly read-only in WorkflowRunsTabView while allowing channel filtering", async () => {
+  it.each(["prod", "test"])("isolates external API runs and selects the linked %s environment", async environment => {
     const wf: WorkflowItem = {
       workflow_id: "wf_iso",
       tenant_id: "ten_1",
@@ -406,8 +406,9 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
       principal_id: "usr_1",
       trigger_type: "api",
       execution_channel: "external_api",
-      environment: "prod",
+      environment,
       business_key: "PO-65000",
+      revision: 5,
       schedule_id: null,
       status: "WAITING_APPROVAL",
       inputs: { amount: 65000 },
@@ -453,13 +454,23 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
       business_key: "INT-001",
     };
 
+    let approvedByOA = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/workflows/wf_iso/runs")) {
-        return Response.json([extRun, intRun]);
+        return Response.json([extRun, intRun, {
+          ...extRun, workflow_run_id: "wfr_rejected", business_key: "PO-30", status: "COMPLETED",
+          outputs: { business_outcome: "rejected" },
+        }]);
       }
-      if (url.includes("/workflow-runs/wfr_ext_1/approvals")) return Response.json([]);
-      if (url.includes("/workflow-runs/wfr_ext_1")) return Response.json(extRun);
+      if (url.includes("/workflow-runs/wfr_ext_1/approvals")) return Response.json([{
+        task_id: "wft_ext_1", node_id: "rev_1", status: approvedByOA ? "completed" : "pending",
+        decision: approvedByOA ? "approve" : null, decided_by_label: approvedByOA ? "财务终审人" : null,
+      }]);
+      if (url.includes("/workflow-runs/wfr_ext_1")) return Response.json(approvedByOA ? {
+        ...extRun, revision: 7, status: "COMPLETED", outputs: { business_outcome: "approved" },
+        nodes: [{ ...extRun.nodes[0], status: "COMPLETED", pending_interaction: null }],
+      } : extRun);
       return Response.json([]);
     });
 
@@ -484,6 +495,11 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
     expect(roCard).toHaveTextContent("或签");
     expect(screen.queryByTestId("runs-pending-approval-card")).toBeNull();
     expect(screen.getByTestId("runs-detail-channel-badge")).toHaveTextContent("外部 API");
+    expect(screen.getByTestId(environment === "prod" ? "runs-scope-prod" : "runs-scope-non_prod"))
+      .toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("runs-row-wfr_ext_1")).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByRole("button", {name: "取消"})).toBeNull();
+    expect(screen.getByTestId("runs-row-wfr_rejected")).toHaveTextContent("已驳回");
 
     // Channel filter strictly isolates internal vs external_api runs of the exact same version v1
     fireEvent.click(screen.getByTestId("runs-channel-internal"));
@@ -496,6 +512,15 @@ describe("Workflow Business API UI & Disabled HTTP Nodes", () => {
       expect(screen.getByTestId("runs-row-wfr_ext_1")).toBeInTheDocument();
       expect(screen.queryByTestId("runs-row-wfr_int_1")).toBeNull();
     });
+    // The external decision changes the run between detail polls. The list can lag behind.
+    const step = screen.getByTestId("timeline-step-rev_1");
+    expect(step).toHaveTextContent("待处理");
+    approvedByOA = true;
+    await act(() => qc.invalidateQueries({ queryKey: ["workflow-run-detail"] }));
+    await waitFor(() => expect(step).toHaveTextContent("财务终审人 · 已批准"));
+    expect(step).not.toHaveTextContent("待处理");
+    expect(screen.getByTestId("runs-row-wfr_ext_1")).toHaveTextContent("已批准");
+    expect(screen.queryByTestId("runs-external-readonly-card")).toBeNull();
   });
 
   it("validates required fields and template refs on timer, for_each, resource_lease, and merge(quorum) nodes", () => {

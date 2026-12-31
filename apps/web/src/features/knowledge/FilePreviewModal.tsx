@@ -514,7 +514,7 @@ export function FilePreviewModal({ session, file = null, artifact = null, onClos
           ) : loaded?.kind === "markdown" ? (
             richMode === "rendered" ? (
               <div className="flex-1 overflow-auto bg-neutral-100/50 p-6 dark:bg-neutral-950/40">
-                <div className="mx-auto max-w-3xl rounded-2xl border border-border/60 bg-background px-7 py-6 shadow-2xs">
+                <div className="mx-auto max-w-3xl rounded-2xl border border-border/60 bg-background px-4 py-6 shadow-2xs has-[table]:max-w-6xl sm:px-7 [&_th]:min-w-16 [&_th]:break-keep">
                   <StreamingResponse text={loaded.text} status="done" actions={false} />
                 </div>
               </div>

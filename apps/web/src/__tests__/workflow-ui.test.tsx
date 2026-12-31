@@ -126,13 +126,21 @@ describe("WorkflowCard (Layer 1 Conversation Card)", () => {
 
 describe("Workflow detail workspace", () => {
   it("keeps a single action bar and no workflow summary in the conversation", async () => {
+    const navigate = vi.fn();
     const { WorkflowDetailView } = await import("@/features/workflows/WorkflowDetailView");
     const { ModalHostProvider } = await import("@/components/modal/ModalHost");
     const { ThemeProvider } = await import("@/lib/theme");
     vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
       const url = String(input);
       if (url.endsWith("/conversation")) return Response.json({ conversation_id: "c", branch_id: "b" });
-      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json(SAMPLE_WORKFLOW);
+      if (url.endsWith(SAMPLE_WORKFLOW.workflow_id)) return Response.json({
+        ...SAMPLE_WORKFLOW, latest_version_num: 4, published_version_num: 2, published_version_id: "v2",
+        publication_state: "changed", external_usage: [{
+          application_name: "Spring Boot OA", application_id: "app", environment: "prod", version_id: "v1",
+          version_num: 1, version_ref: "v1-abcd", run_count: 3, active_count: 1, waiting_count: 1,
+          latest_status: "COMPLETED", latest_run_id: "recent", active_run_id: "waiting",
+        }],
+      });
       return Response.json([]);
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -142,7 +150,7 @@ describe("Workflow detail workspace", () => {
         <ThemeProvider>
           <ModalHostProvider>
             <WorkflowDetailView session={SESSION} workflowId={SAMPLE_WORKFLOW.workflow_id}
-              isPinned={false} onTogglePin={vi.fn()} onBackToList={vi.fn()}
+              isPinned={false} onTogglePin={vi.fn()} onBackToList={vi.fn()} onNavigateTab={navigate}
               onSelectCitation={vi.fn()} onFocusChange={focus} />
           </ModalHostProvider>
         </ThemeProvider>
@@ -154,6 +162,13 @@ describe("Workflow detail workspace", () => {
     // Save status & validation summary sit directly beside the workflow title in the header
     const titleStatus = screen.getByTestId("workflow-title-status");
     expect(titleStatus.closest("header")).toBeTruthy();
+    const header = titleStatus.closest("header")!;
+    expect(header).toHaveTextContent("已发布 v2");
+    expect(header).not.toHaveTextContent("已发布 v4");
+    const usage = screen.getByRole("button", { name: /Spring Boot OA.*生产环境.*v1/ });
+    expect(usage).toHaveTextContent("v1");
+    fireEvent.click(usage);
+    expect(navigate).toHaveBeenCalledWith("runs", { runId: "waiting", nodeId: null });
     await waitFor(() => {
       expect(titleStatus).toHaveTextContent("已保存");
     });

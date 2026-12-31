@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -7,7 +7,7 @@ import { MessageActionBar } from "@/components/chat/MessageActionBar";
 import { GroupsHomeView } from "@/features/groups/GroupsHomeView";
 import { ProjectsHomeView } from "@/features/projects/ProjectsHomeView";
 import { WorkflowsHomeView } from "@/features/workflows/WorkflowsHomeView";
-import type { AuthSession, GroupItem, MessageItem, ProjectItem, WorkflowItem } from "@/lib/api";
+import type { AuthSession, GroupItem, MessageItem, ProjectItem, WorkflowListItem, WorkflowExternalUsage } from "@/lib/api";
 import {
   getPrimaryNavSection,
   parseWorkspaceRoute,
@@ -80,7 +80,7 @@ const GROUPS_FIXTURE: GroupItem[] = [
   },
 ];
 
-const WORKFLOWS_FIXTURE: WorkflowItem[] = [
+const WORKFLOWS_FIXTURE: WorkflowListItem[] = [
   {
     workflow_id: "wf_1",
     tenant_id: "ten_1",
@@ -93,6 +93,9 @@ const WORKFLOWS_FIXTURE: WorkflowItem[] = [
     draft_dsl: { schema_version: "1.0", name: "每周五项目周报", nodes: [], edges: [] },
     latest_version_num: 2,
     published_version_id: "wfv_2",
+    published_version_num: 2,
+    publication_state: "published",
+    external_usage: [],
     source_conversation_id: "conv_wf_1",
     source_branch_id: "br_wf_1",
     archived: false,
@@ -122,6 +125,9 @@ const WORKFLOWS_FIXTURE: WorkflowItem[] = [
     draft_dsl: { schema_version: "1.0", name: "竞品调研草稿", nodes: [], edges: [] },
     latest_version_num: 0,
     published_version_id: null,
+    published_version_num: null,
+    publication_state: "draft",
+    external_usage: [],
     source_conversation_id: null,
     source_branch_id: null,
     archived: false,
@@ -140,6 +146,56 @@ const WORKFLOWS_FIXTURE: WorkflowItem[] = [
     waiting_human_count: 0,
   },
 ];
+
+const WAITING_USAGE: WorkflowExternalUsage = {
+  application_id: "finance",
+  application_name: "财务系统",
+  environment: "prod",
+  version_id: "wfv_1",
+  version_num: 1,
+  version_ref: "v1-a8d2",
+  run_count: 3,
+  active_count: 1,
+  waiting_count: 1,
+  latest_run_id: "new",
+  latest_status: "COMPLETED",
+  latest_at: "2026-12-15T10:00:00Z",
+  active_run_id: "waiting",
+};
+
+function renderUsageList(workspaceId: string) {
+  const finished: WorkflowExternalUsage = {
+    ...WAITING_USAGE, active_count: 0, waiting_count: 0, active_run_id: null,
+    version_id: "wfv_2", version_num: 2, version_ref: "v2-d8a1",
+  };
+  const workflows: WorkflowListItem[] = [
+    ...WORKFLOWS_FIXTURE,
+    {
+      ...WORKFLOWS_FIXTURE[0], workflow_id: "external", name: "发票审批",
+      latest_version_num: 5, publication_state: "changed",
+      external_usage: [
+        WAITING_USAGE,
+        { ...finished, application_id: "hr", application_name: "人事系统", latest_run_id: "hr" },
+        { ...finished, environment: "test", latest_run_id: "test" },
+      ],
+    },
+    { ...WORKFLOWS_FIXTURE[0], workflow_id: "archived", definition_status: "archived", archived: true, external_usage: [finished] },
+  ];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(workflows));
+  const onSelectWorkflow = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const mount = () => render(
+    <QueryClientProvider client={client}>
+      <WorkflowsHomeView
+        session={{ ...SESSION, workspaceId }}
+        pinnedWorkflowIds={["wf_1"]}
+        onTogglePin={vi.fn()}
+        onSelectWorkflow={onSelectWorkflow}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...mount(), mount, onSelectWorkflow };
+}
 
 describe("Workspace route parsing & URL serialization", () => {
   it("parses all dedicated primary and detail routes plus legacy deep links", () => {
@@ -365,6 +421,68 @@ describe("Dedicated GroupsHomeView & WorkflowsHomeView", () => {
     expect(wfScroller).toContainElement(wf1);
     expect(wfScroller).not.toContainElement(screen.getByTestId("workflows-home-create-btn"));
     expect(wfScroller).not.toContainElement(wfPagination);
+  });
+
+  it("counts workflows once, prioritizes waiting external calls over pins and opens the active run", async () => {
+    const { onSelectWorkflow } = renderUsageList("external-priority");
+    const list = await screen.findByTestId("workflows-flat-list");
+    expect(list.firstElementChild).toHaveTextContent("发票审批");
+    expect(screen.getByText(/共 3 个工作流.*草稿 1.*已发布 2/)).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /外部调用\s*1/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /外部运行\s*1/ })).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-version-badge-external")).toHaveTextContent("v2");
+    expect(list.firstElementChild).toHaveTextContent("有未发布更改");
+    const call = screen.getByRole("button", { name: /财务系统.*生产.*v1.*待处理/ });
+    expect(call).toHaveTextContent("非当前发布版");
+    fireEvent.click(call);
+    expect(onSelectWorkflow).toHaveBeenCalledExactlyOnceWith("external", { runId: "waiting" });
+    fireEvent.click(screen.getByRole("button", { name: "展开其余 2 组外部调用" }));
+    const history = screen.getByRole("button", { name: /人事系统.*生产.*v2/ });
+    expect.soft(history).toHaveTextContent("最近运行已结束");
+    expect(history).not.toHaveTextContent("非当前发布版");
+    fireEvent.click(history);
+    expect(onSelectWorkflow).toHaveBeenLastCalledWith("external", { runId: "hr" });
+    fireEvent.click(screen.getByRole("tab", { name: /外部运行/ }));
+    expect(list.firstElementChild).toHaveTextContent("最近调用");
+    expect(list.firstElementChild).not.toHaveTextContent(/定时|手动触发/);
+    expect(screen.queryByText("人事系统")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /无外部调用/ }));
+    expect(screen.getByTestId("workflows-pagination")).toHaveTextContent("共 2 项");
+    expect(screen.queryByText("发票审批")).not.toBeInTheDocument();
+  });
+
+  it("filters the same external application, environment and version, restores selection and clears it", async () => {
+    const view = renderUsageList("external-filter");
+    await screen.findByText("发票审批");
+    const choose = (name: string, option: string) => {
+      fireEvent.click(screen.getByRole("combobox", { name }));
+      fireEvent.click(screen.getByRole("option", { name: option }));
+    };
+    choose("发布状态", "有未发布更改");
+    fireEvent.click(screen.getByRole("button", { name: "组合筛选" }));
+    choose("调用应用", "财务系统");
+    choose("调用环境", "生产环境");
+    choose("调用版本", "v2");
+    expect(screen.getByText("未找到匹配的工作流")).toBeInTheDocument();
+    choose("调用环境", "测试环境");
+    expect(screen.getByRole("tab", { name: /外部运行\s*0/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /进行中\s*0/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /财务系统.*测试.*v2/ })).toBeInTheDocument();
+    expect(screen.getByTestId("workflow-list-item-external")).not.toHaveTextContent("等待人工处理");
+    choose("调用环境", "生产环境");
+    choose("调用版本", "v1");
+    const row = screen.getByTestId("workflow-list-item-external");
+    expect(within(row).getByText(/财务系统/)).toBeInTheDocument();
+    expect(row).not.toHaveTextContent("人事系统");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "人事系统" } });
+    expect(screen.getByText("未找到匹配的工作流")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "发票" } });
+    view.unmount();
+    view.mount();
+    expect(screen.getByRole("combobox", { name: "调用版本" })).toHaveTextContent("v1");
+    expect(screen.getByRole("searchbox")).toHaveValue("发票");
+    fireEvent.click(screen.getByRole("button", { name: "重置筛选" }));
+    expect(screen.getByTestId("workflows-pagination")).toHaveTextContent("共 3 项");
   });
 
   it("keeps copy and more buttons persistently visible (not opacity-0) and portals More menu to document.body", () => {

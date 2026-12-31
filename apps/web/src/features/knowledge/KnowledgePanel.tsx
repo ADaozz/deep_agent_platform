@@ -54,10 +54,12 @@ export function KnowledgePanel({
   session,
   refresh,
   version,
+  initialSpace = "base",
   onAskInChat,
   className,
 }: {
   version: string;
+  initialSpace?: string;
   session: AuthSession;
   refresh: () => void;
   onAskInChat?: (space: KnowledgeSpace | null) => void;
@@ -66,7 +68,7 @@ export function KnowledgePanel({
   const api = knowledgeApi(session);
   const modal = useModalHost();
   const scope = ["knowledge", session.tenantId, session.principalId];
-  const [space, setSpace] = useState("base");
+  const [space, setSpace] = useState(initialSpace);
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const spaces = useQuery({ queryKey: scope, queryFn: api.spaces });

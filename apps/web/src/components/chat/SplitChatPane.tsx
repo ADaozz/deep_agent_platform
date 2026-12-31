@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Bot, Play, Square } from "lucide-react";
+import { Play, Square } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AssistantMessageContent } from "@/components/chat/AssistantMessageContent";
@@ -13,6 +13,9 @@ import {
   messageAttachmentToLibraryFile,
 } from "@/components/chat/ChatAttachmentDeck";
 import { InlineFailureStatus, sanitizeFailureDetail } from "@/components/chat/InlineFailureStatus";
+import { useChatOpeningScroll, type MessageFocus } from "./useChatOpeningScroll";
+import { unavailableConversation, useBranchRunRecovery, useConversationDetail } from "./useConversationState";
+import { expectedControlVersion, ManagedSessionHeader, useSessionControls } from "./ManagedSession";
 import { ManagedComposerVeil } from "@/components/chat/ManagedTakeoverOverlay";
 import { messageAttachments, MessageMedia } from "@/components/chat/MediaAttachment";
 import { ExecutionDetailModal, MessageActionBar, MessageInfoModal } from "@/components/chat/MessageActionBar";
@@ -46,17 +49,11 @@ import {
   type MessageAttachment,
   createConversation,
   fetchArtifacts,
-  fetchBranches,
-  fetchBranchRuns,
-  fetchConversation,
   fetchMessages,
   forkBranch,
-  redelegateConversation,
   retryRun,
-  sendRunCommand,
   startRun,
   submitHumanInput,
-  takeoverConversation,
   uploadLibraryFile,
 } from "@/lib/api";
 import { getTimeGreeting } from "@/lib/profile";
@@ -93,34 +90,40 @@ function formatMessageTimestamp(iso: string): { label: string; full: string } {
 export interface SplitChatPaneProps {
   session: AuthSession;
   paneId: string;
+  messageFocus?: MessageFocus;
   target: { kind: "chat-new" } | { kind: "chat"; conversationId: string; branchId: string | null };
   pickerModels: PickerModel[];
   selectedModelId: string;
   onChangeModelId: (modelId: string) => void;
   onTargetChange: (next: WorkspacePaneTarget) => void;
+  onDisconnectRun?: (branchId: string) => void;
   onSubscribeToRun: (runId: string, branchId: string, conversationId: string, afterSequence?: number) => void;
   onSelectCitation: (citation: CitationRef, siblings: CitationRef[]) => void;
   onPreviewFile: (file: LibraryFile) => void;
   onPreviewArtifact: (artifact: ArtifactItem) => void;
   onOpenWorkflowCanvas: (workflowId: string, runId?: string | null) => void;
   onOpenGroup: (groupId: string) => void;
+  onOpenConnectors: () => void;
   onWorkflowsChanged: () => void;
 }
 
 export function SplitChatPane({
   session,
   paneId,
+  messageFocus,
   target,
   pickerModels,
   selectedModelId,
   onChangeModelId,
   onTargetChange,
   onSubscribeToRun,
+  onDisconnectRun,
   onSelectCitation,
   onPreviewFile,
   onPreviewArtifact,
   onOpenWorkflowCanvas,
   onOpenGroup,
+  onOpenConnectors,
   onWorkflowsChanged,
 }: SplitChatPaneProps) {
   const modal = useModalHost();
@@ -130,36 +133,27 @@ export function SplitChatPane({
 
   const conversationId = target.kind === "chat" ? target.conversationId : null;
 
-  const { data: conversationDetail, refetch: refetchDetail } = useQuery({
-    queryKey: ["conversation-detail", session.tenantId, session.principalId, conversationId],
-    queryFn: () => fetchConversation(session, conversationId!),
-    enabled: Boolean(conversationId),
-  });
+  const { detail: conversationDetail, denied, error: detailError } = useConversationDetail(
+    session, conversationId, target.kind === "chat" ? target.branchId : null, onDisconnectRun,
+  );
 
-  const { data: branches = [] } = useQuery({
-    queryKey: ["branches", conversationId],
-    queryFn: () => fetchBranches(session, conversationId!),
-    enabled: Boolean(conversationId),
-  });
-
+  const branches = conversationDetail?.branches ?? [];
   const resolvedBranchId = useMemo(() => {
     if (target.kind !== "chat") return null;
     if (target.branchId) return target.branchId;
-    if (conversationDetail?.default_branch_id) return conversationDetail.default_branch_id;
-    const def = branches.find((b) => b.is_default) ?? branches[0];
-    return def?.branch_id ?? null;
-  }, [target, conversationDetail?.default_branch_id, branches]);
+    return conversationDetail?.default_branch_id ?? null;
+  }, [target, conversationDetail?.default_branch_id]);
 
   const { data: messages = [] } = useQuery({
     queryKey: ["messages", resolvedBranchId],
     queryFn: () => fetchMessages(session, resolvedBranchId!),
-    enabled: Boolean(resolvedBranchId),
+    enabled: !!conversationDetail && !!resolvedBranchId,
   });
 
   const { data: artifacts = [] } = useQuery({
     queryKey: ["artifacts", conversationId],
     queryFn: () => fetchArtifacts(session, conversationId!),
-    enabled: Boolean(conversationId),
+    enabled: !!conversationDetail && !!conversationId,
   });
 
   const branchRun = useWorkspaceStore((s) => (resolvedBranchId ? s.runs[resolvedBranchId] ?? emptyRun : emptyRun));
@@ -175,42 +169,18 @@ export function SplitChatPane({
     liveTrace,
   } = branchRun;
 
-  // Rehydrate any already-running run for this branch when opening a conversation in a split pane.
-  useEffect(() => {
-    if (!conversationId || !resolvedBranchId) return;
-    let cancelled = false;
-    void fetchBranchRuns(session, resolvedBranchId)
-      .then((branchRuns) => {
-        if (cancelled || !branchRuns.length) return;
-        const latest = branchRuns[0];
-        if (
-          latest.status === "QUEUED" ||
-          latest.status === "RUNNING" ||
-          latest.status === "WAITING_INPUT" ||
-          latest.status === "PAUSED"
-        ) {
-          beginRun(resolvedBranchId, latest.run_id);
-          patchRun(resolvedBranchId, latest.run_id, () => ({ activeRunStatus: latest.status }));
-          onSubscribeToRun(latest.run_id, resolvedBranchId, conversationId);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [session, conversationId, resolvedBranchId, beginRun, patchRun, onSubscribeToRun]);
+  useBranchRunRecovery(session, conversationDetail, resolvedBranchId, onSubscribeToRun, onDisconnectRun);
+
 
   const [promptInput, setPromptInput] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [noticeError, setNoticeError] = useState<string | null>(null);
-  const [controlBusy, setControlBusy] = useState(false);
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [interactionReceipt, setInteractionReceipt] = useState<string | null>(null);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const initialScrolledRef = useRef<string | null>(null);
 
   const activeBranch = useMemo(
     () => branches.find((b) => b.branch_id === resolvedBranchId) ?? null,
@@ -225,11 +195,10 @@ export function SplitChatPane({
     activeRunStatus === "EXECUTING" ||
     activeRunStatus === "RECOVERING";
 
-  const isManagedSession = conversationDetail?.manager_kind === "group_agent";
-  const isManagedByAgent = isManagedSession && conversationDetail?.control_owner === "agent";
-  const isTakeoverActive =
-    isManagedByAgent && (conversationDetail?.session_status === "running" || isRunning);
-  const isManagedIdleLocked = isManagedByAgent && !isTakeoverActive;
+  const {
+    control: handleRunControl, controlBusy, controlError, isManagedSession,
+    isTakeoverActive, isManagedIdleLocked, canCancelQueued, canCancelWorkflow, steer: handleSteer,
+  } = useSessionControls(session, conversationDetail, conversationId, resolvedBranchId, activeRunId, isRunning, !!pendingInteraction, onSubscribeToRun);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = viewportRef.current;
@@ -242,19 +211,8 @@ export function SplitChatPane({
     }
   }, []);
 
-  useEffect(() => {
-    initialScrolledRef.current = null;
-    setAwayFromBottom(false);
-  }, [resolvedBranchId]);
-
-  useEffect(() => {
-    if (!resolvedBranchId || messages.length === 0) return;
-    if (initialScrolledRef.current === resolvedBranchId) return;
-    initialScrolledRef.current = resolvedBranchId;
-    scrollToBottom("auto");
-    const raf = window.requestAnimationFrame(() => scrollToBottom("auto"));
-    return () => window.cancelAnimationFrame(raf);
-  }, [resolvedBranchId, messages.length, scrollToBottom]);
+  useEffect(() => { setAwayFromBottom(false); }, [resolvedBranchId]);
+  useChatOpeningScroll(viewportRef, conversationId, resolvedBranchId, messages, scrollToBottom, messageFocus);
 
   const uploadSingleFile = useCallback(
     async (file: File, existingLocalId?: string) => {
@@ -342,6 +300,7 @@ export function SplitChatPane({
         }
         const idem = `split-${paneId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const run = await startRun(session, targetBranchId, {
+          expected_version: expectedControlVersion(conversationDetail, conversationId),
           prompt: text,
           attachment_ids: readyIds,
           model_id: selectedModelId,
@@ -352,6 +311,9 @@ export function SplitChatPane({
         beginRun(targetBranchId, run.run_id);
         onSubscribeToRun(run.run_id, targetBranchId, targetConvId);
         void queryClient.invalidateQueries({ queryKey: ["messages", targetBranchId] });
+        if (conversationDetail?.manager_kind === "group_agent") {
+          void queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, targetConvId] });
+        }
       } catch (err) {
         const msg = err instanceof Error ? sanitizeFailureDetail(err.message) : null;
         setNoticeError(msg || "发送失败，请重试");
@@ -363,6 +325,7 @@ export function SplitChatPane({
       attachments,
       beginRun,
       conversationId,
+      conversationDetail,
       onSubscribeToRun,
       onTargetChange,
       paneId,
@@ -374,70 +337,12 @@ export function SplitChatPane({
     ],
   );
 
-  const handleRunControl = useCallback(
-    async (command: "pause" | "continue" | "cancel") => {
-      if (!activeRunId || !resolvedBranchId || !conversationId || controlBusy) return;
-      setControlBusy(true);
-      try {
-        await sendRunCommand(session, activeRunId, command);
-        if (command === "continue") {
-          patchRun(resolvedBranchId, activeRunId, () => ({ activeRunStatus: "RECOVERING", pendingInteraction: null }));
-          onSubscribeToRun(activeRunId, resolvedBranchId, conversationId);
-        } else if (command === "cancel") {
-          patchRun(resolvedBranchId, activeRunId, () => ({
-            activeRunStatus: isRunning ? "CANCELLING" : "CANCELLED",
-            pendingInteraction: null,
-          }));
-        }
-      } catch (err) {
-        setNoticeError(err instanceof Error ? err.message : "操作失败");
-      } finally {
-        setControlBusy(false);
-      }
-    },
-    [activeRunId, resolvedBranchId, conversationId, controlBusy, session, patchRun, onSubscribeToRun, isRunning],
-  );
-
-  const handleSteer = useCallback(
-    async (instruction: string) => {
-      if (!activeRunId || !instruction.trim()) return;
-      try {
-        await sendRunCommand(session, activeRunId, "steer", { text: instruction.trim() });
-      } catch (err) {
-        setNoticeError(err instanceof Error ? err.message : "补充指令发送失败");
-      }
-    },
-    [activeRunId, session],
-  );
-
-  const handleTakeover = useCallback(async () => {
-    if (!conversationId || controlBusy) return;
-    setControlBusy(true);
-    try {
-      await takeoverConversation(session, conversationId);
-      await refetchDetail();
-    } finally {
-      setControlBusy(false);
-    }
-  }, [conversationId, controlBusy, session, refetchDetail]);
-
-  const handleRedelegate = useCallback(async () => {
-    if (!conversationId || controlBusy) return;
-    setControlBusy(true);
-    try {
-      await redelegateConversation(session, conversationId);
-      await refetchDetail();
-    } finally {
-      setControlBusy(false);
-    }
-  }, [conversationId, controlBusy, session, refetchDetail]);
-
   const handleFork = useCallback(
     async (nodeId: string) => {
       if (!conversationId || !resolvedBranchId) return;
       try {
         const created = await forkBranch(session, resolvedBranchId, nodeId, "");
-        await queryClient.invalidateQueries({ queryKey: ["branches", conversationId] });
+        await queryClient.invalidateQueries({ queryKey: ["conversation-detail", session.tenantId, session.principalId, conversationId] });
         onTargetChange({ kind: "chat", conversationId, branchId: created.branch_id });
       } catch {
         setNoticeError("未能创建分支");
@@ -452,7 +357,7 @@ export function SplitChatPane({
       setInteractionBusy(true);
       setInteractionError(null);
       try {
-        await submitHumanInput(session, activeRunId, values, secrets);
+        await submitHumanInput(session, activeRunId, values, secrets, expectedControlVersion(conversationDetail, conversationId));
         patchRun(resolvedBranchId, activeRunId, () => ({ activeRunStatus: "RUNNING", pendingInteraction: null }));
         setInteractionReceipt("已提交补充信息");
         onSubscribeToRun(activeRunId, resolvedBranchId, conversationId);
@@ -462,20 +367,20 @@ export function SplitChatPane({
         setInteractionBusy(false);
       }
     },
-    [activeRunId, resolvedBranchId, conversationId, interactionBusy, session, patchRun, onSubscribeToRun],
+    [activeRunId, resolvedBranchId, conversationId, conversationDetail, interactionBusy, session, patchRun, onSubscribeToRun],
   );
 
   const handleRetryActiveRun = useCallback(async () => {
     if (!activeRunId || !resolvedBranchId || !conversationId) return;
     patchRun(resolvedBranchId, activeRunId, () => ({ retrying: true }));
     try {
-      const retried = await retryRun(session, activeRunId);
+      const retried = await retryRun(session, activeRunId, expectedControlVersion(conversationDetail, conversationId));
       beginRun(resolvedBranchId, retried.run_id);
       onSubscribeToRun(retried.run_id, resolvedBranchId, conversationId);
     } catch {
       patchRun(resolvedBranchId, activeRunId, () => ({ retrying: false }));
     }
-  }, [activeRunId, resolvedBranchId, conversationId, patchRun, session, beginRun, onSubscribeToRun]);
+  }, [activeRunId, resolvedBranchId, conversationId, conversationDetail, patchRun, session, beginRun, onSubscribeToRun]);
 
   const renderUserBubble = (content: string, attList: MessageAttachment[]) => {
     const media = messageAttachments(attList);
@@ -520,41 +425,23 @@ export function SplitChatPane({
     );
   };
 
+  if (conversationId && !conversationDetail) {
+    return <div className="m-auto text-sm text-muted-foreground" role="status">
+      {denied ? unavailableConversation : detailError ? "会话加载失败" : "正在加载会话"}
+    </div>;
+  }
+
   return (
     <div
       data-testid={`split-chat-pane-${paneId}`}
       className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
       {isManagedSession && conversationDetail && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/50 px-3 py-1.5 text-xs">
-          <div className="flex min-w-0 items-center gap-1.5">
-            {conversationDetail.manager_group_id && (
-              <button
-                type="button"
-                onClick={() => onOpenGroup(conversationDetail.manager_group_id!)}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <ArrowLeft className="size-3" />
-                <span className="max-w-[90px] truncate">{conversationDetail.group_name || "群聊"}</span>
-              </button>
-            )}
-            <Bot className="size-3.5 shrink-0 text-indigo-500" />
-            <span className="truncate font-medium text-foreground">
-              {conversationDetail.agent_name || "群组角色"}
-            </span>
-          </div>
-          {!isManagedByAgent && (
-            <button
-              type="button"
-              disabled={controlBusy}
-              onClick={() => void handleRedelegate()}
-              className="shrink-0 cursor-pointer rounded-full border border-border/80 bg-background/80 px-2.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
-            >
-              交回托管
-            </button>
-          )}
-        </div>
+        <ManagedSessionHeader detail={conversationDetail} principalId={session.principalId}
+          busy={controlBusy} canCancelQueued={canCancelQueued} canCancelWorkflow={canCancelWorkflow} canPause={!!activeRunId && activeRunStatus === "RUNNING"}
+          onOpenGroup={onOpenGroup} control={handleRunControl} />
       )}
+      {controlError && <p role="alert" className="px-3 text-xs text-destructive">{controlError}</p>}
 
       {conversationId && resolvedBranchId && branches.length > 1 && (
         <BranchNavigation
@@ -605,7 +492,7 @@ export function SplitChatPane({
 
                   {messages.map((msg) => (
                     <MessageScrollerItem key={msg.node_id} messageId={msg.node_id}>
-                      <div className="group/message">
+                      <div className="group/message" data-chat-message={msg.node_id}>
                         <div className={msg.role === "user" ? "flex justify-end" : "space-y-2.5"}>
                           {msg.role === "system" && msg.references ? (
                             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
@@ -696,7 +583,7 @@ export function SplitChatPane({
                     </MessageScrollerItem>
                   ))}
 
-                  {activeRunId && !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId) && (
+                  {activeRunId && (pendingInteraction?.kind === "connector_auth" || !messages.some((m) => m.role === "assistant" && m.run_id === activeRunId)) && (
                     <MessageScrollerItem messageId={`split-active-${activeRunId}`}>
                       <div className="space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -756,7 +643,9 @@ export function SplitChatPane({
                           <InteractionHost
                             key={activeRunId}
                             interaction={pendingInteraction}
-                            busy={interactionBusy}
+                            busy={pendingInteraction?.kind === "connector_auth" ? controlBusy : interactionBusy}
+                            onOpenConnectors={onOpenConnectors}
+                            onRetryConnector={isManagedSession ? () => void handleRunControl("continue") : undefined}
                             error={interactionError}
                             onHumanInput={(v, s) => void handleHumanInputSubmit(v, s)}
                           />
@@ -820,6 +709,7 @@ export function SplitChatPane({
             <PromptBox
               disabled={
                 archived ||
+                (!!conversationId && !conversationDetail) ||
                 sending ||
                 Boolean(pendingInteraction) ||
                 activeRunStatus === "PAUSED" ||
@@ -865,9 +755,10 @@ export function SplitChatPane({
               active={isTakeoverActive || isManagedIdleLocked}
               mode={isTakeoverActive ? "active" : "idle"}
               agentName={conversationDetail?.agent_name}
+              status={conversationDetail?.session_status}
               busy={controlBusy}
               canTerminate={isTakeoverActive && isRunning && Boolean(activeRunId)}
-              onTakeover={() => void handleTakeover()}
+              onTakeover={() => void handleRunControl("takeover")}
               onTerminate={() => void handleRunControl("cancel")}
             />
           </div>

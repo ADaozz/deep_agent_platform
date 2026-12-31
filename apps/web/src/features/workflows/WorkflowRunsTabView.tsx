@@ -49,6 +49,22 @@ function isExternalApiRun(run: Pick<WorkflowRunItem, "trigger_type" | "execution
   return run.execution_channel === "external_api" || run.trigger_type === "api";
 }
 
+function runScope(run: WorkflowRunItem | null): RunScopeFilter {
+  return run?.environment === "test" || run?.environment === "debug" || run?.trigger_type === "test"
+    ? "non_prod" : "prod";
+}
+
+function RunStatus({ run }: { run: WorkflowRunItem }) {
+  const outcome = run.status === "COMPLETED" && isExternalApiRun(run) ? run.outputs?.business_outcome : null;
+  const label = outcome === "rejected" ? "已驳回" : outcome === "approved" ? "已批准" : workflowStatusMeta(run.status).label;
+  return (
+    <>
+      <span className={`size-1.5 rounded-full ${outcome === "rejected" ? "bg-destructive" : statusDotColor(run.status)}`} />
+      <span>{label}</span>
+    </>
+  );
+}
+
 function formatShortTime(iso?: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);
@@ -132,8 +148,7 @@ export function WorkflowRunsTabView({
   onSelectNode: (nodeId: string | null) => void;
 }) {
   const queryClient = useQueryClient();
-  // Default strictly to formal/production runs; test & debug runs are viewable via scope filter
-  const [scopeFilter, setScopeFilter] = useState<RunScopeFilter>("prod");
+  const [chosenScope, setScopeFilter] = useState<RunScopeFilter | null>(null);
   const [channelFilter, setChannelFilter] = useState<RunChannelFilter>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [businessKeyQuery, setBusinessKeyQuery] = useState<string>("");
@@ -169,24 +184,31 @@ export function WorkflowRunsTabView({
     },
   });
 
+  const versions = workflow.versions ?? [];
+  const runDetail = selectedRunId && runDetailQuery.data?.workflow_run_id === selectedRunId
+    && runDetailQuery.data.workflow_id === workflow.workflow_id ? runDetailQuery.data : null;
+  const scopeFilter = chosenScope ?? runScope(runDetail);
+  // OA decisions arrive outside this page. Discard the previous revision's pending tasks.
   const approvalsQuery = useQuery({
-    ...workflowQueries(session, workflow.workflow_id).runApprovals(selectedRunId ?? "__none__"),
-    enabled: Boolean(selectedRunId),
+    ...workflowQueries(session, workflow.workflow_id).runApprovals(selectedRunId ?? "__none__", runDetail?.revision),
+    enabled: Boolean(runDetail),
+    gcTime: 0,
     retry: false,
   });
 
-  const versions = workflow.versions ?? [];
-
   const runs = useMemo(() => {
-    const raw = runsQuery.data ?? [];
+    const raw = [...(runsQuery.data ?? [])];
+    if (runDetail) {
+      const index = raw.findIndex(r => r.workflow_run_id === selectedRunId);
+      if (index < 0) raw.unshift(runDetail);
+      else if ((runDetail.revision ?? 0) > (raw[index].revision ?? 0)) raw[index] = runDetail;
+    }
     const q = businessKeyQuery.trim().toLowerCase();
     return raw.filter((r) => {
-      const env = r.environment ?? (r.trigger_type === "test" ? "debug" : "legacy");
       const ext = isExternalApiRun(r);
       if (channelFilter === "external_api" && !ext) return false;
       if (channelFilter === "internal" && ext) return false;
-      if (scopeFilter === "prod" && (env === "test" || env === "debug")) return false;
-      if (scopeFilter === "non_prod" && env !== "test" && env !== "debug") return false;
+      if (scopeFilter !== "all" && scopeFilter !== runScope(r)) return false;
       if (statusFilter !== "all" && r.status !== statusFilter) return false;
       if (
         q &&
@@ -198,10 +220,7 @@ export function WorkflowRunsTabView({
       }
       return true;
     });
-  }, [runsQuery.data, channelFilter, scopeFilter, statusFilter, businessKeyQuery, workflow.name]);
-
-  const runDetail: WorkflowRunItem | null =
-    selectedRunId && runDetailQuery.data?.workflow_run_id === selectedRunId ? runDetailQuery.data : null;
+  }, [runsQuery.data, runDetail, selectedRunId, channelFilter, scopeFilter, statusFilter, businessKeyQuery, workflow.name]);
 
   const hasValidSnapshot = Boolean(
     runDetail?.dsl_snapshot &&
@@ -355,7 +374,6 @@ export function WorkflowRunsTabView({
         updated,
       );
       void runsQuery.refetch();
-      void approvalsQuery.refetch();
       void queryClient.invalidateQueries({ queryKey: ["attention"] });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "提交审批失败");
@@ -455,6 +473,7 @@ export function WorkflowRunsTabView({
               key={id}
               type="button"
               data-testid={`runs-scope-${id}`}
+              aria-pressed={scopeFilter === id}
               onClick={() => setScopeFilter(id)}
               className={`cursor-pointer rounded-md px-2.5 py-1 transition-colors ${
                 scopeFilter === id
@@ -530,7 +549,6 @@ export function WorkflowRunsTabView({
               {runs.map((run) => {
                 const selected = selectedRunId === run.workflow_run_id;
                 const env = run.environment ?? (run.trigger_type === "test" ? "debug" : "legacy");
-                const meta = workflowStatusMeta(run.status);
                 const ver = versions.find((v) => v.version_id === run.version_id);
                 const displayTitle = extractRunBusinessTitle(run, workflow.name);
                 return (
@@ -538,6 +556,7 @@ export function WorkflowRunsTabView({
                     key={run.workflow_run_id}
                     type="button"
                     data-testid={`runs-row-${run.workflow_run_id}`}
+                    aria-current={selected || undefined}
                     onClick={() => {
                       setExpandedStepKey(null);
                       setTechInfoOpen(false);
@@ -554,8 +573,7 @@ export function WorkflowRunsTabView({
                         {displayTitle}
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-                        <span className={`size-1.5 rounded-full ${statusDotColor(run.status)}`} />
-                        <span>{meta.label}</span>
+                        <RunStatus run={run} />
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -607,8 +625,7 @@ export function WorkflowRunsTabView({
                       {extractRunBusinessTitle(runDetail, workflow.name)}
                     </h2>
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-foreground">
-                      <span className={`size-1.5 rounded-full ${statusDotColor(runDetail.status)}`} />
-                      {workflowStatusMeta(runDetail.status).label}
+                      <RunStatus run={runDetail} />
                     </span>
                     <span
                       data-testid="runs-detail-channel-badge"
@@ -625,9 +642,8 @@ export function WorkflowRunsTabView({
                     {extractRunBusinessTitle(runDetail, workflow.name) !== workflow.name && (
                       <span>{workflow.name}</span>
                     )}
-                    {runDetail.business_key?.trim() && (
-                      <span className="font-mono text-foreground/80">{runDetail.business_key.trim()}</span>
-                    )}
+                    {detailEnv === "test" && <span>测试环境</span>}
+                    {detailEnv === "debug" && <span>调试环境</span>}
                     <span className="tabular-nums">{new Date(runDetail.created_at).toLocaleString()}</span>
                     {detailVersion && <span className="font-mono">v{detailVersion.version_num}</span>}
                     {formatDurationMs(runDetail.started_at ?? runDetail.created_at, runDetail.completed_at) && (
@@ -648,7 +664,7 @@ export function WorkflowRunsTabView({
                     <GitBranch className="size-3.5 text-muted-foreground" />
                     <span>查看流程图</span>
                   </button>
-                  {isActiveWorkflowRunStatus(runDetail.status) && (
+                  {!isExternalApiRun(runDetail) && isActiveWorkflowRunStatus(runDetail.status) && (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -658,7 +674,7 @@ export function WorkflowRunsTabView({
                       <Square className="size-3" /> 取消
                     </button>
                   )}
-                  {runDetail.status === "FAILED" && (
+                  {!isExternalApiRun(runDetail) && runDetail.status === "FAILED" && (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -693,6 +709,10 @@ export function WorkflowRunsTabView({
                   <div>
                     <dt className="text-muted-foreground">运行环境</dt>
                     <dd className="mt-0.5 font-mono uppercase text-foreground">{detailEnv}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">执行状态</dt>
+                    <dd className="mt-0.5">{workflowStatusMeta(runDetail.status).label}</dd>
                   </div>
                   {typeof runDetail.revision === "number" && (
                     <div>
@@ -736,15 +756,12 @@ export function WorkflowRunsTabView({
                   <div className="flex items-center justify-between gap-2 text-[13px] font-semibold text-blue-700 dark:text-blue-300">
                     <span className="inline-flex items-center gap-2">
                       <ShieldCheck className="size-4" />
-                      <span>外部 API 审批等待中（平台内只读）</span>
+                      <span>请在接入的业务系统中审批</span>
                     </span>
                     <span className="font-mono text-[11px] font-normal text-muted-foreground">
-                      禁止跨渠道代审
+                      平台只读
                     </span>
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    该实例由外部业务系统发起，请由接入系统通过版本审批接口推进，平台内仅展示实时状态与审计轨迹。
-                  </p>
                   <div className="space-y-1.5">
                     {waitingNodes.map((wn) => {
                       const title = nodeTitleMap.get(wn.node_id) ?? wn.node_id;

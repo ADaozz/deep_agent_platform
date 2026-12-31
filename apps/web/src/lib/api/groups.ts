@@ -1,5 +1,6 @@
+import { parseGroupBlocks, verifiedBlock, type GroupMessageBlock, type ResourceBlock } from "./groupBlocks";
 import { type AuthSession, apiClient, segment } from "./transport";
-import { type MessageAttachment } from "./conversations";
+import type { ManagedSessionStatus, MessageAttachment } from "./conversations";
 
 export interface GroupItem {
   group_id: string;
@@ -150,6 +151,8 @@ export interface GroupInviteAcceptResult {
 }
 
 export interface GroupMessageItem {
+  schema_version: 1;
+  blocks: GroupMessageBlock[];
   node_id: string;
   branch_id: string;
   role: "user" | "assistant" | "system";
@@ -176,14 +179,11 @@ export type GroupTaskStatus =
   | "FAILED"
   | "CANCELLED";
 
-export type ManagedSessionStatus =
-  | "idle"
-  | "running"
-  | "waiting"
-  | "paused"
-  | "completed"
-  | "cancelled"
-  | "failed";
+interface SessionCommand {
+  expected_version: number;
+  expected_run_id: string | null;
+  idempotency_key: string;
+}
 
 export interface ManagedSessionItem {
   conversation_id: string;
@@ -356,7 +356,23 @@ export function groupsApi(session: AuthSession) {
     updateAgent: (groupId: string, agentId: string, body: Partial<GroupAgentItem>) =>
       http.patch<GroupAgentItem>(`/groups/${segment(groupId)}/agents/${segment(agentId)}`, body),
     removeAgent: (groupId: string, agentId: string) => http.delete<void>(`/groups/${segment(groupId)}/agents/${segment(agentId)}`),
-    messages: (groupId: string, signal?: AbortSignal) => http.get<GroupMessageItem[]>(`/groups/${segment(groupId)}/messages`, undefined, signal),
+    messages: async (groupId: string, signal?: AbortSignal) => {
+      const messages = await http.get<GroupMessageItem[]>(`/groups/${segment(groupId)}/messages`, undefined, signal);
+      return messages
+        .filter(message => message?.schema_version === 1 && Array.isArray(message.blocks))
+        .map(message => ({
+          ...message,
+          blocks: message.sender_kind === "agent" ? parseGroupBlocks(message.blocks) : [],
+        }));
+    },
+    resolveBlock: async (groupId: string, nodeId: string, block: ResourceBlock, signal: AbortSignal, groupWorkspaceId?: string) => {
+      const raw = await http.get<unknown>(
+        `/groups/${segment(groupId)}/messages/${segment(nodeId)}/blocks/${segment(block.block_id)}`, undefined, signal,
+      );
+      const fresh = verifiedBlock(raw, block, session.workspaceId, groupWorkspaceId);
+      if (fresh.resource.group_id && fresh.resource.group_id !== groupId) throw new Error("资源不可用");
+      return fresh;
+    },
     tasks: (groupId: string, limit = 30, offset = 0) =>
       http.get<GroupTaskItem[]>(`/groups/${segment(groupId)}/tasks`, { limit, offset }),
     tasksPage: async (
@@ -387,17 +403,19 @@ export function groupsApi(session: AuthSession) {
         initial_instruction?: string;
         model_id?: string;
         max_runs?: number;
-        notify_group_on_milestone?: boolean;
-        idempotency_key?: string;
+        idempotency_key: string;
       },
     ) => http.post<ManagedSessionItem>(`/groups/${segment(groupId)}/agents/${segment(agentId)}/sessions`, body),
     instructManagedSession: (
       groupId: string,
       conversationId: string,
-      body: { instruction: string; mode?: "auto" | "steer" | "follow_up"; idempotency_key?: string },
+      body: SessionCommand & { instruction: string; mode?: "auto" | "steer" | "follow_up" },
     ) => http.post<Record<string, unknown>>(`/groups/${segment(groupId)}/sessions/${segment(conversationId)}/instruct`, body),
-    controlManagedSession: (groupId: string, conversationId: string, action: "pause" | "resume" | "cancel") =>
-      http.post<Record<string, unknown>>(`/groups/${segment(groupId)}/sessions/${segment(conversationId)}/control`, { action }),
+    controlManagedSession: (
+      groupId: string,
+      conversationId: string,
+      body: SessionCommand & { action: "pause" | "resume" | "cancel"; expected_task_id?: string },
+    ) => http.post<{ run_id: string | null; status: string }>(`/groups/${segment(groupId)}/sessions/${segment(conversationId)}/control`, body),
     reactMessage: (
       groupId: string,
       nodeId: string,
@@ -412,7 +430,7 @@ export function groupsApi(session: AuthSession) {
       }>(`/groups/${segment(groupId)}/messages/${segment(nodeId)}/reactions`, { emoji, action }),
     postMessage: (
       groupId: string,
-      body: { content: string; reply_to_node_id?: string | null; attachment_ids?: string[]; trigger_agents?: boolean },
+      body: { idempotency_key: string; content: string; reply_to_node_id?: string | null; attachment_ids?: string[]; trigger_agents?: boolean },
     ) =>
       http.post<{
         message: GroupMessageItem;
@@ -424,7 +442,6 @@ export function groupsApi(session: AuthSession) {
           status: string;
           error_message?: string | null;
         }>;
-        replies: GroupMessageItem[];
       }>(`/groups/${segment(groupId)}/messages`, body),
   };
 }

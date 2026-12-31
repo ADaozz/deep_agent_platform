@@ -54,6 +54,7 @@ const issues: Record<string, [message: string, fieldLabel?: string, field?: stri
   unsafe_loop_condition: ["循环继续条件表达式格式无效", "循环条件", "loop_condition"],
   unsafe_condition: ["条件规则尚未填写完整或表达式格式无效", "判断条件", "expression"],
   duplicate_condition_case: ["存在重复的分支标识，请修改分支名称或标识", "多路条件分支", "expression"],
+  unknown_condition_branch: ["连线指向不存在的分支，请重新连接该出口", "分支连线", "expression"],
   missing_condition: ["请配置至少一条判断条件", "判断条件", "expression"],
   invalid_loop_back: ["循环回退边必须指向当前节点的上游祖先节点", "循环回退边"],
   unknown_node_ref: ["引用了不存在的节点变量，请重新选择", "变量引用"],
@@ -144,7 +145,7 @@ function checkRequired(node: WorkflowNodeSpec, push: (item: LocalizedNodeIssue) 
         if (!node.expression?.trim()) missing("unsafe_condition", issues.missing_condition[0]);
         break;
       }
-      if (new Set(node.cases.map(c => c.id)).size < node.cases.length) missing("duplicate_condition_case");
+      if (new Set(node.cases.map(c => c.id.toLowerCase())).size < node.cases.length) missing("duplicate_condition_case");
       const empty = node.cases.find(c => !c.expression?.trim());
       if (empty) missing("unsafe_condition", `分支「${empty.label || empty.id}」的条件尚未填写`);
   }
@@ -213,7 +214,13 @@ function checkGraph(dsl: WorkflowDSL, graph: WorkflowTopology, push: (item: Loca
 
   for (const edge of dsl.edges) {
     const target = byId.get(edge.target);
-    if (!target || !byId.has(edge.source)) continue;
+    const source = byId.get(edge.source);
+    if (!target || !source) continue;
+    const label = edge.condition_label?.trim().toLowerCase();
+    if (source.type === "condition" && source.cases?.length && label !== undefined &&
+        label !== "else" && !source.cases.some(c => c.id.toLowerCase() === label)) {
+      push(issue("unknown_condition_branch", edge.source));
+    }
     if (edge.source === edge.target) push(issue("self_loop", edge.source));
     if (edge.edge_kind !== "loop_back") indegree.set(edge.target, indegree.get(edge.target)! + 1);
     else if (!upstreamIds(dsl, edge.source, graph).has(edge.target)) {

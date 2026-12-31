@@ -1,17 +1,30 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 
-import { groupsApi, subscribeGroupEvents, type AuthSession, type GroupTaskStatus } from "@/lib/api";
+import { groupsApi, subscribeGroupEvents, type AuthSession, type ConversationItem, type GroupMessageItem, type GroupTaskStatus } from "@/lib/api";
 import { HttpError } from "@/lib/api/transport";
 
 export const ACTIVE_TASK_STATUSES: ReadonlySet<GroupTaskStatus> = new Set([
   "QUEUED", "RUNNING", "WAITING_APPROVAL", "WAITING_INPUT",
 ]);
 
+export function displayedSessionTasks(messages: GroupMessageItem[]) {
+  const displayed = new Set<string>();
+  for (const message of messages) {
+    for (const block of message.blocks) {
+      for (const item of block.type === "task_group" ? block.items : [block]) {
+        if (item.type === "execution_session" && item.task_id) displayed.add(item.task_id);
+      }
+    }
+  }
+  return displayed;
+}
+
 export function groupKeys(session: AuthSession, groupId: string) {
   const scope = [session.tenantId, session.principalId, session.workspaceId, groupId];
   return {
     detail: ["group-detail", ...scope],
+    view: ["group-view", ...scope],
     messages: ["group-messages", ...scope],
     tasks: ["group-tasks", ...scope],
     trace: ["group-task-trace", ...scope],
@@ -93,15 +106,19 @@ export function useGroupFeed(session: AuthSession, groupId: string) {
       if (refreshSessions) {
         void refetchSessions();
         void client.invalidateQueries({
+          queryKey: ["conversation-detail", session.tenantId, session.principalId],
+          predicate: query => (query.state.data as ConversationItem | undefined)?.manager_group_id === groupId,
+        });
+        void client.invalidateQueries({
           queryKey: ["conversations", session.tenantId, session.principalId, session.workspaceId],
         });
       }
       refreshMessages = refreshTasks = refreshSessions = false;
     }
     subscribeGroupEvents(session, groupId, ({ type }) => {
-      refreshMessages ||= type !== "task_activity" && type !== "task_updated" && type !== "managed_session_updated";
+      refreshMessages ||= type !== "task_activity";
       refreshTasks ||= type !== "message_created" && type !== "reaction_updated" && type !== "managed_session_updated";
-      refreshSessions ||= type === "managed_session_updated" || type === "task_updated";
+      refreshSessions ||= type === "managed_session_updated" || type === "task_updated" || type === "reconnected";
       timer ??= window.setTimeout(flush, 64);
     }, ctrl.signal);
     return () => { ctrl.abort(); window.clearTimeout(timer); };

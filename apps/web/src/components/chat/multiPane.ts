@@ -17,7 +17,7 @@ export const MAX_PANES_FULLSCREEN = 3;
 export const MAX_PANES_WITH_PREVIEW = 2;
 
 export function paneTargetIdentity(target: WorkspacePaneTarget): string | null {
-  if (target.kind === "chat") return `chat:${target.conversationId}`;
+  if (target.kind === "chat") return `chat:${target.conversationId}:${target.branchId ?? ""}`;
   if (target.kind === "group") return `group:${target.groupId}`;
   return null;
 }

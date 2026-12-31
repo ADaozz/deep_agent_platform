@@ -19,6 +19,7 @@ export type WorkspaceRoute =
       overlay?: WorkflowLegacyOverlay | null;
       runId: string | null;
       nodeId?: string | null;
+      versionId?: string | null;
     };
 
 const VALID_WORKFLOW_TABS = new Set<WorkflowWorkspaceTab>(["design", "runs"]);
@@ -107,6 +108,7 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
           : undefined;
       const runId = params.get("run") ?? params.get("run_id");
       const nodeId = params.get("node");
+      const versionId = params.get("version");
       return {
         kind: "workflow",
         workflowId,
@@ -114,6 +116,7 @@ export function parseWorkspaceRoute(pathname: string, search: string): Workspace
         ...(overlay ? { overlay } : {}),
         runId,
         ...(nodeId ? { nodeId } : {}),
+        ...(versionId ? { versionId } : {}),
       };
     }
     return { kind: "workflows" };
@@ -149,6 +152,7 @@ export function workspaceRouteToUrl(route: WorkspaceRoute): string {
       if (route.tab && route.tab !== "design") sp.set("tab", route.tab);
       if (route.runId) sp.set("run", route.runId);
       if (route.nodeId) sp.set("node", route.nodeId);
+      if (route.versionId) sp.set("version", route.versionId);
       const qs = sp.toString();
       return qs ? `/workflows/${encodeURIComponent(route.workflowId)}?${qs}` : `/workflows/${encodeURIComponent(route.workflowId)}`;
     }
@@ -229,6 +233,8 @@ export interface ListViewMemory {
   sort?: string;
   secondaryFilter?: string;
   page?: number;
+  pageSize?: number;
+  facets?: Record<string, string>;
 }
 
 const listViewMemories = new Map<string, ListViewMemory>();
